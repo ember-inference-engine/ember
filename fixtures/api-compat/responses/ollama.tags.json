@@ -1,0 +1,19 @@
+{
+  "models": [
+    {
+      "name": "org/checkpoint",
+      "model": "org/checkpoint",
+      "modified_at": "0001-01-01T00:00:00Z",
+      "size": 0,
+      "digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "details": {
+        "parent_model": "",
+        "format": "flare",
+        "family": "",
+        "families": [],
+        "parameter_size": "",
+        "quantization_level": ""
+      }
+    }
+  ]
+}

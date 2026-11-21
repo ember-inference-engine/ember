@@ -1,0 +1,10 @@
+{
+  "model": "org/checkpoint",
+  "prompt": ["Say hi.", "Say bye."],
+  "n": 2,
+  "max_tokens": 4,
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  }
+}

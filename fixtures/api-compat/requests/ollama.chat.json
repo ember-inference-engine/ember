@@ -1,0 +1,12 @@
+{
+  "model": "org/checkpoint",
+  "messages": [
+    {"role": "system", "content": "be brief"},
+    {"role": "user", "content": "Say hi."}
+  ],
+  "stream": false,
+  "options": {
+    "num_predict": 8
+  },
+  "format": "json"
+}

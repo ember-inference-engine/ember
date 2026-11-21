@@ -1,0 +1,11 @@
+{
+  "status": 404,
+  "body": {
+    "error": {
+      "message": "no such route",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": "not_found"
+    }
+  }
+}

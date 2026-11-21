@@ -1,0 +1,16 @@
+{
+  "details": {
+    "parent_model": "",
+    "format": "flare",
+    "family": "",
+    "families": [],
+    "parameter_size": "",
+    "quantization_level": ""
+  },
+  "capabilities": ["completion", "vision", "audio"],
+  "model_info": {
+    "general.name": "org/checkpoint",
+    "flare.context_length": 131072,
+    "flare.vocab_size": 151936
+  }
+}

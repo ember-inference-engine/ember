@@ -1,0 +1,10 @@
+{
+  "model": "org/checkpoint",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Say hi."
+    }
+  ],
+  "max_tokens": 8
+}

@@ -1,0 +1,5 @@
+{
+  "model": "org/checkpoint",
+  "prompt": "Say hi.",
+  "max_tokens": 8
+}

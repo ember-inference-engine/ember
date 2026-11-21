@@ -1,0 +1,598 @@
+{
+ "fit": {
+  "a_us": 6134.635624362743,
+  "per_batch_us": 1746.8492770527123,
+  "per_row_us": 594.7129486372488,
+  "points": 41
+ },
+ "packed": [
+  {
+   "batch": 1,
+   "packed": 2,
+   "us": 8522,
+   "source": "measured"
+  },
+  {
+   "batch": 1,
+   "packed": 3,
+   "us": 9318,
+   "source": "measured"
+  },
+  {
+   "batch": 1,
+   "packed": 4,
+   "us": 10140,
+   "source": "measured"
+  },
+  {
+   "batch": 1,
+   "packed": 5,
+   "us": 11286,
+   "source": "measured"
+  },
+  {
+   "batch": 1,
+   "packed": 6,
+   "us": 12156,
+   "source": "measured"
+  },
+  {
+   "batch": 1,
+   "packed": 7,
+   "us": 12069,
+   "source": "measured"
+  },
+  {
+   "batch": 1,
+   "packed": 8,
+   "us": 12768,
+   "source": "measured"
+  },
+  {
+   "batch": 2,
+   "packed": 3,
+   "us": 11329,
+   "source": "measured"
+  },
+  {
+   "batch": 2,
+   "packed": 4,
+   "us": 12496,
+   "source": "measured"
+  },
+  {
+   "batch": 2,
+   "packed": 5,
+   "us": 13296,
+   "source": "measured"
+  },
+  {
+   "batch": 2,
+   "packed": 6,
+   "us": 14635,
+   "source": "measured"
+  },
+  {
+   "batch": 2,
+   "packed": 7,
+   "us": 13880,
+   "source": "measured"
+  },
+  {
+   "batch": 2,
+   "packed": 8,
+   "us": 14719,
+   "source": "measured"
+  },
+  {
+   "batch": 2,
+   "packed": 9,
+   "us": 17093,
+   "source": "measured"
+  },
+  {
+   "batch": 2,
+   "packed": 11,
+   "us": 16696,
+   "source": "measured"
+  },
+  {
+   "batch": 2,
+   "packed": 13,
+   "us": 20050,
+   "source": "measured"
+  },
+  {
+   "batch": 2,
+   "packed": 16,
+   "us": 21018,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 5,
+   "us": 15768,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 6,
+   "us": 15934,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 7,
+   "us": 16411,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 8,
+   "us": 17275,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 10,
+   "us": 18403,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 11,
+   "us": 19021,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 13,
+   "us": 20140,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 16,
+   "us": 21812,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 20,
+   "us": 23705,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 25,
+   "us": 26647,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 28,
+   "us": 27510,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "packed": 32,
+   "us": 26760,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 9,
+   "us": 25342,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 10,
+   "us": 26570,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 12,
+   "us": 26390,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 15,
+   "us": 28850,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 19,
+   "us": 31934,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 24,
+   "us": 34662,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 27,
+   "us": 37050,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 31,
+   "us": 39786,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 39,
+   "us": 43054,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 44,
+   "us": 47336,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 50,
+   "us": 50547,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "packed": 64,
+   "us": 59659,
+   "source": "measured"
+  },
+  {
+   "batch": 16,
+   "packed": 17,
+   "us": 44194,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 19,
+   "us": 45384,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 22,
+   "us": 47168,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 28,
+   "us": 50736,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 32,
+   "us": 53115,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 36,
+   "us": 55494,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 41,
+   "us": 58467,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 47,
+   "us": 62036,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 54,
+   "us": 66199,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 61,
+   "us": 70362,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 78,
+   "us": 80472,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 88,
+   "us": 86419,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 100,
+   "us": 93556,
+   "source": "fit"
+  },
+  {
+   "batch": 16,
+   "packed": 128,
+   "us": 110207,
+   "source": "fit"
+  },
+  {
+   "batch": 32,
+   "packed": 33,
+   "us": 81659,
+   "source": "fit"
+  },
+  {
+   "batch": 32,
+   "packed": 39,
+   "us": 85228,
+   "source": "fit"
+  },
+  {
+   "batch": 32,
+   "packed": 46,
+   "us": 89391,
+   "source": "fit"
+  },
+  {
+   "batch": 32,
+   "packed": 55,
+   "us": 94743,
+   "source": "fit"
+  },
+  {
+   "batch": 32,
+   "packed": 65,
+   "us": 100690,
+   "source": "fit"
+  },
+  {
+   "batch": 32,
+   "packed": 77,
+   "us": 107827,
+   "source": "fit"
+  },
+  {
+   "batch": 32,
+   "packed": 91,
+   "us": 116153,
+   "source": "fit"
+  },
+  {
+   "batch": 32,
+   "packed": 108,
+   "us": 126263,
+   "source": "fit"
+  },
+  {
+   "batch": 32,
+   "packed": 128,
+   "us": 138157,
+   "source": "fit"
+  }
+ ],
+ "width1": [
+  {
+   "batch": 1,
+   "us": 6934,
+   "source": "measured"
+  },
+  {
+   "batch": 2,
+   "us": 7345,
+   "source": "measured"
+  },
+  {
+   "batch": 4,
+   "us": 9359,
+   "source": "measured"
+  },
+  {
+   "batch": 8,
+   "us": 12782,
+   "source": "measured"
+  },
+  {
+   "batch": 16,
+   "us": 19626,
+   "source": "extrapolated"
+  },
+  {
+   "batch": 32,
+   "us": 33316,
+   "source": "extrapolated"
+  }
+ ],
+ "dense": [
+  {
+   "lanes": 1,
+   "us": 6154,
+   "source": "measured"
+  },
+  {
+   "lanes": 2,
+   "us": 6931,
+   "source": "measured"
+  },
+  {
+   "lanes": 3,
+   "us": 14379,
+   "source": "measured"
+  },
+  {
+   "lanes": 4,
+   "us": 8780,
+   "source": "measured"
+  },
+  {
+   "lanes": 5,
+   "us": 9516,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 6,
+   "us": 10252,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 7,
+   "us": 10989,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 8,
+   "us": 11725,
+   "source": "measured"
+  },
+  {
+   "lanes": 9,
+   "us": 12461,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 10,
+   "us": 13198,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 11,
+   "us": 13934,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 12,
+   "us": 14670,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 13,
+   "us": 15406,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 14,
+   "us": 16142,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 15,
+   "us": 16879,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 16,
+   "us": 17615,
+   "source": "extrapolated"
+  },
+  {
+   "lanes": 17,
+   "us": 18351,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 18,
+   "us": 19088,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 19,
+   "us": 19824,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 20,
+   "us": 20560,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 21,
+   "us": 21296,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 22,
+   "us": 22032,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 23,
+   "us": 22769,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 24,
+   "us": 23505,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 25,
+   "us": 24241,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 26,
+   "us": 24978,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 27,
+   "us": 25714,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 28,
+   "us": 26450,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 29,
+   "us": 27186,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 30,
+   "us": 27922,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 31,
+   "us": 28659,
+   "source": "interpolated"
+  },
+  {
+   "lanes": 32,
+   "us": 29395,
+   "source": "extrapolated"
+  }
+ ],
+ "prefill_us": 60000,
+ "admin_us": 200,
+ "schema": "ember-multi-lane-oracle-costs/1",
+ "provenance": {
+  "extracted_from": "measured cost table",
+  "packed": "41 of 64 shapes measured; 23 fit 6134.64 + 1746.85B + 594.71P us",
+  "graphs": "all 64 packed graphs exist in the DeepSeek-V4.1-Flash package; B16/B32 timings are fit, not measured",
+  "dense": "measured 1,2,3,4,8; 16/32 extrapolated from the 4->8 slope",
+  "width1": "measured 1,2,4,8; 16/32 extrapolated from the 4->8 slope"
+ }
+}

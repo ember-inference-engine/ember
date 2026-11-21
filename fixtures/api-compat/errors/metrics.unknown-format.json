@@ -1,0 +1,11 @@
+{
+  "status": 400,
+  "body": {
+    "error": {
+      "message": "unsupported metrics format \"yaml\"; use json or prometheus",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": "invalid_request"
+    }
+  }
+}

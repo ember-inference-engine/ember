@@ -1,0 +1,4 @@
+{
+  "status": 400,
+  "body": {"error": "assistant prefill is not supported on /api/chat"}
+}

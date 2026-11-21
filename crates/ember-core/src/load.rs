@@ -1,0 +1,208 @@
+//! The upload schedule: turning manifest extents into device writes.
+//!
+//! Every allocation with payload is stitched from disjoint extents of exactly
+//! one `storage-*.bin`.
+//!
+//! The extent's first field is the **destination** offset inside the
+//! allocation; the source is read **sequentially** from the start of the
+//! storage file. Two invariants pin this reading on gb202:
+//!
+//! * for all 544 payload files, `Σ extent.length == file.size` exactly;
+//! * for all 544 allocations, `max(dst_offset + length) <= allocation.size`,
+//!   with no overlapping extents.
+//!
+//! Read the other way round (extent offset as a file offset) 235 of the 544
+//! files overflow, which is what the first version of this module did.
+//!
+//! Measured: 603 allocations, 544 with payload, 4 181 extents,
+//! 77 781 188 999 bytes — exactly the sum of the storage files.
+
+use crate::manifest::Directory;
+use crate::plan::LoadPlan;
+use crate::Result;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadStep {
+    pub allocation: String,
+    pub va: u64,
+    pub dst_offset: u64,
+    pub payload_offset: u64,
+    pub len: u64,
+    pub storage: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LoadSchedule {
+    pub steps: Vec<UploadStep>,
+    pub bytes: u64,
+    /// Allocations that carry no payload (mapped, zero-filled, or peer).
+    pub empty_allocations: usize,
+}
+
+impl LoadSchedule {
+    pub fn build(dir: &Directory, plan: &LoadPlan) -> Result<Self> {
+        let mut steps = Vec::new();
+        let mut bytes = 0u64;
+        let mut empty = 0usize;
+
+        for alloc in &plan.allocations {
+            let device = dir
+                .device(&alloc.name)
+                .ok_or_else(|| crate::Error::Manifest(format!("no device {}", alloc.name)))?;
+            if device.extents.is_empty() {
+                empty += 1;
+                continue;
+            }
+            let file = dir.file(&device.storage).ok_or_else(|| {
+                crate::Error::Manifest(format!(
+                    "{} names storage {} which is not in the file table",
+                    device.name, device.storage
+                ))
+            })?;
+            let mut src = 0u64;
+            for e in &device.extents {
+                let dst_end = e.dst_offset.checked_add(e.length).ok_or_else(|| {
+                    crate::Error::Manifest(format!(
+                        "{} extent destination {} (+{} B) overflows u64",
+                        device.name, e.dst_offset, e.length
+                    ))
+                })?;
+                if dst_end > device.size.max(device.size2) {
+                    return Err(crate::Error::Manifest(format!(
+                        "{} extent at {} (+{} B) exceeds the allocation ({} B)",
+                        device.name,
+                        e.dst_offset,
+                        e.length,
+                        device.size.max(device.size2)
+                    )));
+                }
+                let src_end = src.checked_add(e.length).ok_or_else(|| {
+                    crate::Error::Manifest(format!(
+                        "{} extent source range overflows u64",
+                        device.name
+                    ))
+                })?;
+                if src_end > file.size {
+                    return Err(crate::Error::Manifest(format!(
+                        "{} extents read {src_end} B but {} is {} B",
+                        device.name, file.name, file.size
+                    )));
+                }
+                let payload_offset = file.offset.checked_add(src).ok_or_else(|| {
+                    crate::Error::Manifest(format!("{} payload offset overflows u64", device.name))
+                })?;
+                steps.push(UploadStep {
+                    allocation: device.name.clone(),
+                    va: device.va,
+                    dst_offset: e.dst_offset,
+                    payload_offset,
+                    len: e.length,
+                    storage: file.name.clone(),
+                });
+                src = src_end;
+                bytes = bytes.checked_add(e.length).ok_or_else(|| {
+                    crate::Error::Manifest(format!(
+                        "total upload bytes overflow u64 for {}",
+                        device.name
+                    ))
+                })?;
+            }
+            if src != file.size {
+                return Err(crate::Error::Manifest(format!(
+                    "{} reads {src} B of {} but the file is {} B",
+                    device.name, file.name, file.size
+                )));
+            }
+        }
+
+        // Upload in address order: it keeps the destination range monotone,
+        // which is what a streaming loader wants.
+        steps.sort_by_key(|s| (s.va, s.dst_offset));
+        Ok(LoadSchedule {
+            steps,
+            bytes,
+            empty_allocations: empty,
+        })
+    }
+
+    pub fn allocated_bytes(&self, plan: &LoadPlan) -> u64 {
+        plan.model_bytes
+    }
+
+    /// Contiguous destination ranges, for a loader that issues one copy per
+    /// extent group instead of one per extent.
+    pub fn coalesced(&self) -> Vec<(u64, Vec<&UploadStep>)> {
+        let mut out: Vec<(u64, Vec<&UploadStep>)> = Vec::new();
+        for s in &self.steps {
+            match out.last_mut() {
+                Some((va, v)) if *va == s.va => v.push(s),
+                _ => out.push((s.va, vec![s])),
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Manifest;
+
+    fn dir() -> Directory {
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+        let raw = std::fs::read(format!("{base}/gb202-manifest.bin")).unwrap();
+        Manifest::parse(&raw).unwrap().directory().unwrap()
+    }
+
+    #[test]
+    fn schedule_covers_every_stored_byte() {
+        let d = dir();
+        let plan = LoadPlan::build(&d).unwrap();
+        let s = LoadSchedule::build(&d, &plan).unwrap();
+        assert_eq!(s.steps.len(), 4181, "extent count");
+        assert_eq!(s.bytes, 77_781_188_999);
+        assert_eq!(s.empty_allocations, 603 - 544);
+        assert_eq!(plan.stored_bytes, s.bytes);
+    }
+
+    #[test]
+    fn a_destination_offset_overflow_is_refused_without_a_panic() {
+        let mut d = dir();
+        let device = d
+            .devices
+            .iter_mut()
+            .find(|device| !device.extents.is_empty())
+            .unwrap();
+        device.extents[0].dst_offset = u64::MAX;
+        let plan = LoadPlan::build(&d).unwrap();
+        let err = LoadSchedule::build(&d, &plan).unwrap_err();
+        assert!(matches!(err, crate::Error::Manifest(_)), "{err:?}");
+        assert!(err.to_string().contains("overflows u64"), "{err}");
+    }
+
+    #[test]
+    fn destinations_never_overflow_their_allocation() {
+        let d = dir();
+        let plan = LoadPlan::build(&d).unwrap();
+        let s = LoadSchedule::build(&d, &plan).unwrap();
+        for step in &s.steps {
+            let dev = d.device(&step.allocation).unwrap();
+            assert!(step.dst_offset + step.len <= dev.size.max(dev.size2));
+            assert!(step.va >= dev.va);
+        }
+    }
+
+    #[test]
+    fn coalescing_preserves_bytes() {
+        let d = dir();
+        let plan = LoadPlan::build(&d).unwrap();
+        let s = LoadSchedule::build(&d, &plan).unwrap();
+        let total: u64 = s
+            .coalesced()
+            .iter()
+            .map(|(_, v)| v.iter().map(|x| x.len).sum::<u64>())
+            .sum();
+        assert_eq!(total, s.bytes);
+    }
+}

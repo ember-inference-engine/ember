@@ -1,0 +1,8 @@
+{
+  "model": "org/checkpoint",
+  "messages": [
+    {"role": "user", "content": "Say hi."}
+  ],
+  "stream": true,
+  "think": false
+}

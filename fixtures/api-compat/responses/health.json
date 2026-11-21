@@ -1,0 +1,8 @@
+{
+  "status": "ok",
+  "engram_warm": {
+    "state": "warming",
+    "resident_bytes": 2147483648,
+    "total_bytes": 8589934592
+  }
+}

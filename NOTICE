@@ -1,0 +1,208 @@
+Ember
+Copyright 2026 The Ember Authors
+
+Ember is licensed under the Apache License, Version 2.0; see LICENSE. This
+NOTICE lists every third-party source and data distributed with this
+repository and the terms each is received under. An entry declares its files and
+globs on `Inventory:` lines; a leading `!` excludes a path from that entry, and
+a path is declared by at most one entry. `tools/check-notice.py` reads those
+declarations and `git ls-files` and exits nonzero if an inventory glob matches
+no tracked path, two entries claim one path, or a third-party entry discusses a
+tracked path with a `/` — named directly or matched by a path glob with a `/` —
+that it neither declares nor excludes and that no third-party entry declares.
+Undeclared paths are Ember-authored. Where terms are not stated here, the entry
+says so; nothing here relicenses a third-party file.
+
+Vendored source and data
+------------------------
+
+minijinja 2.24.0
+  Copyright Armin Ronacher and the minijinja contributors
+  Apache License, Version 2.0
+  Inventory: vendor/minijinja/**
+  Inventory: !vendor/minijinja/EMBER-FORK.md
+  vendor/minijinja/ is a fork of the crate; the changes are the operator
+  bounds and doc-comment whitespace recorded in EMBER-FORK.md, which is
+  Ember-authored. It vendors a pruned subset of self_cell at
+  src/vendor/self_cell/: Copyright Lukas Bergdoll (Voultapher) and the
+  self_cell contributors, Apache License, Version 2.0. The subset's LICENSE is
+  beside it and names no holder, so the attribution above is recorded here.
+
+DeepSeek V4.1 Flash prompt encoder
+  Copyright (c) 2023 DeepSeek
+  MIT License
+  Inventory: vendor/deepseek-encoder/**
+  Inventory: !vendor/deepseek-encoder/EMBER-VENDOR.md
+  vendor/deepseek-encoder/ vendors encoding.py and its official test vectors
+  byte-identically; its LICENSE is the MIT text, and EMBER-VENDOR.md is
+  Ember-authored.
+
+deepseek-recipe conformance fixtures
+  Copyright (c) 2026 DeepSeek
+  MIT License
+  Inventory: fixtures/deepseek-recipe/**
+  Inventory: !fixtures/deepseek-recipe/README.md
+  Inventory: !fixtures/deepseek-recipe/SHA256SUMS
+  fixtures/deepseek-recipe/ carries frozen output of
+  deepseek-ai/deepseek-recipe at 935817c6 (2026-10-20); its data files are
+  pinned by SHA256SUMS, which with README.md is Ember-authored. Its tokenizer
+  is a modified copy of deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/tokenizer.json
+  at revision 6821d6ad; that repository's LICENSE is the MIT text,
+  Copyright (c) 2023 DeepSeek (also in TOKENIZER-LICENSE).
+
+Ported, derived and format-compatible source
+--------------------------------------------
+
+Ember's port of the DeepSeek prompt encoder
+  Derived from encoding.py, Copyright (c) 2023 DeepSeek
+  MIT License
+  Inventory: crates/ember-core/src/dsml.rs
+  Inventory: crates/ember-core/tests/chat_goldens/dsv41/**
+  Inventory: fixtures/deepseek-encoder/**
+  Inventory: !vendor/deepseek-encoder/encoding.py
+  crates/ember-core/src/dsml.rs ports vendor/deepseek-encoder/encoding.py and
+  is golden-tested against its official vectors.
+  crates/ember-core/tests/chat_goldens/dsv41/ is regenerated from that
+  encoder; fixtures/deepseek-encoder/ carries its committed encoder
+  descriptors (schema, tool-tag separator and reference hash).
+
+b12x operation registry
+  Copyright 2025 the b12x authors
+  Apache License, Version 2.0
+  Inventory: crates/ember-ir/src/op.rs
+  crates/ember-ir/src/op.rs mirrors the operation names of
+  flashinfer/experimental/b12x/_api.py (lukealonso/b12x at 6627d342).
+
+b12x algorithms cited by ember-core
+  Copyright 2025 the b12x authors
+  Apache License, Version 2.0
+  Inventory: crates/ember-core/src/audio.rs
+  Inventory: crates/ember-core/src/ple.rs
+  Inventory: crates/ember-core/src/stage.rs
+  crates/ember-core/src/audio.rs is pinned to b12x's
+  harness/gemma4/audio/host_mel.cpp, and crates/ember-core/src/ple.rs follows
+  its ple_hash_ids_reference and ple_multipliers. crates/ember-core/src/stage.rs
+  cites b12x's partial-prefix candidate 0004 and the upstream helios request
+  and packing layouts (Apache-2.0, recorded under the Flare entries below).
+  Those files cite the upstream paths in their module comments and carry no
+  copied b12x header.
+
+Flare stage-dump writer
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
+  Copyright (c) 2026 Flare community contributors
+  Apache License, Version 2.0
+  Inventory: crates/ember-cli/src/stage_dump.rs
+  crates/ember-cli/src/stage_dump.rs writes the official runtime's
+  FLARE_DUMP_STAGE format so an Ember dump and an upstream dump can be compared
+  byte for byte. Its header records the retained upstream implementation, its
+  commit and NVIDIA's copyright.
+
+DeepSeek V4.1 Engram n-gram hash
+  Copyright (c) 2023 DeepSeek
+  MIT License
+  Inventory: crates/ember-core/src/engram/**
+  crates/ember-core/src/engram/ ports inference/engram.py from
+  deepseek-ai/DeepSeek-V4.1-Flash-1017 at revision 08c8657f. That repository's
+  LICENSE is the MIT text, and it covers inference/engram.py.
+
+Data and fixtures
+----------------------------
+
+Upstream Flare contract excerpt
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
+  Copyright (c) 2026 Flare community contributors
+  Apache License, Version 2.0
+  Inventory: fixtures/upstream-90b5c6d3-contract.proto.txt
+  fixtures/upstream-90b5c6d3-contract.proto.txt is a verbatim excerpt of
+  helios/proto/runtime_package.proto at 90b5c6d3, with its SPDX header.
+
+NVIDIA hyperflare-inference prompt golden
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
+  Apache License, Version 2.0
+  Inventory: fixtures/dsv41-prompt-golden/expected.json
+  fixtures/dsv41-prompt-golden/expected.json is output of
+  NVIDIA/hyperflare-inference at 18b16e17, produced with the DeepSeek V4.1
+  tokenizer. No upstream source is copied.
+
+Published-package extracts
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
+  Copyright (c) 2025 the b12x authors
+  Apache License, Version 2.0
+  Inventory: fixtures/gb202-manifest.bin
+  Inventory: fixtures/gb202-vmm.txt
+  Inventory: fixtures/gb202-cache-patches.txt
+  Inventory: fixtures/graph-0-vision16384.bin
+  Inventory: fixtures/graph-28-decode1.bin
+  Inventory: fixtures/publisher.json
+  Inventory: fixtures/frame-protocol-nomtp.log
+  Inventory: fixtures/frame-request*.log
+  Inventory: fixtures/frame-request*.log.gz
+  Inventory: fixtures/repro/graph-decode1.bin
+  Inventory: fixtures/repro/rmsnorm_kernel.cubin
+  These files are interoperability test vectors extracted from published
+  packages: package metadata, decrypted graph resources, the publisher's
+  public key profile, CUDA virtual-memory and host-to-device runtime traces,
+  and one kernel cubin. The published packages state no separate licence for
+  this metadata; the exporter and kernel attributions above are recorded here.
+
+Synthetic and Ember-generated fixtures
+  Ember-authored; Apache License, Version 2.0.
+  Inventory: fixtures/abi5-*.safetensors
+  Inventory: fixtures/abi4-contract2.safetensors
+  Inventory: fixtures/abi4-speculative.json
+  Inventory: fixtures/graph-node-counts.tsv
+  Inventory: fixtures/tp2-mutants/**
+  Inventory: fixtures/format6-p9-f8.bin
+  Inventory: fixtures/m21/**
+  Inventory: fixtures/mtp-catalog-and-rounds.json
+  Inventory: fixtures/multilane-lanes4.tsv
+  Inventory: fixtures/multilane-per-slot-B.tsv
+  Inventory: fixtures/publisher-abi5-fixture.json
+  Inventory: fixtures/abi5-publisher-foreign.json
+  Inventory: fixtures/quad64.png
+  Inventory: fixtures/api-compat/**
+  Inventory: !fixtures/api-compat/README.md
+  Inventory: !fixtures/api-compat/MANIFEST.json
+  Inventory: fixtures/dsv41-prompt-golden/requests.json
+  Inventory: fixtures/dsv41-prompt-golden/client-controls.json
+  Inventory: fixtures/speculative/**
+  Inventory: fixtures/vision/**
+  Inventory: fixtures/float-goldens/**
+  Inventory: fixtures/repro/**
+  Inventory: !fixtures/repro/graph-decode1.bin
+  Inventory: !fixtures/repro/rmsnorm_kernel.cubin
+  The signed packages under fixtures/ declare the model ids
+  `abi5-fixture/model` and `abi5-ple-spec/model` and the Apache-2.0 licence in
+  their own manifests; their weight tensors are placeholders, not model
+  weights. fixtures/repro/ is a signed repro recipe with its generated inputs;
+  its README.md is Ember-authored.
+
+Licence texts
+-------------
+
+Apache License, Version 2.0
+  Inventory: LICENSE
+  The full text is LICENSE. It applies to Ember and to the entries above that
+  name it; each third-party file keeps its own notice and copyright.
+
+MIT License
+  This permission notice applies to every entry above marked MIT License; each
+  carries its own copyright line.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to
+  deal in the Software without restriction, including without limitation the
+  rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+  sell copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.

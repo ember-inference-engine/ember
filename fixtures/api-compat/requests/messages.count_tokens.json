@@ -1,0 +1,9 @@
+{
+  "model": "org/checkpoint",
+  "messages": [
+    {
+      "role": "user",
+      "content": "count these tokens"
+    }
+  ]
+}

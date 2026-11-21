@@ -1,0 +1,10 @@
+data: {"id":"cmpl-ember-example","object":"text_completion","created":1700000000,"model":"org/checkpoint","choices":[{"index":0,"text":"Hel","logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"cmpl-ember-example","object":"text_completion","created":1700000000,"model":"org/checkpoint","choices":[{"index":0,"text":"lo","logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"cmpl-ember-example","object":"text_completion","created":1700000000,"model":"org/checkpoint","choices":[{"index":0,"text":"","logprobs":null,"finish_reason":"stop"}],"usage":null}
+
+data: {"id":"cmpl-ember-example","object":"text_completion","created":1700000000,"model":"org/checkpoint","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":0}}}
+
+data: [DONE]
+

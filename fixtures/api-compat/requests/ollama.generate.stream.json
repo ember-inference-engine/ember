@@ -1,0 +1,8 @@
+{
+  "model": "org/checkpoint",
+  "prompt": "Say hi.",
+  "stream": true,
+  "options": {
+    "num_predict": 8
+  }
+}

@@ -1,0 +1,9 @@
+<｜begin▁of▁sentence｜><｜User｜>See this:
+
+<｜image｜>
+
+and that:
+
+<｜image｜>
+
+what are they?<｜Assistant｜></think>

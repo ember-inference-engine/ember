@@ -1,0 +1,22 @@
+[package]
+name = "ember-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CUDA driver bridge: VA reservations, payload upload, module and graph loading"
+
+[features]
+default = []
+cuda = ["dep:cudarc"]
+
+[dependencies]
+ember-core = { path = "../ember-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+cudarc = { version = "0.19", features = ["driver", "cuda-13040"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

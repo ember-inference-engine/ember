@@ -1,0 +1,40 @@
+{
+  "id": "cmpl-ember-example",
+  "object": "text_completion",
+  "created": 1700000000,
+  "model": "org/checkpoint",
+  "choices": [
+    {
+      "index": 0,
+      "text": "Hi",
+      "logprobs": null,
+      "finish_reason": "stop"
+    },
+    {
+      "index": 1,
+      "text": "Hi again",
+      "logprobs": null,
+      "finish_reason": "length"
+    },
+    {
+      "index": 2,
+      "text": "Bye",
+      "logprobs": null,
+      "finish_reason": "length"
+    },
+    {
+      "index": 3,
+      "text": "",
+      "logprobs": null,
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 6,
+    "completion_tokens": 4,
+    "total_tokens": 10,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  }
+}

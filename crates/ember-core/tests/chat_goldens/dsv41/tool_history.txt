@@ -1,0 +1,11 @@
+<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)
+
+<｜User｜>What's the weather in Zürich?<｜Assistant｜></think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="get_weather">
+<｜DSML｜ parameter name="location" string="true">Zürich</｜DSML｜ parameter>
+<｜DSML｜ parameter name="unit" string="true">celsius</｜DSML｜ parameter>
+<｜DSML｜ parameter name="note" string="true">emoji 😀 <tag> & 'quote'</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>{"temp": 21, "sky": "晴れ"}</tool_result><｜Assistant｜><think>

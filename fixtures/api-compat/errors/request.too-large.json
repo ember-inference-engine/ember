@@ -1,0 +1,11 @@
+{
+  "status": 413,
+  "body": {
+    "error": {
+      "message": "malformed HTTP request: request body of 33554433 bytes is too large",
+      "type": "request_too_large",
+      "param": null,
+      "code": "request_too_large"
+    }
+  }
+}

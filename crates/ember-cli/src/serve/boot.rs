@@ -1,0 +1,375 @@
+//! Boot args, GPU/peer parsing, `run_rank_body` and `start_front`; moved out of `serve.rs` unchanged (wave 0).
+use super::*;
+
+/// Parse `--gpus`: a comma-separated device list in rank order.
+///
+/// The list is the rank order, not a pool: rank `r` is device `list[r]`. A
+/// duplicate, a non-numeric entry or a world outside `2..=MAX_BOOT_DEGREE` is a
+/// typed refusal before any context exists.
+pub(crate) fn parse_gpu_list(text: &str) -> Result<Vec<i32>> {
+    let mut devices = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let device: i32 = part
+            .parse()
+            .map_err(|_| anyhow::anyhow!("--gpus {part:?} is not a device ordinal"))?;
+        if devices.contains(&device) {
+            anyhow::bail!("--gpus names device {device} more than once");
+        }
+        devices.push(device);
+    }
+    if !(1..=ember_core::rank::MAX_BOOT_DEGREE).contains(&devices.len()) {
+        anyhow::bail!(
+            "--gpus needs 1..={} device ordinals (one per rank; one device is the \
+             single-5090 continuous-admission front); {} given",
+            ember_core::rank::MAX_BOOT_DEGREE,
+            devices.len()
+        );
+    }
+    Ok(devices)
+}
+
+#[cfg(test)]
+mod gpu_list_tests {
+    use super::parse_gpu_list;
+
+    /// A one-device list is the single-5090 front for continuous admission;
+    /// duplicate ordinals and an empty list stay refused.
+    #[test]
+    fn a_one_device_gpu_list_is_a_valid_world_front() {
+        assert_eq!(parse_gpu_list("0").unwrap(), vec![0]);
+        assert!(parse_gpu_list("0,0").is_err());
+        assert!(parse_gpu_list("").is_err());
+    }
+}
+
+#[cfg(test)]
+mod deferred_reply_tests {
+    use super::NetConn;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    /// One loopback connection: the server end is wrapped in a `NetConn`, the
+    /// client end is where the bytes are (or are not) observed.
+    fn pair() -> (NetConn, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("read timeout");
+        (NetConn::new_deferred(server), client)
+    }
+
+    /// A refusal held for the confirmation writes nothing until the world
+    /// decides; releasing it sends the exact HTTP response.
+    #[test]
+    fn a_deferred_refusal_sends_nothing_until_released() {
+        let (mut conn, mut client) = pair();
+        conn.reply(
+            "503 Service Unavailable",
+            "{\"error\":\"snapshot_capacity\"}",
+        );
+        let mut early = [0u8; 16];
+        let error = client.read(&mut early).expect_err("nothing is on the wire");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        conn.release_deferred();
+        drop(conn);
+        let mut body = Vec::new();
+        client
+            .read_to_end(&mut body)
+            .expect("the released response");
+        let text = String::from_utf8(body).expect("utf8 response");
+        assert!(text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(text.ends_with("{\"error\":\"snapshot_capacity\"}"));
+    }
+
+    /// A retried lane discards its buffered refusal and takes the stream back
+    /// without sending a byte; the next admission owns the same connection.
+    #[test]
+    fn a_retried_refusal_is_discarded_and_the_stream_returns() {
+        let (mut conn, mut client) = pair();
+        conn.write_error("503 Service Unavailable", "{\"error\":\"page_lease_busy\"}");
+        conn.write_all(b"second write is buffered too")
+            .expect("buffer");
+        let mut stream = conn.into_stream();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .expect("write");
+        drop(stream);
+        let mut body = Vec::new();
+        client.read_to_end(&mut body).expect("the retried response");
+        let text = String::from_utf8(body).expect("utf8 response");
+        assert!(text.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            !text.contains("snapshot"),
+            "the discarded refusal never reached the client"
+        );
+        assert!(
+            !text.contains("second write"),
+            "buffered bytes were discarded"
+        );
+    }
+
+    /// The SSE header a streaming join stages before the world confirms is
+    /// buffered like any other response.
+    #[test]
+    fn a_deferred_sse_header_is_buffered_until_the_lane_is_admitted() {
+        let (mut conn, mut client) = pair();
+        conn.begin_sse().expect("buffer the SSE header");
+        let mut early = [0u8; 16];
+        let error = client.read(&mut early).expect_err("nothing is on the wire");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        conn.release_deferred();
+        drop(conn);
+        let mut body = Vec::new();
+        client.read_to_end(&mut body).expect("the released header");
+        let text = String::from_utf8(body).expect("utf8 response");
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"));
+    }
+}
+
+/// Parse repeated `--peer` entries into one ranked boot table.
+///
+/// A bare `HOST:PORT` is the two-rank shorthand (the single other rank); a
+/// `RANK=HOST:PORT` entry names that peer explicitly and may be repeated for
+/// an N-rank world. Mixing the two forms, naming more than one bare address,
+/// or a malformed rank/address is a typed refusal raised before any listener
+/// binds or package bytes are read.
+pub(crate) fn parse_peer_options(
+    peer: &[String],
+    bind: std::net::SocketAddr,
+    timeout_ms: u64,
+) -> Result<ember_core::rank::RankBootOptions> {
+    use ember_core::rank::transport::RankEndpoint;
+
+    let mut shorthand: Option<std::net::SocketAddr> = None;
+    let mut ranked: Vec<RankEndpoint> = Vec::new();
+    for raw in peer {
+        let spec = raw.trim();
+        if spec.is_empty() {
+            anyhow::bail!("--peer is empty; pass <host:port> or <rank>=<host:port>");
+        }
+        match spec.split_once('=') {
+            Some((rank_text, addr_text)) => {
+                let rank: usize = rank_text.trim().parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "--peer {spec:?}: {:?} is not a rank index (expected <rank>=<host:port>)",
+                        rank_text.trim()
+                    )
+                })?;
+                let addr: std::net::SocketAddr = addr_text.trim().parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "--peer {spec:?}: {:?} is not a socket address (expected <rank>=<host:port>)",
+                        addr_text.trim()
+                    )
+                })?;
+                ranked.push(RankEndpoint::new(rank, addr));
+            }
+            None => {
+                if shorthand.is_some() {
+                    anyhow::bail!(
+                        "--peer names more than one bare address; a bare address is the \
+                         two-rank shorthand. Pass one <rank>=<host:port> per peer for an \
+                         N-rank boot"
+                    );
+                }
+                let addr: std::net::SocketAddr = spec.parse().map_err(|_| {
+                    anyhow::anyhow!("--peer {spec:?} is neither <host:port> nor <rank>=<host:port>")
+                })?;
+                shorthand = Some(addr);
+            }
+        }
+    }
+    if shorthand.is_some() && !ranked.is_empty() {
+        anyhow::bail!(
+            "--peer mixes a bare two-rank address with explicit ranked peers; \
+             use only <rank>=<host:port> entries for an N-rank boot"
+        );
+    }
+    Ok(ember_core::rank::RankBootOptions {
+        bind,
+        peer: shorthand,
+        peers: ranked,
+        timeout: std::time::Duration::from_millis(timeout_ms),
+    })
+}
+
+#[cfg(test)]
+mod peer_spec_tests {
+    use super::parse_peer_options;
+
+    fn specs(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| (*entry).to_owned()).collect()
+    }
+
+    fn bind() -> std::net::SocketAddr {
+        "127.0.0.1:5000".parse().unwrap()
+    }
+
+    #[test]
+    fn a_bare_address_is_the_two_rank_shorthand() {
+        let options = parse_peer_options(&specs(&["127.0.0.1:5001"]), bind(), 1_500).unwrap();
+        assert_eq!(options.bind, bind());
+        assert_eq!(options.peer, Some("127.0.0.1:5001".parse().unwrap()));
+        assert!(options.peers.is_empty());
+        assert_eq!(options.timeout, std::time::Duration::from_millis(1_500));
+    }
+
+    #[test]
+    fn ranked_peers_repeat_for_an_n_rank_world() {
+        let options = parse_peer_options(
+            &specs(&["1=127.0.0.1:5001", "3=127.0.0.1:5003", "2=127.0.0.1:5002"]),
+            bind(),
+            10,
+        )
+        .unwrap();
+        assert_eq!(options.peer, None);
+        assert_eq!(
+            options
+                .peers
+                .iter()
+                .map(|peer| (peer.rank, peer.addr))
+                .collect::<Vec<_>>(),
+            [
+                (1, "127.0.0.1:5001".parse().unwrap()),
+                (3, "127.0.0.1:5003".parse().unwrap()),
+                (2, "127.0.0.1:5002".parse().unwrap()),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_peer_forms_are_typed_refusals() {
+        let two_bare =
+            parse_peer_options(&specs(&["127.0.0.1:5001", "127.0.0.1:5002"]), bind(), 10)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            two_bare.contains("more than one bare address"),
+            "{two_bare}"
+        );
+
+        let mixed = parse_peer_options(&specs(&["127.0.0.1:5001", "2=127.0.0.1:5002"]), bind(), 10)
+            .unwrap_err()
+            .to_string();
+        assert!(mixed.contains("mixes a bare two-rank address"), "{mixed}");
+
+        let bad_rank = parse_peer_options(&specs(&["x=127.0.0.1:5001"]), bind(), 10)
+            .unwrap_err()
+            .to_string();
+        assert!(bad_rank.contains("is not a rank index"), "{bad_rank}");
+
+        let bad_addr = parse_peer_options(&specs(&["2=not-an-address"]), bind(), 10)
+            .unwrap_err()
+            .to_string();
+        assert!(bad_addr.contains("is not a socket address"), "{bad_addr}");
+
+        let bare = parse_peer_options(&specs(&["not-an-address"]), bind(), 10)
+            .unwrap_err()
+            .to_string();
+        assert!(bare.contains("neither <host:port> nor"), "{bare}");
+    }
+}
+
+/// The kernel-visible name of rank `rank`'s driver thread.
+///
+/// `/proc/<pid>/task/<tid>/comm` is the only stable join between a rank's
+/// CPU use and its launch-gate position: the four `--gpus` rank drivers are
+/// `thread::scope` children with no other identity, while the Engram workers
+/// already carry `engram-<layer>-mailbox`. A host sample uses this name to
+/// pick one rank for `perf stat` (`the host-placement probe`).
+pub(crate) fn rank_thread_name(rank: usize) -> String {
+    format!("ember-rank-{rank}")
+}
+
+/// Spawn one rank's driver on `scope` under [`rank_thread_name`].
+pub(crate) fn spawn_rank<'scope, 'env, T>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    rank: usize,
+    body: impl FnOnce() -> T + Send + 'scope,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>>
+where
+    T: Send + 'scope,
+{
+    std::thread::Builder::new()
+        .name(rank_thread_name(rank))
+        .spawn_scoped(scope, body)
+}
+
+/// Run one rank's device body, converting a panic into the world abort every
+/// rank already handles.
+///
+/// The rank servers are `thread::scope` children: a panic in one re-panics the
+/// parent when the scope joins, which is how the boot-2 index-after-removal
+/// panic exited the process with status 101 instead of reporting the failing
+/// rank. A rank owns one device; its failure is a world failure - every rank's
+/// front returns and the process exits non-zero with the reason - never a
+/// process-wide unwind that skips the other ranks' cleanup.
+pub(crate) fn run_rank_body(
+    rank: usize,
+    world: &crate::rank_group::RankWorld,
+    body: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(result) => {
+            if let Err(e) = &result {
+                world.abort(rank, format!("rank serve failed: {e:#}"));
+            }
+            result
+        }
+        Err(_) => {
+            world.abort(rank, format!("rank {rank} thread panicked"));
+            Err(anyhow::anyhow!("rank {rank} thread panicked"))
+        }
+    }
+}
+
+/// Run the front on its own thread.
+///
+/// The boot's Engram warm is installed earlier, when the row sources open, so
+/// the first `/health` 200 already names the pass it is running rather than
+/// the inactive default a start-after-front boot reported as `off`. This
+/// function only starts the listener; it does not delay it.
+pub(crate) fn start_front(
+    listener: std::net::TcpListener,
+    jobs: std::sync::mpsc::SyncSender<Job>,
+    config: front::FrontConfig,
+    epoch: std::time::Instant,
+) {
+    std::thread::spawn(move || {
+        if let Err(error) = front::run_front(listener, jobs, config, epoch) {
+            serve_err!("[  warn  ] accept front: {error}");
+        }
+    });
+}
+
+#[cfg(test)]
+mod rank_thread_tests {
+    use super::{rank_thread_name, spawn_rank};
+
+    #[test]
+    fn a_rank_thread_registers_the_name_the_host_sample_joins_on() {
+        std::thread::scope(|scope| {
+            let name = spawn_rank(scope, 3, || {
+                std::thread::current().name().map(str::to_owned)
+            })
+            .expect("spawn the rank thread")
+            .join()
+            .expect("the rank thread");
+            assert_eq!(name.as_deref(), Some("ember-rank-3"));
+        });
+    }
+
+    #[test]
+    fn the_rank_name_fits_the_kernel_comm_field() {
+        for rank in [0usize, 3, 255] {
+            assert!(rank_thread_name(rank).len() <= 15);
+        }
+    }
+}

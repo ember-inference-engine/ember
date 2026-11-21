@@ -1,0 +1,9 @@
+{
+  "status": 503,
+  "body": {
+    "error": {
+      "message": "prepared model runtime is unavailable",
+      "type": "invalid_request_error"
+    }
+  }
+}

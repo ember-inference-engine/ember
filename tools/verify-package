@@ -1,0 +1,1427 @@
+#!/usr/bin/env python3
+"""One-command correctness check for a new package or graph, level 1.
+
+`tools/verify-package --candidate <pkg> --base <pkg> --publisher <profile>`
+answers the first question every graph, fusion or recipe experiment asks:
+*did this package change anything it was not supposed to change?* It prints
+`PASS`/`FAIL`, lists exactly what changed, and writes a JSON report.
+
+Level 1 is seconds on a CPU once the package has a payload-2 receipt:
+
+1. `ember inspect --json` — the package, contract and ABI facts.
+2. `ember graphs --json` — every rank's signed graph catalogue: graph names,
+   record counts, the ordered kernel signature (module.function plus argument
+   widths) and the SHA-256 of the bytes the runtime instantiates. Graph bytes
+   are read through the authenticated carrier, so a payload-2 package is
+   admitted here; `ember seal` once makes that pass warm.
+3. Candidate vs base: every graph in the base must keep its bytes and its
+   signature unless the name is named by `--allow-changed`; a graph the base
+   has and the candidate does not is a removal (`--allow-removed`); a new graph
+   is listed but is not a failure. Package-wide changes (envelope version, ABI
+   pair, rank count, publisher key, signed manifest id, content-id value,
+   contract scalars) need `--allow-package-change <field>`.
+4. The frontend declaration is compared as two halves: the chat contract
+   (`tools`, `reasoning`, the turn markers, the prefix boundary, the mRoPE
+   axes) and the settings (encoders, stop ids, tokenizer spellings). Only the
+   vision arm may differ — a text-only export drops the image block and adds
+   the image placeholder to `rejected_tokens`, and none of that changes a
+   text prompt. Any other frontend difference is a STOP; unlike the
+   package-wide scalars there is no allowance for it.
+
+The whole-package identity is compared from data the package already signs: the
+signed manifest id (`package_id`), the declared `content_id` value and every
+graph's digests. Both commands authenticate: `inspect` gets the same
+`--publisher`/`--receipt-cache`/`--paranoid` flags as `graphs`, so on a payload-2
+package with a signed declaration and a warm receipt level 1 reads no stored
+weight byte and the report names the proof (`digest.admission`) and the child's
+cost (`digest.inspect_seconds`, `commands[]`). A cold receipt makes admission
+stream the stored bytes synchronously — on the 515 GB DSV41 package that is tens
+of minutes — and the report says `cold`, not zero. A legacy package with no
+signed content id has no cheaper whole-content digest, so its file is hashed and
+named; `--full-sha` forces that hash on any package. The report names which
+basis ran (`digest.basis`), what admission proof it used and exactly which files
+the tool hashed (`digest.hashed`).
+
+This release implements level 1 only. Levels 2 and 3 are not implemented;
+`--level 2|3` exits 2.
+
+Exit codes: 0 PASS, 1 FAIL, 2 usage or tool error.
+
+Env: `EMBER_BIN` overrides the default binary lookup (`target/release/ember`,
+then `ember` on PATH).
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPORT_VERSION = 1
+# The pairs `ember-core`'s `check_versions` accepts (payload2.rs, ABI gate).
+ABI_CONTRACT_PAIRS = {(6, 3), (5, 3), (4, 2)}
+ENVELOPE_VERSIONS = {2, 4, 6}
+HEX64 = set("0123456789abcdef")
+
+# Width-encoded execution graph names. `ember-core`'s `SpecGraph::from_name`
+# owns the speculative spellings; the dense/prefill families are the ones the
+# runtime's ladders select by name (`decode8`, `prefill1024`).
+DENSE_WIDTH_NAME = re.compile(r"^(decode|init|restore|resume|snapshot)(\d+)$")
+PREFILL_WIDTH_NAME = re.compile(r"^prefill(\d+)(?:-\d+)?$")
+SPEC_WIDTH_NAME = re.compile(r"^speculative(\d+)x(\d+)(?:p(\d+))?$")
+PACKED_SPEC_WIDTH_NAME = re.compile(
+    r"^packed-speculative(\d+)x(\d+)-drafts(\d+)-tokens(\d+)$"
+)
+
+# The only package-wide facts `L1.package-diff` compares. A typo in
+# `--allow-package-change` must be a usage error, not a silent no-op: an
+# allowance that names a field the diff never reports would let the run FAIL
+# for a change the operator believed was approved.
+PACKAGE_CHANGE_FIELDS = (
+    "version",
+    "ranks",
+    "publisher",
+    "package-id",
+    "content-id",
+    "content-sha256",
+    "abi",
+)
+CONTRACT_CHANGE_FIELDS = (
+    "model_id",
+    "max_sequence_tokens",
+    "max_active",
+    "contract_version_parsed",
+)
+
+# The frontend declaration is the package's chat contract. Two halves are
+# compared: `ModelContract.frontend` (the prompt renderer, the turn markers and
+# the vision block) and `ModelIndex.frontend` (inspect's `frontend_settings`:
+# the encoders, the stop ids and the image profile).
+#
+# Only the vision arm may differ between a candidate and the package it is
+# compared against. A text-only export drops `image_preparation`,
+# `image_layout` and `image_tokens`, drops the image settings, and adds the
+# image placeholder to `rejected_tokens`; none of those change a text prompt,
+# a stop id or the reasoning parse. Every other difference is a STOP: the
+# frontend is what renders the prompt, so a changed marker, turn terminator,
+# encoder, tool grammar or mRoPE width would be served as if it were approved.
+# `--allow-package-change` cannot waive it.
+VISION_FRONTEND_FIELDS = (
+    "image_preparation",
+    "image_layout",
+    "image_layout_name",
+    "image_token",
+    "image_span",
+    "image_patch",
+    "image_pool",
+    "image_soft_tokens",
+    "boi_token",
+    "eoi_token",
+)
+VISION_FRONTEND_SETTINGS_FIELDS = ("image", "image_placeholder_token")
+FRONTEND_INPUT_GUARD = "rejected_tokens"
+
+
+def known_package_changes() -> list[str]:
+    return list(PACKAGE_CHANGE_FIELDS) + [
+        f"contract.{field}" for field in CONTRACT_CHANGE_FIELDS
+    ]
+
+
+def die(message: str) -> "argparse.Namespace":
+    print(f"verify-package: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def is_hex64(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and set(value) <= HEX64
+    )
+
+
+def primary_path(path: Path) -> Path:
+    """`ember`'s own directory → `model.safetensors` rule."""
+    if path.is_dir():
+        return path / "model.safetensors"
+    return path
+
+
+def resolve_ember(explicit: str | None) -> Path:
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    env = os.environ.get("EMBER_BIN")
+    if env:
+        candidates.append(Path(env))
+    repo = Path(__file__).resolve().parent.parent
+    candidates.append(repo / "target/release/ember")
+    candidates.append(Path("target/release/ember"))
+    on_path = shutil.which("ember")
+    if on_path:
+        candidates.append(Path(on_path))
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    die(
+        "no ember binary found; pass --ember, set EMBER_BIN, or build "
+        "target/release/ember"
+    )
+    raise AssertionError("unreachable")
+
+
+def run_ember(ember: Path, args: list[str], timeout: int) -> dict:
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [str(ember), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        returncode = proc.returncode
+        stdout = proc.stdout
+        stderr = proc.stderr
+    except subprocess.TimeoutExpired as error:
+        returncode = 124
+        stdout = error.stdout or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", "replace")
+        stderr = f"timed out after {timeout}s"
+    return {
+        "argv": [str(ember), *args],
+        "returncode": returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "seconds": round(time.monotonic() - started, 3),
+    }
+
+
+def command_failure(run: dict) -> str:
+    tail = " ".join((run.get("stderr") or "").strip().splitlines()[-3:])
+    return f"exit {run['returncode']}: {tail[:400]}"
+
+
+# ---------------------------------------------------------------------------
+# Inputs
+
+
+def inspect_argv(path: Path, publisher: Path, args: argparse.Namespace) -> list[str]:
+    """`inspect` with the same authentication flags `graphs` already gets.
+
+    Without a publisher, `inspect` takes the recompute branch: a payload-2 v2
+    declaration is re-read in full, which is the 515 GB DSV41 weight pass.
+    `--publisher` runs admission; a matching `--receipt-cache` entry makes that
+    a receipt lookup with no stored byte hashed, and `--paranoid` explicitly
+    asks for the full pass. Level 1 must use the same proof as `graphs`, or the
+    report's cost model describes a path the tool did not run.
+    """
+    argv = ["inspect", str(path), "--json", "--publisher", str(publisher)]
+    if args.receipt_cache:
+        argv += ["--receipt-cache", str(args.receipt_cache)]
+    if args.paranoid:
+        argv += ["--paranoid"]
+    return argv
+
+
+def admission_state(
+    stderr: str, inspect: dict | None, paranoid: bool
+) -> str:
+    """The payload-2 admission proof `inspect` used, from its status line.
+
+    `readonly.rs` owns this output contract: a matching receipt
+    prints `payload receipt  used  <cache>  package <id>  content <id>  warm|sealed`;
+    no receipt prints `payload receipt  none`, a seal hint, then runs the full
+    pass; a cold pass that wrote one prints `payload receipt  wrote`; a stale
+    receipt prints `... did not match`; `--paranoid` prints nothing extra.
+    Formats 4 and 6 have no payload-2 admission. `unknown` means inspect
+    printed no status line, so the report must not claim a receipt.
+    """
+    if inspect is not None and inspect.get("version") != 2:
+        return "not-required"
+    if paranoid:
+        return "disabled"
+    if "payload receipt  used" in stderr:
+        return "sealed" if stderr.rstrip().endswith("sealed") else "warm"
+    if "payload receipt  wrote" in stderr:
+        # The pass ran and wrote a receipt for the next reader; this child
+        # still paid for the stored bytes.
+        return "cold"
+    if "payload receipt  none" in stderr:
+        return "cold"
+    if "did not match" in stderr:
+        return "invalid"
+    return "unknown"
+
+
+def load_package(
+    ember: Path, path: Path, publisher: Path, args: argparse.Namespace
+) -> dict:
+    """`inspect --json` and `graphs --json` for one package.
+
+    Both commands are allowed to fail: the report keeps the command and the
+    error, and the level-1 checks turn that into a FAIL instead of an
+    exception.
+    """
+    path = primary_path(path)
+    if not path.is_file():
+        die(f"package not found: {path}")
+    result: dict = {
+        "path": str(path),
+        "bytes": path.stat().st_size,
+        "inspect": None,
+        "graphs": None,
+        "commands": [],
+        "digest": None,
+    }
+    inspect_run = run_ember(ember, inspect_argv(path, publisher, args), args.timeout)
+    result["commands"].append(
+        {
+            "argv": inspect_run["argv"],
+            "exit": inspect_run["returncode"],
+            "seconds": inspect_run["seconds"],
+        }
+    )
+    if inspect_run["returncode"] == 0:
+        try:
+            result["inspect"] = json.loads(inspect_run["stdout"])
+        except json.JSONDecodeError as error:
+            result["inspect_error"] = f"inspect printed invalid JSON: {error}"
+    else:
+        result["inspect_error"] = command_failure(inspect_run)
+    admission = admission_state(
+        inspect_run["stderr"] or "", result["inspect"], args.paranoid
+    )
+    result["digest"] = package_digest(
+        path,
+        result["inspect"],
+        args.full_sha,
+        inspect_run["seconds"],
+        admission,
+    )
+
+    graph_args = ["graphs", str(path), "--json", "--publisher", str(publisher)]
+    if args.namespace:
+        graph_args += ["--namespace", args.namespace]
+    if args.receipt_cache:
+        graph_args += ["--receipt-cache", str(args.receipt_cache)]
+    if args.paranoid:
+        graph_args += ["--paranoid"]
+    graphs_run = run_ember(ember, graph_args, args.timeout)
+    result["commands"].append(
+        {
+            "argv": graphs_run["argv"],
+            "exit": graphs_run["returncode"],
+            "seconds": graphs_run["seconds"],
+        }
+    )
+    if graphs_run["returncode"] == 0:
+        try:
+            result["graphs"] = json.loads(graphs_run["stdout"])
+        except json.JSONDecodeError as error:
+            result["graphs_error"] = f"graphs printed invalid JSON: {error}"
+    else:
+        result["graphs_error"] = command_failure(graphs_run)
+    # A cold admission pass is the one legitimate multi-minute cost. Surface
+    # the hint the read-only admission path prints instead of hiding it. Both
+    # children now authenticate, so either one can have paid the pass.
+    graph_stderr = graphs_run["stderr"] or ""
+    inspect_stderr = inspect_run["stderr"] or ""
+    if (
+        "payload receipt  none" in inspect_stderr + graph_stderr
+        or "payload receipt  wrote" in inspect_stderr + graph_stderr
+        or "did not match" in inspect_stderr + graph_stderr
+    ):
+        result["cold_admission"] = True
+    if admission == "disabled":
+        result["full_pass"] = True
+    return result
+
+
+def package_digest(
+    path: Path,
+    inspect: dict | None,
+    full_sha: bool,
+    inspect_seconds: float,
+    admission: str,
+) -> dict:
+    """The whole-package identity and exactly what was read to get it.
+
+    Level 1 is the seconds path because it compares the identity the package
+    already signs instead of re-hashing the stored weights: `content_id` covers
+    the plan, every graph and cubin, every asset and five capacities
+    (`ember-core/src/content.rs`). The declaration is only a signed claim when
+    `inspect` authenticated the package, so the digest names the admission proof
+    (`admission`) and the inspect child's cost rather than pretending the run
+    spent no time. A legacy package carries no such declaration, so its file is
+    the only whole-content digest there is; hash it and name it. An inspect that
+    failed (or a malformed declaration) leaves no signed digest to read and no
+    identity to compare, so it is reported `unavailable` rather than paying for
+    a hash of a package that already failed its own check.
+    """
+    base = {
+        "admission": admission,
+        "inspect_seconds": inspect_seconds,
+    }
+    if not full_sha:
+        if inspect is None:
+            return {
+                "basis": "unavailable",
+                "value": None,
+                "reason": "inspect failed; no signed digest",
+                "hashed": [],
+                **base,
+            }
+        content_id = inspect.get("content_id")
+        if content_id is None:
+            pass  # A legacy package: the file is the only whole-content digest.
+        elif is_hex64(content_id):
+            return {
+                "basis": "content-id",
+                "value": content_id,
+                "algorithm": inspect.get("content_algorithm"),
+                "version": inspect.get("content_version"),
+                "verified": bool(inspect.get("content_verified")),
+                "hashed": [],
+                **base,
+            }
+        else:
+            return {
+                "basis": "unavailable",
+                "value": None,
+                "reason": "malformed content id; no signed digest",
+                "hashed": [],
+                **base,
+            }
+    started = time.monotonic()
+    value = sha256_file(path)
+    return {
+        "basis": "file-bytes",
+        "value": value,
+        "algorithm": "sha256",
+        "reason": "--full-sha" if full_sha else "no signed content id",
+        "verified": False,
+        "hashed": [str(path)],
+        "hash_seconds": round(time.monotonic() - started, 3),
+        **base,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Checks
+
+
+def add(checks: list[dict], ident: str, ok: bool, detail: str) -> None:
+    checks.append({"id": ident, "status": "PASS" if ok else "FAIL", "detail": detail})
+
+
+def na(checks: list[dict], ident: str, detail: str) -> None:
+    checks.append({"id": ident, "status": "N/A", "detail": detail})
+
+
+def width_problems(row: dict) -> list[str]:
+    """Check one execution row against the bucket its own name encodes.
+
+    The signed name is the selector the runtime ladder uses (`decode8` is
+    eight lanes, `prefill1024` is 1024 tokens, `speculative1x4` is one prompt
+    row and a four-token verification width), so its capacities must describe
+    that shape and never a wider padded bucket. A name that encodes no width is
+    skipped; `packed_token_capacity == 0` is the documented rectangular
+    default (`batch * token`), never a different bucket.
+
+    Only the capacities the runtime binds to the name are checked. The
+    speculative families also carry `draft_tokens` because `payload2.rs` makes a
+    speculative row's name and descriptor agree; the dense and prefill families
+    are not constrained that way (`payload2.rs` only enforces the speculative
+    agreement), so a future MTP-decode row may declare a draft count without
+    being a false FAIL here.
+    """
+    name = row.get("name")
+    if not isinstance(name, str):
+        return []
+    problems: list[str] = []
+
+    def check(field: str, expected: object, allowed: tuple = ()) -> None:
+        value = row.get(field)
+        if value in (expected, *allowed):
+            return
+        want = " or ".join(repr(item) for item in (expected, *allowed))
+        problems.append(f"{name}: {field} {value!r} != {want}")
+
+    packed_spec = PACKED_SPEC_WIDTH_NAME.fullmatch(name)
+    if packed_spec:
+        batch, width, drafts, packed = (
+            int(part) for part in packed_spec.groups()
+        )
+        check("batch_capacity", batch)
+        check("token_capacity", width)
+        check("draft_tokens", drafts)
+        check("packed_token_capacity", packed)
+        check("prefill_capacity", 0)
+        return problems
+
+    spec = SPEC_WIDTH_NAME.fullmatch(name)
+    if spec:
+        batch = int(spec.group(1))
+        width = int(spec.group(2))
+        explicit = spec.group(3)
+        packed = int(explicit) if explicit is not None else batch * width
+        check("batch_capacity", batch)
+        check("token_capacity", width)
+        check("draft_tokens", width - 1)
+        check("packed_token_capacity", packed, (0,) if explicit is None else ())
+        check("prefill_capacity", 0)
+        return problems
+
+    prefill = PREFILL_WIDTH_NAME.fullmatch(name)
+    if prefill:
+        width = int(prefill.group(1))
+        check("batch_capacity", 1)
+        check("token_capacity", width)
+        check("packed_token_capacity", width, (0,))
+        check("prefill_capacity", width, (0,))
+        return problems
+
+    dense = DENSE_WIDTH_NAME.fullmatch(name)
+    if dense:
+        width = int(dense.group(2))
+        check("batch_capacity", width)
+        check("token_capacity", 1)
+        check("packed_token_capacity", width, (0,))
+        check("prefill_capacity", 0)
+    return problems
+
+
+def check_candidate(candidate: dict, checks: list[dict]) -> None:
+    inspect = candidate.get("inspect")
+    graphs = candidate.get("graphs")
+
+    add(
+        checks,
+        "L1.inspect",
+        inspect is not None,
+        "exit 0, JSON parsed" if inspect is not None else candidate.get("inspect_error", "no JSON"),
+    )
+    add(
+        checks,
+        "L1.graphs",
+        graphs is not None,
+        "exit 0, JSON parsed" if graphs is not None else candidate.get("graphs_error", "no JSON"),
+    )
+    if inspect is None:
+        return
+
+    identity_ok = (
+        is_hex64(inspect.get("package_id"))
+        and is_hex64(inspect.get("key_fingerprint"))
+        and inspect.get("version") in ENVELOPE_VERSIONS
+        and bool(inspect.get("namespace"))
+    )
+    add(
+        checks,
+        "L1.identity",
+        identity_ok,
+        f"version {inspect.get('version')}, package {str(inspect.get('package_id'))[:16]}…, "
+        f"publisher {str(inspect.get('key_fingerprint'))[:16]}…, "
+        f"namespace {inspect.get('namespace')!r}",
+    )
+
+    # A declaration is optional, but a present one must recompute to itself.
+    content_id = inspect.get("content_id")
+    recomputed = inspect.get("content_recomputed_id")
+    if content_id is None:
+        na(
+            checks,
+            "L1.content-id",
+            "no content id declared (legacy package); the stable package carries one",
+        )
+    else:
+        content_ok = is_hex64(content_id) and recomputed in (None, content_id)
+        detail = f"declared {content_id[:16]}…"
+        if recomputed:
+            detail += f", recomputed {recomputed[:16]}…"
+            if recomputed != content_id:
+                detail += " — MISMATCH"
+        else:
+            detail += ", recomputation not exposed by this envelope"
+        add(checks, "L1.content-id", content_ok, detail)
+
+    execution = inspect.get("execution")
+    if execution is None:
+        na(
+            checks,
+            "L1.abi",
+            f"format {inspect.get('version')} envelope carries no execution block",
+        )
+        na(
+            checks,
+            "L1.contract",
+            f"format {inspect.get('version')} envelope carries no execution block",
+        )
+    else:
+        pair = (
+            execution.get("execution_abi"),
+            execution.get("prepared_contract_version"),
+        )
+        add(
+            checks,
+            "L1.abi",
+            pair in ABI_CONTRACT_PAIRS and execution.get("abi_version") == pair[0],
+            f"execution ABI {pair[0]} + prepared contract {pair[1]} "
+            f"({'accepted' if pair in ABI_CONTRACT_PAIRS else 'REJECTED'})",
+        )
+        contract_names = execution.get("contract_graph_names") or []
+        duplicates = sorted({n for n in contract_names if contract_names.count(n) > 1})
+        problem = None
+        if execution.get("contract_error"):
+            problem = f"contract did not parse: {execution['contract_error']}"
+        elif not contract_names:
+            problem = "contract declares no graph"
+        elif execution.get("contract_version_parsed") != pair[1]:
+            problem = (
+                f"parsed contract version {execution.get('contract_version_parsed')} "
+                f"is not the prepared version {pair[1]}"
+            )
+        elif execution.get("contract_graph_count_parsed") != len(contract_names):
+            problem = (
+                f"parsed count {execution.get('contract_graph_count_parsed')} is not "
+                f"{len(contract_names)}"
+            )
+        elif duplicates:
+            problem = f"duplicate contract graph names: {duplicates[:4]}"
+        add(
+            checks,
+            "L1.contract",
+            problem is None,
+            problem
+            or f"{len(contract_names)} graph contract(s) parse at version "
+            f"{execution.get('contract_version_parsed')}",
+        )
+
+        rows = execution.get("graphs") or []
+        if rows:
+            width_failures = [
+                failure for row in rows for failure in width_problems(row)
+            ]
+            add(
+                checks,
+                "L1.graphs.widths",
+                not width_failures,
+                "every width-named contract row matches the bucket its name encodes"
+                if not width_failures
+                else "; ".join(width_failures[:8]),
+            )
+        else:
+            na(
+                checks,
+                "L1.graphs.widths",
+                "the execution block declares no serving graph row",
+            )
+
+    if graphs is None:
+        return
+
+    degree = graphs.get("ranks")
+    views = graphs.get("rank_views") or []
+    view_ranks = [view.get("rank") for view in views]
+    add(
+        checks,
+        "L1.graphs.rank-set",
+        graph_ranks_ok(degree, view_ranks),
+        f"{len(views)} rank view(s) for a {degree}-rank package: {view_ranks}",
+    )
+
+    problems: list[str] = []
+    for view in views:
+        rank = view.get("rank")
+        catalog = view.get("catalog") or []
+        names = [graph.get("name") for graph in (view.get("graphs") or [])]
+        for name in sorted({n for n in names if names.count(n) > 1}):
+            problems.append(f"rank {rank}: duplicate graph {name!r}")
+        for graph in view.get("graphs") or []:
+            label = f"rank {rank} {graph.get('name')}"
+            if not graph.get("file"):
+                problems.append(f"{label}: empty file row")
+            if graph.get("kernel_count") != len(graph.get("kernel_ids") or []):
+                problems.append(f"{label}: kernel_count does not match kernel_ids")
+            for kernel_id in graph.get("kernel_ids") or []:
+                if not 0 <= int(kernel_id) < len(catalog):
+                    problems.append(f"{label}: kernel id {kernel_id} outside the catalog")
+                    break
+            if not is_hex64(graph.get("plain_sha256")):
+                problems.append(f"{label}: plain_sha256 is not 64 hex")
+            if not is_hex64(graph.get("signature_sha256")):
+                problems.append(f"{label}: signature_sha256 is not 64 hex")
+            if int(graph.get("plain_bytes") or 0) <= 0:
+                problems.append(f"{label}: zero graph bytes")
+    add(
+        checks,
+        "L1.graphs.rows",
+        not problems,
+        "every row is internally coherent"
+        if not problems
+        else "; ".join(problems[:6]),
+    )
+
+    directory = (inspect.get("directory") or {})
+    rank0 = next((view for view in views if view.get("rank") == 0), None)
+    if rank0 is None:
+        add(checks, "L1.graphs.count", False, "no rank-0 catalogue to compare")
+    else:
+        add(
+            checks,
+            "L1.graphs.count",
+            directory.get("graphs") == rank0.get("graph_count"),
+            f"inspect counts {directory.get('graphs')} rank-0 graphs; "
+            f"graphs lists {rank0.get('graph_count')}",
+        )
+
+    if execution is not None:
+        contract_names = execution.get("contract_graph_names") or []
+        serving = [graph.get("name") for graph in execution.get("graphs") or []]
+        union = {
+            graph.get("name")
+            for view in views
+            for graph in (view.get("graphs") or [])
+        }
+        missing_contract = sorted(set(contract_names) - union)
+        missing_serving = sorted(
+            name
+            for name in serving
+            if name not in contract_names
+            or any(name not in {g.get("name") for g in (view.get("graphs") or [])} for view in views)
+        )
+        add(
+            checks,
+            "L1.graphs.contract",
+            not missing_contract and not missing_serving,
+            f"{len(serving)} serving graph(s) declared, {len(contract_names)} contract graph(s); "
+            f"contract names absent from every catalogue: {missing_contract[:6]}; "
+            f"serving names missing from a rank or the contract: {missing_serving[:6]}",
+        )
+
+
+def graph_ranks_ok(degree: object, view_ranks: list[object]) -> bool:
+    if not isinstance(degree, int) or degree <= 0:
+        return False
+    return sorted(view_ranks) == list(range(degree))
+
+
+# ---------------------------------------------------------------------------
+# Candidate vs base
+
+
+def allow_match(name: str, patterns: list[str]) -> bool:
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
+
+def package_changes(candidate: dict, base: dict) -> dict[str, list]:
+    """Package-wide facts that must not drift between a base and a candidate."""
+    cand = candidate.get("inspect") or {}
+    old = base.get("inspect") or {}
+    changes: dict[str, list] = {}
+
+    def note(field: str, before, after) -> None:
+        if before != after:
+            changes[field] = [before, after]
+
+    note("version", old.get("version"), cand.get("version"))
+    note("ranks", (base.get("graphs") or {}).get("ranks"), (candidate.get("graphs") or {}).get("ranks"))
+    note("publisher", old.get("key_fingerprint"), cand.get("key_fingerprint"))
+    note("package-id", old.get("package_id"), cand.get("package_id"))
+    # The value decides, not its presence: a re-cut that changes a cubin, an
+    # asset or a capacity keeps the same algorithm and a different digest, and
+    # that is exactly the change level 1 must report.
+    note(
+        "content-id",
+        (
+            old.get("content_id"),
+            old.get("content_algorithm"),
+            old.get("content_version"),
+        ),
+        (
+            cand.get("content_id"),
+            cand.get("content_algorithm"),
+            cand.get("content_version"),
+        ),
+    )
+    old_digest = base.get("digest") or {}
+    new_digest = candidate.get("digest") or {}
+    # A legacy package has no signed content id, so its file digest is the
+    # whole-content identity. Only two byte-based digests are comparable; a
+    # basis change is already the content-id presence change above.
+    if old_digest.get("basis") == new_digest.get("basis") == "file-bytes":
+        note("content-sha256", old_digest.get("value"), new_digest.get("value"))
+    old_exec = old.get("execution") or {}
+    new_exec = cand.get("execution") or {}
+    note(
+        "abi",
+        (old_exec.get("execution_abi"), old_exec.get("prepared_contract_version")),
+        (new_exec.get("execution_abi"), new_exec.get("prepared_contract_version")),
+    )
+    for field in ("model_id", "max_sequence_tokens", "max_active", "contract_version_parsed"):
+        note(
+            f"contract.{field}",
+            old_exec.get(field),
+            new_exec.get(field),
+        )
+    return changes
+
+
+def frontend_changes(candidate: dict, base: dict) -> dict:
+    """The chat-vs-vision split of the two packages' frontend declarations.
+
+    `chat` and `settings_chat` hold every difference that changes a text
+    prompt, a stop set or the renderer, and therefore FAILs. `vision` and
+    `settings_vision` are reported but pass. `guard` holds the one coupled
+    case: `rejected_tokens` may gain the image placeholder exactly when the
+    candidate dropped the image arm (or lose it when the arm was gained), and
+    a change in any other direction FAILs.
+    """
+    old_inspect = base.get("inspect") or {}
+    new_inspect = candidate.get("inspect") or {}
+    old = old_inspect.get("frontend")
+    new = new_inspect.get("frontend")
+    result = {
+        "comparable": isinstance(old, dict) and isinstance(new, dict),
+        "chat": {},
+        "guard": {},
+        "vision": {},
+        "settings_chat": {},
+        "settings_vision": {},
+        "settings_comparable": False,
+        "settings_missing": False,
+    }
+    if not result["comparable"]:
+        return result
+    for key in sorted(set(old) | set(new)):
+        if key in VISION_FRONTEND_FIELDS or key == FRONTEND_INPUT_GUARD:
+            continue
+        if old.get(key) != new.get(key):
+            result["chat"][key] = [old.get(key), new.get(key)]
+    for key in VISION_FRONTEND_FIELDS:
+        if old.get(key) != new.get(key):
+            result["vision"][key] = [old.get(key), new.get(key)]
+
+    old_guard = old.get(FRONTEND_INPUT_GUARD) or []
+    new_guard = new.get(FRONTEND_INPUT_GUARD) or []
+    if old_guard != new_guard:
+        old_settings = old_inspect.get("frontend_settings") or {}
+        new_settings = new_inspect.get("frontend_settings") or {}
+        placeholder = old_settings.get("image_placeholder_token")
+        if placeholder is None:
+            placeholder = new_settings.get("image_placeholder_token")
+        added = sorted(set(new_guard) - set(old_guard))
+        removed = sorted(set(old_guard) - set(new_guard))
+        gained_vision = bool(new.get("image_layout")) and not old.get("image_layout")
+        dropped_vision = bool(old.get("image_layout")) and not new.get("image_layout")
+        coupled = (
+            placeholder is not None
+            and set(added) | set(removed) == {placeholder}
+            and ((dropped_vision and added == [placeholder]) or (gained_vision and removed == [placeholder]))
+        )
+        result["guard"] = {
+            FRONTEND_INPUT_GUARD: {
+                "base": old_guard,
+                "candidate": new_guard,
+                "allowed": coupled,
+            }
+        }
+
+    old_settings = old_inspect.get("frontend_settings")
+    new_settings = new_inspect.get("frontend_settings")
+    if isinstance(old_settings, dict) and isinstance(new_settings, dict):
+        result["settings_comparable"] = True
+        for key in sorted(set(old_settings) | set(new_settings)):
+            if key in VISION_FRONTEND_SETTINGS_FIELDS:
+                continue
+            if old_settings.get(key) != new_settings.get(key):
+                result["settings_chat"][key] = [
+                    old_settings.get(key),
+                    new_settings.get(key),
+                ]
+        for key in VISION_FRONTEND_SETTINGS_FIELDS:
+            if old_settings.get(key) != new_settings.get(key):
+                result["settings_vision"][key] = [
+                    old_settings.get(key),
+                    new_settings.get(key),
+                ]
+    # A payload-2 package declares its settings in the signed package body, and
+    # `ember inspect` reads them through the engine's own accessor. A version-2
+    # document without the settings half is therefore an inspect regression,
+    # not a legacy package: refuse to pass the gate on an uncompared half.
+    if not result["settings_comparable"] and (
+        old_inspect.get("version") == 2 or new_inspect.get("version") == 2
+    ):
+        result["settings_missing"] = True
+    return result
+
+
+def frontend_failures(diff: dict) -> list[str]:
+    """The non-vision frontend differences, which no allowance can waive."""
+    failures = sorted(diff["chat"]) + sorted(diff["settings_chat"]) + [
+        f"frontend.{field}" for field, change in diff["guard"].items() if not change["allowed"]
+    ]
+    if diff.get("settings_missing"):
+        failures.append("frontend.settings")
+    return failures
+
+
+def frontend_detail(diff: dict) -> str:
+    failures = frontend_failures(diff)
+    if failures:
+        return (
+            "non-vision frontend difference (export gate: STOP): "
+            + ", ".join(failures[:8])
+        )
+    allowed = sorted(diff["vision"]) + sorted(diff["settings_vision"])
+    allowed += [
+        f"frontend.{field}" for field, change in diff["guard"].items() if change["allowed"]
+    ]
+    if allowed:
+        return "chat frontend matches; vision-only: " + ", ".join(allowed[:8])
+    if diff["settings_comparable"]:
+        return "frontend declaration matches"
+    return "chat frontend matches; the settings half is not comparable (one side has no `frontend_settings`)"
+
+
+def contract_rows(inspect: dict) -> dict[str, dict]:
+    execution = (inspect or {}).get("execution") or {}
+    return {row.get("name"): row for row in execution.get("graphs") or []}
+
+
+def graph_rows(package: dict) -> dict[int, dict[str, dict]]:
+    graphs = package.get("graphs") or {}
+    return {
+        view.get("rank"): {graph.get("name"): graph for graph in view.get("graphs") or []}
+        for view in graphs.get("rank_views") or []
+    }
+
+
+def diff_packages(
+    candidate: dict,
+    base: dict,
+    allow_changed: list[str],
+    allow_removed: list[str],
+    allow_package: list[str],
+) -> dict:
+    old_rows = graph_rows(base)
+    new_rows = graph_rows(candidate)
+    ranks: list[dict] | None = None
+    if base.get("graphs") is not None and candidate.get("graphs") is not None:
+        # The union, not the intersection: a dropped rank (package rank count
+        # shrank) must report every graph that disappeared with it. Iterating
+        # the intersection hid them as `0 removed` even when the rank-count
+        # change itself was allowed.
+        ranks = []
+        for rank in sorted(set(old_rows) | set(new_rows)):
+            old_graphs = old_rows.get(rank) or {}
+            new_graphs = new_rows.get(rank) or {}
+            added = sorted(set(new_graphs) - set(old_graphs))
+            removed = sorted(set(old_graphs) - set(new_graphs))
+            changed = []
+            renumbered = []
+            identical = 0
+            for name in sorted(set(old_graphs) & set(new_graphs)):
+                fields = []
+                for field in (
+                    "kind",
+                    "non_edge_records",
+                    "edge_records",
+                    "kernel_count",
+                    "signature_sha256",
+                    "plain_sha256",
+                    "plain_bytes",
+                ):
+                    if old_graphs[name].get(field) != new_graphs[name].get(field):
+                        fields.append(field)
+                if old_graphs[name].get("file") != new_graphs[name].get("file"):
+                    renumbered.append(name)
+                if fields:
+                    changed.append(
+                        {"name": name, "fields": fields, "allowed": allow_match(name, allow_changed)}
+                    )
+                else:
+                    identical += 1
+            ranks.append(
+                {
+                    "rank": rank,
+                    "added": added,
+                    "removed": [
+                        {"name": name, "allowed": allow_match(name, allow_removed)}
+                        for name in removed
+                    ],
+                    "changed": changed,
+                    "renumbered": renumbered,
+                    "identical": identical,
+                }
+            )
+
+    contract_added: list[str] | None = None
+    contract_removed: list[dict] | None = None
+    contract_changed: list[dict] | None = None
+    package: dict | None = None
+    frontend: dict | None = None
+    if base.get("inspect") is not None and candidate.get("inspect") is not None:
+        old_contract = contract_rows(base["inspect"])
+        new_contract = contract_rows(candidate["inspect"])
+        contract_added = sorted(set(new_contract) - set(old_contract))
+        contract_removed = [
+            {"name": name, "allowed": allow_match(name, allow_removed)}
+            for name in sorted(set(old_contract) - set(new_contract))
+        ]
+        contract_changed = []
+        contract_fields = (
+            "kind",
+            "sampling_mode",
+            "batch_capacity",
+            "token_capacity",
+            "packed_token_capacity",
+            "prefill_capacity",
+            "draft_tokens",
+            "confidence_width",
+            "tuned_bindings",
+        )
+        for name in sorted(set(old_contract) & set(new_contract)):
+            fields = [
+                field
+                for field in contract_fields
+                if old_contract[name].get(field) != new_contract[name].get(field)
+            ]
+            if fields:
+                contract_changed.append(
+                    {"name": name, "fields": fields, "allowed": allow_match(name, allow_changed)}
+                )
+        changes = package_changes(candidate, base)
+        package = {
+            field: {"base": before, "candidate": after, "allowed": field in allow_package}
+            for field, (before, after) in changes.items()
+        }
+        frontend = frontend_changes(candidate, base)
+
+    return {
+        "ranks": ranks,
+        "contract": (
+            None
+            if contract_added is None
+            else {
+                "added": contract_added,
+                "removed": contract_removed,
+                "changed": contract_changed,
+            }
+        ),
+        "package": package,
+        "frontend": frontend,
+    }
+
+
+def package_diff_detail(diff: dict, candidate: dict, base: dict) -> str:
+    """Name only the package facts that were compared and did match."""
+    changed = diff["package"]
+    if changed:
+        failures = sorted(field for field, change in changed.items() if not change["allowed"])
+        if failures:
+            return f"unallowed package change(s): {failures}"
+        allowed = sorted(field for field, change in changed.items() if change["allowed"])
+        return "no unallowed package change; allowed: " + ", ".join(allowed)
+    old = base.get("inspect") or {}
+    new = candidate.get("inspect") or {}
+    parts = [
+        "envelope version",
+        "rank count",
+        "publisher fingerprint",
+        "signed manifest id",
+    ]
+    if old.get("content_id") is not None or new.get("content_id") is not None:
+        parts.append("content id value")
+    else:
+        parts.append("file SHA-256 (no signed content id)")
+    parts += ["ABI pair", "contract scalars"]
+    return ", ".join(parts) + " match"
+
+
+def parse_gap(candidate: dict, base: dict, key: str) -> str:
+    """Name the side(s) whose command did not parse, for an N/A reason."""
+    sides = [
+        label
+        for label, package in (("candidate", candidate), ("base", base))
+        if package.get(key) is None
+    ]
+    return " and ".join(sides)
+
+
+def check_diff(
+    diff: dict, checks: list[dict], candidate: dict, base: dict
+) -> None:
+    if diff["package"] is None:
+        na(
+            checks,
+            "L1.package-diff",
+            f"{parse_gap(candidate, base, 'inspect')} inspect did not parse; "
+            "package-wide changes are not comparable",
+        )
+    else:
+        package_failures = sorted(
+            field for field, change in diff["package"].items() if not change["allowed"]
+        )
+        add(
+            checks,
+            "L1.package-diff",
+            not package_failures,
+            package_diff_detail(diff, candidate, base),
+        )
+
+    frontend = diff.get("frontend")
+    if frontend is None:
+        na(
+            checks,
+            "L1.frontend-diff",
+            f"{parse_gap(candidate, base, 'inspect')} inspect did not parse; "
+            "the frontend declarations are not comparable",
+        )
+    elif not frontend["comparable"]:
+        na(
+            checks,
+            "L1.frontend-diff",
+            "one inspect printed no frontend object; the declarations are not comparable",
+        )
+    else:
+        add(
+            checks,
+            "L1.frontend-diff",
+            not frontend_failures(frontend),
+            frontend_detail(frontend),
+        )
+
+    if diff["ranks"] is None:
+        na(
+            checks,
+            "L1.graphs.changed",
+            f"{parse_gap(candidate, base, 'graphs')} graphs did not parse; "
+            "graph bytes are not comparable",
+        )
+    else:
+        byte_problems = []
+        for rank in diff["ranks"]:
+            for change in rank["changed"]:
+                if not change["allowed"]:
+                    byte_problems.append(
+                        f"rank {rank['rank']} {change['name']} {change['fields']}"
+                    )
+            for removal in rank["removed"]:
+                if not removal["allowed"]:
+                    byte_problems.append(f"rank {rank['rank']} {removal['name']} removed")
+        add(
+            checks,
+            "L1.graphs.changed",
+            not byte_problems,
+            "every common graph keeps its bytes and signature"
+            if not byte_problems
+            else "unallowed graph change(s): " + "; ".join(byte_problems[:8]),
+        )
+
+    if diff["contract"] is None:
+        na(
+            checks,
+            "L1.contract-diff",
+            f"{parse_gap(candidate, base, 'inspect')} inspect did not parse; "
+            "execution declarations are not comparable",
+        )
+    else:
+        contract_failures = [
+            f"{change['name']} {change['fields']}"
+            for change in diff["contract"]["changed"]
+            if not change["allowed"]
+        ] + [
+            f"{removal['name']} removed"
+            for removal in diff["contract"]["removed"]
+            if not removal["allowed"]
+        ]
+        add(
+            checks,
+            "L1.contract-diff",
+            not contract_failures,
+            "execution graph declarations match"
+            if not contract_failures
+            else "unallowed contract change(s): " + "; ".join(contract_failures[:8]),
+        )
+
+    if diff["ranks"] is not None:
+        added = sum(len(rank["added"]) for rank in diff["ranks"])
+        if added:
+            checks.append(
+                {
+                    "id": "L1.graphs.added",
+                    "status": "PASS",
+                    "detail": f"{added} graph(s) exist only in the candidate (listed, not a failure)",
+                }
+            )
+
+
+# ---------------------------------------------------------------------------
+# Report
+
+
+def summarise(diff: dict | None) -> dict:
+    if diff is None:
+        return {}
+    summary: dict = {}
+    if diff.get("ranks") is not None:
+        added = sum(len(rank["added"]) for rank in diff["ranks"])
+        removed = sum(len(rank["removed"]) for rank in diff["ranks"])
+        changed = sum(len(rank["changed"]) for rank in diff["ranks"])
+        identical = sum(rank["identical"] for rank in diff["ranks"])
+        summary.update(
+            {
+                "added": added,
+                "removed": removed,
+                "changed": changed,
+                "identical": identical,
+            }
+        )
+    if diff.get("contract") is not None:
+        summary["contract_changed"] = len(diff["contract"]["changed"])
+    frontend = diff.get("frontend")
+    if frontend is not None and frontend["comparable"]:
+        summary["frontend_chat_changes"] = len(frontend_failures(frontend))
+        summary["frontend_vision_changes"] = (
+            len(frontend["vision"])
+            + len(frontend["settings_vision"])
+            # The coupled `rejected_tokens` change is allowed only because the
+            # image arm flipped, so it is a vision-only change too.
+            + sum(1 for change in frontend["guard"].values() if change["allowed"])
+        )
+    return summary
+
+
+def write_report(path: Path, report: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2) + "\n")
+
+
+def admission_text(digest: dict) -> str:
+    """What the identity cost, in the words the proof supports."""
+    admission = digest.get("admission")
+    if admission == "warm":
+        return "warm receipt; no package file hashed by this tool"
+    if admission == "sealed":
+        return "sealed receipt; no package file hashed by this tool"
+    if admission == "cold":
+        return "cold admission re-read the stored bytes; this tool hashed no file"
+    if admission == "invalid":
+        return "a stale receipt was refused, the full pass ran; this tool hashed no file"
+    if admission == "disabled":
+        return "--paranoid full pass ran; this tool hashed no file"
+    if admission == "not-required":
+        return "no payload-2 admission; no package file hashed by this tool"
+    return "no package file hashed by this tool"
+
+
+def print_package(label: str, package: dict) -> None:
+    digest = package.get("digest") or {}
+    inspect_seconds = digest.get("inspect_seconds")
+    cost = "" if inspect_seconds is None else f"; inspect {inspect_seconds:.3f} s"
+    if digest.get("basis") == "content-id":
+        identity = f"content-id {digest['value'][:16]}…  ({admission_text(digest)}{cost})"
+    elif digest.get("basis") == "file-bytes":
+        reason = digest.get("reason") or "no signed content id"
+        hashed = (digest.get("hashed") or [package["path"]])[0]
+        seconds = digest.get("hash_seconds")
+        hash_cost = "" if seconds is None else f", hash {seconds:.3f} s"
+        identity = (
+            f"sha256 {digest['value'][:16]}…  (whole file hashed: {reason}: "
+            f"{hashed}{hash_cost}{cost})"
+        )
+    else:
+        identity = f"no whole-package digest ({digest.get('reason') or 'unavailable'}{cost})"
+    print(
+        f"{label:<10} {package['path']}  {identity}  {package['bytes']:,} B"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="verify-package",
+        description="One-command correctness check for a new package or graph.",
+    )
+    parser.add_argument("--candidate", required=True, type=Path, help="package under test")
+    parser.add_argument("--base", type=Path, help="package the candidate is compared against")
+    parser.add_argument(
+        "--level",
+        type=int,
+        choices=(1, 2, 3),
+        default=1,
+        help="1 = CPU package/catalogue/byte identity (implemented); 2-3 are not implemented",
+    )
+    parser.add_argument(
+        "--publisher",
+        type=Path,
+        required=True,
+        help="publisher profile; the graph bytes are read through the authenticated carrier",
+    )
+    parser.add_argument("--namespace", help="namespace override (default: the profile's)")
+    parser.add_argument("--ember", help="ember binary (default: $EMBER_BIN, target/release/ember, PATH)")
+    parser.add_argument(
+        "--report",
+        type=Path,
+        default=Path("verify-package.json"),
+        help="JSON report path (default: ./verify-package.json)",
+    )
+    parser.add_argument(
+        "--allow-changed",
+        action="append",
+        default=[],
+        metavar="GRAPH",
+        help="graph name or glob whose bytes/signature/contract may change (repeatable)",
+    )
+    parser.add_argument(
+        "--allow-removed",
+        action="append",
+        default=[],
+        metavar="GRAPH",
+        help="graph name or glob the candidate may drop (repeatable)",
+    )
+    parser.add_argument(
+        "--allow-package-change",
+        action="append",
+        default=[],
+        metavar="FIELD",
+        help="package-wide field that may change: version, ranks, publisher, package-id, "
+        "content-id, content-sha256, abi, or one of contract.model_id, "
+        "contract.max_sequence_tokens, contract.max_active, "
+        "contract.contract_version_parsed (repeatable); a non-vision frontend "
+        "difference is never allowed",
+    )
+    parser.add_argument(
+        "--full-sha",
+        action="store_true",
+        help="hash every package file even when it declares a signed content id; "
+        "a legacy package with no signed content id is hashed either way",
+    )
+    parser.add_argument(
+        "--receipt-cache",
+        type=Path,
+        help="payload-2 receipt cache (default: ember's own resolution)",
+    )
+    parser.add_argument("--paranoid", action="store_true", help="ignore receipts; run the full pass")
+    parser.add_argument("--timeout", type=int, default=1800, help="seconds per ember command")
+    args = parser.parse_args(argv)
+
+    if args.level != 1:
+        print(
+            f"verify-package: level {args.level} is not implemented; this release "
+            "implements level 1.",
+            file=sys.stderr,
+        )
+        return 2
+    known = known_package_changes()
+    unknown = [field for field in args.allow_package_change if field not in known]
+    if unknown:
+        die(
+            "unknown --allow-package-change field(s): "
+            + ", ".join(unknown)
+            + "; known fields: "
+            + ", ".join(known)
+        )
+    if not args.publisher.is_file():
+        die(f"publisher profile not found: {args.publisher}")
+    if args.base is not None and not primary_path(args.base).is_file():
+        die(f"base package not found: {primary_path(args.base)}")
+
+    ember = resolve_ember(args.ember)
+    started = time.monotonic()
+    report: dict = {
+        "tool": "verify-package",
+        "report_version": REPORT_VERSION,
+        "level": args.level,
+        "started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "ember": {"path": str(ember), "sha256": sha256_file(ember)},
+        "publisher": {
+            "path": str(args.publisher),
+            "sha256": sha256_file(args.publisher),
+        },
+        "allow": {
+            "changed": args.allow_changed,
+            "removed": args.allow_removed,
+            "package": args.allow_package_change,
+            "full_sha": args.full_sha,
+        },
+        "checks": [],
+    }
+
+    print(f"verify-package level {args.level}")
+    candidate = load_package(ember, args.candidate, args.publisher, args)
+    base = load_package(ember, args.base, args.publisher, args) if args.base else None
+    report["candidate"] = candidate
+    report["base"] = base
+
+    checks: list[dict] = report["checks"]
+    print_package("candidate", candidate)
+    if base:
+        print_package("base", base)
+    check_candidate(candidate, checks)
+    diff = None
+    if base is not None:
+        diff = diff_packages(
+            candidate,
+            base,
+            args.allow_changed,
+            args.allow_removed,
+            args.allow_package_change,
+        )
+        check_diff(diff, checks, candidate, base)
+    report["diff"] = diff
+    report["summary"] = summarise(diff)
+
+    for check in checks:
+        print(f"  {check['status']:<4}  {check['id']:<22}  {check['detail']}")
+    if not checks:
+        checks.append({"id": "L1.checks", "status": "FAIL", "detail": "no check ran"})
+
+    verdict = "FAIL" if any(check["status"] == "FAIL" for check in checks) else "PASS"
+    report["verdict"] = verdict
+    report["total_seconds"] = round(time.monotonic() - started, 3)
+    write_report(args.report, report)
+
+    if diff and diff.get("ranks") is not None:
+        summary = report["summary"]
+        print(
+            f"graphs: {summary['identical']} identical, {summary['changed']} changed, "
+            f"{summary['removed']} removed, {summary['added']} added"
+        )
+    packages = [candidate] + ([base] if base else [])
+    if any(package.get("cold_admission") for package in packages):
+        print(
+            "note: a cold payload-2 admission pass ran; `ember seal <pkg> --publisher "
+            "<profile>` makes level 1 the seconds path"
+        )
+    if any(package.get("full_pass") for package in packages):
+        print(
+            "note: --paranoid ran the full payload-2 admission pass; on a 515 GB DSV41 "
+            "package that pass is tens of minutes, not seconds"
+        )
+    print(f"report: {args.report.resolve()}")
+    print(verdict)
+    return 0 if verdict == "PASS" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,46 @@
+{
+  "schema": "flare.publisher-trust-root.v1",
+  "publishers": [
+    {
+      "name": "ember production publisher",
+      "namespace": "ember-production",
+      "public_key": [
+        122,
+        64,
+        132,
+        133,
+        146,
+        109,
+        169,
+        1,
+        76,
+        94,
+        253,
+        136,
+        1,
+        147,
+        124,
+        59,
+        161,
+        254,
+        70,
+        252,
+        45,
+        65,
+        23,
+        221,
+        69,
+        72,
+        238,
+        150,
+        235,
+        135,
+        178,
+        238
+      ],
+      "fingerprint": "23d5d04673af6992f8faddf50207e15b08a8a15c898e1e747fcbee4b6585a57d",
+      "development": false,
+      "revoked": false
+    }
+  ]
+}

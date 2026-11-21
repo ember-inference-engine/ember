@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "draft_graph": {
+    "record": "draft_graph",
+    "graph": "draft1",
+    "width": 6,
+    "dtype": "bfloat16",
+    "element_width": 2
+  },
+  "verify_graph": {
+    "record": "verify_graph",
+    "graph": "verify1",
+    "width": 6,
+    "dtype": "bfloat16",
+    "element_width": 2
+  },
+  "accepted_token_bindings": [
+    {
+      "record": "accepted_token_ids",
+      "graph": "draft1",
+      "buffer": "copy_token_ids",
+      "source": 31,
+      "indexing": 3,
+      "offset": 0,
+      "dtype": "int64",
+      "width": 8
+    },
+    {
+      "record": "accepted_token_count",
+      "graph": "draft1",
+      "buffer": "copy_token_count",
+      "source": 32,
+      "indexing": 3,
+      "offset": 0,
+      "dtype": "int32",
+      "width": 4
+    },
+    {
+      "record": "accepted_generation",
+      "graph": "draft1",
+      "buffer": "copy_generation",
+      "source": 34,
+      "indexing": 3,
+      "offset": 0,
+      "dtype": "int64",
+      "width": 8
+    }
+  ],
+  "draft_page_table": {
+    "record": "draft_page_table",
+    "graph": "draft1",
+    "buffer": "draft_page_tables",
+    "page_offset": 1,
+    "page_tokens": 64,
+    "dtype": "int32",
+    "width": 4
+  },
+  "completion_writes": {
+    "record": "completion_writes",
+    "graph": "verify1",
+    "buffer": "completion_records",
+    "offset": 0,
+    "dtype": "int64",
+    "width": 8,
+    "shape": [2, 16, 24],
+    "fields": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]
+  }
+}

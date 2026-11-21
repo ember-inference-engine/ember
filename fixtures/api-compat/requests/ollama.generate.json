@@ -1,0 +1,10 @@
+{
+  "model": "org/checkpoint",
+  "prompt": "Say hi.",
+  "stream": false,
+  "options": {
+    "num_predict": 8,
+    "temperature": 0.2,
+    "stop": "END"
+  }
+}

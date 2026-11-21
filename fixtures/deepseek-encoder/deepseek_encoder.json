@@ -1,0 +1,7 @@
+{
+  "schema": "deepseek-encoder/2",
+  "encoder": "deepseek-v4.1",
+  "license": "MIT (c) 2023 DeepSeek; vendored from the DeepSeek-V4.1-Flash-1017 release, encoding/encoding.py (see vendor/deepseek-encoder/LICENSE)",
+  "tool_tag_separator": " ",
+  "reference_sha256": "13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2"
+}

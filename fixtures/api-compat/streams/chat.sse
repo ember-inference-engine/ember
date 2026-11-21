@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-ember-example","object":"chat.completion.chunk","created":1700000000,"model":"org/checkpoint","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"}}]}
+
+data: {"id":"chatcmpl-ember-example","object":"chat.completion.chunk","created":1700000000,"model":"org/checkpoint","choices":[{"index":0,"delta":{"content":"lo"}}]}
+
+data: {"id":"chatcmpl-ember-example","object":"chat.completion.chunk","created":1700000000,"model":"org/checkpoint","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-ember-example","object":"chat.completion.chunk","created":1700000000,"model":"org/checkpoint","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}},"ember":{"replay_seconds":0.5,"stage":"contract","cached_tokens":0,"snapshot_slot":0}}
+
+data: [DONE]
+

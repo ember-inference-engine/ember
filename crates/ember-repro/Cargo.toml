@@ -1,0 +1,20 @@
+[package]
+name = "ember-repro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Signed package recipes, deterministic format-4 assembly, and a content-addressed store"
+
+[dependencies]
+ember-core = { path = "../ember-core" }
+ember-export = { path = "../ember-export" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+
+[lints]
+workspace = true

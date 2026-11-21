@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ember-core",
+    "crates/ember-ir",
+    "crates/ember-ref",
+    "crates/ember-export",
+    "crates/ember-repro",
+    "crates/ember-cuda",
+    "crates/ember-capture",
+    "crates/ember-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/ember-inference-engine/ember"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+hex = "0.4"
+sha2 = "0.10"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+hmac = "0.12"
+hkdf = "0.12"
+aes-gcm = "0.10"
+ed25519-dalek = "2"
+zstd = "0.13"
+flate2 = "1"
+brotli = "8"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+
+# minijinja's stock string/sequence repetition operators allocate before any
+# filter can see them. The vendored copy carries only the operator byte/element
+# limits recorded in vendor/minijinja/EMBER-FORK.md.
+[patch.crates-io]
+minijinja = { path = "vendor/minijinja" }
+
+# Every `unsafe` block, `unsafe fn` body and `unsafe impl` must carry a
+# `// SAFETY:` comment naming the invariant and where it is established.
+# Every production site must carry one; this makes the count unable to grow.
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"

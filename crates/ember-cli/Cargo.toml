@@ -1,0 +1,46 @@
+[package]
+name = "ember-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line inspector for Flare packages and graphs"
+
+[[bin]]
+name = "ember"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["ember-cuda/cuda"]
+
+[dependencies]
+png = "0.17"
+base64 = "0.22"
+flate2.workspace = true
+brotli.workspace = true
+zstd.workspace = true
+ember-core = { path = "../ember-core" }
+ember-ir = { path = "../ember-ir" }
+ember-ref = { path = "../ember-ref" }
+ember-export = { path = "../ember-export" }
+ember-repro = { path = "../ember-repro" }
+ember-cuda = { path = "../ember-cuda" }
+ember-capture = { path = "../ember-capture" }
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+sha2.workspace = true
+xxhash-rust.workspace = true
+thiserror.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+# Test-only signer for the disposable signed-package fixtures in
+# `signed_fixture` (serving-path verification). The product
+# build gains nothing: dev-dependencies never link into the binary.
+ed25519-dalek.workspace = true
+
+[lints]
+workspace = true

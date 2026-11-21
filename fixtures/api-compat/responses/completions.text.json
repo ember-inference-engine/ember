@@ -1,0 +1,22 @@
+{
+  "id": "cmpl-ember-example",
+  "object": "text_completion",
+  "created": 1700000000,
+  "model": "org/checkpoint",
+  "choices": [
+    {
+      "index": 0,
+      "text": "Hello",
+      "logprobs": null,
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 3,
+    "completion_tokens": 1,
+    "total_tokens": 4,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  }
+}

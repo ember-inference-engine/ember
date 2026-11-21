@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
+# SPDX-License-Identifier: Apache-2.0
+#
+# Upstream Flare contract excerpt, read-only evidence for
+# crates/ember-core/tests/upstream_audio_contract.rs.
+#
+# Source: NVIDIA/hyperflare-inference, helios/proto/runtime_package.proto
+# Commit: 90b5c6d3de9bd5220d2c71d9fef512ad80c38fa9 (2026-10-28T17:08:20-07:00)
+# Full file: sha256 559fdc5d84c2133ed60973af4b2e8b0e24383ff2fdd3256524413e6bd2b716c8
+#            725 lines.
+#
+# The blocks below are verbatim. Only this header, the "# ---" markers and the
+# trailing newlines are added. Do not edit the blocks to match Ember: the
+# divergence they record is the point.
+
+# --- ModelContract, lines 173-181 ---
+message ModelContract {
+  uint32 version = 1;
+  uint64 vocabulary = 2;
+  uint64 input_vocabulary = 3;
+  VisionCapacity vision = 4;
+  CacheContract cache = 5;
+  repeated GraphContract graphs = 6;
+  FrontendContract frontend = 7;
+}
+
+# --- ValueSource, lines 213-256 ---
+enum ValueSource {
+  VALUE_UNSPECIFIED = 0;
+  CONSTANT = 1;
+  REQUEST_SLOT = 2;
+  REQUEST_GENERATION = 3;
+  LIVE_ROWS = 4;
+  QUERY_LENGTH = 5;
+  SAMPLE_ENABLED = 6;
+  PROMPT_TOKEN = 7;
+  PENDING_TOKEN = 8;
+  PROMPT_AND_PENDING_TOKEN = 9;
+  PROMPT_POSITION = 10;
+  IMAGE_FEATURE_INDEX = 11;
+  IMAGE_LEFT_CONTEXT = 12;
+  IMAGE_RIGHT_CONTEXT = 13;
+  PAGE_TABLE = 14;
+  LIVE_STATE_ROWS = 15;
+  LIVE_STATE_ROW = 16;
+  PREFIX_STATE_ROW = 17;
+  SNAPSHOT_STATE_ROW = 18;
+  CONSUMED_TOKENS = 19;
+  SNAPSHOT_CONSUMED_TOKENS = 20;
+  PREFILL_ROW = 21;
+  SAMPLING_SEED = 22;
+  SAMPLING_PARAMETERS = 23;
+  SAMPLING_TOP_K = 24;
+  MAX_NEW_TOKENS = 25;
+  EOS_TOKEN_IDS = 26;
+  EOS_COUNT = 27;
+  PROMPT_HISTOGRAM = 28;
+  GRAMMAR_MASK = 29;
+  GRAMMAR_ENABLED = 30;
+  COPY_TOKEN_IDS = 31;
+  COPY_TOKEN_COUNT = 32;
+  COPY_CONSUMED_TOKENS = 33;
+  COPY_GENERATION = 34;
+  COPY_GRAMMAR_MASK = 35;
+  COPY_GRAMMAR_COUNT = 36;
+  IMAGE_TENSOR = 37;
+  IMAGE_FEATURE_SLOT = 38;
+  PROMPT_TARGET_TOKEN = 39;
+  // Immutable per-request query-length ceiling for GPU-owned packed allocation.
+  SPECULATIVE_PREFIX_LIMIT = 40;
+}
+
+# --- GraphOperation, lines 293-308 ---
+enum GraphOperation {
+  GRAPH_OPERATION_UNSPECIFIED = 0;
+  INIT = 1;
+  RESTORE = 2;
+  SNAPSHOT = 3;
+  PREFILL = 4;
+  DECODE = 5;
+  RESUME = 6;
+  VISION = 7;
+  SPECULATIVE = 8;
+  MIXED = 9;
+  reserved 10, 11, 13;
+  reserved "PROPOSAL", "VERIFICATION", "PACKED_SPECULATIVE";
+  SCORED_PREFILL = 12;
+
+}
+
+# --- GraphContract, lines 310-321 ---
+message GraphContract {
+  string graph = 1;
+  repeated ValueBinding inputs = 2;
+  repeated StateAccess state = 3;
+  uint64 state_rows_per_request = 4;
+  CompletionCursor draft_cursor = 5;
+  // References to table indices in the package's embedding table catalog.
+  repeated uint32 embedding_tables = 6;
+  // The graph consumes its pending input directly from this persistent device value.
+  StateView pending_token = 7;
+  GraphOperation kind = 8;
+  repeated TunedBinding tuned_bindings = 9;
+}

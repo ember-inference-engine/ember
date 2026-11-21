@@ -1,0 +1,5 @@
+{
+  "input": "Say hi.",
+  "max_output_tokens": 4,
+  "stream": true
+}
