@@ -1570,7 +1570,7 @@ fn stored_read_plan_coalesces_physical_neighbours_and_preserves_destinations() {
 fn a_two_rank_fixture_plans_each_rank_separately() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/abi5-ple-spec-tp2-prepared.safetensors"
+        "/../../fixtures/packages/abi5-ple-spec-tp2-prepared.safetensors"
     );
     let pkg = crate::Package::open(path).unwrap();
     // The fixture publisher profile's ed25519 public key.

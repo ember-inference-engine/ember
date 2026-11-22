@@ -6,7 +6,7 @@
 //! leaves `main` as the command enum, the dispatcher and the session type.
 
 use anyhow::{bail, Context, Result};
-use ember_core::{crypto, Manifest, Package};
+use ember_core::{crypto, Package};
 use std::path::Path;
 
 use crate::*;
@@ -1229,55 +1229,6 @@ pub(crate) fn exec_graph(
     Ok(())
 }
 
-pub(crate) fn selftest() -> Result<()> {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-    let man_raw = std::fs::read(base.join("gb202-manifest.bin"))?;
-    let man = Manifest::parse(&man_raw)?;
-    let dir = man.directory()?;
-    println!("manifest     ok  {} sections", man.sections.len());
-    println!(
-        "directory    ok  {} catalog rows, {} graphs",
-        dir.catalog.len(),
-        dir.graphs.len()
-    );
-    for (name, file) in [
-        ("vision16384", "graph-0-vision16384.bin"),
-        ("decode1", "graph-28-decode1.bin"),
-    ] {
-        let blob = std::fs::read(base.join(file))?;
-        let g = Graph::parse(&blob)?;
-        let roundtrip = g.encode() == blob;
-        let a = analysis::analyze(&g, Some(&dir));
-        println!(
-            "{:<12} ok  {} nodes  roundtrip={}  period={:?}",
-            name,
-            a.nodes,
-            if roundtrip { "exact" } else { "MISMATCH" },
-            a.period.map(|p| p.period)
-        );
-        if !roundtrip {
-            bail!("{name} did not re-encode byte-identically");
-        }
-    }
-    let ir = lower(
-        &Graph::parse(&std::fs::read(base.join("graph-28-decode1.bin"))?)?,
-        &dir,
-        96,
-    );
-    let fill = ir
-        .nodes
-        .iter()
-        .filter(|n| n.op.as_deref() == Some("glue.fill_u32"))
-        .count();
-    let verified = ir
-        .nodes
-        .iter()
-        .filter(|n| n.confidence == Confidence::Verified)
-        .count();
-    println!("ir           ok  {fill} fills, {verified} verified nodes");
-    Ok(())
-}
-
 /// Decrypt every module, resolve every catalog symbol, and compare the
 /// catalog's declared argument widths with the cubin's own parameter table.
 ///
@@ -2123,7 +2074,7 @@ mod tests {
 
     fn fixture(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures")
+            .join("../../fixtures/packages")
             .join(name)
     }
 

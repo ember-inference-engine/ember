@@ -842,8 +842,8 @@ mod tests {
 
     /// A speculative row: the fields the runtime does not read today.
     ///
-    /// These are the values `fixtures/mtp-catalog-and-rounds.json` scripts for its
-    /// second round — graph `speculative1x3`, drafts `[21, 22]` accepted, sample 23 —
+    /// These are the values a captured catalogue's second round scripts:
+    /// graph `speculative1x3`, drafts `[21, 22]` accepted, sample 23 —
     /// as the device oracle emits them: generation 7, prompt 53,
     /// consumed 57, generated 5, emitted 3, offered 2, accepted 2, cursor 56, width 3.
     /// The sequence is not scripted by the fixture, so it is arbitrary here; the copy

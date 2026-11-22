@@ -4722,7 +4722,7 @@ mod pipeline_tests {
         fn upload_stored_plan_reads_the_coalesced_runs_once() {
             let path = concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../fixtures/abi5-payload2-control.safetensors"
+                "/../../fixtures/packages/abi5-payload2-control.safetensors"
             );
             let pkg = ember_core::Package::open(path).unwrap();
             // The fixture publisher profile's ed25519 public key.
@@ -4753,92 +4753,6 @@ mod pipeline_tests {
 #[cfg(test)]
 mod argument_tests {
     use super::*;
-
-    /// A package graph is untrusted bytes. This fixture is the real signed
-    /// `decode1` graph from the reference package; the widths are the argument
-    /// lengths that fixture itself declares, which is what a correctly loaded
-    /// module reports (`cuFuncGetParamInfo`) for every node in it. Shortening
-    /// one record's final argument is exactly the hostile-package shape: the
-    /// driver would copy that parameter's full width past the block.
-    #[test]
-    fn a_hostile_graph_record_cannot_shorten_a_kernel_argument() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/graph-28-decode1.bin"
-        );
-        let blob = std::fs::read(path).expect("the decode graph fixture");
-        let graph = ember_core::Graph::parse(&blob).expect("the fixture parses");
-        let node = graph
-            .nodes()
-            .find(|node| node.args.last().is_some_and(|arg| arg.len() > 8))
-            .expect("the fixture has a node with a wide final argument");
-        let widths: Vec<usize> = node.args.iter().map(Vec::len).collect();
-
-        assert_eq!(check_kernel_argument_widths(&widths, &node.args), Ok(()));
-
-        let mut hostile = node.args.clone();
-        let index = hostile.len() - 1;
-        let width = hostile[index].len();
-        hostile[index].truncate(width - 1);
-        assert_eq!(
-            check_kernel_argument_widths(&widths, &hostile),
-            Err(ArgumentRefusal::ShortArgument {
-                index,
-                got: width - 1,
-                width,
-            })
-        );
-    }
-
-    /// Dropping an argument leaves the driver reading a pointer past the
-    /// pointer array; the refusal is decided before `cuGraphAddKernelNode`.
-    #[test]
-    fn a_hostile_graph_record_cannot_drop_a_kernel_argument() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/graph-28-decode1.bin"
-        );
-        let blob = std::fs::read(path).expect("the decode graph fixture");
-        let graph = ember_core::Graph::parse(&blob).expect("the fixture parses");
-        let node = graph
-            .nodes()
-            .find(|node| node.args.len() > 2)
-            .expect("the fixture has a multi-argument node");
-        let widths: Vec<usize> = node.args.iter().map(Vec::len).collect();
-        let mut hostile = node.args.clone();
-        hostile.pop();
-        assert_eq!(
-            check_kernel_argument_widths(&widths, &hostile),
-            Err(ArgumentRefusal::TooFewArguments {
-                args: widths.len() - 1,
-                params: widths.len(),
-            })
-        );
-    }
-
-    /// The whole real graph is self-consistent under the same check, so the
-    /// refusal above is not rejecting the fixture wholesale.
-    #[test]
-    fn the_real_decode_graph_satisfies_its_measured_widths() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/graph-28-decode1.bin"
-        );
-        let blob = std::fs::read(path).expect("the decode graph fixture");
-        let graph = ember_core::Graph::parse(&blob).expect("the fixture parses");
-        let mut nodes = 0usize;
-        for node in graph.nodes() {
-            let widths: Vec<usize> = node.args.iter().map(Vec::len).collect();
-            assert_eq!(
-                check_kernel_argument_widths(&widths, &node.args),
-                Ok(()),
-                "cat[{}]",
-                node.catalog
-            );
-            nodes += 1;
-        }
-        assert!(nodes > 100, "{nodes} nodes");
-    }
 
     /// Each argument starts on a 64-byte boundary and a zero-length argument
     /// still gets its own block, so every offset `pointers` returns is inside

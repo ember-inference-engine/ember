@@ -10,7 +10,7 @@ use ember_core::{LoadPlan, LoadSchedule, Package};
 use std::path::{Path, PathBuf};
 
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/m21")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packages/m21")
 }
 
 fn publisher_key(path: &Path) -> [u8; 32] {

@@ -1,5 +1,18 @@
 //! The `restore` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::*;
+
+/// Read until the accumulated bytes contain `needle`, or 10 s pass. A lane's
+/// bounded writer is its own thread, so a frame the step already published
+/// can reach the socket after `read_available`'s 50 ms window on a loaded host.
+fn read_until_contains(client: &mut TcpStream, needle: &str) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut text = read_available(client);
+    while !text.contains(needle) && std::time::Instant::now() < deadline {
+        text.push_str(&read_available(client));
+    }
+    text
+}
+
 /// Every MTP state-transfer rung is validated against this request's own
 /// row: init (consumed 0), restore (the admitted prefix), snapshot (the
 /// staged boundary), and a status-3 row is final because an MTP ladder has
@@ -3175,13 +3188,14 @@ fn a_mid_wave_refusal_waits_for_the_boundary_plan() {
                 );
                 // The peer's valid suffix is already published; the
                 // refusing rank published no data frame at all.
-                let before = read_available(&mut client);
                 if rank == REFUSING {
+                    let before = read_available(&mut client);
                     assert!(
                         !before.contains("data: "),
                         "rank {rank} published the refused state: {before:?}"
                     );
                 } else {
+                    let before = read_until_contains(&mut client, "\"content\":\"A\"");
                     assert!(before.contains("\"content\":\"A\""), "{before:?}");
                 }
 
@@ -3395,13 +3409,14 @@ fn a_mid_wave_rung_error_after_a_refusal_is_held_for_the_boundary_plan() {
                     first_error.is_none(),
                     "rank {rank}: adoption answers nothing"
                 );
-                let before = read_available(&mut client);
                 if rank == REFUSING {
+                    let before = read_available(&mut client);
                     assert!(
                         !before.contains("data: "),
                         "rank {rank} published the refused state: {before:?}"
                     );
                 } else {
+                    let before = read_until_contains(&mut client, "\"content\":\"A\"");
                     assert!(before.contains("\"content\":\"A\""), "{before:?}");
                 }
 
@@ -3618,13 +3633,14 @@ fn a_refused_mid_wave_grammar_error_keeps_the_ladder_lockstep() {
                 }
                 serving.settle_mid_wave_lane(lane, &mut lives, &mut first_error);
                 assert_eq!(lives.len(), 1);
-                let before = read_available(&mut client);
                 if rank == REFUSING {
+                    let before = read_available(&mut client);
                     assert!(
                         !before.contains("data: "),
                         "rank {rank} published the refused state: {before:?}"
                     );
                 } else {
+                    let before = read_until_contains(&mut client, "\"content\":\"A\"");
                     assert!(before.contains("\"content\":\"A\""), "{before:?}");
                 }
 

@@ -597,6 +597,10 @@ pub(super) mod sim {
         /// released through one barrier, so the cohort reaches the front
         /// together.
         pub recorded: Option<Arc<Vec<RecordedRequest>>>,
+        /// Test-only: called once with the public world-front port after it
+        /// binds. The ignored SPIN POWER proof uses it to run the kit client.
+        pub probe_front: Option<fn(u16) -> anyhow::Result<()>>,
+        pub allow_ignore_eos: bool,
         /// Install the Qwen tool-capable chat template on every rank. The
         /// default replay template has no tool block, so a recorded agent
         /// request that declares tools is refused before the protocol path.
@@ -714,6 +718,8 @@ pub(super) mod sim {
                 decode_width_max: 32,
                 decode_us_by_width: None,
                 recorded: None,
+                probe_front: None,
+                allow_ignore_eos: false,
                 native_tools: false,
                 gather_ms: 2,
                 first_prompt: 164_000,
@@ -1381,6 +1387,7 @@ pub(super) mod sim {
         world: &Arc<crate::rank_group::RankWorld>,
     ) -> Serving {
         let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+        serving.allow_ignore_eos = config.allow_ignore_eos;
         serving.contracts = sim_contracts(config);
         if config.native_tools {
             // The recorded sessions declare client's tools; the replay's legacy
@@ -2776,6 +2783,7 @@ pub(super) mod sim {
         // The front binds in its own thread. A trace whose first turn is due
         // at t = 0 races that bind; wait for the listener before the clients.
         wait_for_front(front_port)?;
+        let probe_result = config.probe_front.map(|probe| probe(front_port));
         // The probe rows ride the same front, before any session starts. The
         // front handles each request as its own cohort, so the upload is in
         // every rank's store before the document row names it. A disabled probe
@@ -2958,6 +2966,7 @@ pub(super) mod sim {
         for thread in rank_threads {
             let _ = thread.join();
         }
+        probe_result.transpose()?;
         let launches = live_launch_logs
             .iter()
             .map(|log| log.lock().expect("sim4 rank launches").clone())

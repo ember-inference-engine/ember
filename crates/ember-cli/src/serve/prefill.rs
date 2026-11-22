@@ -384,6 +384,10 @@ impl Serving {
             // A lane never carries a request-level cache bypass: such a row is
             // deferred to the single path at admission.
             false,
+            // The batch decode path stages each step from `decode_batch`; the
+            // planned decode launches are cut below before the first one runs,
+            // so do not build them for a budget that can be the whole window.
+            false,
         )?;
         // This lane's decode steps are not staged from its prefill ladder: the
         // batch decode path stages each step from `decode_batch`. Cut the plan at
@@ -1088,8 +1092,9 @@ impl Serving {
                 &live.resume,
                 live.generated,
             ) {
-                let header =
-                    crate::session::read_record_header_at(&self.s, report.frame, live.slot)?;
+                let read =
+                    || crate::session::read_record_header_at(&self.s, report.frame, live.slot);
+                let header = settle_state_transfer_row(kind, &live.resume, facts, read()?, read)?;
                 let refusal = state_transfer_refusal(kind, &live.resume, &header, facts);
                 // A local boot (or a one-device world) keeps the rank-local
                 // re-plan; a cross-rank world decides every cache event

@@ -40,10 +40,10 @@ DeepSeek V4.1 Flash prompt encoder
 deepseek-recipe conformance fixtures
   Copyright (c) 2026 DeepSeek
   MIT License
-  Inventory: fixtures/deepseek-recipe/**
-  Inventory: !fixtures/deepseek-recipe/README.md
-  Inventory: !fixtures/deepseek-recipe/SHA256SUMS
-  fixtures/deepseek-recipe/ carries frozen output of
+  Inventory: fixtures/deepseek/recipe/**
+  Inventory: !fixtures/deepseek/recipe/README.md
+  Inventory: !fixtures/deepseek/recipe/SHA256SUMS
+  fixtures/deepseek/recipe/ carries frozen output of
   deepseek-ai/deepseek-recipe at 935817c6 (2026-10-20); its data files are
   pinned by SHA256SUMS, which with README.md is Ember-authored. Its tokenizer
   is a modified copy of deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/tokenizer.json
@@ -58,12 +58,12 @@ Ember's port of the DeepSeek prompt encoder
   MIT License
   Inventory: crates/ember-core/src/dsml.rs
   Inventory: crates/ember-core/tests/chat_goldens/dsv41/**
-  Inventory: fixtures/deepseek-encoder/**
+  Inventory: fixtures/deepseek/encoder/**
   Inventory: !vendor/deepseek-encoder/encoding.py
   crates/ember-core/src/dsml.rs ports vendor/deepseek-encoder/encoding.py and
   is golden-tested against its official vectors.
   crates/ember-core/tests/chat_goldens/dsv41/ is regenerated from that
-  encoder; fixtures/deepseek-encoder/ carries its committed encoder
+  encoder; fixtures/deepseek/encoder/ carries its committed encoder
   descriptors (schema, tool-tag separator and reference hash).
 
 b12x operation registry
@@ -108,74 +108,42 @@ DeepSeek V4.1 Engram n-gram hash
 Data and fixtures
 ----------------------------
 
-Upstream Flare contract excerpt
-  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
-  Copyright (c) 2026 Flare community contributors
-  Apache License, Version 2.0
-  Inventory: fixtures/upstream-90b5c6d3-contract.proto.txt
-  fixtures/upstream-90b5c6d3-contract.proto.txt is a verbatim excerpt of
-  helios/proto/runtime_package.proto at 90b5c6d3, with its SPDX header.
-
 NVIDIA hyperflare-inference prompt golden
   Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
   Apache License, Version 2.0
-  Inventory: fixtures/dsv41-prompt-golden/expected.json
-  fixtures/dsv41-prompt-golden/expected.json is output of
+  Inventory: fixtures/deepseek/prompt-golden/expected.json
+  fixtures/deepseek/prompt-golden/expected.json is output of
   NVIDIA/hyperflare-inference at 18b16e17, produced with the DeepSeek V4.1
   tokenizer. No upstream source is copied.
 
-Published-package extracts
+Publisher key profile
   Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
   Copyright (c) 2025 the b12x authors
   Apache License, Version 2.0
-  Inventory: fixtures/gb202-manifest.bin
-  Inventory: fixtures/gb202-vmm.txt
-  Inventory: fixtures/gb202-cache-patches.txt
-  Inventory: fixtures/graph-0-vision16384.bin
-  Inventory: fixtures/graph-28-decode1.bin
-  Inventory: fixtures/publisher.json
-  Inventory: fixtures/frame-protocol-nomtp.log
-  Inventory: fixtures/frame-request*.log
-  Inventory: fixtures/frame-request*.log.gz
-  Inventory: fixtures/repro/graph-decode1.bin
-  Inventory: fixtures/repro/rmsnorm_kernel.cubin
-  These files are interoperability test vectors extracted from published
-  packages: package metadata, decrypted graph resources, the publisher's
-  public key profile, CUDA virtual-memory and host-to-device runtime traces,
-  and one kernel cubin. The published packages state no separate licence for
-  this metadata; the exporter and kernel attributions above are recorded here.
+  Inventory: fixtures/packages/publisher.json
+  This file is the public key profile extracted from a published package.
+  The package states no separate licence for this metadata; the exporter and
+  kernel attributions above are recorded here.
 
 Synthetic and Ember-generated fixtures
   Ember-authored; Apache License, Version 2.0.
-  Inventory: fixtures/abi5-*.safetensors
-  Inventory: fixtures/abi4-contract2.safetensors
-  Inventory: fixtures/abi4-speculative.json
-  Inventory: fixtures/graph-node-counts.tsv
-  Inventory: fixtures/tp2-mutants/**
-  Inventory: fixtures/format6-p9-f8.bin
-  Inventory: fixtures/m21/**
-  Inventory: fixtures/mtp-catalog-and-rounds.json
-  Inventory: fixtures/multilane-lanes4.tsv
-  Inventory: fixtures/multilane-per-slot-B.tsv
-  Inventory: fixtures/publisher-abi5-fixture.json
-  Inventory: fixtures/abi5-publisher-foreign.json
-  Inventory: fixtures/quad64.png
-  Inventory: fixtures/api-compat/**
-  Inventory: !fixtures/api-compat/README.md
-  Inventory: !fixtures/api-compat/MANIFEST.json
-  Inventory: fixtures/dsv41-prompt-golden/requests.json
-  Inventory: fixtures/dsv41-prompt-golden/client-controls.json
-  Inventory: fixtures/speculative/**
-  Inventory: fixtures/vision/**
-  Inventory: fixtures/float-goldens/**
-  Inventory: fixtures/repro/**
-  Inventory: !fixtures/repro/graph-decode1.bin
-  Inventory: !fixtures/repro/rmsnorm_kernel.cubin
-  The signed packages under fixtures/ declare the model ids
+  Inventory: fixtures/packages/abi5-*.safetensors
+  Inventory: fixtures/packages/abi4-contract2.safetensors
+  Inventory: fixtures/packages/abi4-speculative.json
+  Inventory: fixtures/packages/tp2-mutants/**
+  Inventory: fixtures/packages/m21/**
+  Inventory: fixtures/packages/publisher-abi5-fixture.json
+  Inventory: fixtures/packages/abi5-publisher-foreign.json
+  Inventory: fixtures/api/**
+  Inventory: !fixtures/api/README.md
+  Inventory: !fixtures/api/MANIFEST.json
+  Inventory: fixtures/deepseek/prompt-golden/requests.json
+  Inventory: fixtures/deepseek/prompt-golden/client-controls.json
+  Inventory: fixtures/template/**
+  The signed packages under fixtures/packages/ declare the model ids
   `abi5-fixture/model` and `abi5-ple-spec/model` and the Apache-2.0 licence in
   their own manifests; their weight tensors are placeholders, not model
-  weights. fixtures/repro/ is a signed repro recipe with its generated inputs;
-  its README.md is Ember-authored.
+  weights.
 
 Licence texts
 -------------

@@ -51,6 +51,45 @@ impl ServingLane {
         host_stop: bool,
         grammar: bool,
     ) -> Result<Self> {
+        let lag_tokens = Self::admission_lag(record, generation, prompt_tokens)?;
+        if first_token >= vocab {
+            bail!("admission token {first_token} is outside the {vocab}-entry vocabulary");
+        }
+        let limits = Limits {
+            max_new_tokens,
+            context_tokens,
+            eos_ids,
+            eos,
+            lag_tokens,
+            vocab,
+        };
+        let mut lane = Lane::admit(generation, prompt_tokens, first_token, &limits);
+        lane.last_sequence = Some(record.sequence);
+        lane.grammar = grammar;
+        let first_suppressed = limits.eos_ids.contains(&first_token) && limits.eos.suppresses(0);
+        if lane.end.is_none() && record.status == 2 && !first_suppressed {
+            lane.end = Some(mtp::End::Device);
+        }
+        Ok(Self {
+            lane,
+            limits,
+            host_stop,
+            skipped: 0,
+            force_width_one: false,
+            acceptance: AcceptanceEstimate::default(),
+            forecast: AcceptanceProfile::default(),
+            survival: AcceptanceProfile::default(),
+        })
+    }
+
+    /// The draft-cache lag the admission record of request `generation` over
+    /// a `prompt_tokens` prompt carries, or why `record` is not that
+    /// admission.
+    pub fn admission_lag(
+        record: &Record,
+        generation: i64,
+        prompt_tokens: usize,
+    ) -> Result<Option<usize>> {
         if record.generation != generation {
             bail!(
                 "admission record generation {} != request generation {generation}",
@@ -78,10 +117,7 @@ impl ServingLane {
                 prompt_tokens
             );
         }
-        if first_token >= vocab {
-            bail!("admission token {first_token} is outside the {vocab}-entry vocabulary");
-        }
-        let lag_tokens = match record.draft_cursor {
+        Ok(match record.draft_cursor {
             -1 => None,
             cursor if cursor >= 0 && cursor <= record.consumed => {
                 Some((record.consumed - cursor) as usize)
@@ -90,31 +126,6 @@ impl ServingLane {
                 "admission draft cursor {cursor} is outside 0..={} and is not -1",
                 record.consumed
             ),
-        };
-        let limits = Limits {
-            max_new_tokens,
-            context_tokens,
-            eos_ids,
-            eos,
-            lag_tokens,
-            vocab,
-        };
-        let mut lane = Lane::admit(generation, prompt_tokens, first_token, &limits);
-        lane.last_sequence = Some(record.sequence);
-        lane.grammar = grammar;
-        let first_suppressed = limits.eos_ids.contains(&first_token) && limits.eos.suppresses(0);
-        if lane.end.is_none() && record.status == 2 && !first_suppressed {
-            lane.end = Some(mtp::End::Device);
-        }
-        Ok(Self {
-            lane,
-            limits,
-            host_stop,
-            skipped: 0,
-            force_width_one: false,
-            acceptance: AcceptanceEstimate::default(),
-            forecast: AcceptanceProfile::default(),
-            survival: AcceptanceProfile::default(),
         })
     }
 

@@ -2798,7 +2798,18 @@ fn a_dense_arm_restores_a_speculative_entry_and_grows_it() {
         "the dense arm snapshots the same grown boundary"
     );
     let (dense, dense_windows) = serving
-        .plan_ladder(resumed.len(), 8, &resume, &[], None, true, true, 80, false)
+        .plan_ladder(
+            resumed.len(),
+            8,
+            &resume,
+            &[],
+            None,
+            true,
+            true,
+            80,
+            false,
+            true,
+        )
         .expect("the dense arm plans");
     assert!(
         dense[0].starts_with("restore"),

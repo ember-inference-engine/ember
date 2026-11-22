@@ -30,7 +30,7 @@
 //! payload. The directory row is signed; its bytes are not digest-covered in
 //! format 4, so this binder is not an integrity boundary for the sidecar. The
 //! schema is deliberately flat and self-describing;
-//! `fixtures/abi4-speculative.json` is the pinned positive contract. packager
+//! `fixtures/packages/abi4-speculative.json` is the pinned positive contract. packager
 //!  is external to this account, so a package that emits a different field
 //! set is refused rather than guessed:
 //!
@@ -57,7 +57,7 @@
 //! }
 //! ```
 //!
-//! A positive fixture is `fixtures/abi4-speculative.json`; the tests parse it,
+//! A positive fixture is `fixtures/packages/abi4-speculative.json`; the tests parse it,
 //! bind it to a synthetic package, and round-trip the exact record set through
 //! [`Abi4::encode`].
 //!
@@ -1223,7 +1223,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const FIXTURE: &str = include_str!("../../../../fixtures/abi4-speculative.json");
+    const FIXTURE: &str = include_str!("../../../../fixtures/packages/abi4-speculative.json");
 
     fn fixture() -> serde_json::Value {
         serde_json::from_str(FIXTURE).expect("fixture JSON")

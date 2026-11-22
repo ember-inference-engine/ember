@@ -154,7 +154,7 @@ pub(crate) use self::stream::*;
 mod wave_plan;
 pub(crate) use self::wave_plan::*;
 mod round_trace;
-pub(crate) use self::round_trace::WorldRoundTrace;
+pub(crate) use self::round_trace::{DenseLaunchTrace, WorldRoundTrace};
 mod continuous;
 mod decode_agreement;
 mod dense;
@@ -403,18 +403,6 @@ mod staging {
         }
         sync()?;
         Ok(counts)
-    }
-
-    #[cfg(test)]
-    impl PrefillStage {
-        /// A ladder whose arena lock already failed, so a test drives the
-        /// pageable fallback even when it runs with CUDA available.
-        pub(super) fn pageable() -> Self {
-            Self {
-                lock_failed: true,
-                ..Self::default()
-            }
-        }
     }
 
     /// A write's bytes, or the shared zero fill for a length-only capture.
@@ -904,13 +892,14 @@ pub(crate) struct Serving {
     /// The last launched round's idle split, for the round trace. The serving
     /// loop is single-threaded; every launch overwrites it.
     spec_idle: IdleWindow,
-    /// The per-world-round line's state (`EMBER_TRACE_BATCH`). `None` keeps
-    /// every round seam at one `if let`.
+    /// The per-world-round line's state (`EMBER_TRACE_ROUND`, or
+    /// `EMBER_TRACE_BATCH`). `None` keeps every round seam at one `if let`.
     round_trace: Option<WorldRoundTrace>,
-    /// A dense launch's graph by its submission sequence, for the round trace
-    /// only. A prefetched successor commits one step after it launched, so the
-    /// drain reads the name the launch recorded, not the current step's choice.
-    dense_launch_graphs: std::collections::BTreeMap<i64, String>,
+    /// A dense launch's graph, real rows and padded rows by its submission
+    /// sequence, for the round trace only. A prefetched successor commits one
+    /// step after it launched, so the drain reads the launch it actually
+    /// waited on, not the current step's graph choice.
+    dense_launch_graphs: std::collections::BTreeMap<i64, DenseLaunchTrace>,
     /// The next step's plan, submitted by a speculative round while the device
     /// held it. The next boundary installs it without a second rendezvous.
     prepared_step_plan: Option<PreparedStepPlan>,

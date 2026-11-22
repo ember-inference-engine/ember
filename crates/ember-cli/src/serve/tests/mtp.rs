@@ -608,7 +608,7 @@ fn four_ranks_serve_a_parked_vision_row_under_a_never_empty_live_set() {
         .iter()
         .map(|ch| ids[&ch.chars().next().unwrap()])
         .collect();
-    let image = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
+    let image = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
     let media_body = serde_json::to_vec(&serde_json::json!({
         "messages": [{"role": "user", "content": "describe"}],
         "images": [image],
@@ -2876,7 +2876,7 @@ fn the_init_contract_is_the_only_state_command_writer() {
 
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/abi5-payload2-state-rows.safetensors"
+        "/../../fixtures/packages/abi5-payload2-state-rows.safetensors"
     );
     let path = std::path::Path::new(path);
     let package = ember_core::Package::open(path).expect("state-rows fixture opens");
@@ -3097,20 +3097,47 @@ fn an_mtp_lane_with_a_cached_prefix_is_eligible() {
     assert!(!mtp_lane_eligible_for(false, false, false, false));
 }
 
-/// The measured gb202 catalog, for the MTP serving-seam tests. This is the
-/// same fixture the package matrix and staging tests use.
+/// The speculative catalogue the MTP serving-seam tests plan against. The
+/// graph names are the algorithm shapes the reference package captures; no
+/// package bytes are read.
 pub(crate) fn mtp_seam_catalog() -> crate::mtp_serve::SpeculativeCatalog {
-    use crate::mtp_serve::{PackageEligibility, SpecPackageFacts, SpeculativeCatalog};
-    const RAW: &[u8] = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
-    let meta = ember_core::Metadata::parse(RAW, u64::MAX).expect("gb202 manifest");
-    let model = meta.model_contract().expect("model contract");
-    let dir = meta.directory().expect("directory");
-    let plan = ember_core::LoadPlan::build(&dir).expect("load plan");
-    let facts = SpecPackageFacts::from_metadata(&meta, 248320);
-    match SpeculativeCatalog::validate_package(&model, &plan, &facts).expect("gb202 validates") {
-        PackageEligibility::Eligible(catalog) => catalog,
-        other => panic!("gb202 must be eligible, got {other:?}"),
-    }
+    use crate::mtp_serve::{NamedSpecGraph, SpeculativeCatalog};
+    use ember_core::mtp::SpecGraph;
+
+    const NAMES: [&str; 19] = [
+        "speculative4x4",
+        "speculative8x2",
+        "speculative16x1",
+        "speculative2x6",
+        "speculative4x3",
+        "speculative2x5",
+        "speculative2x4",
+        "speculative4x2",
+        "speculative8x1",
+        "speculative1x6",
+        "speculative2x3",
+        "speculative1x5",
+        "speculative1x4",
+        "speculative2x2",
+        "speculative4x1",
+        "speculative1x3",
+        "speculative1x2",
+        "speculative2x1",
+        "speculative1x1",
+    ];
+    let mut graphs: Vec<NamedSpecGraph> = NAMES
+        .into_iter()
+        .map(|name| NamedSpecGraph {
+            name: name.to_string(),
+            graph: SpecGraph::from_name(name).expect("a captured speculative name"),
+            device_prefix: false,
+            draft_bindings: true,
+            state_rows_per_request: 1,
+            draft_cursor_lag: None,
+        })
+        .collect();
+    graphs.sort_by_key(|named| (named.graph.batch, named.graph.width));
+    SpeculativeCatalog::for_tests(graphs)
 }
 
 pub(crate) fn mtp_seam_policy(
@@ -4874,13 +4901,16 @@ fn a_recorded_round_has_no_board_or_frame_in_its_post_sync_tail() {
     );
     // The staged successor's frame is built and probed in the same window.
     serving.note_spec_frame_built(true);
-    let raw: &[u8] = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
-    let meta = ember_core::Metadata::parse(raw, u64::MAX).expect("gb202 manifest");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/packages/abi5-ple-spec.safetensors");
+    let package = ember_core::Package::open(&path).expect("the synthetic package opens");
+    let raw = package.manifest_raw.clone();
+    let meta = package.metadata_of(&raw).expect("metadata");
     let model = meta.model_contract().expect("model contract");
     let dir = meta.directory().expect("directory");
     let load_plan = ember_core::LoadPlan::build(&dir).expect("load plan");
     let pkg = crate::contract_stage::PackageContracts {
-        path: std::path::PathBuf::from("gb202"),
+        path: std::path::PathBuf::from("abi5"),
         model,
         frontend: Default::default(),
         max_sequence_tokens: 0,

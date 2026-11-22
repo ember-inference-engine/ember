@@ -456,6 +456,48 @@ mod tests {
         );
     }
 
+    /// The light round switch enables the `[ round ]` line but not the batch
+    /// trace: the child checks the resolved switches and the step emitter.
+    /// Before the light flag existed `WorldRoundTrace::from_env` was `None`
+    /// here, so the regression fails on the old switch logic.
+    #[test]
+    fn the_light_round_switch_does_not_enable_the_batch_trace() {
+        if std::env::var_os("EMBER_LIGHT_ROUND_CHILD").is_some() {
+            assert!(
+                !super::trace_batch_enabled(),
+                "EMBER_TRACE_ROUND must not enable the batch trace"
+            );
+            assert!(
+                crate::serve::WorldRoundTrace::from_env().is_some(),
+                "EMBER_TRACE_ROUND must enable the round line"
+            );
+            super::trace_dense_step(0, 7, 3, 2, 1234);
+            return;
+        }
+        let exe = std::env::current_exe().expect("test exe");
+        let output = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "serve_log::tests::the_light_round_switch_does_not_enable_the_batch_trace",
+                "--nocapture",
+            ])
+            .env("EMBER_LIGHT_ROUND_CHILD", "1")
+            .env("EMBER_TRACE_ROUND", "1")
+            .env_remove("EMBER_TRACE_BATCH")
+            .output()
+            .expect("test child");
+        assert!(
+            output.status.success(),
+            "test child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !text.contains("[ step ]"),
+            "the light round switch emitted a batch step line: {text}"
+        );
+    }
+
     /// The session-cache lines are new observables only when
     /// `EMBER_TRACE_PLAN` is on: the default boot must not gain a line, and
     /// the exact field order is the contract the replay anatomy tool reads.

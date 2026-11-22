@@ -1430,7 +1430,7 @@ mod tests {
 
     fn fixture(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures")
+            .join("../../fixtures/packages")
             .join(name)
     }
 
@@ -1505,7 +1505,7 @@ mod tests {
         // must always authenticate, even when there is no declaration to print.
         let package = fixture("abi5-payload2-control.safetensors");
         let foreign = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/abi5-publisher-foreign.json");
+            .join("../../fixtures/packages/abi5-publisher-foreign.json");
         let error = inspect(&package, true, false, Some(&foreign), false, None, false)
             .expect_err("a wrong publisher must refuse even when no content id is declared")
             .to_string();

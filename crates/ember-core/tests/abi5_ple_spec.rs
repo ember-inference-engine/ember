@@ -59,7 +59,7 @@ fn pin_engram_env() -> EnvRestore {
 }
 
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packages")
 }
 
 fn publisher_key(path: &Path) -> [u8; 32] {

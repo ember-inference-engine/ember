@@ -25,6 +25,28 @@ impl Serving {
         )
     }
 
+    /// The remaining window an omitted output limit may use: the declared
+    /// context, lowered to the tokens this boot's KV actually backs.
+    ///
+    /// The static path and the single-request/`/v1/completions` arms reserve
+    /// the whole `prompt + budget` window up front, so a
+    /// boot whose mapped pool is smaller than its declared context must lower
+    /// the budget instead of refusing with `context_limit` a request the old
+    /// 64-token default admitted. The pool arithmetic is the same one
+    /// `check_page_window` applies.
+    pub(super) fn request_window_tokens(&self) -> u64 {
+        let declared = self.context_limit_tokens();
+        let backed = self.backed_pages().map_or(0, |pages| {
+            pages.saturating_mul(self.page_tokens.max(1) as u64)
+        });
+        match (declared, backed) {
+            (0, 0) => 0,
+            (0, backed) => backed,
+            (declared, 0) => declared,
+            (declared, backed) => declared.min(backed),
+        }
+    }
+
     /// The pages this boot backs, as `page_window` wants them. In a world the
     /// bound is the minimum page count over every rank: a page id must name a
     /// page in all four planes, so admitting against this rank's own backing

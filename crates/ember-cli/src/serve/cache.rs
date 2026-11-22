@@ -1465,15 +1465,19 @@ pub(crate) fn restore_lineage_predecessors(
 /// A branch is the path that starts at the first checkpoint after a shared
 /// head: one session's turns. The head itself is shared and is not charged to
 /// any branch, so two sessions that send the same system prefix do not evict
-/// each other's turn boundaries. Sixteen covers the longest recorded agent
-/// session (16 turns, `real-06-e`) and costs at most 16 state rows per
-/// conversation. A row is the package's continuation row (3,043,840 B on
-/// DSV41), so sixteen checkpoints are 46.4 MiB and eight live conversations
-/// can hold up to 372 MiB of the already-mapped 256-row ring; KV pages are
-/// shared by the parent-linked chain, so a checkpoint adds no KV bytes. A
-/// branch that grows past sixteen merges its oldest interior first, preferring
-/// one outside [`CACHE_ACTIVE_WINDOW_MS`], and keeps its oldest (branch-root)
-/// and newest boundaries.
+/// each other's turn boundaries. Sixteen covers the longest committed agent
+/// session (`real-06-e`, 16 turns). A session that stores its own first-turn
+/// boundary keeps sixteen checkpoints; one that also stores the shared head
+/// first keeps that head plus fifteen turn checkpoints. A branch that fills
+/// the budget keeps sixteen turn checkpoints under one shared head, so one
+/// conversation owns at most 17 state rows. A row is the package's
+/// continuation row (3,043,840 B on DSV41), so sixteen turn checkpoints are
+/// 46.4 MiB, a full conversation is 49.3 MiB (51,745,280 B), and eight live
+/// conversations can hold up to 395 MiB of the already-mapped 256-row ring; KV
+/// pages are shared by the parent-linked chain, so a checkpoint adds no KV
+/// bytes. A branch that grows past sixteen merges its oldest interior first,
+/// preferring one outside [`CACHE_ACTIVE_WINDOW_MS`], and keeps its oldest
+/// (branch-root) and newest boundaries.
 pub(crate) const CHECKPOINTS_PER_CONVERSATION: usize = 16;
 
 /// The root (head) slot of the chain `slot` belongs to.

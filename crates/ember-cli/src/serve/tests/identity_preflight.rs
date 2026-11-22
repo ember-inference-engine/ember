@@ -2,7 +2,7 @@ use super::{replay_dsv41_live_serving, response_body, run_handle_request};
 use serde::Deserialize;
 
 const DSV41_TOKENIZER_ZST: &[u8] =
-    include_bytes!("../../../../../fixtures/deepseek-recipe/tokenizer.json.zst");
+    include_bytes!("../../../../../fixtures/deepseek/recipe/tokenizer.json.zst");
 
 #[derive(Deserialize)]
 struct Inputs {

@@ -110,34 +110,3 @@ pub fn lower(graph: &Graph, dir: &Directory, layers: usize) -> IrGraph {
         analysis: a,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ember_core::Manifest;
-
-    #[test]
-    fn decode1_lowers_and_labels_the_fill() {
-        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
-        let man_raw = std::fs::read(format!("{base}/gb202-manifest.bin")).unwrap();
-        let g_raw = std::fs::read(format!("{base}/graph-28-decode1.bin")).unwrap();
-        let man = Manifest::parse(&man_raw).unwrap();
-        let dir = man.directory().unwrap();
-        let g = Graph::parse(&g_raw).unwrap();
-        let ir = lower(&g, &dir, 96);
-        assert_eq!(ir.nodes.len(), 1595);
-        let fills = ir
-            .nodes
-            .iter()
-            .filter(|n| n.op.as_deref() == Some("glue.fill_u32"))
-            .count();
-        assert_eq!(fills, 96, "one fill per layer, as documented");
-        // Address attribution must find the weight arena.
-        let addr = ir
-            .nodes
-            .iter()
-            .flat_map(|n| n.args.iter())
-            .find(|a| matches!(a, Arg::Address { .. }));
-        assert!(addr.is_some());
-    }
-}

@@ -8,11 +8,14 @@ use super::*;
 /// own task, so a later session can restore it instead of re-prefilling the
 /// whole preamble. The tail past the head is this session's task; a first turn
 /// whose task is a long document keeps the whole-prompt boundary so a retry is
-/// still one hit. The agent traces' first-turn tail is 132–216 tokens, under
-/// the 256-token bar; a one-system chat and a recorded client session's 256-token
-/// tail keep the old header boundary. The rule is scoped to a first turn that
-/// opens with at least two system messages, the agent harness's stable
-/// preamble.
+/// still one hit. Both boundaries are page-rounded (`session_prompt_span`), so
+/// the comparison is on the page-aligned gap, not the raw token tail: the
+/// agent traces' first-turn tail is 132–216 raw tokens, which is one 128-token
+/// page when the preamble ends on a page; a preamble that ends mid-page can
+/// round a 216-token tail to two pages, and that keeps the old header
+/// boundary. A one-system chat and a recorded client session's 256-token tail
+/// always keep it. The rule is scoped to a first turn that opens with at least
+/// two system messages, the agent harness's stable preamble.
 const SHARED_HEAD_TAIL_PAGES: usize = 2;
 
 /// The reply body both paths send: the answer text, the reasoning split and the
@@ -747,21 +750,34 @@ pub(crate) fn request_include_usage(req: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
-/// The effective output budget. An explicit control is used as sent (range and
-/// type errors are refused earlier). An **omitted** control reserves the server
-/// default capped to the remaining declared window, matching flare: reserving
-/// the whole default at `prompt == declared` would refuse a request flare
-/// answers with `min(default, remaining)`. A prompt that fills the declared
-/// window has no room for any output and is refused as an invalid output limit.
+/// The effective output budget.
+///
+/// An explicit control is used as sent (range and type errors are refused
+/// earlier) and lowered to the operator cap when `--max-new-tokens` is set.
+/// An **omitted** control runs until stop, EOS or the remaining window this
+/// boot backs: `window - prompt_len`, where `window` is the declared context
+/// lowered to the mapped KV (`Serving::request_window_tokens`) and then to
+/// `--max-new-tokens`. That is the value the card advertises as
+/// `default_max_tokens` and caps the reservation to. A
+/// prompt that fills the window has no room for any output and is refused as an
+/// invalid output limit.
+///
+/// `declared` is the contract the refusal names; `window` is the bound the
+/// request is served. They differ when the boot's mapped KV is narrower than
+/// the declared context, and the refusal then states both instead of presenting
+/// the mapped value as declared. `window == 0` means neither the package nor the
+/// boot states a window: a contract boot refuses it, and a template boot is
+/// bounded only by the page window and the wire limit.
 pub(crate) fn effective_budget(
     explicit: Option<i64>,
-    default: i64,
+    cap: Option<i64>,
     declared: u64,
+    window: u64,
     prompt_len: usize,
     contract: bool,
 ) -> Result<i64> {
     if let Some(value) = explicit {
-        return Ok(value);
+        return Ok(cap.map_or(value, |cap| value.min(cap)));
     }
     if contract && declared == 0 {
         anyhow::bail!(
@@ -769,18 +785,33 @@ pub(crate) fn effective_budget(
              declares none cannot silently skip the output-budget cap"
         );
     }
-    if !contract || declared == 0 {
-        return Ok(default);
-    }
-    let remaining = declared.saturating_sub(prompt_len as u64) as i64;
+    let remaining = if window == 0 {
+        i64::from(i32::MAX)
+    } else {
+        window.saturating_sub(prompt_len as u64) as i64
+    };
     if remaining <= 0 {
+        if declared != 0 && declared != window {
+            anyhow::bail!(
+                "output limit: the prompt fills the served {window}-token window (the \
+                 package declares {declared}; this boot's KV backs {window}), leaving no \
+                 room for an answer; shorten the prompt or send max_tokens within the window"
+            );
+        }
+        if declared == 0 {
+            anyhow::bail!(
+                "output limit: the prompt fills the {window}-token window this boot backs, \
+                 leaving no room for an answer; shorten the prompt or send max_tokens \
+                 within the window"
+            );
+        }
         anyhow::bail!(
             "output limit: the prompt fills the package's declared {declared}-token \
              context, leaving no room for an answer; shorten the prompt or send \
              max_tokens within the window"
         );
     }
-    Ok(default.min(remaining))
+    Ok(cap.map_or(remaining, |cap| cap.min(remaining)))
 }
 
 /// Request-surface refusals decided before the logprob contract is parsed.
@@ -2765,9 +2796,10 @@ pub(crate) fn chat_input(
             media.audio_tokens
         );
     }
-    // The declared window is checked against what the server will actually
-    // reserve: an omitted max_tokens is capped to the remaining window here, so
-    // the admission check and the decode loop use the same number.
+    // The declared window is checked against the budget the decode loop will
+    // use: an omitted max_tokens is the remaining window this boot serves (the
+    // declared context, lowered to the KV this boot backs), so the two seams
+    // cannot disagree, and the refusal can name both quantities.
     let budget = effective_budget(
         req.get("max_completion_tokens")
             .and_then(|v| v.as_u64())
@@ -2775,6 +2807,7 @@ pub(crate) fn chat_input(
             .map(|value| value as i64),
         serving.defaults.max_new_tokens,
         serving.context_limit_tokens(),
+        serving.request_window_tokens(),
         ids.len(),
         serving.contract,
     )?;

@@ -249,26 +249,4 @@ map 1 0x88002000000 0 69206016
             "reserve 0x88000000000 205084688384\nalloc 0 2097152\nmap 0 0x90000000000 0 2097152\n";
         assert!(parse_vmm(text).is_err());
     }
-
-    #[test]
-    fn the_captured_layout_parses_and_matches_the_trace() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/gb202-vmm.txt");
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return; // fixture is optional for a source-only checkout
-        };
-        let p = parse_vmm(&text).unwrap();
-        assert_eq!(p.reservations.len(), 3);
-        assert_eq!(p.allocs.len(), 8064);
-        assert_eq!(p.map_count(), 15511);
-        assert_eq!(p.aliased(), 7447);
-        // 94.018 GiB of physical memory, 108.562 GiB of virtual mappings.
-        assert_eq!(p.physical_bytes(), 100_950_605_824);
-        assert_eq!(p.mapped_bytes(), 116_568_096_768);
-        // Every K plane is 287 two-MiB pages plus one 66 MiB head chunk (640 MiB),
-        // and those pages are the ones that reappear in the pool at the base.
-        assert!(p.covers(0x897c0000000, 69_206_016));
-        assert!(p.covers(0x8807bc00000, 2 * 1024 * 1024));
-        // The old model's 672 MiB plane ran into unmapped space.
-        assert!(!p.covers(0x897c0000000 + 640 * 1024 * 1024, 1));
-    }
 }

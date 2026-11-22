@@ -11,8 +11,9 @@ cache lives, what gets cached, when to speculate, and how four cards agree befor
 a token reaches a client.
 
 The rule over all of it is **exact serving**: the same token ids as plain
-one-token-at-a-time decode of the same package. A request the package cannot
-honour gets a typed refusal instead of a silent approximation.
+one-token-at-a-time decode of the same package, every run. A new speed path ships
+only if it keeps that identity, and a request the package cannot honour gets a
+typed refusal instead of a silent approximation.
 
 ## Where packages come from
 
@@ -22,9 +23,10 @@ the model once and captures every kernel launch, for every shape the package wil
 serve, as CUDA graphs. It then writes those graphs and the weights into one signed
 file. The kernels inside are FlashInfer's
 [b12x](https://github.com/flashinfer-ai/flashinfer/tree/main/flashinfer/experimental/b12x)
-kernels. Our export patches add exact prefill attention kernels and other export
-changes; they are not published yet. Ember verifies a package's signature
-before it serves it.
+kernels, with the mixture-of-experts layers in b12x's deterministic output mode.
+Our export patches add exact prefill attention kernels, per-card kernel tuning and
+other export changes; they are not published yet. Ember verifies a package's
+signature before it serves it.
 
 ## How a request is served
 
@@ -69,12 +71,17 @@ flowchart TB
   and a transfer stream copies them back before the graph's lookup runs.
 - **Speculative decode.** The captured decode graphs draft tokens with the
   model's MTP head, verify them with the full model and accept a prefix, all on
-  the card. Ember decides which lanes speculate and how deep, and commits only
-  the accepted prefix.
-- **Logits gather.** The vocabulary is split across the four cards. One kernel
-  writing to three peer cards at once collapses to about 1.3 GB/s on PCIe hosts
-  where the cards hang off CPU root ports. Ember replaces it with four
-  one-destination copies: 8.74 → 1.07 ms at 32 rows, bit-identical.
+  the card. Ember speculates for up to four concurrent streams at a time and
+  commits only the accepted prefix.
+- **Logits gather.** The vocabulary is split across the four cards. On PCIe hosts
+  where the cards hang off CPU root ports, one kernel writing to three peer cards
+  at once collapses to about 1.3 GB/s unless the driver's relaxed ordering is on.
+  Ember replaces it with four one-destination copies: 8.74 → 1.07 ms at 32 rows,
+  bit-identical.
+- **Card-to-host records.** Every record a card writes for the host carries the
+  values the host expects (generation, sequence, token). If a read arrives before
+  the card's write has fully landed, Ember copies it again, a bounded number of
+  times; a record that is still wrong is refused, never used.
 
 ## Quick start
 
@@ -109,31 +116,56 @@ Streaming is SSE for the OpenAI and Anthropic routes and NDJSON for Ollama.
 Tool calls are served on `/v1/chat/completions`. Any OpenAI- or
 Anthropic-compatible coding agent can use Ember as its model.
 
-## Measured performance
+## PCIe relaxed ordering
 
-lil-bench 1.7.1, one host (2× AMD EPYC 72F3, four RTX PRO 6000 on PCIe Gen4
-root ports, no PCIe switch), 450 W cap, the same package for both engines.
-Output tokens/s at empty context, and prefill tokens/s:
+On hosts where the cards sit on CPU root ports (no PCIe switch), turn on the
+NVIDIA driver's relaxed ordering. It removes the multi-peer write collapse for
+every engine on the box:
 
-| engine | 1 stream | 8 | 16 | 32 | prefill 32k | prefill 128k |
-|---|---:|---:|---:|---:|---:|---:|
-| **Ember** | 283–289 | 1,074–1,095 | 1,337–1,350 | 1,518–1,521 | 21,012–21,275 | 23,372–23,475 |
-| hyperflare (NVIDIA runtime) | 225.3 | 725.0 | 919.4 | 1,232.2 | 22,272 | 22,571 |
+```sh
+echo 'options nvidia NVreg_EnablePCIERelaxedOrderingMode=1' | sudo tee /etc/modprobe.d/nvidia-relaxed-ordering.conf
+# reload the driver (or reboot), then check:
+grep RelaxedOrdering /proc/driver/nvidia/params
+```
 
-Under replayed coding-agent traffic at 16 concurrent agents (280 W), Ember
-produced 474.8 output tokens/s against 380.0, with a p95 time to first token of
-0.68 s against 5.68 s. Other platforms are not measured.
+Ember serves correctly with it on or off. With it on, records can reach the host
+before the card's write lands, and Ember re-reads them as described above.
 
-## Known limits
+## Strengths and weaknesses
 
-- **Omitted `max_tokens` defaults to 64 tokens.** Send `max_tokens`.
-- **Wide speculation is off by default.** Speculating across many streams at
-  once does not yet give token-identical output to plain decode, so it is
-  opt-in.
-- **CPU use under load.** At 16 agents Ember uses more CPU per output token than
-  hyperflare (29.2 against 20.2 CPU-seconds per 1,000 tokens), mostly in the
-  Engram workers. At idle it uses almost none.
-- **PCIe relaxed ordering** must stay off; Ember aborts with it on.
+Throughput numbers depend on the package, its tuning, power limits, driver
+settings, PCIe topology, the benchmark client and the workload, so this README
+does not quote them. Measure on your own box. What holds across our measurements:
+
+**Where Ember is strong**
+
+- **Exact and repeatable.** Greedy output is the same token ids as plain decode
+  of the package, run after run, and four cards must agree before a token leaves.
+  When something is wrong you get a typed error, not different text.
+- **PCIe hosts without a switch.** Ember avoids the multi-peer write pattern that
+  collapses on CPU root ports, so it holds up on the driver's default settings,
+  and it also runs with relaxed ordering on.
+- **Interactive and agent traffic.** Speculative decode for up to four streams,
+  prefix-cache restores for follow-up turns and joins into running decode waves
+  keep time to first token low when several coding agents share the server.
+- **One binary, many clients.** No Python at serve time, almost no CPU at idle,
+  and OpenAI, Anthropic and Ollama routes with tool calls.
+
+**Where Ember is weaker**
+
+- **One model, one machine shape.** DeepSeek V4.1 Flash on four RTX PRO 6000
+  cards, from packages built with export patches that are not published yet.
+- **Many concurrent streams.** Above four streams Ember decodes without
+  speculation: speculating across a wide batch changes the arithmetic with the
+  batch size, so its tokens would differ from plain decode, and making it
+  batch-invariant costs more than it saves on these cards. At 32 streams the host
+  time between decode steps also still shows.
+- **Cold prefill latency.** Each request pays a small fixed cost on the response
+  path before and after prefill, which shows on short and medium prompts.
+- **CPU under heavy agent load.** The Engram row gathers run on CPU workers and
+  use more CPU per output token than NVIDIA's runtime when many agents are busy.
+
+Work on the weaker items is ongoing.
 
 ## Repository
 

@@ -10,7 +10,7 @@ const X1: &str = "speculative8x1";
 const X16: &str = "speculative16x1";
 const X32: &str = "speculative32x1";
 
-/// The gb202 catalogue with the named graph set. B8/P64 and B16/P128 fit their
+/// The catalogue with the named graph set. B8/P64 and B16/P128 fit their
 /// exact host prefix lengths; B32/P128 below B*W needs the device allocator.
 fn catalog(names: &[&str]) -> crate::mtp_serve::SpeculativeCatalog {
     let mut catalog = mtp_seam_catalog();
@@ -59,13 +59,6 @@ fn default_boot_keeps_pre935_admission_and_dense_board() {
     s.mtp_catalog = Some(online_catalog(&[B8, B16, B32]));
     s.mtp_costs = costs();
     s.decode_wave = DecodeWave::Batched;
-    s.contracts.model = ember_core::Metadata::parse(
-        include_bytes!("../../../../../fixtures/gb202-manifest.bin"),
-        u64::MAX,
-    )
-    .unwrap()
-    .model_contract()
-    .unwrap();
     s.online_wide = online_wide_for_boot(
         &mut s.mtp_costs,
         &s.mtp_policy,
@@ -148,11 +141,6 @@ fn the_extended_mask_keeps_sidecars_for_a_six_lane_round() {
     serving.mtp_catalog = Some(catalog);
     serving.mtp_costs.cohort_mask_limit = DEFAULT_COHORT_MASK_LIMIT;
     serving.decode_wave = DecodeWave::Batched;
-    let manifest = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
-    serving.contracts.model = ember_core::Metadata::parse(manifest, u64::MAX)
-        .unwrap()
-        .model_contract()
-        .unwrap();
     let live: Vec<Live> = (0..6)
         .map(|slot| {
             let (mut lane, _device, _plan) = mtp_advanced_live(41, 7, 512, &[]);

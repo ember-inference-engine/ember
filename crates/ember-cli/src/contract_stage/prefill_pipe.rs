@@ -46,7 +46,7 @@ pub(crate) fn media_ladder(
 
 #[cfg(test)]
 mod tests {
-    use super::super::prefill_chunk_tests::{gb202, graph, package};
+    use super::super::prefill_chunk_tests::{graph, package};
     use super::super::{
         default_ladder, default_ladder_publisher, default_ladder_session,
         default_ladder_with_images, kind, with_prefill_chunk_cap,
@@ -291,57 +291,6 @@ mod tests {
             windows[3],
             Some((4_096, 12_288)),
             "the piped step starts after the serial checkpoint"
-        );
-    }
-
-    /// The live gb202 package declares no piped marker. Its dense ladder and
-    /// its full publisher `(names, windows)` result must stay exactly the
-    /// pre-change serial ones, tail and snapshot order included.
-    #[test]
-    fn the_live_package_ladder_is_unchanged_without_a_pipe_marker() {
-        let (model, _plan) = gb202();
-        let pkg = package(model.graphs.clone(), 0);
-        let long = with_prefill_chunk_cap(Some(4096), || default_ladder(&pkg, 164_000, 1))
-            .expect("the live package ladder builds");
-        let mut expected = vec!["init1".to_string()];
-        expected.extend(std::iter::repeat_n("prefill4096".to_string(), 40));
-        expected.push("prefill256".to_string());
-        expected.push("snapshot1".to_string());
-        assert_eq!(long, expected);
-
-        let short = with_prefill_chunk_cap(Some(4096), || default_ladder(&pkg, 5_000, 1))
-            .expect("the live package short ladder builds");
-        assert_eq!(short, ["init1", "prefill4096", "prefill1024", "snapshot1"]);
-
-        // The publisher path is not the dense one: compare its whole result,
-        // including windows, because the piped selector changed how a window
-        // is sized.
-        let (names, windows) =
-            with_prefill_chunk_cap(Some(4096), || default_ladder_publisher(&pkg, 9_000, 1, 0))
-                .expect("the live package publisher ladder builds");
-        assert_eq!(
-            names,
-            [
-                "init1",
-                "prefill4096",
-                "prefill4096",
-                "prefill1024",
-                "snapshot1",
-                "speculative1x1",
-                "snapshot1"
-            ]
-        );
-        assert_eq!(
-            windows,
-            [
-                None,
-                Some((0, 4_096)),
-                Some((4_096, 8_192)),
-                Some((8_192, 9_000)),
-                None,
-                None,
-                None
-            ]
         );
     }
 

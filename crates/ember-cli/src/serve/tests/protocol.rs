@@ -254,16 +254,16 @@ pub(crate) const OLLAMA_CREATED_AT: &str = "2026-10-28T12:34:56.123456789Z";
 pub(crate) fn fixture_json(path: &str) -> serde_json::Value {
     let text = match path {
         "responses/ollama.generate.json" => {
-            include_str!("../../../../../fixtures/api-compat/responses/ollama.generate.json")
+            include_str!("../../../../../fixtures/api/responses/ollama.generate.json")
         }
         "responses/ollama.chat.json" => {
-            include_str!("../../../../../fixtures/api-compat/responses/ollama.chat.json")
+            include_str!("../../../../../fixtures/api/responses/ollama.chat.json")
         }
         "streams/ollama.generate.ndjson" => {
-            include_str!("../../../../../fixtures/api-compat/streams/ollama.generate.ndjson")
+            include_str!("../../../../../fixtures/api/streams/ollama.generate.ndjson")
         }
         "streams/ollama.chat.ndjson" => {
-            include_str!("../../../../../fixtures/api-compat/streams/ollama.chat.ndjson")
+            include_str!("../../../../../fixtures/api/streams/ollama.chat.ndjson")
         }
         other => panic!("unknown fixture {other}"),
     };
@@ -273,10 +273,10 @@ pub(crate) fn fixture_json(path: &str) -> serde_json::Value {
 pub(crate) fn fixture_ndjson(path: &str) -> Vec<serde_json::Value> {
     let text = match path {
         "streams/ollama.generate.ndjson" => {
-            include_str!("../../../../../fixtures/api-compat/streams/ollama.generate.ndjson")
+            include_str!("../../../../../fixtures/api/streams/ollama.generate.ndjson")
         }
         "streams/ollama.chat.ndjson" => {
-            include_str!("../../../../../fixtures/api-compat/streams/ollama.chat.ndjson")
+            include_str!("../../../../../fixtures/api/streams/ollama.chat.ndjson")
         }
         other => panic!("unknown fixture {other}"),
     };
@@ -314,7 +314,7 @@ fn ollama_generation_plans_map_controls_and_refuse_the_rest() {
     let generate = ollama_plan(
         Generate,
         &serde_json::from_str(include_str!(
-            "../../../../../fixtures/api-compat/requests/ollama.generate.json"
+            "../../../../../fixtures/api/requests/ollama.generate.json"
         ))
         .unwrap(),
     );
@@ -330,7 +330,7 @@ fn ollama_generation_plans_map_controls_and_refuse_the_rest() {
     let generate_stream = ollama_plan(
         Generate,
         &serde_json::from_str(include_str!(
-            "../../../../../fixtures/api-compat/requests/ollama.generate.stream.json"
+            "../../../../../fixtures/api/requests/ollama.generate.stream.json"
         ))
         .unwrap(),
     );
@@ -340,7 +340,7 @@ fn ollama_generation_plans_map_controls_and_refuse_the_rest() {
     let chat = ollama_plan(
         Chat,
         &serde_json::from_str(include_str!(
-            "../../../../../fixtures/api-compat/requests/ollama.chat.json"
+            "../../../../../fixtures/api/requests/ollama.chat.json"
         ))
         .unwrap(),
     );
@@ -355,7 +355,7 @@ fn ollama_generation_plans_map_controls_and_refuse_the_rest() {
     let chat_stream = ollama_plan(
         Chat,
         &serde_json::from_str(include_str!(
-            "../../../../../fixtures/api-compat/requests/ollama.chat.stream.json"
+            "../../../../../fixtures/api/requests/ollama.chat.stream.json"
         ))
         .unwrap(),
     );
@@ -368,7 +368,7 @@ fn ollama_generation_plans_map_controls_and_refuse_the_rest() {
     let python_default = ollama_plan(
         Chat,
         &serde_json::from_str(include_str!(
-            "../../../../../fixtures/api-compat/requests/ollama.chat.python-default.json"
+            "../../../../../fixtures/api/requests/ollama.chat.python-default.json"
         ))
         .unwrap(),
     );
@@ -464,7 +464,7 @@ fn ollama_python_client_default_chat_request_is_neutral() {
     // Captured from ollama-python 0.6.3's `Client.chat` default kwargs:
     // the client always sends `tools: []`, which must read as "no tools".
     let body: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../fixtures/api-compat/requests/ollama.chat.python-default.json"
+        "../../../../../fixtures/api/requests/ollama.chat.python-default.json"
     ))
     .expect("python-default request fixture");
     let request = protocols::OllamaGeneration::parse(
@@ -647,17 +647,15 @@ fn ollama_first_token_stop_is_stop_and_counts_the_terminal_token() {
 fn ollama_error_fixtures_match_the_error_envelope() {
     for (fixture, expected) in [
         (
-            include_str!("../../../../../fixtures/api-compat/errors/ollama.unknown-model.json"),
+            include_str!("../../../../../fixtures/api/errors/ollama.unknown-model.json"),
             (404, "model 'nope' not found"),
         ),
         (
-            include_str!(
-                "../../../../../fixtures/api-compat/errors/ollama.unsupported-option.json"
-            ),
+            include_str!("../../../../../fixtures/api/errors/ollama.unsupported-option.json"),
             (400, "num_ctx is not supported"),
         ),
         (
-            include_str!("../../../../../fixtures/api-compat/errors/ollama.assistant-prefill.json"),
+            include_str!("../../../../../fixtures/api/errors/ollama.assistant-prefill.json"),
             (400, "assistant prefill is not supported on /api/chat"),
         ),
     ] {
@@ -2223,11 +2221,11 @@ fn unsupported_controls_are_named_not_silently_ignored() {
     let req = serde_json::json!({"messages": [], "max_tokens": 8, "max_completion_tokens": 8});
     assert!(request_control_errors(&req).is_empty());
     assert_eq!(
-        effective_budget(Some(8), 64, 131_072, 10, true).expect("explicit"),
+        effective_budget(Some(8), None, 131_072, 131_072, 10, true).expect("explicit"),
         8
     );
     assert_eq!(
-        effective_budget(Some(5), 64, 131_072, 10, true).expect("explicit"),
+        effective_budget(Some(5), None, 131_072, 131_072, 10, true).expect("explicit"),
         5
     );
 }
@@ -2289,37 +2287,6 @@ fn eos_suppression_controls_need_the_benchmark_gate() {
     }
 }
 
-/// An omitted `max_tokens` reserves `min(default, declared - prompt)`, so a
-/// request flare answers is not refused by reserving the whole default; a
-/// prompt that fills the window is an invalid output limit, not a context
-/// refusal.
-#[test]
-fn omitted_max_tokens_is_capped_to_the_remaining_window() {
-    let declared = 131_072u64;
-    assert_eq!(
-        effective_budget(None, 64, declared, 131_048, true).expect("24 remain"),
-        24
-    );
-    assert_eq!(
-        effective_budget(None, 64, declared, 131_071, true).expect("1 remains"),
-        1
-    );
-    let err = effective_budget(None, 64, declared, 131_072, true).expect_err("no room for output");
-    assert!(format!("{err:#}").contains("output limit"), "{err:#}");
-    assert!(
-        effective_budget(None, 64, 0, 131_072, true).is_err(),
-        "contract mode cannot skip the cap through a zero window"
-    );
-    assert_eq!(
-        effective_budget(None, 64, declared, 131_072, false).expect("template mode"),
-        64
-    );
-    assert_eq!(
-        effective_budget(Some(24), 64, declared, 131_048, true).expect("explicit wins"),
-        24
-    );
-}
-
 /// Boundary rows: prompt == declared - 1 admits 1 output token and refuses
 /// 2; prompt == declared admits none.
 #[test]
@@ -2330,10 +2297,10 @@ fn the_declared_window_boundary_rows() {
     assert!(crate::contract_stage::check_declared_context(131_071, 2, declared).is_err());
     assert!(crate::contract_stage::check_declared_context(131_072, 1, declared).is_err());
     assert_eq!(
-        effective_budget(None, 64, declared, 131_071, true).expect("remaining 1"),
+        effective_budget(None, None, declared, declared, 131_071, true).expect("remaining 1"),
         1
     );
-    assert!(effective_budget(None, 64, declared, 131_072, true).is_err());
+    assert!(effective_budget(None, None, declared, declared, 131_072, true).is_err());
 }
 
 pub(crate) fn dsv41_package_sampling() -> ember_core::manifest::Sampling {
@@ -2372,7 +2339,10 @@ pub(crate) fn dsv41_package_sampling_with_temperature_range() -> ember_core::man
 
 pub(crate) fn test_defaults() -> Defaults {
     Defaults {
-        max_new_tokens: 8,
+        // No operator cap: a request that omits `max_tokens` gets the
+        // remaining served window (the declared context lowered to the mapped
+        // KV), which is what the routes must serve.
+        max_new_tokens: None,
         temperature: 0.7,
         top_p: 0.95,
         top_k: 20,

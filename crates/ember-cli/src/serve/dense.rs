@@ -1,6 +1,11 @@
 //! `launch_dense_step`, prefetch/drain and `commit_dense_publications`; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
 
+/// The round trace keeps one metadata entry per dense launch until its drain.
+/// A failed sequence can leave an entry behind, so cap the map; normal traffic
+/// holds at most the current step's launches and their predecessor.
+const MAX_DENSE_LAUNCH_TRACE: usize = 64;
+
 impl Live {
     pub(super) fn dense_input_row(
         &self,
@@ -468,15 +473,6 @@ impl Serving {
             }
         }
         self.submission = sequence;
-        if self
-            .round_trace
-            .as_ref()
-            .is_some_and(WorldRoundTrace::active)
-        {
-            // The drain that commits these rows can be the next step's; name
-            // the launch here, by the sequence it will report.
-            self.dense_launch_graphs.insert(sequence, graph.to_string());
-        }
         if std::env::var("EMBER_TRACE_BATCH").is_ok() {
             serve_out!(
                 "[ batch ] step {trace_step} graph {graph} id {} lanes {} slots {:?} state {:?} \
@@ -578,6 +574,38 @@ impl Serving {
         } else {
             None
         };
+        if self
+            .round_trace
+            .as_ref()
+            .is_some_and(WorldRoundTrace::active)
+        {
+            // The graph is enqueued and its drain boundary is armed. Name the
+            // launch by the sequence the drain will report; `pad` is the
+            // graph's declared width minus its real rows (a dead row whether
+            // or not the host staged a padded tail), 0 when the name declares
+            // no width. A failure above returns before this, so a launch that
+            // cannot be drained leaves no map entry.
+            let rows = live.len();
+            let pad = graph_width.saturating_sub(rows);
+            self.dense_launch_graphs.insert(
+                sequence,
+                DenseLaunchTrace {
+                    graph: graph.to_string(),
+                    rows,
+                    pad,
+                },
+            );
+            while self.dense_launch_graphs.len() > MAX_DENSE_LAUNCH_TRACE {
+                let Some(oldest) = self.dense_launch_graphs.keys().next().copied() else {
+                    break;
+                };
+                if oldest == sequence {
+                    break;
+                }
+                self.dense_launch_graphs.remove(&oldest);
+            }
+            self.note_round_launch(sequence, graph, rows, pad);
+        }
         let inflight = DenseInflight {
             sequence,
             frame: report.frame,
@@ -737,7 +765,9 @@ impl Serving {
     /// staged with. The frame selector has already advanced (the prefetched
     /// launch wrote the other frame), so this cannot use the device's current
     /// `frame_index`; the row is matched by the launch's `submission_sequence`
-    /// as well, which rejects a later launch's row on the same slot.
+    /// as well, which rejects a later launch's row on the same slot. A copy
+    /// with a row that fails that match is copied again
+    /// ([`crate::session::settle_read`]) before the row is refused.
     pub(crate) fn read_inflight_rows(
         &mut self,
         inflight: &DenseInflight,
@@ -746,11 +776,34 @@ impl Serving {
         let Some(event) = inflight.event.as_ref() else {
             anyhow::bail!("an inflight dense step has no completion event");
         };
-        let (layout, raw) = crate::session::read_completion_table_async(
-            &self.s,
-            self.readback_stream,
-            event.handle(),
-        )?;
+        let copy = || {
+            crate::session::read_completion_table_async(
+                &self.s,
+                self.readback_stream,
+                event.handle(),
+            )
+        };
+        let stale = |(layout, raw): &(ember_core::completion::RecordLayout, Vec<u8>)| {
+            if inflight.frame >= layout.frames() {
+                return 0;
+            }
+            live.iter()
+                .filter_map(|lane| inflight.row_for(lane))
+                .filter(|&row| {
+                    usize::try_from(inflight.slots[row]).is_ok_and(|slot| {
+                        !crate::session::step_row_is(
+                            raw,
+                            layout,
+                            inflight.frame,
+                            slot,
+                            inflight.generations[row],
+                            inflight.sequence,
+                        )
+                    })
+                })
+                .count()
+        };
+        let (layout, raw) = crate::session::settle_read("dense-inflight", copy()?, stale, copy)?;
         if inflight.frame >= layout.frames() {
             anyhow::bail!(
                 "completion table has {} frame(s); inflight row names frame {}",
@@ -896,6 +949,9 @@ impl Serving {
     /// disposition costs nothing. Returns `true`, the same answer
     /// `fence_all_inflight` gives for "this fence owned the launch".
     pub(crate) fn abandon_unproven_launch(&mut self, next: DenseInflight, why: &str) -> bool {
+        // The launch can never be drained now; drop its round-trace metadata
+        // with it instead of letting the map grow across a long wave.
+        self.dense_launch_graphs.remove(&next.sequence);
         let rows = next.slots.len();
         let writes = next.staged.as_ref().map_or(0, |frame| frame.writes.len());
         if let Some(delivery) = self.engram_delivery.as_mut() {
@@ -952,6 +1008,7 @@ impl Serving {
         if next.row_for(lane).is_none() {
             return false;
         }
+        let sequence = next.sequence;
         // Keep the inflight after a successful wait when it has an event: its
         // rows still belong to the surviving lanes, and the next drain commits
         // them. The finished lane is no longer in `live`, so its row is simply
@@ -975,6 +1032,7 @@ impl Serving {
             Ok(true) => {
                 if clear {
                     self.dense_inflight = None;
+                    self.dense_launch_graphs.remove(&sequence);
                 }
                 true
             }
@@ -1029,6 +1087,9 @@ impl Serving {
         let Some(next) = self.dense_inflight.take() else {
             return false;
         };
+        // This fence never commits the launch's rows; its trace metadata ends
+        // here so a long wave cannot accumulate one entry per fenced step.
+        self.dense_launch_graphs.remove(&next.sequence);
         // A fence is not a request boundary: a stop must be able to abandon a
         // prefetched successor whose event cannot complete (a device-side wait
         // the stop cannot interrupt). Poll so the rank reaches its drain.
@@ -1166,8 +1227,9 @@ impl Serving {
         // a graph the current step may launch next. The launch's sequence is
         // its identity: a prefetched successor was launched by the previous
         // step and its graph was recorded then.
-        if let Some(graph) = self.dense_launch_graphs.remove(&inflight.sequence) {
-            self.note_round_graph(&graph);
+        let launch = self.dense_launch_graphs.remove(&inflight.sequence);
+        if let Some(launch) = &launch {
+            self.note_round_graph(&launch.graph);
         }
         // A prefetched step can include a lane that finishes here: its rows are
         // discarded by `row_for`, and a slot that a later admission reuses is
@@ -1238,6 +1300,12 @@ impl Serving {
         // wait above already proved the launch complete, so skip the
         // completion readback and keep the next request off the stale frame.
         if !inflight.has_live_row(live) {
+            // The launch completed but no current lane has a row in it: the
+            // drain still paid the wait, and the line records zero progress
+            // rather than dropping the launch.
+            if let Some(launch) = &launch {
+                self.note_round_drain(inflight.sequence, launch, 0);
+            }
             self.dump_logits()?;
             return Ok(Vec::new());
         }
@@ -1270,7 +1338,12 @@ impl Serving {
         self.fail_tag_mismatched_rows(&inflight, live, &mut commit)?;
         host_trace::begin_publication();
         let t_commit = host_trace::armed().then(std::time::Instant::now);
+        let progress_before = self.round_progress_rows();
         let done = self.commit_dense_publications(live, &sampled, &terminal, None, &commit);
+        let progress = self.round_progress_rows().saturating_sub(progress_before);
+        if let Some(launch) = &launch {
+            self.note_round_drain(inflight.sequence, launch, progress);
+        }
         let commit_us = t_commit.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let (publication_us, sink_us) = host_trace::publication_totals();
         host_trace::record(RoundSample {
@@ -1372,8 +1445,9 @@ impl Serving {
     ) -> Result<Vec<Live>> {
         // The launch this group commits was recorded by its sequence when it
         // was staged; the round line names it here.
-        if let Some(graph) = self.dense_launch_graphs.remove(&inflight.sequence) {
-            self.note_round_graph(&graph);
+        let launch = self.dense_launch_graphs.remove(&inflight.sequence);
+        if let Some(launch) = &launch {
+            self.note_round_graph(&launch.graph);
         }
         let timed = self.step_log.is_some();
         let t_sync = timed.then(std::time::Instant::now);
@@ -1548,6 +1622,7 @@ impl Serving {
         self.fail_tag_mismatched_rows(&inflight, live, &mut commit)?;
         host_trace::begin_publication();
         let t_commit = host_trace::armed().then(std::time::Instant::now);
+        let progress_before = self.round_progress_rows();
         let done = self.commit_dense_publications(
             live,
             &sampled,
@@ -1555,6 +1630,10 @@ impl Serving {
             publications.as_deref(),
             &commit,
         );
+        let progress = self.round_progress_rows().saturating_sub(progress_before);
+        if let Some(launch) = &launch {
+            self.note_round_drain(inflight.sequence, launch, progress);
+        }
         let commit_us = t_commit.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let (publication_us, sink_us) = host_trace::publication_totals();
         host_trace::record(RoundSample {

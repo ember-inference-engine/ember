@@ -141,7 +141,7 @@ use session::*;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use ember_core::{crypto, Graph, Metadata, Package};
-use ember_ir::{analysis, b12x_ops, lower, Confidence, GLUE_OPS};
+use ember_ir::{analysis, b12x_ops, lower, GLUE_OPS};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -211,7 +211,7 @@ enum Cmd {
     /// each fast chain.
     Serve {
         package: PathBuf,
-        #[arg(long, default_value = "fixtures/publisher.json")]
+        #[arg(long, default_value = "fixtures/packages/publisher.json")]
         publisher: PathBuf,
         #[arg(long, default_value_t = 0)]
         gpu: i32,
@@ -694,8 +694,13 @@ enum Cmd {
         /// Tokens of the prompt treated as the cacheable prefix.
         #[arg(long)]
         prefix_tokens: Option<usize>,
-        #[arg(long, default_value_t = 64)]
-        max_new_tokens: i64,
+        /// Operator cap on the output budget, in tokens. Default: none. A
+        /// request that omits `max_tokens` runs until stop, EOS or the
+        /// remaining window this boot backs (the declared context, lowered to
+        /// the mapped KV); a client's explicit limit is lowered to this cap.
+        /// Set it to bound the worst-case answer on a served package.
+        #[arg(long)]
+        max_new_tokens: Option<i64>,
         #[arg(long, default_value_t = 0.7)]
         temperature: f32,
         /// AC-coupled RMS floor (full scale) below which an audio upload is
@@ -906,7 +911,7 @@ enum Cmd {
         package: PathBuf,
         #[arg(long)]
         name: String,
-        #[arg(long, default_value = "fixtures/publisher.json")]
+        #[arg(long, default_value = "fixtures/packages/publisher.json")]
         publisher: PathBuf,
         /// Namespace to verify under. Defaults to the one the publisher profile
         /// declares; a package keyed under another namespace otherwise fails to
@@ -920,7 +925,7 @@ enum Cmd {
     Frame {
         /// The capture log (`HtoD addr=… len=… data=…`, `GraphLaunch`).
         log: PathBuf,
-        #[arg(long, default_value = "fixtures/gb202-manifest.bin")]
+        #[arg(long)]
         manifest: PathBuf,
         /// Dump every write, not just the block summary.
         #[arg(long)]
@@ -1143,7 +1148,7 @@ enum Cmd {
     /// Load a package into GPU memory (requires --features cuda).
     Load {
         package: PathBuf,
-        #[arg(long, default_value = "fixtures/publisher.json")]
+        #[arg(long, default_value = "fixtures/packages/publisher.json")]
         publisher: PathBuf,
         /// Namespace to verify under. Defaults to the one the publisher profile
         /// declares; a package keyed under another namespace otherwise fails to
@@ -1176,7 +1181,7 @@ enum Cmd {
     /// collective contract that the serving path needs.
     RankCheck {
         package: PathBuf,
-        #[arg(long, default_value = "fixtures/publisher.json")]
+        #[arg(long, default_value = "fixtures/packages/publisher.json")]
         publisher: PathBuf,
         /// Rendezvous deadline for the two rank threads.
         #[arg(long, default_value_t = 2000)]
@@ -1195,7 +1200,7 @@ enum Cmd {
         package: PathBuf,
         #[arg(long)]
         graph: String,
-        #[arg(long, default_value = "fixtures/publisher.json")]
+        #[arg(long, default_value = "fixtures/packages/publisher.json")]
         publisher: PathBuf,
         /// Namespace to verify under. Defaults to the one the publisher profile
         /// declares; a package keyed under another namespace otherwise fails to
@@ -1229,7 +1234,7 @@ enum Cmd {
         package: PathBuf,
         #[arg(long)]
         frame: Option<PathBuf>,
-        #[arg(long, default_value = "fixtures/publisher.json")]
+        #[arg(long, default_value = "fixtures/packages/publisher.json")]
         publisher: PathBuf,
         /// Namespace to verify under. Defaults to the one the publisher profile
         /// declares; a package keyed under another namespace otherwise fails to
@@ -1302,9 +1307,9 @@ enum Cmd {
         /// launch ladder comes from --graphs.
         #[arg(long)]
         contract: bool,
-        /// Protocol template used by --synth.
-        #[arg(long, default_value = "fixtures/frame-protocol-nomtp.log")]
-        synth_template: PathBuf,
+        /// Protocol template used by --synth. Required with --synth.
+        #[arg(long)]
+        synth_template: Option<PathBuf>,
         /// Build the ladder the publisher's own frame shows: the prompt in two chunks
         /// with a snapshot between them, then speculative (MTP) steps.
         #[arg(long)]
@@ -1383,7 +1388,7 @@ enum Cmd {
         package: PathBuf,
         #[arg(long)]
         graph: String,
-        #[arg(long, default_value = "fixtures/publisher.json")]
+        #[arg(long, default_value = "fixtures/packages/publisher.json")]
         publisher: PathBuf,
         /// Namespace to verify under. Defaults to the one the publisher profile
         /// declares; a package keyed under another namespace otherwise fails to
@@ -1406,7 +1411,7 @@ enum Cmd {
     /// Compare the manifest's catalog widths against cuFuncGetParamInfo.
     ParamCheck {
         package: PathBuf,
-        #[arg(long, default_value = "fixtures/publisher.json")]
+        #[arg(long, default_value = "fixtures/packages/publisher.json")]
         publisher: PathBuf,
         /// Namespace to verify under. Defaults to the one the publisher profile
         /// declares; a package keyed under another namespace otherwise fails to
@@ -1480,8 +1485,6 @@ enum Cmd {
         #[command(subcommand)]
         cmd: StoreCmd,
     },
-    /// Run the built-in fixture checks.
-    Selftest,
 }
 
 #[derive(Subcommand)]
@@ -2099,7 +2102,7 @@ fn main() -> Result<()> {
             contract,
             mtp,
             prefill_split,
-            &synth_template,
+            synth_template.as_deref(),
             &image,
             audio.as_deref(),
             no_thinking,
@@ -2325,7 +2328,6 @@ fn main() -> Result<()> {
         ),
         Cmd::Recipe { cmd } => recipe_cmd(cmd),
         Cmd::Store { cmd } => store_cmd(cmd),
-        Cmd::Selftest => selftest(),
     }
 }
 
@@ -3578,7 +3580,7 @@ fn module_cmd(
     Ok(())
 }
 
-/// The launch sequence of the captured request in `fixtures/frame-request-c.log`:
+/// The launch sequence of a captured request frame:
 /// init, the 44-token chunk, a snapshot, the 9-token chunk, a snapshot, one
 /// speculative decode step, and the closing snapshot. A capture that stages three
 /// draft tokens (`query_lengths = 3` with `copy_*` writes) instead needs

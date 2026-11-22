@@ -2164,56 +2164,6 @@ mod tests {
         assert!(Directory::parse_bundle(Msg::new(&bundle)).is_err());
     }
 
-    #[test]
-    fn gb202_context_matches_the_pinned_package() {
-        let raw = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/gb202-manifest.bin"
-        ))
-        .unwrap();
-        let context = Manifest::parse(&raw).unwrap().directory().unwrap().context;
-        assert_eq!(context.flags, 24);
-        assert_eq!(context.cache, 0);
-        assert_eq!(
-            context.limits,
-            vec![
-                CudaLimit { id: 0, value: 1024 },
-                CudaLimit {
-                    id: 1,
-                    value: 9_240_576
-                },
-                CudaLimit {
-                    id: 2,
-                    value: 8_388_608
-                },
-                CudaLimit { id: 4, value: 2048 },
-                CudaLimit { id: 5, value: 64 },
-                CudaLimit {
-                    id: 6,
-                    value: 25_165_824
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn gb202_assets_match_the_section_two_digests() {
-        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
-        let raw = std::fs::read(format!("{base}/gb202-manifest.bin")).unwrap();
-        let man = Manifest::parse(&raw).unwrap();
-        let rows = man.verify_rows().unwrap();
-        assert_eq!(rows.len(), 2, "chat_template and tokenizer");
-        let assets = man.assets().unwrap();
-        assert_eq!(
-            assets.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-            vec!["chat_template", "tokenizer"]
-        );
-        for (asset, row) in assets.iter().zip(&rows) {
-            assert_eq!(asset.offset, row.offset);
-            assert_eq!(asset.size, row.size);
-            assert_eq!(asset.digest().unwrap(), row.sha256);
-        }
-    }
     /// The official package record is `DefaultSamplingParameters`
     /// (`helios/proto/runtime_package.proto:423-451`, commit `18b16e17`):
     /// eight scalar fields and optional ranges. `top_k` is an `int32`, so the

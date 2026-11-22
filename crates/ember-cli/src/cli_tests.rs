@@ -32,7 +32,7 @@ fn the_namespace_comes_from_the_publisher_profile() {
 
 #[test]
 fn verify_enforces_payload2_content_id() {
-    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/packages");
     let positive = std::path::Path::new(base).join("abi5-payload2-content-id.safetensors");
     let control = std::path::Path::new(base).join("abi5-payload2-control.safetensors");
     let publisher = std::path::Path::new(base).join("publisher-abi5-fixture.json");
@@ -364,7 +364,7 @@ fn tokens_authenticates_a_payload2_package_before_reading_assets() {
     // `--info`, `--dump` and chat rendering) died on the unauthenticated
     // read guard. The command now takes `--publisher` and authenticates
     // before the first asset read, exactly like `infer`/`load`.
-    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/packages");
     let package = std::path::Path::new(base).join("abi5-payload2-control.safetensors");
     let publisher = std::path::Path::new(base).join("publisher-abi5-fixture.json");
 

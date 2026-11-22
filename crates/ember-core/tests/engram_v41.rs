@@ -1,6 +1,6 @@
 //! Engram V4.1 catalog tests against the authentic ABI-5 PLE fixture.
 //!
-//! `fixtures/abi5-ple-spec.safetensors` carries one GPU-indexed (EOS-XOR
+//! `fixtures/packages/abi5-ple-spec.safetensors` carries one GPU-indexed (EOS-XOR
 //! mailbox) FP8 table — the Qwen-family shape the catalog must keep serving
 //! through the same interface it uses for two-table token-mapped catalogs.
 
@@ -9,7 +9,7 @@ use ember_core::{Package, PleTable};
 use std::path::{Path, PathBuf};
 
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packages")
 }
 
 fn publisher_key(path: &Path) -> [u8; 32] {

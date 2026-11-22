@@ -1938,18 +1938,14 @@ pub(crate) fn read_record_full(
     ))
 }
 
-/// Read and validate one complete ABI-4 record for a speculative launch.
+/// Read and validate one complete ABI-4 record, from the completion frame a
+/// launch staged (`None` reads the live frame).
 ///
 /// `record_row` has already checked the physical `(frame, slot)` against the
 /// package's real table shape. The device copy contains exactly that one row,
 /// so the pure reader can use the equivalent one-row layout without ever
 /// crossing into a neighbour. Fields 8..15 and the padded token vector are
 /// checked by the same `Record::check` used by the serving fixtures.
-pub(crate) fn read_completion_record(s: &Session, slot: i64) -> Result<ember_core::mtp::Record> {
-    read_completion_record_at(s, None, slot)
-}
-
-/// The same record, from the completion frame a launch staged.
 pub(crate) fn read_completion_record_at(
     s: &Session,
     frame: Option<usize>,
@@ -1966,6 +1962,9 @@ pub(crate) fn read_completion_record_at(
 /// lane's belongs to a previous request in the same physical slot; committing
 /// its tokens is the cross-assignment this reader exists to prevent. A
 /// header-only package publishes field 4, exactly as `read_record_tokens` does.
+/// A copy in which no frame holds this launch's row, or whose row does not
+/// decode, is copied again ([`settle_step_row`]) before the staged frame's row
+/// is returned.
 pub(crate) fn read_record_publication_at(
     s: &Session,
     frame: usize,
@@ -1976,16 +1975,32 @@ pub(crate) fn read_record_publication_at(
     let layout = record_layout(&s.plan).ok_or_else(|| {
         anyhow::anyhow!("completion_records has no declared [frames, lanes, words] shape")
     })?;
+    let row = |candidate| read_completion_row_at(s, Some(candidate), slot);
+    settle_step_row(|| {
+        scan_record_publication(layout.frames(), frame, slot, generation, sequence, row)
+    })
+}
+
+/// One copy of the row [`read_record_publication_at`] reads from `frames`
+/// frames, and whether a frame held this launch's row. `row` copies one
+/// frame's row of the slot.
+fn scan_record_publication(
+    frames: usize,
+    frame: usize,
+    slot: i64,
+    generation: i64,
+    sequence: i64,
+    row: impl Fn(usize) -> Result<(Vec<u8>, RecordLayout)>,
+) -> Result<(Option<(Vec<u32>, i64, i64, i64)>, bool)> {
     // The staged frame is the first candidate, but the attribution witness is
     // the row's generation and sequence, not the frame number. A package whose
     // completion kernel ignores `frame_index`, or a read that straddles a frame
     // advance, must still find this request's row in the other frame rather
     // than fall back to whatever row the staged frame happens to hold.
-    let order =
-        std::iter::once(frame).chain((0..layout.frames()).filter(|candidate| *candidate != frame));
+    let order = std::iter::once(frame).chain((0..frames).filter(|candidate| *candidate != frame));
     let mut fallback = None;
     for candidate in order {
-        let Ok((raw, one_row)) = read_completion_row_at(s, Some(candidate), slot) else {
+        let Ok((raw, one_row)) = row(candidate) else {
             continue;
         };
         let header = match ember_core::completion::read_header(&raw, &one_row, 0, 0) {
@@ -2005,13 +2020,13 @@ pub(crate) fn read_record_publication_at(
         );
         if header.generation == generation && (header.sequence == sequence || header.sequence == 0)
         {
-            return Ok(Some(publication));
+            return Ok((Some(publication), true));
         }
         if candidate == frame {
             fallback = Some(publication);
         }
     }
-    Ok(fallback)
+    Ok((fallback, false))
 }
 
 /// A sampling prefill's publication for one request generation.
@@ -2021,7 +2036,9 @@ pub(crate) fn read_record_publication_at(
 /// highest published one) because a package may clear the row in a later
 /// non-sampling launch. A decode step must use
 /// [`read_record_publication_at`] instead: it has many launches under the same
-/// generation and needs the per-step sequence.
+/// generation and needs the per-step sequence. A copy in which no frame holds
+/// this generation's row, or whose row does not decode, is copied again
+/// ([`settle_prefill_row`]) before the staged frame's row is returned.
 pub(crate) fn read_prefill_publication_at(
     s: &Session,
     frame: usize,
@@ -2031,31 +2048,9 @@ pub(crate) fn read_prefill_publication_at(
     let layout = record_layout(&s.plan).ok_or_else(|| {
         anyhow::anyhow!("completion_records has no declared [frames, lanes, words] shape")
     })?;
-    let mut published: Option<(i64, Vec<u32>, i64)> = None;
-    let mut empty: Option<(i64, Vec<u32>, i64)> = None;
-    for candidate in
-        std::iter::once(frame).chain((0..layout.frames()).filter(|candidate| *candidate != frame))
-    {
-        let Ok((raw, one_row)) = read_completion_row_at(s, Some(candidate), slot) else {
-            continue;
-        };
-        let Ok(header) = ember_core::completion::read_header(&raw, &one_row, 0, 0) else {
-            continue;
-        };
-        if header.generation != generation {
-            continue;
-        }
-        let tokens = row_publication_tokens(&raw, &one_row, &header)?;
-        let at = (header.sequence, tokens, header.status);
-        if at.1.is_empty() {
-            if empty.as_ref().is_none_or(|current| at.0 > current.0) {
-                empty = Some(at);
-            }
-        } else if published.as_ref().is_none_or(|current| at.0 > current.0) {
-            published = Some(at);
-        }
-    }
-    let chosen = published.or(empty);
+    let row = |candidate| read_completion_row_at(s, Some(candidate), slot);
+    let chosen =
+        settle_prefill_row(|| scan_prefill_publication(layout.frames(), frame, generation, row))?;
     if let Some((sequence, tokens, status)) = chosen {
         return Ok(Some((tokens, generation, status, sequence)));
     }
@@ -2074,6 +2069,43 @@ pub(crate) fn read_prefill_publication_at(
         header.status,
         header.sequence,
     )))
+}
+
+/// One copy of this generation's rows from `frames` frames: the
+/// highest-sequence row that publishes tokens, else the highest-sequence empty
+/// one, as `(sequence, tokens, status)`. `row` copies one frame's row of the
+/// slot.
+fn scan_prefill_publication(
+    frames: usize,
+    frame: usize,
+    generation: i64,
+    row: impl Fn(usize) -> Result<(Vec<u8>, RecordLayout)>,
+) -> Result<Option<(i64, Vec<u32>, i64)>> {
+    let mut published: Option<(i64, Vec<u32>, i64)> = None;
+    let mut empty: Option<(i64, Vec<u32>, i64)> = None;
+    for candidate in
+        std::iter::once(frame).chain((0..frames).filter(|candidate| *candidate != frame))
+    {
+        let Ok((raw, one_row)) = row(candidate) else {
+            continue;
+        };
+        let Ok(header) = ember_core::completion::read_header(&raw, &one_row, 0, 0) else {
+            continue;
+        };
+        if header.generation != generation {
+            continue;
+        }
+        let tokens = row_publication_tokens(&raw, &one_row, &header)?;
+        let at = (header.sequence, tokens, header.status);
+        if at.1.is_empty() {
+            if empty.as_ref().is_none_or(|current| at.0 > current.0) {
+                empty = Some(at);
+            }
+        } else if published.as_ref().is_none_or(|current| at.0 > current.0) {
+            published = Some(at);
+        }
+    }
+    Ok(published.or(empty))
 }
 
 /// The token vector one completion row publishes, for either record width.
@@ -2557,15 +2589,31 @@ pub(crate) struct BulkRow {
 /// (`read_record_tokens` and the status word of `read_record_full`): a row that
 /// fails its header check degrades to no token and status 1, a header-only row
 /// publishes field 4 unless its error word is set, and a fail-closed sampler
-/// sentinel in an ABI3 row publishes nothing.
+/// sentinel in an ABI3 row publishes nothing. A copy that leaves a requested
+/// row unattributed is copied again, table and page together
+/// ([`settle_read`]), before that row falls back to the page.
 pub(crate) fn read_bulk_records(
     s: &Session,
     frame: Option<usize>,
     slots: &[i64],
     expected: &[(i64, i64)],
 ) -> Result<Vec<BulkRow>> {
-    let (layout, staged, raw) = read_completion_table_at(s, frame)?;
-    let pending = read_pending_page(s);
+    let copy = || -> Result<_> {
+        let (layout, staged, raw) = read_completion_table_at(s, frame)?;
+        Ok((layout, staged, raw, read_pending_page(s)))
+    };
+    let unattributed = |(layout, _, raw, _): &(RecordLayout, usize, Vec<u8>, Vec<i64>)| {
+        slots
+            .iter()
+            .zip(expected)
+            .filter(|(slot, (generation, sequence))| {
+                usize::try_from(**slot).is_ok_and(|at| {
+                    at < layout.lanes() && !slot_attributed(raw, layout, at, *generation, *sequence)
+                })
+            })
+            .count()
+    };
+    let (layout, staged, raw, pending) = settle_read("bulk", copy()?, unattributed, copy)?;
     let mut rows: Vec<BulkRow> = vec![BulkRow::default(); layout.lanes()];
     for row in &mut rows {
         row.status = 1;
@@ -2731,13 +2779,17 @@ mod clear;
 mod construction;
 mod graph;
 mod layout;
+mod mtp_admission;
 mod prefill;
+mod settle;
 pub(crate) use self::cache::*;
 pub(crate) use self::clear::*;
 pub(crate) use self::construction::*;
 pub(crate) use self::graph::*;
 pub(crate) use self::layout::*;
+pub(crate) use self::mtp_admission::*;
 pub(crate) use self::prefill::*;
+pub(crate) use self::settle::*;
 
 #[rustfmt::skip]
 #[cfg(test)]

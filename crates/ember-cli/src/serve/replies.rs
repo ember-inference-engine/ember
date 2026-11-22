@@ -847,6 +847,20 @@ pub(crate) static DISCOVERY_CREATED: std::sync::LazyLock<u64> = std::sync::LazyL
 /// advertised as zero instead of invented: a client should not plan an image
 /// request from a number this runtime cannot honour.
 pub(crate) fn model_card(serving: &Serving) -> serde_json::Value {
+    // The official card advertises the window an omitted `max_tokens` may use:
+    // the declared context lowered to the KV this boot mapped, so a clamped
+    // boot does not over-advertise. `--max-new-tokens` lowers it further; a
+    // boot with neither a declared window nor a mapped KV advertises the cap
+    // alone (zero without one).
+    let window = serving.request_window_tokens();
+    let default_max_tokens = serving.defaults.max_new_tokens.map_or(window, |cap| {
+        let cap = cap.max(0) as u64;
+        if window == 0 {
+            cap
+        } else {
+            cap.min(window)
+        }
+    });
     let vision = &serving.contracts.model.vision;
     let vision_served = advertises_vision(serving.contract, &serving.contracts);
     // The card publishes what the package declares: its eight scalar defaults
@@ -889,7 +903,7 @@ pub(crate) fn model_card(serving: &Serving) -> serde_json::Value {
             .map_or(0, |geometry| geometry.top_k as u64),
         serving.max_batch as u64,
         serving.prefill_chunk,
-        serving.defaults.max_new_tokens.max(0) as u64,
+        default_max_tokens,
         sampling,
         &image_limits,
         advertises_audio(serving.contract, &serving.contracts),

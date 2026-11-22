@@ -2420,7 +2420,7 @@ fn health_ok_body_keeps_status_and_reports_the_warm() {
         serde_json::from_str(&health_ok_body_with(warming, GraphsReady::complete()))
             .expect("the route writes JSON");
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../fixtures/api-compat/responses/health.json"
+        "../../../../../fixtures/api/responses/health.json"
     ))
     .expect("the API-compat health fixture is JSON");
     // The fixture is the reference's body; the `graphs_*` fields are ember's
@@ -2656,7 +2656,7 @@ fn api_compat_chat_stream_matches_the_builder() {
 
     let reply = read_reply(client);
     let body = reply.split_once("\r\n\r\n").expect("HTTP headers").1;
-    let expected = include_str!("../../../../../fixtures/api-compat/streams/chat.sse");
+    let expected = include_str!("../../../../../fixtures/api/streams/chat.sse");
     assert_eq!(data_frames(body), data_frames(expected));
     assert_eq!(body.matches("data: [DONE]").count(), 1);
     assert_eq!(expected.matches("data: [DONE]").count(), 1);
@@ -2675,7 +2675,7 @@ fn an_oversized_body_is_a_413_not_a_malformed_400() {
     let reply = read_reply(client);
     assert!(status_line(&reply).starts_with("HTTP/1.1 413"), "{reply}");
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../fixtures/api-compat/errors/request.too-large.json"
+        "../../../../../fixtures/api/errors/request.too-large.json"
     ))
     .expect("413 fixture");
     assert_eq!(json_body(&reply), fixture["body"]);

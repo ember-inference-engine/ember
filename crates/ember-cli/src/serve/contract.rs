@@ -77,6 +77,8 @@ impl Serving {
             !self.world,
             session_boundary,
             test.bypasses_cache(),
+            // This path runs the whole planned ladder, decodes included.
+            true,
         )?;
         prof.add("plan_ladder", us(t));
         #[cfg(test)]
@@ -644,7 +646,17 @@ impl Serving {
                 // (`Report::frame`): the live `frame_index` word is mutable and a
                 // later launch may already have advanced it, which would read a
                 // different frame's row.
-                let header = crate::session::read_record_header_at(&self.s, report.frame, 0);
+                let transfer =
+                    state_transfer_facts(&self.contracts.model.graphs, report, &resume, generated);
+                let read = || crate::session::read_record_header_at(&self.s, report.frame, 0);
+                // A state row this request would refuse is copied again before
+                // the status and the refusal below read it.
+                let header = match (read(), transfer) {
+                    (Ok(row), Some((kind, facts))) => {
+                        settle_state_transfer_row(kind, &resume, facts, row, read)
+                    }
+                    (header, _) => header,
+                };
                 let record_status = header.as_ref().map_or(0, |r| r.status);
                 if record_status == 3 {
                     failed = true;
@@ -662,9 +674,7 @@ impl Serving {
                 // its own window (see the `refused` branch after this loop). Any
                 // other refused state launch ends the request here - nothing after
                 // the launch may run on a state row that is not this request's.
-                if let Some((kind, facts)) =
-                    state_transfer_facts(&self.contracts.model.graphs, report, &resume, generated)
-                {
+                if let Some((kind, facts)) = transfer {
                     let row = match &header {
                         Ok(row) => row,
                         Err(e) => {

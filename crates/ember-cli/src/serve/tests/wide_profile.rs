@@ -125,11 +125,6 @@ pub(super) fn profile_serving() -> Serving {
     serving.mtp_costs.cohort_mask_limit = DEFAULT_COHORT_MASK_LIMIT;
     serving.mtp_costs.mask_widths = 0;
     serving.decode_wave = DecodeWave::Batched;
-    let manifest = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
-    serving.contracts.model = ember_core::Metadata::parse(manifest, u64::MAX)
-        .unwrap()
-        .model_contract()
-        .unwrap();
     serving
 }
 

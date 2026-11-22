@@ -19,7 +19,6 @@
 //! positions equal the control's, the launched graphs are the dense cover, the
 //! sidecars are gone, rank 0's `ember_gate_degraded_total` moved exactly once,
 //! and the next step plan and decode still run (counter unchanged).
-use super::world_boundary::staged_successor_for;
 use super::*;
 use crate::mtp_serve::{RoundKind, ROUND_COST_MIN_SAMPLES};
 use crate::serve::sim4::{arm_decode_divergence, with_hooks, Hooks};
@@ -437,4 +436,50 @@ fn the_degrade_matrix_at_a_join() {
 #[test]
 fn a_degraded_boundary_fences_the_unlaunched_successor() {
     check_cell(Boundary::First, 8, true);
+}
+
+/// The successor a round staged for its lane, with the exact slot and request
+/// generation the production stager records.
+fn staged_successor_for(
+    lane: &Live,
+    catalog: &crate::mtp_serve::SpeculativeCatalog,
+) -> crate::serve::StagedSpecRound {
+    let named = catalog
+        .graphs()
+        .iter()
+        .find(|named| named.graph.width > 1)
+        .expect("the catalogue declares a wide speculative graph")
+        .clone();
+    let width = named.graph.width;
+    let sidecar = lane
+        .mtp
+        .as_ref()
+        .expect("the staged lane carries a sidecar");
+    crate::serve::StagedSpecRound {
+        plan: crate::mtp_serve::RoundPlan {
+            named: named.clone(),
+            lengths: vec![Some(width)],
+            submitted: vec![0],
+            total_rows: width,
+        },
+        graph: named.name.clone(),
+        sequence: 3,
+        frame: 0,
+        lengths: vec![Some(width)],
+        slots: vec![usize::try_from(lane.slot).expect("the lane has a physical slot")],
+        generations: vec![sidecar.lane.generation],
+        exec: 0,
+        staged: None,
+        zeros: Vec::new(),
+        engram: None,
+        ticket: None,
+        upload_event: None,
+        stage_began: std::time::Instant::now(),
+        launched_at: std::time::Instant::now(),
+        plan_us: 0,
+        stage_us: 0,
+        builds_before: 0,
+        queued: false,
+        launch_us: 0,
+    }
 }

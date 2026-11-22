@@ -3155,6 +3155,51 @@ fn fourteen_agent_lanes_fit_the_real_pool_at_384k_max_tokens() {
     drop(leases);
 }
 
+/// The reservation question at the new omitted-limit rule: when the client
+/// omits `max_tokens` the budget is the served window minus the prompt (the
+/// declared context, 1,048,576 on the live package, lowered to the mapped KV).
+/// The pooled chat path clamps the answer term to one page, so that budget
+/// reserves prompt pages + 1 and the pool's lane count is unchanged; the static
+/// path and the written-once-table arms reserve the whole window, which on a
+/// boot that backs every page is the declared window (8,192 pages at 128
+/// tokens) whatever the prompt.
+#[test]
+fn an_omitted_million_token_budget_reserves_one_answer_page_on_the_pooled_path() {
+    const DECLARED: usize = 1_048_576;
+    for prompt in [1_000usize, 165_000, 900_000] {
+        let budget = (DECLARED - prompt) as u32;
+        assert_eq!(
+            pooled_admission_pages(128, prompt, budget, 0, true),
+            prompt.div_ceil(128) + 1,
+            "{prompt}: the pooled lease is prompt pages plus one answer page"
+        );
+        assert_eq!(
+            page_count_for(128, prompt, budget),
+            DECLARED / 128,
+            "{prompt}: the static claim is the whole declared window"
+        );
+    }
+    // The live pool is about 15.6M tokens (121,875 pages at 128 tokens). The
+    // pooled arm still fits its 32-lane ceiling; the static arm's 8,192-page
+    // claim admits 14 lanes.
+    const POOL: usize = 121_875;
+    let pooled = pooled_admission_pages(128, 165_000, (DECLARED - 165_000) as u32, 0, true);
+    assert_eq!(pooled, 1_291);
+    assert_eq!(14 * pooled, 18_074);
+    assert_eq!(14 * (DECLARED / 128), 114_688);
+    assert_eq!(
+        POOL / (DECLARED / 128),
+        14,
+        "the static claim fits 14 lanes, not the 32-lane ceiling"
+    );
+    let pool = PagePool::new(POOL);
+    let leases = pool
+        .lease_wave(&vec![pooled; 32])
+        .expect("the pooled arm still fits a 32-lane wave");
+    assert_eq!(pool.in_use(), 32 * pooled);
+    drop(leases);
+}
+
 /// The replay-8 boot's 124,143-page pool at the three owner prompt sizes
 /// with the clients' 384k `max_tokens`. The quantum rule admits 96 / 66 / 35
 /// lanes; the next lane is the first KV refusal. The eager full-window rule

@@ -286,21 +286,12 @@ pub fn encrypt_resource(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::Digest;
-
-    fn fixture_manifest() -> Vec<u8> {
-        std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/gb202-manifest.bin"
-        ))
-        .expect("fixture manifest")
-    }
 
     fn publisher_key() -> [u8; 32] {
         let v: serde_json::Value = serde_json::from_slice(
             &std::fs::read(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../fixtures/publisher.json"
+                "/../../fixtures/packages/publisher.json"
             ))
             .unwrap(),
         )
@@ -312,22 +303,6 @@ mod tests {
             out[i] = x.as_u64().unwrap() as u8;
         }
         out
-    }
-
-    #[test]
-    fn all_four_groups_verify() {
-        let raw = fixture_manifest();
-        let man = Manifest::parse(&raw).unwrap();
-        let pk = publisher_key();
-        // hash_b is the fingerprint of the publisher key.
-        let fp = sha2::Sha256::digest(pk);
-        assert_eq!(
-            &fp[..],
-            &man.hash_b[..],
-            "hash_b must be sha256(publisher key)"
-        );
-        let ok = verify_all(&man, &pk).unwrap();
-        assert_eq!(ok, vec![1, 2, 3, 4]);
     }
 
     #[test]

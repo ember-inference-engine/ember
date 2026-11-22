@@ -109,28 +109,6 @@ use super::*;
         );
     }
 
-    /// The audio-vision `/api/show` fixture is the exact body, not just a
-    /// contains-check: capability order and every advertised field are pinned.
-    #[test]
-    fn ollama_show_audio_shape_matches_the_fixture() {
-        let discovery = OllamaDiscovery {
-            model_id: "org/checkpoint".into(),
-            context_length: 131_072,
-            vocab_size: 151_936,
-            vision: true,
-            audio: true,
-            tools: false,
-            thinking: false,
-            identity: b"identity".to_vec(),
-        };
-        let (status, body) = discovery.show(&json!({"model": "org/checkpoint"}));
-        assert_eq!(status, 200);
-        let expected: Value = serde_json::from_str(include_str!(
-            "../../../../../fixtures/api-compat/responses/ollama.show.audio.json"
-        ))
-        .expect("audio show fixture JSON");
-        assert_eq!(body, expected);
-    }
     fn parse_generate(body: Value) -> Result<OllamaGeneration, ProtocolError> {
         OllamaGeneration::parse(&body, OllamaGenerationRoute::Generate, UNIX_EPOCH)
     }

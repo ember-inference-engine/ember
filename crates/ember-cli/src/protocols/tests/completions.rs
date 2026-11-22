@@ -244,7 +244,7 @@ use super::*;
             &completions_usage(6, 4, 0, 0),
         );
         let expected: Value = serde_json::from_str(include_str!(
-            "../../../../../fixtures/api-compat/responses/completions.multi.json"
+            "../../../../../fixtures/api/responses/completions.multi.json"
         ))
         .expect("fixture JSON");
         assert_eq!(built, expected);

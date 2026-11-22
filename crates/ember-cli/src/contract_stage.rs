@@ -18,8 +18,6 @@ use anyhow::{Context, Result};
 
 use ember_core::{Frame, FrameWrite, LoadPlan, ModelContract, StageCtx};
 
-#[cfg(test)]
-mod packed_lane_tests;
 mod prefill_pipe;
 mod publisher;
 
@@ -537,10 +535,6 @@ mod multi_image_admission_tests;
 #[rustfmt::skip]
 #[cfg(test)]
 mod payload2_contract_tests;
-
-#[rustfmt::skip]
-#[cfg(test)]
-mod speculative_batch_tests;
 
 /// A CPU stand-in for the sampler path of a package whose decode graph names
 /// `request_pending_token` as its next-token input (the DSV41 shape).

@@ -1,4 +1,5 @@
-//! The per-world-round decode trace (`EMBER_TRACE_BATCH=1`).
+//! The per-world-round decode trace (`EMBER_TRACE_ROUND=1`, or
+//! `EMBER_TRACE_BATCH=1` which also enables its older lines).
 //!
 //! A lane's decode rate has two factors: the tokens its round emits and how
 //! often its rounds come. The existing lines answer the first (the committed
@@ -9,14 +10,20 @@
 //! split:
 //!
 //! ```text
-//! [ round ] rank 0 wave 7 step 3 lanes 2 arm spec graph packed-speculative2x8-tokens9 \
-//!   us 8800 gap_us 5800 gap_cold=0 prefill_us 1200 admit_us 300 idle_us 4300 \
-//!   events prefill:1x2,admit:1 ok=1 lane 0 7/3/3 lane 1 6/2/2
+//! [ round ] rank 0 wave 7 step 3 lanes 2 arm dense graph decode2 \
+//!   us 18800 gap_us 700 gap_cold=0 prefill_us 0 admit_us 0 idle_us 700 \
+//!   events - ok=1 launches 1 launch_rows 2 pad_rows 0 drains 1 drained_rows 2 progress_rows 2 \
+//!   launch seq=41 graph=decode2 rows=2 pad=0 drain seq=40 graph=decode2 rows=2 pad=0 progress=2
 //! ```
 //!
 //! * `us` is this round's own span, from the step's entry to the return of
-//!   `decode_step`. `gap_us` is the previous round's end to this round's
-//!   entry, so `us + gap_us` is the interval between two consecutive rounds.
+//!   `decode_step`; it includes the wait for the previous launch and the host
+//!   staging of the next, so it is **not** the CUDA graph's elapsed time.
+//!   `gap_us` is the previous round's end to this round's entry (host boundary
+//!   work plus any idle). The interval between two consecutive round entries
+//!   is therefore the previous line's `us` plus this line's `gap_us`; on a
+//!   steady arm that is the same as this line's `us + gap_us`. Neither field
+//!   substitutes for a CUDA-event/nsys span.
 //! * `gap_cold=1` marks a wave's first round (or the first line after a
 //!   wave change: it has no predecessor in the same wave, so its gap belongs
 //!   to whatever ran before the wave and is not charged to decode.
@@ -24,12 +31,26 @@
 //!   launch and an admission recorded between the two rounds; `idle_us` is
 //!   the rest of the gap (host boundary/plan work, or device idle). `events`
 //!   names which lane each recorded event belonged to.
-//! * `lane <slot> <offered>/<accepted>/<emitted>` is the round's per-lane
-//!   token accounting. Dense lanes offer and accept one token per step; a
+//! * `lane <slot> <offered>/<accepted>/<emitted>` is the full
+//!   (`EMBER_TRACE_BATCH`) trace's per-lane token accounting; light mode omits
+//!   these rows. Dense lanes offer and accept one token per step; a
 //!   speculative lane's row is its own `CommitOutcome`.
+//! * `launches`/`drains` count the dense decode launches submitted and
+//!   drained in this round; a speculative group is not one of these and stays
+//!   in the older `groups=` cover. `launch_rows`/`pad_rows` and
+//!   `drained_rows`/`progress_rows` sum their real rows, dead/padded rows and
+//!   progressing rows. The repeated `launch seq=<n> graph=<g> rows=<n>
+//!   pad=<n>` and `drain seq=<n> graph=<g> rows=<n> pad=<n> progress=<n>`
+//!   records keep every dispatch (a round can submit several). `progress` is
+//!   the rows that committed at least one token; a launch with no drain record
+//!   was fenced before it could commit. `graph` (the older field) still names
+//!   the drained launches with duplicates removed, so it is not a launch
+//!   count.
 //!
-//! The line is a trace, not a policy input: with `EMBER_TRACE_BATCH` unset the
+//! The line is a trace, not a policy input: with both switches unset the
 //! `Serving` field is `None` and every seam below is one `if let` over it.
+//! `EMBER_TRACE_ROUND` alone enables this line and nothing else; the heavier
+//! `[ batch ]`/`[ step ]` lines still require `EMBER_TRACE_BATCH`.
 
 use super::*;
 
@@ -91,6 +112,35 @@ struct LaneRound {
     emitted: usize,
 }
 
+/// A dense decode launch, recorded by its submission sequence. The drain that
+/// commits it can run in the next round; this is the metadata the line and the
+/// drain's `progress` record need after the launch call returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DenseLaunchTrace {
+    pub(crate) graph: String,
+    pub(crate) rows: usize,
+    pub(crate) pad: usize,
+}
+
+/// One dense launch submitted in the round.
+#[derive(Clone, Debug)]
+struct LaunchRound {
+    sequence: i64,
+    graph: String,
+    rows: usize,
+    pad: usize,
+}
+
+/// One dense launch drained (waited for, read and committed) in the round.
+#[derive(Clone, Debug)]
+struct DrainRound {
+    sequence: i64,
+    graph: String,
+    rows: usize,
+    pad: usize,
+    progress: usize,
+}
+
 /// The round whose line is being filled. `gap` is `None` on a wave's first
 /// round; `events` is the compact pre-rendered event list for the line.
 #[derive(Debug)]
@@ -109,7 +159,7 @@ struct RoundSpan {
     events: String,
 }
 
-/// The per-round trace state. Only present when `EMBER_TRACE_BATCH` is set.
+/// The per-round trace state. Only present when a round switch is set.
 #[derive(Debug, Default)]
 pub(crate) struct WorldRoundTrace {
     span: Option<RoundSpan>,
@@ -121,14 +171,41 @@ pub(crate) struct WorldRoundTrace {
     events: Vec<GapEvent>,
     graphs: Vec<String>,
     lanes: Vec<LaneRound>,
+    /// Dense launches submitted in this round.
+    launches: Vec<LaunchRound>,
+    /// Dense launches drained in this round.
+    drains: Vec<DrainRound>,
+    /// Rows committed by dense drains since the round began. A drain takes a
+    /// difference around its commit, so each launch gets its own count even
+    /// when one round drains several groups.
+    progress: usize,
+    /// True when only `EMBER_TRACE_ROUND` is set: keep the launch/drain and
+    /// progress census, but skip the per-lane rows the heavier batch trace
+    /// formats. Progress rows are then the row count.
+    light: bool,
 }
 
 impl WorldRoundTrace {
-    /// The switch. Resolved at boot like every other serving trace: the run
-    /// files set it in the server's environment, so no seam pays a lookup per
-    /// round.
+    /// The switch. `EMBER_TRACE_ROUND` is the light mode (this line only);
+    /// `EMBER_TRACE_BATCH` also enables the older batch lines and implies this
+    /// one. Resolved at boot like every other serving trace, so no seam pays a
+    /// lookup per round.
     pub(crate) fn from_env() -> Option<Self> {
-        std::env::var_os("EMBER_TRACE_BATCH").map(|_| Self::default())
+        Self::from_flags(
+            std::env::var_os("EMBER_TRACE_ROUND").is_some(),
+            std::env::var_os("EMBER_TRACE_BATCH").is_some(),
+        )
+    }
+
+    fn from_flags(round: bool, batch: bool) -> Option<Self> {
+        if round || batch {
+            Some(Self {
+                light: round && !batch,
+                ..Self::default()
+            })
+        } else {
+            None
+        }
     }
 
     /// Whether a world round is currently being recorded. A launch outside
@@ -166,6 +243,9 @@ impl WorldRoundTrace {
         self.events.clear();
         self.graphs.clear();
         self.lanes.clear();
+        self.launches.clear();
+        self.drains.clear();
+        self.progress = 0;
     }
 
     fn note(&mut self, kind: GapKind, slot: i64, us: u64) {
@@ -187,6 +267,18 @@ impl WorldRoundTrace {
         if self.span.is_none() {
             return;
         }
+        if emitted > 0 {
+            // A row that committed no token is not a progressing row. The
+            // dense drain takes `progress_rows` differences around its commit,
+            // so this counter also attributes each row to its own launch.
+            self.progress = self.progress.saturating_add(1);
+        }
+        if self.light {
+            // The light line has no per-lane rows; their accumulation is the
+            // expensive part of the full trace and `progress` already carries
+            // the row count.
+            return;
+        }
         if let Some(lane) = self.lanes.iter_mut().find(|lane| lane.slot == slot) {
             lane.offered = lane.offered.saturating_add(offered);
             lane.accepted = lane.accepted.saturating_add(accepted);
@@ -199,6 +291,40 @@ impl WorldRoundTrace {
                 emitted,
             });
         }
+    }
+
+    /// Record one dense decode launch submitted in this round.
+    fn note_launch(&mut self, sequence: i64, graph: &str, rows: usize, pad: usize) {
+        if self.span.is_none() {
+            return;
+        }
+        self.launches.push(LaunchRound {
+            sequence,
+            graph: graph.to_string(),
+            rows,
+            pad,
+        });
+    }
+
+    /// Record one dense launch whose drain committed in this round.
+    fn note_drain(&mut self, sequence: i64, launch: &DenseLaunchTrace, progress: usize) {
+        if self.span.is_none() {
+            return;
+        }
+        self.drains.push(DrainRound {
+            sequence,
+            graph: launch.graph.clone(),
+            rows: launch.rows,
+            pad: launch.pad,
+            progress,
+        });
+    }
+
+    /// Rows committed by dense drains so far in this round. A drain snapshots
+    /// this before its commit and subtracts after, so a round that drains more
+    /// than one launch attributes the rows to the right one.
+    pub(crate) fn progress_rows(&self) -> usize {
+        self.progress
     }
 
     fn begin_at(
@@ -249,16 +375,25 @@ impl WorldRoundTrace {
         };
         self.lanes.clear();
         self.graphs.clear();
-        self.lanes.extend(slots.into_iter().map(|slot| LaneRound {
-            slot,
-            ..LaneRound::default()
-        }));
+        self.launches.clear();
+        self.drains.clear();
+        self.progress = 0;
+        let mut lanes = 0usize;
+        for slot in slots {
+            lanes += 1;
+            if !self.light {
+                self.lanes.push(LaneRound {
+                    slot,
+                    ..LaneRound::default()
+                });
+            }
+        }
         self.span = Some(RoundSpan {
             rank,
             wave,
             step,
             began: now,
-            lanes: self.lanes.len(),
+            lanes,
             arm,
             groups: String::new(),
             gap_us,
@@ -298,13 +433,50 @@ impl WorldRoundTrace {
             },
             if ok { 1 } else { 0 },
         );
-        let mut lanes: Vec<LaneRound> = std::mem::take(&mut self.lanes);
-        lanes.sort_by_key(|lane| lane.slot);
-        for lane in lanes {
-            line.push_str(&format!(
-                " lane {} {}/{}/{}",
-                lane.slot, lane.offered, lane.accepted, lane.emitted
-            ));
+        use std::fmt::Write;
+        if !self.light {
+            self.lanes.sort_by_key(|lane| lane.slot);
+            for lane in &self.lanes {
+                write!(
+                    line,
+                    " lane {} {}/{}/{}",
+                    lane.slot, lane.offered, lane.accepted, lane.emitted
+                )
+                .expect("write to String");
+            }
+        }
+        write!(
+            line,
+            " launches {} launch_rows {} pad_rows {} drains {} drained_rows {} progress_rows {}",
+            self.launches.len(),
+            self.launches
+                .iter()
+                .map(|launch| launch.rows)
+                .sum::<usize>(),
+            self.launches.iter().map(|launch| launch.pad).sum::<usize>(),
+            self.drains.len(),
+            self.drains.iter().map(|drain| drain.rows).sum::<usize>(),
+            self.drains
+                .iter()
+                .map(|drain| drain.progress)
+                .sum::<usize>(),
+        )
+        .expect("write to String");
+        for launch in &self.launches {
+            write!(
+                line,
+                " launch seq={} graph={} rows={} pad={}",
+                launch.sequence, launch.graph, launch.rows, launch.pad
+            )
+            .expect("write to String");
+        }
+        for drain in &self.drains {
+            write!(
+                line,
+                " drain seq={} graph={} rows={} pad={} progress={}",
+                drain.sequence, drain.graph, drain.rows, drain.pad, drain.progress
+            )
+            .expect("write to String");
         }
         // Keep dispatch=wide last for older consumers. Graph labels alone
         // cannot distinguish two launches of the same graph from one.
@@ -416,6 +588,42 @@ impl Serving {
         if let Some(trace) = self.round_trace.as_mut() {
             trace.note_lane(slot, offered, accepted, emitted);
         }
+    }
+
+    /// Record one dense decode launch submitted in this round. Called at the
+    /// successful enqueue, after its sequence is known, so a launch fenced
+    /// before the drain still appears as submitted with no progress record.
+    pub(crate) fn note_round_launch(
+        &mut self,
+        sequence: i64,
+        graph: &str,
+        rows: usize,
+        pad: usize,
+    ) {
+        if let Some(trace) = self.round_trace.as_mut() {
+            trace.note_launch(sequence, graph, rows, pad);
+        }
+    }
+
+    /// Record one dense launch whose wait and commit ran in this round.
+    /// `progress` is the number of its rows that committed at least one token.
+    pub(crate) fn note_round_drain(
+        &mut self,
+        sequence: i64,
+        launch: &DenseLaunchTrace,
+        progress: usize,
+    ) {
+        if let Some(trace) = self.round_trace.as_mut() {
+            trace.note_drain(sequence, launch, progress);
+        }
+    }
+
+    /// The rows dense drains have committed so far in this round; a drain
+    /// snapshots this around its commit to count its own launch's progress.
+    pub(crate) fn round_progress_rows(&self) -> usize {
+        self.round_trace
+            .as_ref()
+            .map_or(0, WorldRoundTrace::progress_rows)
     }
 }
 
@@ -536,6 +744,87 @@ mod tests {
             .finish_at(base + Duration::from_micros(1_000), true)
             .expect("the fallback round has a line");
         assert!(!fallback.contains("dispatch=wide"), "{fallback}");
+    }
+
+    /// Every submission is counted, including two launches of the same graph,
+    /// and a drained launch reports the rows that actually committed.
+    #[test]
+    fn launch_records_count_calls_and_drains_report_progress() {
+        let mut trace = WorldRoundTrace::default();
+        let base = Instant::now();
+        trace.begin_at(base, 0, 7, 3, [0, 1, 2], RoundArm::Dense);
+        trace.note_launch(41, "decode4", 3, 1);
+        trace.note_launch(42, "decode4", 3, 1);
+        trace.note_launch(43, "decode4", 2, 2);
+        // A non-prefetched dense step launches and drains in the same round;
+        // both records land on this line. One row emitted no token; it is a
+        // live row, not a progressing one.
+        trace.note_lane(0, 1, 1, 1);
+        trace.note_lane(1, 1, 1, 1);
+        trace.note_lane(2, 0, 0, 0);
+        let launch = DenseLaunchTrace {
+            graph: "decode4".to_string(),
+            rows: 3,
+            pad: 1,
+        };
+        let progress = trace.progress_rows();
+        trace.note_drain(41, &launch, progress);
+        let line = trace
+            .finish_at(base + Duration::from_micros(8_800), true)
+            .expect("a begun round has a line");
+        assert_eq!(span_of(&line, "launches"), 3);
+        assert_eq!(span_of(&line, "launch_rows"), 8);
+        assert_eq!(span_of(&line, "pad_rows"), 4);
+        assert_eq!(span_of(&line, "drains"), 1);
+        assert_eq!(span_of(&line, "drained_rows"), 3);
+        assert_eq!(span_of(&line, "progress_rows"), 2);
+        assert!(
+            line.contains(" launch seq=43 graph=decode4 rows=2 pad=2"),
+            "{line}"
+        );
+        assert!(
+            line.contains(" drain seq=41 graph=decode4 rows=3 pad=1 progress=2"),
+            "{line}"
+        );
+    }
+
+    /// The light round switch is independent of the batch switch; only the
+    /// batch switch keeps the older `[ batch ]`/`[ step ]` lines.
+    #[test]
+    fn the_round_switch_has_its_own_flag() {
+        assert!(WorldRoundTrace::from_flags(false, false).is_none());
+        assert!(WorldRoundTrace::from_flags(true, false).unwrap().light);
+        assert!(!WorldRoundTrace::from_flags(false, true).unwrap().light);
+        assert!(!WorldRoundTrace::from_flags(true, true).unwrap().light);
+    }
+
+    /// The light line stays cheap: it skips the per-lane rows and carries the
+    /// same progressing-row count in the launch/drain records.
+    #[test]
+    fn the_light_line_omits_per_lane_rows_but_keeps_progress() {
+        let mut trace = WorldRoundTrace::from_flags(true, false).expect("the light switch");
+        let base = Instant::now();
+        trace.begin_at(base, 0, 7, 3, [0, 1], RoundArm::Dense);
+        trace.note_launch(9, "decode2", 2, 0);
+        trace.note_lane(0, 1, 1, 1);
+        trace.note_lane(1, 1, 1, 1);
+        let launch = DenseLaunchTrace {
+            graph: "decode2".to_string(),
+            rows: 2,
+            pad: 0,
+        };
+        let progress = trace.progress_rows();
+        trace.note_drain(9, &launch, progress);
+        let line = trace
+            .finish_at(base + Duration::from_micros(18_800), true)
+            .expect("a begun round has a line");
+        assert!(!line.contains(" lane "), "{line}");
+        assert_eq!(span_of(&line, "lanes"), 2);
+        assert_eq!(span_of(&line, "progress_rows"), 2);
+        assert!(
+            line.contains(" drain seq=9 graph=decode2 rows=2 pad=0 progress=2"),
+            "{line}"
+        );
     }
 
     /// Without the switch the seam is inert: no traced state is allocated and

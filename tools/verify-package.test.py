@@ -4,7 +4,7 @@
 The tool shells out to `ember`; these tests replace the binary with a small
 script that prints canned JSON, so every diff and policy branch is exercised
 without a package, a GPU or a cargo build. `EMBER_BIN=<path>` additionally runs
-the real binary against `fixtures/abi5-ple-spec-tp2.safetensors` (payload-2,
+the real binary against `fixtures/packages/abi5-ple-spec-tp2.safetensors` (payload-2,
 two ranks, two graph contracts) and the prepared v2 fixture, including a warm
 `ember seal` receipt with an LD_PRELOAD read counter that proves level 1 did
 not re-read the stored weights.
@@ -28,7 +28,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "verify-package"
-FIXTURES = REPO / "fixtures"
+FIXTURES = REPO / "fixtures" / "packages"
 PUBLISHER = FIXTURES / "publisher-abi5-fixture.json"
 
 CASES = []

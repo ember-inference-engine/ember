@@ -1057,7 +1057,7 @@ fn authenticity_key() -> [u8; 32] {
 
 fn fixture_package(name: &str) -> Vec<u8> {
     std::fs::read(format!(
-        "{}/../../fixtures/abi5-payload2-{name}.safetensors",
+        "{}/../../fixtures/packages/abi5-payload2-{name}.safetensors",
         env!("CARGO_MANIFEST_DIR")
     ))
     .unwrap_or_else(|error| panic!("fixture {name}: {error}"))
@@ -1488,7 +1488,7 @@ const AUTH_CONTENT_ID_V2: &str =
 
 fn fixture_file(name: &str) -> Vec<u8> {
     std::fs::read(format!(
-        "{}/../../fixtures/{name}",
+        "{}/../../fixtures/packages/{name}",
         env!("CARGO_MANIFEST_DIR")
     ))
         .unwrap_or_else(|error| panic!("fixture {name}: {error}"))
@@ -1668,7 +1668,7 @@ fn mutate_second_rank_chunk(manifest: &[u8]) -> Vec<u8> {
 
 fn tp2_key() -> [u8; 32] {
     let raw = std::fs::read(format!(
-        "{}/../../fixtures/publisher-abi5-fixture.json",
+        "{}/../../fixtures/packages/publisher-abi5-fixture.json",
         env!("CARGO_MANIFEST_DIR")
     ))
     .unwrap();

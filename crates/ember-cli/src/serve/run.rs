@@ -158,7 +158,9 @@ pub(crate) fn peer_closed(stream: &std::net::TcpStream) -> bool {
 /// Per-server request defaults, so the handler needs no captured environment.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Defaults {
-    pub(crate) max_new_tokens: i64,
+    /// Operator cap on the output budget; `None` leaves it to the request and
+    /// the declared window.
+    pub(crate) max_new_tokens: Option<i64>,
     pub(crate) temperature: f32,
     pub(crate) top_p: f32,
     pub(crate) top_k: i32,
@@ -471,7 +473,7 @@ pub(crate) fn serve(
     namespace: &str,
     port: u16,
     prefix_tokens: Option<usize>,
-    max_new_tokens: i64,
+    max_new_tokens: Option<i64>,
     temperature: f32,
     audio_silence_rms: f32,
     top_p: f32,
@@ -486,6 +488,13 @@ pub(crate) fn serve(
     // A server launched as a background job inherits SIGINT ignored; without
     // this call `kill -INT` never reached Ember.
     shutdown::install()?;
+    if let Some(cap) = max_new_tokens {
+        anyhow::ensure!(
+            cap > 0,
+            "--max-new-tokens must be a positive integer (got {cap}); omit it to serve \
+             the remaining window this boot backs"
+        );
+    }
     // Deterministic diagnostic mode: every scheduling input below is forced to
     // the value that makes the boot a function of the request sequence. The
     // default path shadows nothing and stays byte-identical.

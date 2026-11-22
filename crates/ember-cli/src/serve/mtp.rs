@@ -464,7 +464,8 @@ impl Serving {
     /// The row comes from [`Self::mtp_rung_header`]: the rung's own frame **and
     /// the ladder's own physical slot**. The completion table is per slot, so a
     /// lane at slot ≥ 1 that read the table's base validated its restore
-    /// against lane 0's record.
+    /// against lane 0's record. A copy the request would refuse is copied
+    /// again first ([`settle_state_transfer_row`]).
     pub(crate) fn mtp_state_transfer_refusal(
         &self,
         state: &MtpPrefillState,
@@ -496,11 +497,13 @@ impl Serving {
         ) else {
             return Ok(None);
         };
-        let row = self
-            .mtp_rung_header(state.slot, k, report, kind, facts)
-            .with_context(|| {
-                format!("the {} MTP completion row could not be read", report.graph)
-            })?;
+        let read = || {
+            self.mtp_rung_header(state.slot, k, report, kind, facts)
+                .with_context(|| {
+                    format!("the {} MTP completion row could not be read", report.graph)
+                })
+        };
+        let row = settle_state_transfer_row(kind, &state.resume, facts, read()?, read)?;
         Ok(self.mtp_state_transfer_row(&state.resume, report, kind, &row, generated))
     }
 
@@ -1072,26 +1075,15 @@ impl Serving {
             return Ok(());
         }
         if k == state.last_prefill {
-            let header = crate::session::read_record_header(&self.s, state.slot)?;
-            if header.status == 3 || header.error != 0 {
-                anyhow::bail!(
-                    "MTP admission failed: status {} error {}",
-                    header.status,
-                    header.error
-                );
-            }
-            let record = crate::session::read_completion_record(&self.s, state.slot)?;
-            // The admission row is this request's only when its generation
-            // matches. A reused slot may still hold the previous request's
-            // publication, and committing it would answer another prompt.
-            if record.generation != state.resume.generation {
-                anyhow::bail!(
-                    "MTP admission row for slot {} names generation {}, expected {}",
-                    state.slot,
-                    record.generation,
-                    state.resume.generation
-                );
-            }
+            // The row is read from the frame this rung staged; a copy the
+            // admission would refuse is copied again before it is decided.
+            let record = crate::session::read_admission_record(
+                &self.s,
+                state.reports[k].frame,
+                state.slot,
+                state.resume.generation,
+                state.prompt_len,
+            )?;
             // ABI-4 field 4 is the sampled admission token. The pending slot
             // can hold a stale positive word from an earlier use of the row;
             // the dense path guards against exactly that, and an MTP lane must
@@ -1598,10 +1590,25 @@ impl Serving {
             let t_read = std::time::Instant::now();
             let layout = crate::session::record_layout(&self.s.plan)
                 .ok_or_else(|| anyhow::anyhow!("the package declares no completion table"))?;
-            let frame = crate::session::record_frame(&self.s, &layout);
-            let record = crate::session::read_completion_record_at(&self.s, Some(frame), 0)
-                .with_context(|| format!("reading {} completion record", plan.named.name))?;
-            let pending_word = crate::session::read_pending(&self.s, 0);
+            // A copy whose record fails its check, or is not a later
+            // publication for this lane, is copied again before the commit
+            // refuses it.
+            let copy = || -> Result<_> {
+                let frame = crate::session::record_frame(&self.s, &layout);
+                let record = crate::session::read_completion_record_at(&self.s, Some(frame), 0);
+                Ok((frame, record, crate::session::read_pending(&self.s, 0)))
+            };
+            let (generation, after) = (lane.lane.generation, lane.lane.last_sequence);
+            let stale = |(_, record, _): &(usize, Result<ember_core::mtp::Record>, i64)| {
+                usize::from(!record.as_ref().is_ok_and(|record| {
+                    record.generation == generation
+                        && after.is_none_or(|last| record.sequence > last)
+                }))
+            };
+            let (frame, record, pending_word) =
+                crate::session::settle_read("spec-single", copy()?, stale, copy)?;
+            let record =
+                record.with_context(|| format!("reading {} completion record", plan.named.name))?;
             let record_trace = std::env::var("EMBER_TRACE_TOKENS").is_ok();
             // The two optional frames are the same launch's sidecars, read from
             // the same frame the completion row came from. `proposal_confidence`
@@ -3698,18 +3705,49 @@ impl Serving {
         self.serve_ple();
         // One copy of the completion table for the whole wave. Every lane in
         // this launch wrote the same frame; the row key is the physical request
-        // slot staged into `row_slot_ids`.
+        // slot staged into `row_slot_ids`. A copy in which a submitted lane's
+        // row is not a later publication for that lane is copied again, with
+        // the pending words, before the commit refuses it.
         let t_read = std::time::Instant::now();
         self.spec_boundary_waits.readbacks = self.spec_boundary_waits.readbacks.saturating_add(1);
-        let (layout, frame_index, table) = crate::session::read_completion_table(&self.s)?;
+        let copy = || -> Result<_> {
+            let (layout, frame_index, table) = crate::session::read_completion_table(&self.s)?;
+            let pending: Vec<i64> = group
+                .iter()
+                .map(|lane| crate::session::read_pending(&self.s, lane.slot))
+                .collect();
+            Ok((layout, frame_index, table, pending))
+        };
+        let stale = |(layout, frame, table, _): &(
+            ember_core::completion::RecordLayout,
+            usize,
+            Vec<u8>,
+            Vec<i64>,
+        )| {
+            plan.lengths
+                .iter()
+                .zip(lanes.iter().zip(group))
+                .filter(|(length, (lane, live))| {
+                    length.is_some()
+                        && usize::try_from(live.slot).is_ok_and(|slot| {
+                            !crate::session::round_row_follows(
+                                table,
+                                layout,
+                                *frame,
+                                slot,
+                                lane.lane.generation,
+                                lane.lane.last_sequence,
+                            )
+                        })
+                })
+                .count()
+        };
+        let (layout, frame_index, table, pending) =
+            crate::session::settle_read("spec-wave", copy()?, stale, copy)?;
         self.spec_boundary_waits.readbacks = self
             .spec_boundary_waits
             .readbacks
             .saturating_add(u32::try_from(group.len()).unwrap_or(u32::MAX));
-        let pending: Vec<i64> = group
-            .iter()
-            .map(|lane| crate::session::read_pending(&self.s, lane.slot))
-            .collect();
         self.spec_stage_us = stage_us;
         self.spec_sync_us = sync_us;
         self.spec_read_us = u64::try_from(t_read.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -4509,13 +4547,19 @@ impl Serving {
         };
         self.spec_post_sync_tail.read()?;
         self.spec_post_sync_reads = self.spec_post_sync_reads.saturating_add(1);
-        let read = self.read_spec_round(&inflight, lane.slot, table)?;
-        let read_us = read.read_us;
-        let record_trace = std::env::var("EMBER_TRACE_TOKENS").is_ok();
         let mut sidecar = lane
             .mtp
             .clone()
             .ok_or_else(|| anyhow::anyhow!("the pipelined lane lost its sidecar"))?;
+        let read = self.read_spec_round(
+            &inflight,
+            lane.slot,
+            table,
+            sidecar.lane.generation,
+            sidecar.lane.last_sequence,
+        )?;
+        let read_us = read.read_us;
+        let record_trace = std::env::var("EMBER_TRACE_TOKENS").is_ok();
         inflight.plan.named.apply_commit_lag(&mut sidecar.limits);
         let records = crate::mtp_batch::WaveRecords::new(read.layout, &read.table);
         let wave = vec![crate::mtp_batch::WaveLane::submitted(

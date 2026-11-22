@@ -191,6 +191,28 @@ pub(crate) fn state_transfer_refusal(
     }
 }
 
+/// Settle a state-transfer row before [`state_transfer_refusal`] decides it.
+///
+/// A copy this request would refuse is copied again
+/// ([`crate::session::settle_read`], site `state-transfer`): under relaxed
+/// ordering the waited copy can still hold the staging buffer's previous
+/// bytes, whose generation or sequence names an earlier launch (see
+/// `session::settle`). The caller decides the returned copy with its own
+/// unchanged refusal, so a row that stays refused after the bound is refused
+/// exactly as the first copy would have been.
+pub(crate) fn settle_state_transfer_row(
+    kind: u64,
+    resume: &crate::contract_stage::Resume,
+    facts: ember_core::completion::StateTransferFacts,
+    first: ember_core::completion::RecordHeader,
+    recopy: impl FnMut() -> Result<ember_core::completion::RecordHeader>,
+) -> Result<ember_core::completion::RecordHeader> {
+    let refused = |row: &ember_core::completion::RecordHeader| {
+        usize::from(state_transfer_refusal(kind, resume, row, facts).is_some())
+    };
+    crate::session::settle_read("state-transfer", first, refused, recopy)
+}
+
 /// A state-transfer launch published a completion row this request cannot use
 /// on a boot that cannot re-plan the request as a full prefill.
 ///
@@ -252,5 +274,83 @@ impl std::error::Error for WorldRestoreRefused {}
 pub(crate) fn trace_completion(id: &str, out: &[u32]) {
     if std::env::var("EMBER_TRACE_COMPLETION").is_ok() {
         serve_out!("[ completion ] id={id} tokens={out:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract_stage::{kind, Resume};
+    use ember_core::completion::{RecordHeader, StateTransferFacts};
+    use std::collections::VecDeque;
+
+    /// The facts an init rung of request generation 7 expects.
+    const FACTS: StateTransferFacts = StateTransferFacts {
+        generation: 7,
+        sequence: 12,
+        consumed: 0,
+        generated: 0,
+    };
+
+    fn resume() -> Resume {
+        Resume {
+            prefix_len: 0,
+            prefix_slot: 0,
+            snapshot_slot: 1,
+            generation: FACTS.generation,
+            page_base: 0,
+        }
+    }
+
+    /// The finished init row request `generation` published.
+    fn row(generation: i64) -> RecordHeader {
+        RecordHeader {
+            generation,
+            sequence: FACTS.sequence,
+            consumed: FACTS.consumed,
+            generated: FACTS.generated,
+            sampled: -1,
+            status: 2,
+            error: 0,
+            reserved: 0,
+        }
+    }
+
+    /// Settle `copies` in order, then decide the settled copy as every caller
+    /// does. Returns the refusal and the copies never taken.
+    fn decide(copies: Vec<RecordHeader>) -> (Option<String>, usize) {
+        let mut queue = VecDeque::from(copies);
+        let first = queue.pop_front().expect("a first copy");
+        let row = settle_state_transfer_row(kind::INIT, &resume(), FACTS, first, || {
+            queue
+                .pop_front()
+                .ok_or_else(|| anyhow::anyhow!("no copy scripted"))
+        })
+        .expect("every recopy is scripted");
+        let refusal = state_transfer_refusal(kind::INIT, &resume(), &row, FACTS);
+        (refusal.map(|refusal| refusal.to_string()), queue.len())
+    }
+
+    /// A 32k prefill was refused with
+    /// `state-transfer completion generation 6 != expected 7` and the world
+    /// aborted. A copy that still holds the previous request's row is copied
+    /// again, and the fresh copy is accepted.
+    #[test]
+    fn a_state_transfer_copy_that_names_the_previous_generation_is_copied_again() {
+        assert_eq!(decide(vec![row(6), row(7)]), (None, 0));
+    }
+
+    /// A row that never names this generation is refused after the bound, with
+    /// the message the unsettled read gave.
+    #[test]
+    fn a_state_transfer_row_of_another_generation_is_refused_after_the_bound() {
+        let limit = usize::try_from(crate::session::RECOPY_LIMIT).expect("a small bound");
+        assert_eq!(
+            decide(vec![row(6); limit + 2]),
+            (
+                Some("state-transfer completion generation 6 != expected 7".to_string()),
+                1
+            )
+        );
     }
 }

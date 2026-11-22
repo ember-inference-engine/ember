@@ -134,7 +134,18 @@ fn a_four_rank_world_forces_the_completions_single_path_onto_one_ladder() {
         .iter()
         .map(|serving| {
             serving
-                .plan_ladder(31, 4, &resume, &[], None, false, !serving.world, 16, false)
+                .plan_ladder(
+                    31,
+                    4,
+                    &resume,
+                    &[],
+                    None,
+                    false,
+                    !serving.world,
+                    16,
+                    false,
+                    true,
+                )
                 .expect("world ladder")
                 .0
         })
@@ -147,7 +158,7 @@ fn a_four_rank_world_forces_the_completions_single_path_onto_one_ladder() {
         );
     }
     let control_names = control
-        .plan_ladder(31, 4, &resume, &[], None, false, true, 16, false)
+        .plan_ladder(31, 4, &resume, &[], None, false, true, 16, false, true)
         .expect("control ladder")
         .0;
     assert!(
@@ -768,7 +779,7 @@ fn production_handle_request_image_chat_admits_media_at_the_sink() {
         .map(|ch| ids[&ch.chars().next().unwrap()])
         .collect::<Vec<_>>();
     let mut serving = replay_serving(false, &tokens, true);
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
     let (buffered, content, finish, _frames) = handle_buffered_and_stream(
         &mut serving,
         "/v1/chat/completions",
@@ -807,7 +818,7 @@ fn production_handle_request_dsv41_image_chat_admits_the_row_major_span() {
         .map(|ch| ids[&ch.chars().next().unwrap()])
         .collect::<Vec<_>>();
     let mut serving = replay_dsv41_serving(&tokens, false);
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
     let body = response_body(&run_handle_request(
         &mut serving,
         "/v1/chat/completions",
@@ -842,7 +853,7 @@ fn a_live_dsv41_image_request_builds_the_chat_input_by_declared_placeholder_id()
     let serving = replay_dsv41_live_serving(&[1], false);
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/vision/half_left-384.png"
+        "/../../fixtures/api/half_left-384.png"
     );
     let body = serde_json::json!({
         "messages": [{"role": "user", "content": [{"type": "text", "text": "what do you see?"},
@@ -889,7 +900,7 @@ fn production_handle_request_serves_the_live_packages_image_marker_by_id() {
         .stage_prefill = true;
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/vision/half_left-384.png"
+        "/../../fixtures/api/half_left-384.png"
     );
     let reply = run_handle_request(
         &mut serving,
@@ -1629,7 +1640,7 @@ fn production_handle_request_dsv41_two_images_accumulate_feature_rows() {
         .map(|ch| ids[&ch.chars().next().unwrap()])
         .collect::<Vec<_>>();
     let mut serving = replay_dsv41_serving(&tokens, false);
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
     let body = response_body(&run_handle_request(
         &mut serving,
         "/v1/chat/completions",
@@ -2923,7 +2934,7 @@ fn contract_mode_requires_a_declared_window() {
 /// their usual precedence.
 #[test]
 fn a_template_less_boot_selects_contract_staging() {
-    let template = Path::new("fixtures/frame-protocol-nomtp.log");
+    let template = Path::new("capture.log");
     assert!(
         contract_staging_selected(false, None),
         "no template: the declarations are the only staging source"
@@ -2944,10 +2955,11 @@ fn a_template_less_boot_selects_contract_staging() {
 fn omitted_budget_and_context_seam_agree_at_the_boundary() {
     let declared = 131_072u64;
     assert!(
-        effective_budget(None, 64, declared, 131_072, true).is_err(),
+        effective_budget(None, None, declared, declared, 131_072, true).is_err(),
         "prompt fills the window: no output room"
     );
-    let budget = effective_budget(None, 64, declared, 131_048, true).expect("24 remain");
+    let budget =
+        effective_budget(None, None, declared, declared, 131_048, true).expect("24 remain");
     assert_eq!(budget, 24);
     assert!(
         context_refusal(131_048, budget, declared, 128, Some(2_000), 0).is_none(),

@@ -3600,15 +3600,16 @@ mod tests {
     /// returns `PlanTimeout`, rank B launches the step for the same key, and
     /// the board aborts on the next key because A never incremented `readers`.
     ///
-    /// This is the earlier checker's deterministic window: rank 0's 30 ms deadline
-    /// fires while rank 1's 40 ms `decide` holds the mutex.
+    /// This is the deterministic window: rank 0's 300 ms deadline fires while
+    /// rank 1's 600 ms `decide` holds the mutex. Rank 1 has 290 ms to arrive,
+    /// and a decision started in that time outlasts the deadline.
     #[test]
     fn a_decided_round_is_never_failed_for_a_late_waiter() {
         fn slow_plan_step(reports: &[StepReport]) -> StepPlan {
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(600));
             plan_step(reports)
         }
-        let board: Arc<StepBoard> = PlanBoard::new(2, Duration::from_millis(30), slow_plan_step);
+        let board: Arc<StepBoard> = PlanBoard::new(2, Duration::from_millis(300), slow_plan_step);
         let first = {
             let board = Arc::clone(&board);
             std::thread::spawn(move || board.report(0, 7, report(7, &[lane(0, 0)])))

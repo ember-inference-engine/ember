@@ -79,11 +79,11 @@ fn native_stream_holds_back_a_multibyte_tail_without_panicking() {
 }
 
 /// The recorded reference stream for a thinking turn that calls a tool:
-/// `fixtures/deepseek-recipe/streams.json`'s `reasoning_then_tool_call`,
+/// `fixtures/deepseek/recipe/streams.json`'s `reasoning_then_tool_call`,
 /// the pinned external encoder's own segment list (plain/added provenance).
 pub(crate) fn recorded_native_turn() -> serde_json::Value {
     let streams: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../fixtures/deepseek-recipe/streams.json"
+        "../../../../../fixtures/deepseek/recipe/streams.json"
     ))
     .expect("recipe stream fixtures");
     streams
@@ -3353,7 +3353,7 @@ fn an_image_above_the_decoded_buffer_budget_is_refused_before_decoding() {
     );
 
     // A normal fixture still decodes at the same budget.
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
     let req = serde_json::json!({"image_path": path});
     let images =
         request_images(&req, true, 4, false, "/v1/chat/completions").expect("a 64x64 fixture fits");
@@ -3487,7 +3487,7 @@ fn two_images_are_accepted_when_the_package_declares_room() {
     assert!(message.contains("100-row"), "{message}");
 
     // The raw reader accepts the same two images and returns them in order.
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
     let req = serde_json::json!({"images": [path, path]});
     let decoded = request_images(&req, true, 4, false, "/v1/chat/completions")
         .expect("two images fit the raw reader");
@@ -3500,7 +3500,7 @@ fn two_images_are_accepted_when_the_package_declares_room() {
 /// read, preserving its documented `contract_required` precedence.
 #[test]
 fn images_above_the_effective_maximum_are_refused_from_the_raw_json_before_decoding() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
     let five = serde_json::json!({"images": [path, path, path, path, path]});
     let err = request_images(&five, true, 4, false, "/v1/chat/completions")
         .expect_err("five images exceed four");
@@ -3556,7 +3556,7 @@ fn a_package_without_vision_graphs_keeps_a_one_image_raw_bound() {
     );
     assert_eq!(raw_image_limit(true, 4), 4, "vision package: declared cap");
 
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
     let two = serde_json::json!({"images": [path, path]});
     let err = request_images(
         &two,
@@ -3598,7 +3598,7 @@ fn a_declared_count_wider_than_the_server_rail_is_bounded_before_reading() {
     assert!(refusal.message().contains("server's maximum"));
 
     // The rail is inclusive: exactly the rail is not a count refusal.
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
     let at_rail = serde_json::json!({"images": vec![path; MAX_REQUEST_IMAGES]});
     assert_eq!(
         request_images(&at_rail, true, 64, false, "/v1/chat/completions")
@@ -3655,7 +3655,7 @@ fn the_early_contract_refusal_maps_to_422_contract_required() {
 
 #[test]
 fn image_paths_are_regular_files_within_the_read_cap() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
     let bytes = read_image_file(path).expect("the fixture is a regular file");
     assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 

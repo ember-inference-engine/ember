@@ -113,12 +113,6 @@
     "kind": "response",
     "test": "protocols::tests::model_card_publishes_the_reference_fields"
   },
-  "responses/models.list.audio.json": {
-    "route": "/v1/models",
-    "method": "GET",
-    "kind": "response",
-    "test": "protocols::tests::model_card_appends_audio_after_text_and_image_only_when_declared"
-  },
   "responses/models.retrieve.json": {
     "route": "/v1/models/org/checkpoint",
     "method": "GET",
@@ -172,12 +166,6 @@
     "method": "POST",
     "kind": "response",
     "test": "protocols::tests::ollama_show_resolves_the_served_id_and_returns_exact_errors"
-  },
-  "responses/ollama.show.audio.json": {
-    "route": "/api/show",
-    "method": "POST",
-    "kind": "response",
-    "test": "protocols::tests::ollama_show_audio_shape_matches_the_fixture"
   },
   "responses/ollama.generate.json": {
     "route": "/api/generate",

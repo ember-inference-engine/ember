@@ -9,7 +9,7 @@ use super::*;
 /// a normal turn with no control follows the thinking-on default.
 #[test]
 fn the_reasoning_gate_follows_the_rendered_control() {
-    let asset = include_str!("../../../../../fixtures/deepseek-encoder/deepseek_encoder.json");
+    let asset = include_str!("../../../../../fixtures/deepseek/encoder/deepseek_encoder.json");
     let chat =
         crate::chat_frontend::ChatFrontend::select(None, "<｜Assistant｜>", Some(asset.as_bytes()));
     let thinking_true = serde_json::json!({"thinking": true});
@@ -172,7 +172,7 @@ fn a_named_tool_choice_filters_declarations_only_for_dsml() {
         "a non-DSML template keeps every declaration: {qwen_prompt}"
     );
 
-    let asset = include_str!("../../../../../fixtures/deepseek-encoder/deepseek_encoder.json");
+    let asset = include_str!("../../../../../fixtures/deepseek/encoder/deepseek_encoder.json");
     let dsml =
         crate::chat_frontend::ChatFrontend::select(None, "<｜Assistant｜>", Some(asset.as_bytes()));
     let mut opts = ember_core::RenderOptions {
@@ -1767,7 +1767,7 @@ fn an_empty_stop_is_refused_before_the_completion_sink() {
 /// sink emits the empty-stop frames and terminal stop reason.
 #[test]
 fn single_request_sink_contract_image_chat_emits_stop_frames() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
     let req = serde_json::json!({
         "messages": [{"role": "user", "content": "describe"}],
         "image_path": path,
@@ -2096,7 +2096,7 @@ pub(crate) fn replay_dsv41_serving(tokens: &[u32], stopped: bool) -> Serving {
         None,
         "<｜Assistant｜>",
         Some(include_bytes!(
-            "../../../../../fixtures/deepseek-encoder/deepseek_encoder.json"
+            "../../../../../fixtures/deepseek/encoder/deepseek_encoder.json"
         )),
     );
     assert!(serving.chat.supports_images());
@@ -2211,7 +2211,7 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         lane_attn_available: false,
         feature_slots: FeatureSlotPool::new(1),
         defaults: Defaults {
-            max_new_tokens: 64,
+            max_new_tokens: None,
             temperature: 0.7,
             top_p: 0.95,
             top_k: 20,

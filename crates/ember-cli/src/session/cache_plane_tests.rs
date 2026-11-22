@@ -266,7 +266,7 @@ fn the_cache_name_fallback_sizes_an_ignition_plane() {
 fn a_payload2_no_alias_kv_plane_maps_its_full_declared_geometry() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/abi5-payload2-noalias-kv.safetensors"
+        "/../../fixtures/packages/abi5-payload2-noalias-kv.safetensors"
     );
     let pkg = ember_core::Package::open(std::path::Path::new(path)).unwrap();
     let meta = pkg.metadata().unwrap();

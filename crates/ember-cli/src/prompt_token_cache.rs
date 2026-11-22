@@ -434,8 +434,9 @@ impl PromptTokenCache {
             .map(|(ids, at, _)| (ids, at))
     }
 
-    /// [`encode`](Self::encode) with a second optional byte offset (the end of
-    /// the leading system preamble); its token index is the third element.
+    /// [`encode`](Self::encode) (its `#[cfg(test)]` convenience wrapper) with a
+    /// second optional byte offset (the end of the leading system preamble);
+    /// its token index is the third element.
     /// A byte offset that is not a token edge yields `None` for that second
     /// boundary instead of failing the request, because only the session
     /// ladder's `boundary` is mandatory.
@@ -800,7 +801,7 @@ mod tests {
     fn tokenizer() -> Tokenizer {
         let zst = std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures/deepseek-recipe/tokenizer.json.zst"),
+                .join("../../fixtures/deepseek/recipe/tokenizer.json.zst"),
         )
         .expect("read tokenizer fixture");
         let json = zstd::stream::decode_all(&zst[..]).expect("decompress tokenizer fixture");

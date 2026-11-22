@@ -139,14 +139,17 @@ pub struct RenderedPrompt {
     /// full-fidelity checkpoint vectors, a Jinja template, a literal
     /// completion).
     pub replay_end: Option<usize>,
-    /// Byte offset just past the last leading system message, when the
-    /// conversation opens with at least one.
+    /// Byte offset just past the last leading system message of the rendered
+    /// conversation, when that conversation opens with at least one.
     ///
     /// This is the part every session rendered from the same harness preamble
     /// reproduces before its first user turn. A first-turn session checkpoint
     /// can store it instead of the page boundary past its own user message,
     /// which is what lets a later session share the head even when the task
-    /// differs. `None` when the conversation opens with a non-system message
+    /// differs. The offset is recorded after context dropping, so a dropped
+    /// opening can make a later system message the last leading one; the
+    /// store's page-rounded span still has to match the next render's tokens.
+    /// `None` when the rendered conversation opens with a non-system message
     /// or a renderer publishes no byte ranges.
     pub leading_system_end: Option<usize>,
 }
@@ -2266,7 +2269,7 @@ mod tests {
     #[test]
     fn the_asset_document_is_schema_valid() {
         let doc: Json = serde_json::from_str(include_str!(
-            "../../../fixtures/deepseek-encoder/deepseek_encoder.json"
+            "../../../fixtures/deepseek/encoder/deepseek_encoder.json"
         ))
         .unwrap();
         let encoder = DsmlEncoder::from_asset_doc(&doc).unwrap();
@@ -2290,7 +2293,7 @@ mod tests {
         );
         assert_eq!(
             BUILTIN_ENCODER_ASSET,
-            include_bytes!("../../../fixtures/deepseek-encoder/deepseek_encoder.official.json")
+            include_bytes!("../../../fixtures/deepseek/encoder/deepseek_encoder.official.json")
         );
         let encoder = DsmlEncoder::from_builtin_asset();
         assert_eq!(encoder.tag_separator(), " ");

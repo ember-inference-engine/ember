@@ -278,7 +278,6 @@ fn fuzz_serving(
     round_costs: &crate::mtp_serve::RoundCosts,
     dense_costs: &crate::mtp_serve::DenseFallbackPolicy,
 ) -> Serving {
-    let manifest = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
     let mut serving = replay_serving(false, &[], false);
     serving.mtp = true;
     serving.mtp_catalog = Some(catalog.clone());
@@ -293,10 +292,6 @@ fn fuzz_serving(
     serving.generation = 11;
     serving.world = true;
     serving.test_world = Some(Arc::clone(world));
-    serving.contracts.model = ember_core::Metadata::parse(manifest, u64::MAX)
-        .expect("the gb202 manifest")
-        .model_contract()
-        .expect("a model contract");
     serving
 }
 

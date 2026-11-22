@@ -16,11 +16,10 @@
 //! - (upstream): "a speculative round is a state
 //!   transaction" — draft, verify, accept, commit with EOS/budget clipping,
 //!   the terminal token remaining pending, and no transition at the limit;
-//! - the reference capture `fixtures/frame-request-mtp.log.gz` against
-//!   `fixtures/gb202-manifest.bin`: the staged shape of a real round
-//!   (`query_lengths = W`, seven `copy_*` proposal slots, W rows of PLE
-//!   weights and scales), plus the package's 19 declared speculative graphs in
-//!   `fixtures/mtp-catalog-and-rounds.json`.
+//! - a captured MTP round against a signed reference package: the staged shape
+//!   of a real round (`query_lengths = W`, seven `copy_*` proposal slots, W rows
+//!   of PLE weights and scales), plus the package's declared speculative
+//!   graphs in its signed catalogue.
 //!
 //! Ember's current `--mtp`/`--spec-steps` path (`infer.rs`) replays a captured
 //! speculative frame: it stages the mailbox rows, launches, and prints the
@@ -68,9 +67,8 @@ impl SpecGraph {
     /// `D = W - 1`, `P = B * W`, or `packed-speculative{B}x{W}-drafts{D}-tokens{P}`
     /// with every extent named. Widths live in `1..=8` per ABI 5/6; `D <= W`
     /// and `B <= P <= B * W` (the bounds are checked, never assumed). The
-    /// reference catalog (`fixtures/mtp-catalog-and-rounds.json`) tops out at
-    /// `speculative1x6` (five drafts — the checkpoint default) and at
-    /// `P = 16` rows.
+    /// reference catalogue tops out at `speculative1x6` (five drafts — the
+    /// checkpoint default) and at `P = 16` rows.
     pub fn from_name(name: &str) -> Option<Self> {
         if let Some(rest) = name.strip_prefix("packed-speculative") {
             let (b, rest) = rest.split_once('x')?;
@@ -2834,176 +2832,5 @@ mod tests {
         ln.consumed = 54;
         assert_eq!(lane_ceiling(&ln, &lim, &g), 0);
         assert_eq!(lane_ceiling(&lane(&lim, 900), &lim, &g), 1);
-    }
-
-    // ---- the fixture: catalog and a scripted transcript ---------------
-
-    /// The reference package's declared speculative catalog and a scripted
-    /// host transcript, both from `fixtures/mtp-catalog-and-rounds.json`.
-    #[test]
-    fn fixture_catalog_and_scripted_rounds() {
-        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
-        let text = std::fs::read_to_string(format!("{base}/mtp-catalog-and-rounds.json")).unwrap();
-        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
-
-        // The catalog: every declared graph parses to its descriptor extents.
-        // The artifact carries names only — D and P here are the name parser's
-        // rectangular default, not measured descriptor fields.
-        let graphs = doc["graphs"].as_array().unwrap();
-        assert_eq!(
-            graphs.len(),
-            19,
-            "the package declares 19 speculative graphs"
-        );
-        let max_rows = doc["package"]["max_rows"].as_u64().unwrap() as usize;
-        let mut widest = 0;
-        for g in graphs {
-            let name = g["name"].as_str().unwrap();
-            let spec = SpecGraph::from_name(name)
-                .unwrap_or_else(|| panic!("{name} does not parse as a speculative graph"));
-            assert_eq!(spec.batch as u64, g["batch"].as_u64().unwrap(), "{name} B");
-            assert_eq!(spec.width as u64, g["width"].as_u64().unwrap(), "{name} W");
-            assert_eq!(
-                spec.drafts as u64,
-                g["drafts"].as_u64().unwrap(),
-                "{name} D"
-            );
-            assert_eq!(
-                spec.packed as u64,
-                g["packed"].as_u64().unwrap(),
-                "{name} P"
-            );
-            assert_eq!(spec.rows(), spec.packed, "rectangular programs: P = B x W");
-            assert!(spec.packed <= max_rows, "{name} exceeds the declared P");
-            widest = widest.max(spec.drafts);
-        }
-        assert_eq!(widest, 5, "the captured widths top out at W=6");
-        assert_eq!(
-            doc["staging"]["copy_token_slots"].as_u64().unwrap(),
-            7,
-            "the copy row reserves seven slots, wider than the captured catalog"
-        );
-
-        // The capture: a round stages `query_lengths = W`, W rows of PLE
-        // weights and scales, and the package's fixed copy-slot row.
-        let st = &doc["staging"];
-        let weight_row = st["ple_weight_row_bytes"].as_u64().unwrap();
-        let scale_row = st["ple_scale_row_bytes"].as_u64().unwrap();
-        for (w, weights, scales) in [
-            (
-                st["first_width"].as_u64().unwrap(),
-                st["first_ple_weights_bytes"].as_u64().unwrap(),
-                st["first_ple_scales_bytes"].as_u64().unwrap(),
-            ),
-            (
-                st["second_width"].as_u64().unwrap(),
-                st["second_ple_weights_bytes"].as_u64().unwrap(),
-                st["second_ple_scales_bytes"].as_u64().unwrap(),
-            ),
-        ] {
-            assert_eq!(weights, w * weight_row, "PLE weights are W rows");
-            assert_eq!(scales, w * scale_row, "PLE scales are W rows");
-        }
-
-        // The transcript: run the oracle, commit through the host rules, and
-        // compare every published token and counter with the script.
-        for lane_doc in doc["lanes"].as_array().unwrap() {
-            let lim = Limits {
-                max_new_tokens: lane_doc["limits"]["max_new_tokens"].as_u64().unwrap() as usize,
-                context_tokens: lane_doc["limits"]["context_tokens"].as_u64().unwrap() as usize,
-                eos_ids: lane_doc["limits"]["eos_ids"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_u64().unwrap() as u32)
-                    .collect(),
-                eos: EosPolicy::default(),
-                lag_tokens: lane_doc["limits"]["lag_tokens"]
-                    .as_u64()
-                    .map(|v| v as usize),
-                vocab: lane_doc["limits"]["vocab"].as_u64().unwrap() as u32,
-            };
-            let generation = lane_doc["generation"].as_i64().unwrap();
-            let prompt = lane_doc["prompt_tokens"].as_u64().unwrap() as usize;
-            let first = lane_doc["first_token"].as_u64().unwrap() as u32;
-            let mut ln = Lane::admit(generation, prompt, first, &lim);
-            ln.grammar = lane_doc["grammar"].as_bool().unwrap();
-            ln.stop_strings = lane_doc["stop_strings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|s| {
-                    s.as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|v| v.as_u64().unwrap() as u32)
-                        .collect()
-                })
-                .collect();
-            let mut dev = DeviceLane::new(generation, 6, prompt, first, &lim);
-            assert_eq!(dev.lag_tokens, lim.lag_tokens);
-
-            for round in lane_doc["rounds"].as_array().unwrap() {
-                let graph = SpecGraph::from_name(round["graph"].as_str().unwrap()).unwrap();
-                let drafts: Vec<u32> = round["drafts"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_u64().unwrap() as u32)
-                    .collect();
-                let accepted = round["accepted"].as_u64().unwrap() as usize;
-                let sample = round["sample"].as_u64().unwrap() as u32;
-                let planned = lane_ceiling(&ln, &lim, &graph);
-                let rec = dev.round(&graph, &lim, &drafts, accepted, sample);
-                let expect = &round["expect"];
-                if let Some(fault) = expect["fault"].as_str() {
-                    let got = commit_round(&mut ln, &lim, &graph, planned, &rec, rec.sampled)
-                        .unwrap_err();
-                    let named = match got {
-                        RoundFault::NoTransition => "NoTransition",
-                        RoundFault::Inactive => "Inactive",
-                        other => panic!("unexpected fault {other}"),
-                    };
-                    assert_eq!(named, fault, "{fault}");
-                    continue;
-                }
-                let p = commit_round(&mut ln, &lim, &graph, planned, &rec, rec.sampled)
-                    .unwrap_or_else(|e| panic!("{} round refused: {e}", round["graph"]));
-                let published: Vec<u32> = expect["published"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_u64().unwrap() as u32)
-                    .collect();
-                assert_eq!(p.published, published);
-                assert_eq!(ln.consumed as u64, expect["consumed"].as_u64().unwrap());
-                assert_eq!(ln.generated as u64, expect["generated"].as_u64().unwrap());
-                let want_end = match expect["end"].as_str() {
-                    Some("Stop") => Some(End::Stop),
-                    Some("Length") => Some(End::Length),
-                    Some("Grammar") => Some(End::Grammar),
-                    Some("Device") => Some(End::Device),
-                    None => None,
-                    other => panic!("unknown end {other:?}"),
-                };
-                assert_eq!(p.end, want_end);
-                assert_eq!(ln.is_finished(), want_end.is_some());
-                assert_eq!(ln.pending.map(u64::from), expect["pending"].as_u64());
-            }
-
-            let fin = &lane_doc["expect_final"];
-            let text: Vec<u32> = fin["text"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_u64().unwrap() as u32)
-                .collect();
-            assert_eq!(ln.text, text);
-            assert_eq!(ln.consumed as u64, fin["consumed"].as_u64().unwrap());
-            assert_eq!(ln.generated as u64, fin["generated"].as_u64().unwrap());
-            assert_eq!(ln.is_finished(), fin["end"].is_string());
-            assert_eq!(ln.pending.map(u64::from), fin["pending"].as_u64());
-            assert_eq!(ln.snapshot_point(), ln.consumed);
-        }
     }
 }

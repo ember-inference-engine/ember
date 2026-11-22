@@ -1,11 +1,11 @@
 //! Prompt conformance for DeepSeek V4.1 Flash against the official runtime.
 //!
-//! The fixture in `fixtures/dsv41-prompt-golden/` is the output of
+//! The fixture in `fixtures/deepseek/prompt-golden/` is the output of
 //! `NVIDIA/hyperflare-inference` at `18b16e17` (`helios/src/frontend/
 //! deepseek.rs` plus the server lowering), run on CPU with the checkpoint's
 //! V4.1 tokenizer. Every expected token id and every expected error text in
 //! `expected.json` was produced by that code; the harness that produced them
-//! is committed as `fixtures/dsv41-prompt-golden/`. Stable `972e28e4` is
+//! is committed as `fixtures/deepseek/prompt-golden/`. Stable `972e28e4` is
 //! byte-identical for the frontend, role-normalisation, stop and request
 //! files, so the rows apply to both commits (only `model/contract.rs` differs,
 //! in contract validation).
@@ -36,7 +36,7 @@ use serde_json::Value;
 
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/dsv41-prompt-golden")
+        .join("../../fixtures/deepseek/prompt-golden")
         .join(name)
 }
 

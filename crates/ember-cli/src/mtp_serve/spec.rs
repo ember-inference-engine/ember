@@ -722,6 +722,15 @@ impl NamedSpecGraph {
 }
 
 impl SpeculativeCatalog {
+    /// Build a catalogue directly from named shapes for CPU tests.
+    #[cfg(test)]
+    pub(crate) fn for_tests(graphs: Vec<NamedSpecGraph>) -> Self {
+        Self {
+            graphs,
+            host_staged_engram: false,
+        }
+    }
+
     /// Captured draft depth: the deepest proposal block any graph performs.
     /// A requested depth above this is a ceiling, never a graph invented at
     /// runtime.

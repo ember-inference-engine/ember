@@ -1131,11 +1131,11 @@ mod tests {
     /// description; the equivalence test compares both paths against this one
     /// tokenizer.
     const DSV41_OFFICIAL_ASSET: &str =
-        include_str!("../../../fixtures/deepseek-encoder/deepseek_encoder.official.json");
+        include_str!("../../../fixtures/deepseek/encoder/deepseek_encoder.official.json");
 
     /// The real DeepSeek V4.1 recipe tokenizer, frozen by the fixture generator.
     const DSV41_TOKENIZER_ZST: &[u8] =
-        include_bytes!("../../../fixtures/deepseek-recipe/tokenizer.json.zst");
+        include_bytes!("../../../fixtures/deepseek/recipe/tokenizer.json.zst");
 
     fn dsv41_tokenizer() -> ember_core::Tokenizer {
         let bytes = zstd::stream::decode_all(DSV41_TOKENIZER_ZST)
@@ -1750,7 +1750,7 @@ mod tests {
     /// The checked-in vendored encoder document, the exact bytes a package
     /// carries as its `deepseek_encoder` asset.
     const DSML_ENCODER_ASSET: &str =
-        include_str!("../../../fixtures/deepseek-encoder/deepseek_encoder.json");
+        include_str!("../../../fixtures/deepseek/encoder/deepseek_encoder.json");
 
     #[test]
     fn the_vendored_encoder_asset_selects_the_native_dsml_renderer() {

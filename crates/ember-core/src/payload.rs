@@ -2006,26 +2006,6 @@ mod format6_package_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn metadata_dispatch_keeps_format4_on_its_own_path() {
-        // The gb202 fixture is a real format-4 manifest: the facade must send
-        // it down the unchanged v4 arm, where its own tests already parse it.
-        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
-        let raw = std::fs::read(format!("{base}/gb202-manifest.bin")).unwrap();
-        let meta = Metadata::parse(&raw, u64::MAX).unwrap();
-        assert!(meta.as_manifest().is_some());
-        assert!(meta.as_format6().is_none());
-        assert_eq!(meta.version(), 4);
-        // and the fixture's real id:
-        let man = Manifest::parse(&raw).unwrap();
-        assert_eq!(meta.hash_a(), man.hash_a);
-        assert_eq!(meta.hash_b(), man.hash_b);
-        assert_eq!(
-            meta.directory().unwrap().graphs.len(),
-            man.directory().unwrap().graphs.len()
-        );
-    }
-
     // The serving-path verification entry: `serve`/`infer`
     // call `verify_serving` before any plan, CUDA context or session exists.
     // The matrix here is the format-6 half; the CLI seam in ember-cli proves

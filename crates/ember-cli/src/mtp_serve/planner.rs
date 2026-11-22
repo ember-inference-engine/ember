@@ -1331,15 +1331,7 @@ impl RoundCosts {
         self.arm_observed_at = Some(now);
     }
 
-    /// The median of the fresh round times for `graph`, or `None` when it is
-    /// unmeasured (or every sample is stale).
-    #[cfg(test)]
-    #[must_use]
-    pub fn median(&self, graph: &str) -> Option<u64> {
-        self.median_at(std::time::Instant::now(), graph)
-    }
-
-    /// [`Self::median`] with an explicit clock.
+    /// [`Self::median_at`] with an explicit clock.
     #[must_use]
     pub fn median_at(&self, now: std::time::Instant, graph: &str) -> Option<u64> {
         let entry = self.shapes.get(graph)?;

@@ -1,6 +1,6 @@
 //! Token-exact conformance against `deepseek-ai/deepseek-recipe`.
 //!
-//! The fixtures in `fixtures/deepseek-recipe/` are frozen output of the recipe
+//! The fixtures in `fixtures/deepseek/recipe/` are frozen output of the recipe
 //! encoder and stream processor at commit
 //! `935817c66f5d6e64838f419692545f06787e485f` (MIT). This test runs in the
 //! normal suite without the recipe crates installed.
@@ -21,7 +21,7 @@ use ember_core::tool_parser::{NativeEvent, NativeParser, NativeToolFormat, Parse
 
 pub(crate) fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/deepseek-recipe")
+        .join("../../fixtures/deepseek/recipe")
         .join(name)
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn tokenizer() -> ember_core::Tokenizer {
 }
 
 pub(crate) fn dsml_frontend() -> crate::chat_frontend::ChatFrontend {
-    let encoder = include_str!("../../../fixtures/deepseek-encoder/deepseek_encoder.json");
+    let encoder = include_str!("../../../fixtures/deepseek/encoder/deepseek_encoder.json");
     let front = crate::chat_frontend::ChatFrontend::select(
         None,
         "<｜Assistant｜>",

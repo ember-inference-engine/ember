@@ -221,17 +221,15 @@ pub(crate) fn map_cache_and_patch(
     // page-aliased version and installs it with a patch table, and that is what
     // `cache_planes()` encodes. So the layout is the signal, not the presence of planes.
     let reference_layout = plan_is_reference_layout(&s.plan);
-    // The gb202 layout implies the gb202 table: they were captured from the same boot,
-    // and the package carries no cache pointers of its own (that is what "the cache
-    // lives in the runtime" means). So the reference package keeps working without a
-    // flag, while no other package can ever be handed this table - the layout check
-    // above is what decides. An explicit --patches still wins.
-    const REFERENCE_TABLE: &str = "fixtures/gb202-cache-patches.txt";
+    // A reference-layout package's cache geometry lives in a patch table captured
+    // from the same boot; without its own cache pointers the runtime cannot map
+    // the planes. There is no safe default, so the boot asks for the table.
     let patches = match patches {
         Some(p) => Some(p),
-        None if reference_layout && Path::new(REFERENCE_TABLE).exists() => {
-            serve_out!("[    OK    ] Cache.  gb202 layout: using {REFERENCE_TABLE}");
-            Some(Path::new(REFERENCE_TABLE))
+        None if reference_layout => {
+            anyhow::bail!(
+                "this package's cache layout needs a captured patch table; pass --patches"
+            );
         }
         None => None,
     };

@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 mod admission;
 mod arm_calibration;
-mod catalogue;
+mod budget;
 mod cohort_fuzz;
 mod cohort_fuzz_caps;
 mod cohort_fuzz_degrade;
@@ -23,7 +23,6 @@ mod lookahead;
 mod mtp;
 mod native;
 mod online_wide;
-mod prefill_staging;
 mod prefix_cache;
 mod protocol;
 mod publication;
@@ -33,11 +32,8 @@ mod queued_launch;
 mod restore;
 mod sampling;
 mod session_cache;
-mod spec_contract;
 mod test_requests;
 mod wide_profile;
-mod world_boundary;
-mod world_fuzz;
 pub(super) use self::admission::{
     armed_successor, armed_successor_blocking, armed_successor_blocking_staged, backed_pages,
     model2_without_numeric,

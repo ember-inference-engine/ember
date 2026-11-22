@@ -78,6 +78,10 @@ pub(crate) struct QueuedSpec {
     pub(crate) test_reads: std::collections::VecDeque<SpecRoundRead>,
 }
 
+/// What the pinned pending word holds before its copy lands. No sampler
+/// writes it: a token id is non-negative and the staged sentinel is -1.
+pub(crate) const PENDING_UNLANDED: i64 = i64::MIN;
+
 /// The executable a round may launch on behind `running`: its graph's primary
 /// unless that is the one running, then the twin. `None` when only the running
 /// executable exists, which is the launch that waits a whole round.
@@ -255,13 +259,21 @@ impl Serving {
                 anyhow::bail!("a queued launch needs the boot's pending-word copy");
             };
             // A package with no pending row reads as -1, like `read_pending`.
-            word.as_mut_slice().copy_from_slice(&(-1i64).to_le_bytes());
+            // A copied word starts as `PENDING_UNLANDED`, so a read that
+            // finds it there knows the copy's data has not landed yet.
+            let address = crate::session::pending_word_address(&self.s, lane.slot);
+            let staged = if address.is_some() {
+                PENDING_UNLANDED
+            } else {
+                -1
+            };
+            word.as_mut_slice().copy_from_slice(&staged.to_le_bytes());
             let consumer = self
                 .spec_consumer_event
                 .ok_or_else(|| anyhow::anyhow!("the running round recorded no consumer event"))?;
             let readback = self.readback_stream;
             self.s.cuda.stream_wait_event(readback, consumer)?;
-            if let Some(at) = crate::session::pending_word_address(&self.s, lane.slot) {
+            if let Some(at) = address {
                 self.s
                     .cuda
                     .copy_dtoh_async(readback, word.as_mut_slice(), at)?;
@@ -395,9 +407,82 @@ impl Serving {
     /// [`Self::wait_spec_round`] took when a successor is already running:
     /// the pending word then comes from the pinned copy made before that
     /// successor, and the feedback rows are read on the readback stream.
+    ///
+    /// `generation` and `after` are the lane's request generation and last
+    /// committed sequence. A copy whose row is not a later publication for
+    /// that generation, or whose pinned pending word has not landed, is copied
+    /// again ([`crate::session::settle_read`]) before the commit refuses it.
     pub(super) fn read_spec_round(
         &mut self,
         inflight: &StagedSpecRound,
+        slot: i64,
+        table: Option<(RecordLayout, Vec<u8>)>,
+        generation: i64,
+        after: Option<i64>,
+    ) -> Result<SpecRoundRead> {
+        let t_read = std::time::Instant::now();
+        let behind = table.is_some();
+        let side = behind.then_some(self.readback_stream);
+        let first = self.copy_spec_round(slot, table)?;
+        let row = usize::try_from(slot).unwrap_or(usize::MAX);
+        let stale = |read: &SpecRoundRead| {
+            usize::from(
+                read.pending == PENDING_UNLANDED
+                    || !crate::session::round_row_follows(
+                        &read.table,
+                        &read.layout,
+                        inflight.frame,
+                        row,
+                        generation,
+                        after,
+                    ),
+            )
+        };
+        let mut read = crate::session::settle_read("spec-round", first, stale, || {
+            let table = if behind {
+                self.wait_spec_round(true)?
+            } else {
+                None
+            };
+            self.copy_spec_round(slot, table)
+        })?;
+        if read.pending == PENDING_UNLANDED {
+            read.pending = -1;
+        }
+        #[cfg(test)]
+        if self.s.session.is_none() {
+            return Ok(read);
+        }
+        read.read_us = super::mtp::micros(t_read);
+        read.confidence = if inflight.plan.named.device_prefix && self.mtp_confidence {
+            self.spec_boundary_waits.readbacks =
+                self.spec_boundary_waits.readbacks.saturating_add(1);
+            crate::session::read_proposal_confidence_rows(
+                &self.s,
+                inflight.frame,
+                inflight.plan.named.graph.drafts,
+                side,
+            )
+            .ok()
+        } else {
+            None
+        };
+        read.survival = if inflight.plan.named.graph.width > 1 {
+            self.spec_boundary_waits.readbacks =
+                self.spec_boundary_waits.readbacks.saturating_add(1);
+            crate::session::read_speculative_survival_rows(&self.s, inflight.frame, side).ok()
+        } else {
+            None
+        };
+        Ok(read)
+    }
+
+    /// One copy of the round's completion table and pending word, without the
+    /// feedback rows. `table` is a copy the readback stream already took; the
+    /// pending word is then the pinned one. A CPU replay pops its scripted
+    /// reads here, one per copy.
+    fn copy_spec_round(
+        &mut self,
         slot: i64,
         table: Option<(RecordLayout, Vec<u8>)>,
     ) -> Result<SpecRoundRead> {
@@ -407,8 +492,6 @@ impl Serving {
                 anyhow::anyhow!("a CPU replay scripted no completion for this round")
             });
         }
-        let t_read = std::time::Instant::now();
-        let side = table.is_some().then_some(self.readback_stream);
         self.spec_boundary_waits.readbacks = self.spec_boundary_waits.readbacks.saturating_add(1);
         let (layout, table, pending) = match table {
             Some((layout, table)) => {
@@ -427,34 +510,13 @@ impl Serving {
                 (layout, table, crate::session::read_pending(&self.s, slot))
             }
         };
-        let read_us = super::mtp::micros(t_read);
-        let confidence = if inflight.plan.named.device_prefix && self.mtp_confidence {
-            self.spec_boundary_waits.readbacks =
-                self.spec_boundary_waits.readbacks.saturating_add(1);
-            crate::session::read_proposal_confidence_rows(
-                &self.s,
-                inflight.frame,
-                inflight.plan.named.graph.drafts,
-                side,
-            )
-            .ok()
-        } else {
-            None
-        };
-        let survival = if inflight.plan.named.graph.width > 1 {
-            self.spec_boundary_waits.readbacks =
-                self.spec_boundary_waits.readbacks.saturating_add(1);
-            crate::session::read_speculative_survival_rows(&self.s, inflight.frame, side).ok()
-        } else {
-            None
-        };
         Ok(SpecRoundRead {
             layout,
             table,
             pending,
-            confidence,
-            survival,
-            read_us,
+            confidence: None,
+            survival: None,
+            read_us: 0,
         })
     }
 

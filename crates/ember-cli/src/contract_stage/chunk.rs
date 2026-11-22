@@ -190,12 +190,11 @@ pub(super) fn prefill_buckets(contracts: &[ember_core::GraphContract]) -> Vec<(u
 /// The capped ladder itself may name any plain bucket up to
 /// `--admission-prefill-chunk`, but a *seed* is a boot-time optimization and
 /// must not put an unbounded set of graphs on the boot's critical path. The
-/// nine-minute figure this bound inherited belongs to the *older* reference
-/// build:2661,2747: a 2,048-token rung never finished
-/// instantiating, on the server's only CUDA thread, with `/health` dark behind
-/// it. The tree's current measurement of the reference package is
-/// on `gb202-tp4-202611120923` the cold `prefill4096` instantiate is
-/// ≈0.4 s and the cold `prefill1024` ≈0.18 s (each the excess of a cold chunk
+/// nine-minute figure this bound inherited belongs to an older reference
+/// build: a 2,048-token rung never finished instantiating, on the server's
+/// only CUDA thread, with `/health` dark behind it. On the reference package a
+/// cold `prefill4096` instantiate is ≈0.4 s and the cold `prefill1024` ≈0.18 s
+/// (each the excess of a cold chunk
 /// over that ladder's 346 / 424 ms p50). This cap is therefore a trade, not a
 /// claim that the wide rungs cannot instantiate: 1,024 is the widest rung the
 /// cached-turn receipt watches build — the first join's tail built

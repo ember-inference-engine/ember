@@ -223,18 +223,6 @@ impl SeedLedger {
         self.free.saturating_sub(self.margin) >= cost
     }
 
-    /// Charge `cost` to the ledger; false leaves it unchanged. The budget test
-    /// drives this; the boot path re-probes free memory after every build.
-    #[cfg(test)]
-    pub(crate) fn spend(&mut self, cost: u64) -> bool {
-        if self.fits(cost) {
-            self.free -= cost;
-            true
-        } else {
-            false
-        }
-    }
-
     /// Replace the estimate with the device's live free memory.
     pub(crate) fn rebase(&mut self, free: u64) {
         self.free = free;
@@ -1966,6 +1954,11 @@ impl Serving {
         // closing snapshots stay. Folding the two into one flag would change
         // the launch list the `--session-cache off` reference boot plans.
         bypass_cache: bool,
+        // Whether the caller runs the planned decode launches. The batch path
+        // stages its decode steps from `decode_batch` and cuts this list at the
+        // first decode, so building one name per budget token there is pure
+        // cost: an omitted limit can be the whole declared window.
+        decode_launches: bool,
     ) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
         // Every image needs a vision graph. A text-only package still accepts and
         // tokenises an image, so without this the model answers about a picture it never
@@ -1980,6 +1973,10 @@ impl Serving {
                 "image requests cannot resume a text prefix; the media path must start fresh"
             );
         }
+        // A batch lane never runs the planned decode launches, so plan the
+        // prefill prefix only: one name per budget token would otherwise be
+        // built for a budget that can be the whole declared window.
+        let dense_budget = if decode_launches { budget } else { 1 };
         let mut windows: Vec<Option<(usize, usize)>> = Vec::new();
         let names = if allow_mtp
             && self.mtp
@@ -2003,8 +2000,10 @@ impl Serving {
                     l
                 }
                 Err(e) if e.to_string().contains("no speculative graph") => {
-                    serve_err!("[  warn  ] MTP.     {e}; using the dense ladder for this request");
-                    crate::contract_stage::default_ladder(&self.contracts, ids_len, budget)?
+                    serve_err!(
+                        "[   warn   ] MTP.      {e}; using the dense ladder for this request"
+                    );
+                    crate::contract_stage::default_ladder(&self.contracts, ids_len, dense_budget)?
                 }
                 Err(e) => return Err(e),
             }
@@ -2023,7 +2022,7 @@ impl Serving {
             let (names, w) = crate::contract_stage::default_ladder_session(
                 &self.contracts,
                 ids_len,
-                budget,
+                dense_budget,
                 resume.prefix_len,
                 self.page_tokens,
                 session_boundary,
@@ -2035,7 +2034,7 @@ impl Serving {
                 &self.contracts,
                 resume.prefix_len,
                 ids_len,
-                budget,
+                dense_budget,
                 images.first(),
             )?
         } else if self.prefix_cache
@@ -2057,7 +2056,7 @@ impl Serving {
                 crate::contract_stage::default_ladder_with_images(
                     &self.contracts,
                     ids_len,
-                    budget,
+                    dense_budget,
                     images,
                     audio,
                 )?
@@ -2065,7 +2064,7 @@ impl Serving {
                 let (names, w) = crate::contract_stage::default_ladder_split(
                     &self.contracts,
                     ids_len,
-                    budget,
+                    dense_budget,
                     split,
                 )?;
                 windows = w;
@@ -2075,7 +2074,7 @@ impl Serving {
             crate::contract_stage::default_ladder_with_images(
                 &self.contracts,
                 ids_len,
-                budget,
+                dense_budget,
                 images,
                 audio,
             )?

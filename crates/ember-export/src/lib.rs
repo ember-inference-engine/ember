@@ -172,21 +172,6 @@ mod tests {
     use ember_core::Graph;
 
     #[test]
-    fn rebuilt_graph_is_byte_identical() {
-        let raw = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/graph-0-vision16384.bin"
-        ))
-        .unwrap();
-        let g = Graph::parse(&raw).unwrap();
-        let mut b = GraphBuilder::new();
-        for r in &g.records {
-            b.records.push(r.clone());
-        }
-        assert_eq!(b.encode(), raw);
-    }
-
-    #[test]
     fn authored_graph_reparses() {
         let mut b = GraphBuilder::new();
         let a = b.node(

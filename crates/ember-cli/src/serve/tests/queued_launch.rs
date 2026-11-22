@@ -601,3 +601,112 @@ fn one_gone_client_in_four_ranks_keeps_the_world_on_one_schedule() {
         }
     }
 }
+
+/// The copy a relaxed-ordering host can read before the round's row landed:
+/// `fresh` with the frame-0 row's sequence still the previous round's.
+fn previous_sequence(fresh: &SpecRoundRead, lane: &Live) -> SpecRoundRead {
+    let last = lane
+        .mtp
+        .as_ref()
+        .expect("a sidecar")
+        .lane
+        .last_sequence
+        .expect("the lane committed a round");
+    let mut row = ember_core::completion::read_record(&fresh.table, &fresh.layout, 0, 0)
+        .expect("the fresh row reads");
+    row.sequence = last;
+    SpecRoundRead {
+        layout: fresh.layout,
+        table: mtp_seam_record_table(fresh.layout, &[(0, 0, row)]),
+        pending: fresh.pending,
+        confidence: None,
+        survival: None,
+        read_us: 0,
+    }
+}
+
+/// Settle one round whose first `copies` reads are `copy(fresh)` and whose
+/// next read is `fresh`. Returns the lane's committed text and count, or its
+/// failure, and how many scripted reads were never taken.
+fn settle_with(
+    queue: bool,
+    copies: usize,
+    copy: impl Fn(&SpecRoundRead, &Live) -> SpecRoundRead,
+) -> (Result<(Vec<u32>, usize), String>, usize) {
+    let mut serving = replay_serving(false, &[], false);
+    let (lane, mut device, plan) = lane();
+    let fresh = device_read(&lane, &mut device, &plan, 0, &[5], 1, 6);
+    for _ in 0..copies {
+        let early = copy(&fresh, &lane);
+        serving.spec_queue.test_reads.push_back(early);
+    }
+    serving.spec_queue.test_reads.push_back(fresh);
+    in_flight(&mut serving, round_of(&lane, &plan, 0, false));
+    if queue {
+        serving.spec_queue.round = Some(round_of(&lane, &plan, 1, true));
+    }
+    let mut live = Vec::new();
+    let mut done = serving
+        .settle_spec_round(lane, &mut live, 1, queue)
+        .expect("a refused round fails its lane, not the step");
+    let left = serving.spec_queue.test_reads.len();
+    if let Some(lane) = done.pop() {
+        let failure = lane
+            .failure
+            .map_or_else(String::new, |error| format!("{error:#}"));
+        return (Err(failure), left);
+    }
+    let lane = live.pop().expect("the lane is live");
+    let generated = lane.mtp.as_ref().expect("a sidecar").lane.generated;
+    (Ok((lane.out.clone(), generated)), left)
+}
+
+/// With relaxed ordering on, a lane failed with `submission
+/// sequence 1293 did not advance past 1293`, the previous round's row. A copy
+/// that shows the previous sequence is copied again, and the round commits
+/// what a clean read commits, with or without a round queued behind it.
+#[test]
+fn a_copy_that_shows_the_previous_sequence_is_copied_again_and_commits() {
+    for queue in [false, true] {
+        let (clean, _) = settle_with(queue, 0, previous_sequence);
+        let clean = clean.expect("a clean read commits");
+        for copies in [1, 3] {
+            let (settled, left) = settle_with(queue, copies, previous_sequence);
+            assert_eq!(settled, Ok(clean.clone()), "queue={queue} copies={copies}");
+            assert_eq!(left, 0, "the fresh copy was the one read");
+        }
+    }
+}
+
+/// A row that never advances is refused exactly as before, after the bound:
+/// one read and `RECOPY_LIMIT` copies, and the next read is never taken.
+#[test]
+fn a_row_that_never_advances_is_refused_after_the_recopy_bound() {
+    let limit = usize::try_from(crate::session::RECOPY_LIMIT).expect("a small bound");
+    for queue in [false, true] {
+        let (settled, left) = settle_with(queue, limit + 1, previous_sequence);
+        let failure = settled.expect_err("the stale row is refused");
+        assert!(failure.contains("did not advance past"), "{failure}");
+        assert_eq!(left, 1, "queue={queue}");
+    }
+}
+
+/// A queued round's pending word is a pinned copy that starts as
+/// `PENDING_UNLANDED`. A read that finds it there is read again until the
+/// copy lands; a word that never lands reads as the staged -1, as before.
+#[test]
+fn a_pending_word_that_has_not_landed_is_read_again() {
+    let unlanded = |fresh: &SpecRoundRead, _: &Live| SpecRoundRead {
+        layout: fresh.layout,
+        table: fresh.table.clone(),
+        pending: crate::serve::queued::PENDING_UNLANDED,
+        confidence: None,
+        survival: None,
+        read_us: 0,
+    };
+    let (clean, _) = settle_with(true, 0, unlanded);
+    let (settled, left) = settle_with(true, 2, unlanded);
+    assert_eq!(settled, clean);
+    assert!(settled.is_ok());
+    assert_eq!(left, 0);
+}

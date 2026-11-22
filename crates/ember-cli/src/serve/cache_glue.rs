@@ -558,6 +558,7 @@ impl Serving {
                             // request's destination row.
                             let duplicate = self.cached.iter().any(|entry| {
                                 entry.slot != prefix_slot
+                                    && entry.slot != snapshot_slot
                                     && !entry.poisoned
                                     && entry.key.span() == span
                                     && (entry.arm == arm || arm == StateArm::Dense)

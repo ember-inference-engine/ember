@@ -59,7 +59,6 @@ blank lines. Ollama generation streams use this form; the last line is the termi
 | `requests/ollama.chat.python-default.json` | `POST /api/chat` | request |
 | `responses/health.json` | `GET /health` | response |
 | `responses/models.list.json` | `GET /v1/models` | response |
-| `responses/models.list.audio.json` | `GET /v1/models` | response (vision+audio input) |
 | `responses/models.retrieve.json` | `GET /v1/models/org/checkpoint` | response |
 | `responses/completions.text.json` | `POST /v1/completions` | response |
 | `responses/completions.echo-zero-n2.json` | `POST /v1/completions` | response |
@@ -69,7 +68,6 @@ blank lines. Ollama generation streams use this form; the last line is the termi
 | `responses/responses.text.json` | `POST /v1/responses` | response |
 | `responses/ollama.tags.json` | `GET /api/tags` | response |
 | `responses/ollama.show.json` | `POST /api/show` | response |
-| `responses/ollama.show.audio.json` | `POST /api/show` | response (audio capability) |
 | `responses/ollama.generate.json` | `POST /api/generate` | response |
 | `responses/ollama.chat.json` | `POST /api/chat` | response |
 | `errors/models.unknown.json` | `GET /v1/models/nope` | error |

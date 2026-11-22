@@ -52,7 +52,7 @@ pub(crate) fn infer(
     contract: bool,
     mtp: bool,
     prefill_split: Option<usize>,
-    synth_template: &std::path::Path,
+    synth_template: Option<&std::path::Path>,
     images: &[std::path::PathBuf],
     audio: Option<&std::path::Path>,
     no_thinking: bool,
@@ -123,6 +123,7 @@ pub(crate) fn infer(
     } else {
         let template_text = std::fs::read_to_string(if synth {
             synth_template
+                .ok_or_else(|| anyhow::anyhow!("--synth-template is required with --synth"))?
         } else {
             frame_path.ok_or_else(|| anyhow::anyhow!("--frame or --synth is required"))?
         })?;
@@ -2113,7 +2114,7 @@ mod rank_guard_tests {
             false,
             false,
             None,
-            std::path::Path::new(""),
+            None,
             &[],
             None,
             false,
@@ -2234,7 +2235,7 @@ mod verify_guard_tests {
             true, // contract: no capture needed
             false,
             None,
-            std::path::Path::new(""),
+            None,
             &[],
             None,
             false,

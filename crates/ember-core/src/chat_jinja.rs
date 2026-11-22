@@ -2863,10 +2863,10 @@ mod tests {
     fn python_float_broad_and_targeted_goldens_have_zero_mismatches() {
         use std::io::Read;
 
-        // Generated once by CPython (see fixtures/float-goldens/generate.py). The
+        // Generated once by CPython (see fixtures/template/generate.py). The
         // renderer reads the checked-in goldens; it never invokes Python.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/float-goldens/python-float-goldens.tsv.gz");
+            .join("../../fixtures/template/python-float-goldens.tsv.gz");
         let mut text = String::new();
         flate2::read::GzDecoder::new(
             std::fs::File::open(&path)

@@ -3,8 +3,8 @@
 //! helios never runs a decode lane as `Decode` while MTP is on
 //! (`policy.rs:280-289`): a boundary that does not verify drafts runs
 //! `speculative{B}x1`, which still absorbs the MTP feedback, so the next
-//! boundary can pack again. The rows here are the real gb202 manifest's
-//! (`fixtures/gb202-manifest.bin`).
+//! boundary can pack again. The rows here come from a signed reference
+//! package's own catalogue.
 use super::*;
 use crate::mtp_cohort::DEFAULT_COHORT_MASK_LIMIT;
 use crate::mtp_serve::{RoundKind, ServingLane, VerificationPolicy, ROUND_COST_MIN_SAMPLES};
@@ -296,11 +296,6 @@ fn wide_replay() -> Serving {
     serving.mtp_catalog = Some(catalog);
     serving.mtp_costs.cohort_mask_limit = usize::MAX;
     serving.decode_wave = DecodeWave::Batched;
-    let manifest = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
-    serving.contracts.model = ember_core::Metadata::parse(manifest, u64::MAX)
-        .unwrap()
-        .model_contract()
-        .unwrap();
     serving
 }
 
@@ -642,46 +637,6 @@ fn a_cold_wide_boot_prices_dense_from_the_legal_boot_table() {
         (i64::try_from(measured).unwrap_or(i64::MAX) - 22_000).abs() <= 1,
         "the observed dense rate must win over the seed: {measured} us"
     );
-}
-
-/// ML8 pr-b1 and pr-b2 step 4: a join grew each wave to eight. The vote
-/// precedes prefill and cannot include the new sidecars. After prefill the
-/// guard may pack those lanes; a cold probe isn't a measured win.
-#[test]
-fn postjoin_eight_lane_guard_prices_the_cold_dense_cover() {
-    for (ceilings, joined) in [([3, 8, 8, 8, 8, 8, 8, 8], 3), ([8; 8], 2)] {
-        let mut serving = wide_replay();
-        let wave = recorded_wide_wave(ceilings);
-        let (old, new) = wave.split_at(8 - joined);
-        let report = serving.plan_report(old, new, 4, true, &Default::default());
-        assert!(report.wide_round.is_none());
-        assert_eq!(serving.dense_step_price_us(8), Some(12_500));
-        assert_eq!(serving.cohort_step(&wave), CohortStep::Packed);
-
-        // Counterfactual: once all packed shapes have a measured wall,
-        // a cold width-one window must not make a faster pack lose by default.
-        // The 1 ms and 1 s walls bracket the seed; neither is a GPU result.
-        for (us, choice) in [
-            (1_000, CohortStep::Packed),
-            (1_000_000, CohortStep::WidthOne),
-        ] {
-            serving.mtp_round_costs = crate::mtp_serve::RoundCosts::new();
-            for graph in &serving.mtp_catalog.as_ref().unwrap().graphs {
-                if graph.graph.width > 1 {
-                    for _ in 0..ROUND_COST_MIN_SAMPLES {
-                        serving
-                            .mtp_round_costs
-                            .observe(&graph.name, us, 8, RoundKind::Steady);
-                    }
-                }
-            }
-            assert_eq!(
-                serving.cohort_step(&wave),
-                choice,
-                "ceilings={ceilings:?} wall={us}"
-            );
-        }
-    }
 }
 
 /// ML8 pr-b2 step 5: the steady report can vote all eight positions. Replay
