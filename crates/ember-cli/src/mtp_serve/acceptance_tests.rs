@@ -1,3 +1,5 @@
+//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
+//!
 //! The acceptance-profile tests.
 //!
 //! Split out of `mtp_serve`'s `tests` module because that file sits at its

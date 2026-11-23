@@ -1,3 +1,5 @@
+//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
+//!
 //! Pure HTTP wire protocol for the client surface beyond chat/completions.
 //!
 //! Source of truth: `github.com/NVIDIA/flare-local-inference` at the pinned

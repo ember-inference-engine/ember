@@ -1,3 +1,5 @@
+//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
+//!
 //! Native per-family tool-call parsers (Qwen Coder, GLM argument tags, DSML).
 //!
 //! The model emits tool calls as text. This module turns that text into the

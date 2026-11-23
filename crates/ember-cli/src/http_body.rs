@@ -1,3 +1,5 @@
+//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
+//!
 //! Request-body transfer decoding for the HTTP front.
 //!
 //! The official router reads a body through `axum::body::to_bytes` and then

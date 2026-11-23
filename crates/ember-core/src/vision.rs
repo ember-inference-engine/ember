@@ -1,3 +1,5 @@
+//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
+//!
 //! Image preprocessing: source RGB -> the vision graph's staged inputs.
 //!
 //! Derived from the package's own contract (`flare inspect --json`, `vision`) and

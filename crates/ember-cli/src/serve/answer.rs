@@ -1,3 +1,5 @@
+//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
+//!
 //! Answer hold-back, sampling/pending application, `split_answer`, the Ollama/NDJSON/SSE reply writers and the CUDA-context-death helpers; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
 

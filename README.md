@@ -10,6 +10,11 @@ Everything around the graphs is Ember's: which request runs when, where its KV
 cache lives, what gets cached, when to speculate, and how four cards agree before
 a token reaches a client.
 
+Ember's runtime was written with NVIDIA's hyperflare (helios) as its reference
+implementation; several parts are ported from it, and NOTICE lists each ported
+file and what it carries. Every package Ember serves is produced by hyperflare's
+exporter with FlashInfer b12x kernels.
+
 The rule over all of it is **exact serving**: the same token ids as plain
 one-token-at-a-time decode of the same package, every run. A new speed path ships
 only if it keeps that identity, and a request the package cannot honour gets a

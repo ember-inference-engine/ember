@@ -1,3 +1,5 @@
+//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
+//!
 //! The reference scheduler's per-round cohort mask.
 //!
 //! `helios` chooses, per round, **which** live lanes take the speculative

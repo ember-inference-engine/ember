@@ -1,3 +1,5 @@
+//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
+//!
 //! Unit and device-fixture tests for the speculative serving surface.
 //! Moved verbatim from the inline `tests` module (split wave 6).
 use super::*;
