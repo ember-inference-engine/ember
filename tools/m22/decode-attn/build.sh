@@ -1,5 +1,5 @@
 #!/bin/sh
-# Regenerate m22_decode_heads.ptx from m22_decode_heads.cu.
+# Regenerate the shipped decode_attn.ptx from m22_decode_heads.cu.
 #
 # The PTX is what ember loads with cuModuleLoadData at boot (the driver JITs it
 # for the device actually present), so the runtime needs no nvcc. Regenerate and

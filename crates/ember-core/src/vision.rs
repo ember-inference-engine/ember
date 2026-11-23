@@ -984,8 +984,8 @@ mod tests {
         merge_sha: &'static str,
     }
 
-    /// The reference harness at `/cache/scratch/work/refh2` ran the official
-    /// `deepseek_row_major` geometry and packer on these RGB fixtures. The
+    /// A reference harness ran the official `deepseek_row_major` geometry and
+    /// packer on these RGB fixtures. The
     /// (width, height, tokens, patches) tuple and the three staged-buffer
     /// digests pin every rule that can differ without a GPU: the min-pixel
     /// lift, 14-pixel round-up, token-budget downscale, Pillow bicubic/pad, the

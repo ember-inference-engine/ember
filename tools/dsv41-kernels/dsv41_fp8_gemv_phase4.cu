@@ -1,7 +1,6 @@
-// Vendored from the flarepack kernel tree (Ember-authored, Apache-2.0); keep in
-// step with the shipped PTX.
+// Ember-authored DSV4.1 kernel (Apache-2.0); keep in step with the shipped PTX.
 //
-// kernels/dsv41_fp8_gemv_phase4.cu — kindle DSV41 phase 4: two fusion candidates.
+// dsv41_fp8_gemv_phase4.cu — DSV4.1 phase 4: two fusion candidates.
 //
 // The phase-3 translation unit is included unchanged, so this file's cubin
 // carries the frozen phase-2 kernel, the phase-3 batched/decode kernels and

@@ -1,4 +1,4 @@
-// Kindle DSV41 phase 5: Ember-owned multi-row decode kernels.
+// Ember-authored DSV4.1 phase 5: multi-row decode kernels.
 //
 // The DSV41 package's decode graph is device code we cannot inspect: its
 // attention split/combine nodes bake the per-row argument order into the

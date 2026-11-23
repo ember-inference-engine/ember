@@ -1,7 +1,6 @@
-// Vendored from the flarepack kernel tree (Ember-authored, Apache-2.0); keep in
-// step with the shipped PTX.
+// Ember-authored DSV4.1 kernel (Apache-2.0); keep in step with the shipped PTX.
 //
-// kernels/dsv41_fp8_gemv.cu — first kernel of the kindle DSV41 line.
+// dsv41_fp8_gemv.cu — first kernel of the DSV4.1 FP8 GEMV line.
 //
 // FP8 GEMV for the checkpoint's `fp8_gemm` projections, restricted to the
 // row-counts the model actually issues (prefill rows, decode8 rows, DSpark
