@@ -2,17 +2,14 @@
 resolver = "2"
 members = [
     "crates/ember-core",
-    "crates/ember-ir",
     "crates/ember-ref",
-    "crates/ember-export",
-    "crates/ember-repro",
     "crates/ember-cuda",
     "crates/ember-capture",
     "crates/ember-cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/ember-inference-engine/ember"

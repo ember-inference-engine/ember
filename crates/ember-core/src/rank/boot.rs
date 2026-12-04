@@ -175,23 +175,47 @@ pub fn boot_rank(
     model_id: &str,
     options: RankBootOptions,
 ) -> Result<RankBootEvidence, RankBootError> {
-    resolve_peers(rank, degree, &options)?;
+    let peer_addrs = resolve_peers(rank, degree, &options)?;
     let config = RendezvousConfig::loopback(rank, degree, PROTOCOL_VERSION, model_id)
         .with_timeout(options.timeout)
         .with_bind_addr(options.bind);
     let rendezvous = Rendezvous::bind(config)?;
-    boot_bound(rank, degree, model_id, options, rendezvous)
+    finish_boot(rendezvous, peer_addrs, options.timeout)
+}
+
+/// Run the same collective as [`boot_rank`] on a listener the caller has
+/// already published. Rank identity and deadline come from that listener.
+pub fn boot_listening_rank(
+    rendezvous: Rendezvous,
+    peers: Vec<RankEndpoint>,
+) -> Result<RankBootEvidence, RankBootError> {
+    let config = rendezvous.config();
+    let options = RankBootOptions {
+        bind: rendezvous.local_addr(),
+        peer: None,
+        peers,
+        timeout: config.timeout,
+    };
+    boot_bound(rendezvous, options)
 }
 
 /// The testable half of [`boot_rank`] over an already-bound listener.
 fn boot_bound(
-    rank: RankId,
-    degree: usize,
-    model_id: &str,
-    options: RankBootOptions,
     rendezvous: Rendezvous,
+    options: RankBootOptions,
 ) -> Result<RankBootEvidence, RankBootError> {
-    let peer_addrs = resolve_peers(rank, degree, &options)?;
+    let config = rendezvous.config();
+    let peer_addrs = resolve_peers(config.rank, config.world_size, &options)?;
+    finish_boot(rendezvous, peer_addrs, options.timeout)
+}
+
+fn finish_boot(
+    rendezvous: Rendezvous,
+    peer_addrs: BTreeMap<RankId, SocketAddr>,
+    timeout: Duration,
+) -> Result<RankBootEvidence, RankBootError> {
+    let rank = rendezvous.config().rank;
+    let degree = rendezvous.config().world_size;
     let mut entries = Vec::with_capacity(degree);
     entries.push(RankEndpoint::new(rank, rendezvous.local_addr()));
     entries.extend(
@@ -207,7 +231,7 @@ fn boot_bound(
     let limits = FrameLimits::new(BOOT_FRAME_BYTES)?;
     let local = Tensor::f32([], vec![rank as f32 + 1.0])?;
     let end = started
-        .checked_add(options.timeout)
+        .checked_add(timeout)
         .ok_or(RankBootError::InvalidTimeout)?;
     let mut link = BootLink {
         links: &links,
@@ -215,9 +239,9 @@ fn boot_bound(
         degree,
         limits,
         end,
-        total: options.timeout,
+        total: timeout,
     };
-    let reduced = all_reduce_sum(&mut link, &local, options.timeout)?;
+    let reduced = all_reduce_sum(&mut link, &local, timeout)?;
     let values = tensor_values(&reduced);
     let expected = contribution_total(degree);
     if values != [expected] {
@@ -230,7 +254,7 @@ fn boot_bound(
     Ok(RankBootEvidence {
         rank,
         peers: other_ranks(rank, degree),
-        model_id: model_id.to_string(),
+        model_id: links.model_id().to_owned(),
         protocol_version: links.protocol_version(),
         local_addr: links.local_addr(),
         peer_addrs: peer_addrs.into_iter().collect(),
@@ -441,8 +465,8 @@ mod tests {
     #[test]
     fn two_processes_rendezvous_and_all_reduce_to_three() {
         let (first, second, first_options, second_options) = pair();
-        let one = thread::spawn(move || boot_bound(0, 2, MODEL, first_options, first));
-        let two = thread::spawn(move || boot_bound(1, 2, MODEL, second_options, second));
+        let one = thread::spawn(move || boot_bound(first, first_options));
+        let two = thread::spawn(move || boot_bound(second, second_options));
         let first = one.join().expect("rank 0 thread").expect("rank 0 boot");
         let second = two.join().expect("rank 1 thread").expect("rank 1 boot");
         assert_eq!(first.rank, 0);
@@ -469,9 +493,7 @@ mod tests {
                 .map(|peer| (peer, addrs[peer]))
                 .collect();
             let options = ranked(addrs[rank], &others);
-            handles.push(thread::spawn(move || {
-                boot_bound(rank, 4, MODEL, options, listener)
-            }));
+            handles.push(thread::spawn(move || boot_bound(listener, options)));
         }
         let mut evidence = Vec::new();
         for handle in handles {
@@ -503,7 +525,7 @@ mod tests {
             })
             .collect();
         let options = ranked(first.local_addr(), &[(1, addrs[1]), (2, addrs[2])]);
-        let error = boot_bound(0, 4, MODEL, options, first).expect_err("peer table is incomplete");
+        let error = boot_bound(first, options).expect_err("peer table is incomplete");
         assert!(
             matches!(
                 error,
@@ -531,7 +553,7 @@ mod tests {
             ],
             timeout: TIMEOUT,
         };
-        let error = boot_bound(0, 3, MODEL, options, first).expect_err("duplicate rank");
+        let error = boot_bound(first, options).expect_err("duplicate rank");
         assert!(
             matches!(error, RankBootError::DuplicatePeer { rank: 1 }),
             "{error}"
@@ -551,7 +573,7 @@ mod tests {
             ],
             timeout: TIMEOUT,
         };
-        let error = boot_bound(0, 3, MODEL, options, first).expect_err("duplicate address");
+        let error = boot_bound(first, options).expect_err("duplicate address");
         assert!(
             matches!(
                 error,
@@ -592,7 +614,7 @@ mod tests {
         let first = bound(0, 3, MODEL);
         let second = bound(1, 3, MODEL);
         let options = shorthand(first.local_addr(), second.local_addr());
-        let error = boot_bound(0, 3, MODEL, options, first).expect_err("wrong peer set");
+        let error = boot_bound(first, options).expect_err("wrong peer set");
         assert!(
             matches!(error, RankBootError::WrongPeerSet { degree: 3 }),
             "{error}"
@@ -609,32 +631,39 @@ mod tests {
             peers: vec![RankEndpoint::new(1, second.local_addr())],
             timeout: TIMEOUT,
         };
-        let error = boot_bound(0, 2, MODEL, options, first).expect_err("ambiguous peer table");
+        let error = boot_bound(first, options).expect_err("ambiguous peer table");
         assert!(matches!(error, RankBootError::AmbiguousPeers), "{error}");
     }
 
     #[test]
     fn a_missing_peer_is_a_typed_handshake_timeout() {
-        let first = bound(0, 2, MODEL);
-        // A listener that never accepts: the TCP connection is established by
-        // the kernel, then the HELLO read expires.
+        let timeout = Duration::from_millis(150);
+        let first = Rendezvous::bind(
+            RendezvousConfig::loopback(0, 2, PROTOCOL_VERSION, MODEL).with_timeout(timeout),
+        )
+        .expect("bind rank 0");
+        // No handshake reply is possible. Expiry before the dial names the
+        // missing rank; expiry during HELLO names the endpoint and phase.
         let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("silent listener");
-        let options = RankBootOptions {
-            bind: first.local_addr(),
-            peer: Some(silent.local_addr().expect("silent address")),
-            peers: Vec::new(),
-            timeout: Duration::from_millis(150),
-        };
-        let error = boot_bound(0, 2, MODEL, options, first).expect_err("peer must be absent");
-        assert!(
-            matches!(
-                error,
-                RankBootError::Rendezvous(RendezvousError::HandshakeTimeout { .. })
-                    | RankBootError::Rendezvous(RendezvousError::MissingPeer { .. })
-            ),
-            "{error}"
-        );
-        assert!(error.to_string().contains("timed out"), "{error}");
+        let addr = silent.local_addr().expect("silent address");
+        let options = RankBootOptions::two_rank(first.local_addr(), addr, timeout);
+        let error = boot_bound(first, options).expect_err("peer must be absent");
+        match error {
+            RankBootError::Rendezvous(RendezvousError::HandshakeTimeout {
+                addr: peer_addr,
+                phase:
+                    crate::rank::transport::HandshakePhase::WriteHello
+                    | crate::rank::transport::HandshakePhase::ReadHello,
+                timeout: reported,
+            }) => assert_eq!((peer_addr, reported), (addr, timeout)),
+            RankBootError::Rendezvous(RendezvousError::MissingPeer {
+                peer,
+                timeout: reported,
+            }) => {
+                assert_eq!((peer, reported), (1, timeout));
+            }
+            other => panic!("expected a rendezvous timeout for rank 1 at {addr}, got {other}"),
+        }
     }
 
     #[test]
@@ -643,8 +672,8 @@ mod tests {
         let second = bound(1, 2, "model-b");
         let first_options = shorthand(first.local_addr(), second.local_addr());
         let second_options = shorthand(second.local_addr(), first.local_addr());
-        let one = thread::spawn(move || boot_bound(0, 2, "model-a", first_options, first));
-        let two = thread::spawn(move || boot_bound(1, 2, "model-b", second_options, second));
+        let one = thread::spawn(move || boot_bound(first, first_options));
+        let two = thread::spawn(move || boot_bound(second, second_options));
         let first = one.join().expect("rank 0 thread").expect_err("mismatch");
         let second = two.join().expect("rank 1 thread").expect_err("mismatch");
         assert!(first.to_string().contains("model id mismatch"), "{first}");

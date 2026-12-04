@@ -26,6 +26,8 @@ pub(crate) struct Capture {
     /// A step that event-syncs instead of stream-syncing waits on this event,
     /// so its after-image is read only once the launch has finished.
     event: Mutex<Option<u64>>,
+    /// The arena capture reads stage through (`session::readback`).
+    readback: crate::session::readback::Staging,
 }
 
 /// Build the capture before any module is loaded, so the module loop can hash
@@ -117,6 +119,7 @@ pub(crate) fn from_env(
         live,
         peer_contexts,
         event: Mutex::new(None),
+        readback: Default::default(),
     })))
 }
 
@@ -152,6 +155,7 @@ impl CaptureSink for Capture {
     fn before_launch(&self, cuda: &Cuda, exec: u64, stream: u64) {
         let reader = CaptureReader {
             cuda,
+            device: crate::session::readback::Device::new(cuda, &self.readback),
             peers: &self.peer_contexts,
         };
         if let Err(error) = self.live.before_launch(exec, stream, &reader) {
@@ -198,6 +202,7 @@ impl CaptureSink for Capture {
         }
         let reader = CaptureReader {
             cuda,
+            device: crate::session::readback::Device::new(cuda, &self.readback),
             peers: &self.peer_contexts,
         };
         match self.live.after_sync(stream, &reader) {
@@ -218,6 +223,7 @@ impl CaptureSink for Capture {
         } else {
             let reader = CaptureReader {
                 cuda,
+                device: crate::session::readback::Device::new(cuda, &self.readback),
                 peers: &self.peer_contexts,
             };
             match self.live.after_event_sync(&reader) {
@@ -243,6 +249,7 @@ impl Drop for Capture {
 /// Read a buffer from the context that owns it.
 struct CaptureReader<'a> {
     cuda: &'a Cuda,
+    device: crate::session::readback::Device<'a>,
     peers: &'a [(i32, u64)],
 }
 
@@ -250,7 +257,8 @@ impl Reader for CaptureReader<'_> {
     fn read(&self, device: i32, address: u64, length: usize) -> Result<Vec<u8>> {
         let mut bytes = vec![0u8; length];
         if device == self.cuda.device_index() {
-            self.cuda.copy_dtoh(&mut bytes, address)?;
+            self.device
+                .read(crate::session::readback::Site::Capture, &mut bytes, address)?;
         } else {
             let (_, context) = self
                 .peers
@@ -262,8 +270,12 @@ impl Reader for CaptureReader<'_> {
                         self.cuda.device_index()
                     )
                 })?;
-            self.cuda
-                .copy_dtoh_in_context(*context, &mut bytes, address)?;
+            self.device.read_in_context(
+                crate::session::readback::Site::Capture,
+                *context,
+                &mut bytes,
+                address,
+            )?;
         }
         Ok(bytes)
     }

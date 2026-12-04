@@ -1,12 +1,5 @@
 //! Cheapest per-step cover for a dense decode cohort.
 //!
-//! A captured `decodeN` graph samples every one of its `N` rows, so a cohort of
-//! `L` live lanes is served either by one wider launch with `N - L` dead rows
-//! staged and masked, or by a decomposition into exact-width launches. Which is
-//! cheaper depends on the capture, not on the row count: on the DSV41 gb202 TP4
-//! package a `decode16` at 5 live rows costs 14.71 ms of step time while the
-//! exact `4+1` decomposition costs 15.16 ms, and a `decode16` at 15 live rows is
-//! still cheaper than `8+4+2+1`.
 //!
 //! This module owns three things:
 //!
@@ -47,23 +40,12 @@ pub(crate) struct CoverLaunch {
 /// same graph with `width - live` dead rows. The values are the committed
 /// receipts' step/cycle p50s:
 ///
-/// * `(1,1) 6,380`, `(2,2) 7,270`, `(4,4) 8,780`, `(16,16) 17,650` — solved
-///   from the pre- padded arm's measured C5/C6/C7 exact cycles `4+1 =
-///   15.16`, `4+2 = 16.05`, `4+2+1 = 22.43`) and the C16 padded cycle
 ///
-/// * `(8,8) 12,500`, `(32,32) 24,100` — the fast-gather step times
-///   (11.588 ms and 23.186 ms of device time) plus the measured 0.9 ms host
-///   tail;
-/// * `(16,5) 14,710`, `(16,6) 15,130`, `(16,7) 15,510`, `(16,8) 15,880` — the
-///   padded `decode16` cycles at 5-8 live rows.
-///
-/// These are DSV41 gb202 TP4 values; another package starts on the nearest
-/// larger seed (a performance-only choice, never a correctness one) and seeds
-/// its own rows after measuring its launches the doc's
 ///
 /// A shape with no entry is priced at its graph's exact-width cost, which is an
 /// upper bound for a padded launch (activating dead rows is not free, but it is
 /// cheaper than making them live). This is the only table a boot prices from.
+#[cfg(test)]
 pub(crate) const SEED_MICROS: &[(usize, usize, u32)] = &[
     (1, 1, 6_380),
     (2, 2, 7_270),
@@ -102,43 +84,58 @@ impl CoverCosts {
 
     /// The step time a launch of `width` for `live` rows is priced at.
     ///
-    /// Order: the seed entry for the shape, the seed entry for the graph, the
-    /// smallest larger seeded width, and finally the widest seed entry. The
-    /// fallbacks matter for a package whose widths are not the DSV41 ladder (a
-    /// `decode3` is priced at `decode4`'s seed).
+    /// Order: the seed entry for the shape, then the graph's exact-width price
+    /// ([`exact_width_us`]). The fallback matters for a package whose widths
+    /// are not the DSV41 seed ladder (a `decode3` is priced at `decode4`'s
+    /// seed, a `decode12` at `decode16`'s, a `decode64` at two `decode32`s).
     #[must_use]
     pub(crate) fn micros(&self, width: usize, live: usize) -> u64 {
         if let Some(micros) = seed_for(width, live) {
             return u64::from(micros);
         }
-        if live != width {
-            if let Some(micros) = seed_for(width, width) {
-                return u64::from(micros);
-            }
-        }
-        // The nearest larger seeded graph is an upper bound for a width the seed
-        // table does not name; the widest entry bounds everything above it.
-        SEED_MICROS
-            .iter()
-            .filter(|(seeded, _, _)| *seeded >= width)
-            .min_by_key(|(seeded, _, _)| *seeded)
-            .or_else(|| SEED_MICROS.iter().max_by_key(|(seeded, _, _)| *seeded))
-            .map_or(u64::from(u32::MAX), |(_, _, micros)| u64::from(*micros))
+        exact_width_us(width)
     }
 }
 
+#[inline]
 fn seed_for(width: usize, live: usize) -> Option<u32> {
-    SEED_MICROS
-        .iter()
-        .find(|(seeded_width, seeded_live, _)| *seeded_width == width && *seeded_live == live)
-        .map(|(_, _, micros)| *micros)
+    match (width, live) {
+        (1, 1) => Some(6_380),
+        (2, 2) => Some(7_270),
+        (4, 4) => Some(8_780),
+        (8, 8) => Some(12_500),
+        (16, 5) => Some(14_710),
+        (16, 6) => Some(15_130),
+        (16, 7) => Some(15_510),
+        (16, 8) => Some(15_880),
+        (16, 16) => Some(17_650),
+        (32, 32) => Some(24_100),
+        _ => None,
+    }
+}
+
+/// The seeded price of one exact-width launch of `width` rows.
+///
+#[inline]
+fn exact_width_us(width: usize) -> u64 {
+    match width {
+        0..=1 => 6_380,
+        2 => 7_270,
+        3..=4 => 8_780,
+        5..=8 => 12_500,
+        9..=16 => 17_650,
+        17..=32 => 24_100,
+        _ => {
+            let launches = u64::try_from(width.div_ceil(32)).unwrap_or(u64::MAX);
+            24_100u64.saturating_mul(launches)
+        }
+    }
 }
 
 /// The seed-table step time of one exact-width launch.
 ///
-/// This is the same fallback [`CoverCosts::micros`] uses: the exact width's
-/// row, the nearest larger seeded width (an upper bound for a width the package
-/// does not capture), and the widest seed entry.
+/// This is the price [`CoverCosts::micros`] gives an exact-width launch
+/// ([`exact_width_us`]), and zero for no rows.
 /// The step plan prices a cohort's decode time with it, so the plan's prefill
 /// budget is a pure function of the planned cover and carries no rank-local
 /// measurement.
@@ -147,89 +144,226 @@ pub(crate) fn seed_step_us(width: usize) -> u64 {
     if width == 0 {
         return 0;
     }
-    if let Some(micros) = seed_for(width, width) {
-        return u64::from(micros);
-    }
-    SEED_MICROS
-        .iter()
-        .filter(|(seeded, _, _)| *seeded >= width)
-        .min_by_key(|(seeded, _, _)| *seeded)
-        .or_else(|| SEED_MICROS.iter().max_by_key(|(seeded, _, _)| *seeded))
-        .map_or(u64::from(u32::MAX), |(_, _, micros)| u64::from(*micros))
-}
-
-/// One candidate cover: its launches and their total priced step time.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Cover {
-    launches: Vec<CoverLaunch>,
-    micros: u64,
+    exact_width_us(width)
 }
 
 /// One dynamic-programming cell: the cheapest decomposition of a lane count
 /// into usable widths, and the width its plan launches first.
-#[derive(Clone, Copy, Debug, Default)]
+/// `launches == u32::MAX` encodes unreachable, halving the stack table size.
+#[derive(Clone, Copy, Debug)]
 struct Cell {
     cost: u64,
-    launches: usize,
-    first: usize,
-    reachable: bool,
+    launches: u32,
+    first: u32,
 }
 
-/// The cheapest exact-width decomposition of `lanes` into usable widths.
-///
-/// Unbounded coin change with a priced coin per launch. Widths are visited
-/// descending, so an equal-cost, equal-launch-count plan keeps the wider first
-/// launch; the reconstruction follows one back-pointer per launched group.
-/// Returns `None` when no usable width fits the cohort at all (e.g. a
-/// `decode4`-only package and five lanes).
-fn decomposition(lanes: usize, widths: &[usize], costs: &CoverCosts) -> Option<Cover> {
-    let mut cells = vec![Cell::default(); lanes + 1];
-    cells[0].reachable = true;
-    for total in 1..=lanes {
-        let mut best: Option<Cell> = None;
-        for &width in widths.iter().rev() {
-            if width > total {
-                continue;
-            }
-            let previous = cells[total - width];
-            if !previous.reachable {
-                continue;
-            }
-            let cost = previous.cost.saturating_add(costs.micros(width, width));
-            let launches = previous.launches + 1;
-            let replace = match best {
-                None => true,
-                Some(current) => {
-                    cost < current.cost || (cost == current.cost && launches < current.launches)
-                }
-            };
-            if replace {
-                best = Some(Cell {
-                    cost,
-                    launches,
-                    first: width,
-                    reachable: true,
-                });
-            }
-        }
-        if let Some(cell) = best {
-            cells[total] = cell;
-        }
+impl Cell {
+    const UNREACHABLE: Self = Self {
+        cost: u64::MAX,
+        launches: u32::MAX,
+        first: 0,
+    };
+
+    #[inline]
+    fn reachable(self) -> bool {
+        self.launches != u32::MAX
     }
-    if !cells[lanes].reachable {
+}
+
+/// Fill the DP table for `lanes` using precomputed `(width, exact_cost)` coins
+/// in the tie-break order (`widths.iter().rev()`), returning `launches` only if
+/// the decomposition is reachable and strictly below `max_cost_exclusive`.
+fn decomposition_within(
+    lanes: usize,
+    coins: &[(usize, u64)],
+    max_cost_exclusive: Option<u64>,
+) -> Option<Vec<CoverLaunch>> {
+    if coins.is_empty() {
         return None;
     }
-    let mut launches = Vec::with_capacity(cells[lanes].launches);
-    let mut at = lanes;
-    while at > 0 {
-        let width = cells[at].first;
-        launches.push(CoverLaunch { width, live: width });
-        at -= width;
+    let run = |cells: &mut [Cell]| -> Option<Vec<CoverLaunch>> {
+        cells[0] = Cell {
+            cost: 0,
+            launches: 0,
+            first: 0,
+        };
+        let limit = max_cost_exclusive.unwrap_or(u64::MAX);
+        for total in 1..=lanes {
+            let mut best = Cell::UNREACHABLE;
+            for &(width, coin_cost) in coins {
+                if width > total {
+                    continue;
+                }
+                let previous = cells[total - width];
+                if !previous.reachable() {
+                    continue;
+                }
+                let cost = previous.cost.saturating_add(coin_cost);
+                if cost >= limit && max_cost_exclusive.is_some() {
+                    continue;
+                }
+                let launches = previous.launches + 1;
+                if !best.reachable()
+                    || cost < best.cost
+                    || (cost == best.cost && launches < best.launches)
+                {
+                    best = Cell {
+                        cost,
+                        launches,
+                        first: width as u32,
+                    };
+                }
+            }
+            cells[total] = best;
+        }
+        let target = cells[lanes];
+        if !target.reachable() {
+            return None;
+        }
+        if let Some(limit) = max_cost_exclusive {
+            if target.cost >= limit {
+                return None;
+            }
+        }
+        let mut launches = Vec::with_capacity(target.launches as usize);
+        let mut at = lanes;
+        while at > 0 {
+            let width = cells[at].first as usize;
+            launches.push(CoverLaunch { width, live: width });
+            at -= width;
+        }
+        Some(launches)
+    };
+    if lanes <= 64 {
+        let mut stack_cells = [Cell::UNREACHABLE; 65];
+        run(&mut stack_cells[..=lanes])
+    } else {
+        let mut heap_cells = vec![Cell::UNREACHABLE; lanes + 1];
+        run(&mut heap_cells)
     }
-    Some(Cover {
-        launches,
-        micros: cells[lanes].cost,
-    })
+}
+
+/// Stack-first result of [`cover_plan`], avoiding a `Vec` heap allocation for
+/// the common empty and single-launch covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CoverPlan {
+    Empty,
+    Single(CoverLaunch),
+    Multi(Vec<CoverLaunch>),
+}
+
+impl CoverPlan {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[CoverLaunch] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(one) => std::slice::from_ref(one),
+            Self::Multi(many) => many.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_) => 1,
+            Self::Multi(many) => many.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn single(&self) -> Option<CoverLaunch> {
+        match self {
+            Self::Single(one) => Some(*one),
+            Self::Empty | Self::Multi(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<CoverLaunch> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Single(one) => vec![one],
+            Self::Multi(many) => many,
+        }
+    }
+}
+
+/// The launches one dense step runs for `lanes` live rows, returning a
+/// stack-resident [`CoverPlan::Single`] with zero heap allocation whenever one
+/// launch covers the cohort.
+pub(crate) fn cover_plan(lanes: usize, widths: &[usize], costs: &CoverCosts) -> Option<CoverPlan> {
+    if lanes == 0 {
+        return Some(CoverPlan::Empty);
+    }
+    let padded = widths
+        .iter()
+        .copied()
+        .filter(|width| *width >= lanes)
+        .min()
+        .map(|width| (width, costs.micros(width, lanes)));
+    let exact_must_beat = padded.map(|(_, single_micros)| {
+        let margin = u64::from(100 - SINGLE_LAUNCH_MARGIN_PCT);
+        single_micros.saturating_mul(margin) / 100
+    });
+    // Precompute exact-width coin prices once in descending visit order
+    // (`widths.iter().rev()`), keeping only coins that can participate (`0 < w <= lanes`,
+    // and strictly below `exact_must_beat` when a padded launch already exists).
+    let mut stack_coins = [(0usize, 0u64); 16];
+    let mut stack_len = 0usize;
+    let mut heap_coins: Option<Vec<(usize, u64)>> = None;
+    let mut min_coin = u64::MAX;
+    let mut lp_can_beat = exact_must_beat.is_none();
+    let lanes_u128 = lanes as u128;
+    for &width in widths.iter().rev() {
+        if width == 0 || width > lanes {
+            continue;
+        }
+        let price = costs.micros(width, width);
+        if let Some(limit) = exact_must_beat {
+            if price >= limit {
+                continue;
+            }
+            if u128::from(price) * lanes_u128 < u128::from(limit) * (width as u128) {
+                lp_can_beat = true;
+            }
+        }
+        if price < min_coin {
+            min_coin = price;
+        }
+        if let Some(vec) = heap_coins.as_mut() {
+            vec.push((width, price));
+        } else if stack_len < stack_coins.len() {
+            stack_coins[stack_len] = (width, price);
+            stack_len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(widths.len());
+            vec.extend_from_slice(&stack_coins);
+            vec.push((width, price));
+            heap_coins = Some(vec);
+        }
+    }
+    let coins: &[(usize, u64)] = match heap_coins.as_deref() {
+        Some(vec) => vec,
+        None => &stack_coins[..stack_len],
+    };
+    // Exact lower-bound skip: when a covering single launch exists, any winning
+    // decomposition uses >= 2 coins (cost >= `2 * min_coin`) and must include at
+    // least one coin with per-row cost `c / w < limit / lanes` (otherwise
+    // `sum(c_i) * lanes >= limit * sum(w_i) = limit * lanes`).
+    if let (Some((width, _)), Some(limit)) = (padded, exact_must_beat) {
+        if coins.is_empty() || !lp_can_beat || min_coin.saturating_mul(2) >= limit {
+            return Some(CoverPlan::Single(CoverLaunch { width, live: lanes }));
+        }
+    }
+    if let Some(exact_launches) = decomposition_within(lanes, coins, exact_must_beat) {
+        return Some(match exact_launches.as_slice() {
+            [] => CoverPlan::Empty,
+            [one] => CoverPlan::Single(*one),
+            _ => CoverPlan::Multi(exact_launches),
+        });
+    }
+    padded.map(|(width, _)| CoverPlan::Single(CoverLaunch { width, live: lanes }))
 }
 
 /// The launches one dense step runs for `lanes` live rows.
@@ -247,33 +381,7 @@ pub(crate) fn cover(
     widths: &[usize],
     costs: &CoverCosts,
 ) -> Option<Vec<CoverLaunch>> {
-    if lanes == 0 {
-        return Some(Vec::new());
-    }
-    let padded = widths
-        .iter()
-        .copied()
-        .filter(|width| *width >= lanes)
-        .min()
-        .map(|width| Cover {
-            launches: vec![CoverLaunch { width, live: lanes }],
-            micros: costs.micros(width, lanes),
-        });
-    let exact = decomposition(lanes, widths, costs);
-    match (padded, exact) {
-        (Some(single), Some(exact)) => {
-            let margin = u64::from(100 - SINGLE_LAUNCH_MARGIN_PCT);
-            let exact_must_beat = single.micros.saturating_mul(margin) / 100;
-            if exact.micros < exact_must_beat {
-                Some(exact.launches)
-            } else {
-                Some(single.launches)
-            }
-        }
-        (Some(single), None) => Some(single.launches),
-        (None, Some(exact)) => Some(exact.launches),
-        (None, None) => None,
-    }
+    cover_plan(lanes, widths, costs).map(CoverPlan::into_vec)
 }
 
 /// The seed-table cover for `lanes`.
@@ -325,11 +433,15 @@ pub(crate) fn expected_ranges(
 
 /// `16+1` for a decomposition, `32` for one padded launch.
 pub(crate) fn cover_label(widths: &[usize]) -> String {
-    widths
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join("+")
+    use std::fmt::Write;
+    let mut out = String::with_capacity(widths.len().saturating_mul(3));
+    for (idx, width) in widths.iter().enumerate() {
+        if idx > 0 {
+            out.push('+');
+        }
+        let _ = write!(out, "{width}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -348,8 +460,6 @@ mod tests {
 
     #[test]
     fn the_seed_table_selects_the_expected_single_launch_per_cohort() {
-        // The expected map: one launch for every cohort size, the
-        // smallest captured width covering it.
         for (lanes, width) in [
             (1, 1),
             (2, 2),
@@ -457,6 +567,237 @@ mod tests {
         let costs = CoverCosts::new();
         assert_eq!(costs.micros(3, 3), 8_780);
         assert_eq!(costs.micros(5, 5), 12_500);
-        assert_eq!(costs.micros(64, 64), 24_100);
+        // The bound is the larger graph's exact-width row, not the padded
+        // decode16-at-5-rows entry that happens to sort first.
+        assert_eq!(costs.micros(12, 12), 17_650);
+        assert_eq!(costs.micros(12, 9), 17_650);
+        // Above the widest seed: whole decode32 launches, never decode32's
+        // price for twice the rows.
+        assert_eq!(costs.micros(64, 64), 48_200);
+        assert_eq!(costs.micros(64, 33), 48_200);
+    }
+
+    const TEN_CAPACITIES: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64];
+
+    #[test]
+    fn every_capacity_of_the_ten_capacity_ladder_has_a_nonzero_upper_bound_price() {
+        let mut previous = 0;
+        for width in TEN_CAPACITIES {
+            let step = seed_step_us(width);
+            assert!(step > 0, "decode{width} is priced at zero");
+            assert!(
+                step >= previous,
+                "decode{width} is cheaper than a narrower capacity"
+            );
+            assert_eq!(
+                step,
+                CoverCosts::new().micros(width, width),
+                "decode{width}"
+            );
+            previous = step;
+        }
+        // Each intermediate capacity is bounded by the next measured width.
+        assert_eq!(seed_step_us(6), seed_step_us(8));
+        assert_eq!(seed_step_us(12), seed_step_us(16));
+        assert_eq!(seed_step_us(24), seed_step_us(32));
+        assert_eq!(seed_step_us(64), 2 * seed_step_us(32));
+    }
+
+    #[test]
+    fn the_ten_capacity_ladder_covers_every_cohort_without_an_underpriced_decode64() {
+        let ranges = expected_ranges(33, &TEN_CAPACITIES, &CoverCosts::new());
+        assert_eq!(
+            ranges,
+            vec![
+                (1, 1, Some(vec![1])),
+                (2, 2, Some(vec![2])),
+                (3, 4, Some(vec![4])),
+                (5, 6, Some(vec![6])),
+                (7, 8, Some(vec![8])),
+                (9, 12, Some(vec![12])),
+                (13, 16, Some(vec![16])),
+                (17, 24, Some(vec![24])),
+                (25, 32, Some(vec![32])),
+                // A padded decode64 priced at decode32's 24,100 us won here.
+                (33, 33, Some(vec![32, 1])),
+            ]
+        );
+        for lanes in 1..=64 {
+            let launches = seeded_cover(lanes, &TEN_CAPACITIES).expect("a cover");
+            let live: usize = launches.iter().map(|launch| launch.live).sum();
+            assert_eq!(live, lanes, "{lanes} live lanes");
+            for launch in &launches {
+                assert!(
+                    TEN_CAPACITIES.contains(&launch.width),
+                    "{lanes}: {launch:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_power_of_two_package_prices_and_covers_cohorts_up_to_32_as_before() {
+        const PACKAGE: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
+        const STEP_US: [(usize, u64); 6] = [
+            (1, 6_380),
+            (2, 7_270),
+            (4, 8_780),
+            (8, 12_500),
+            (16, 17_650),
+            (32, 24_100),
+        ];
+        for (width, step) in STEP_US {
+            assert_eq!(seed_step_us(width), step, "decode{width}");
+        }
+        assert_eq!(
+            expected_ranges(32, &PACKAGE, &CoverCosts::new()),
+            expected_ranges(32, &LADDER, &CoverCosts::new())
+        );
+        for lanes in 1..=32 {
+            assert_eq!(
+                seeded_cover(lanes, &PACKAGE),
+                seeded_cover(lanes, &LADDER),
+                "{lanes} live lanes"
+            );
+        }
+    }
+
+    #[test]
+    fn seed_for_and_exact_width_us_match_seed_micros_table() {
+        let ref_seed = |width: usize, live: usize| -> Option<u32> {
+            SEED_MICROS
+                .iter()
+                .find(|(w, l, _)| *w == width && *l == live)
+                .map(|(_, _, us)| *us)
+        };
+        let ref_exact = |width: usize| -> u64 {
+            if let Some(us) = ref_seed(width, width) {
+                return u64::from(us);
+            }
+            let exact = || SEED_MICROS.iter().filter(|(w, l, _)| w == l);
+            if let Some((_, _, us)) = exact()
+                .filter(|(w, _, _)| *w >= width)
+                .min_by_key(|(w, _, _)| *w)
+            {
+                return u64::from(*us);
+            }
+            let (widest, _, us) = exact().max_by_key(|(w, _, _)| *w).unwrap();
+            u64::from(*us).saturating_mul(width.div_ceil(*widest) as u64)
+        };
+        for width in 0..=128 {
+            assert_eq!(exact_width_us(width), ref_exact(width), "width={width}");
+            for live in 0..=width.min(40) {
+                assert_eq!(
+                    seed_for(width, live),
+                    ref_seed(width, live),
+                    "width={width} live={live}"
+                );
+            }
+        }
+        for wide in [129, 255, 256, 513, 1024] {
+            assert_eq!(exact_width_us(wide), ref_exact(wide), "wide={wide}");
+        }
+    }
+
+    #[test]
+    fn cover_matches_reference_dp_across_ladders_and_heap_fallbacks() {
+        let costs = CoverCosts::new();
+        let ref_cover = |lanes: usize, widths: &[usize]| -> Option<Vec<CoverLaunch>> {
+            if lanes == 0 {
+                return Some(Vec::new());
+            }
+            let padded = widths
+                .iter()
+                .copied()
+                .filter(|w| *w >= lanes)
+                .min()
+                .map(|w| {
+                    (
+                        vec![CoverLaunch {
+                            width: w,
+                            live: lanes,
+                        }],
+                        costs.micros(w, lanes),
+                    )
+                });
+            let mut dp = vec![(u64::MAX, usize::MAX, 0usize, false); lanes + 1];
+            dp[0] = (0, 0, 0, true);
+            for total in 1..=lanes {
+                let mut best: Option<(u64, usize, usize)> = None;
+                for &w in widths.iter().rev() {
+                    if w == 0 || w > total || !dp[total - w].3 {
+                        continue;
+                    }
+                    let cost = dp[total - w].0.saturating_add(costs.micros(w, w));
+                    let count = dp[total - w].1 + 1;
+                    if best.is_none_or(|b| cost < b.0 || (cost == b.0 && count < b.1)) {
+                        best = Some((cost, count, w));
+                    }
+                }
+                if let Some((c, n, w)) = best {
+                    dp[total] = (c, n, w, true);
+                }
+            }
+            let exact = dp[lanes].3.then(|| {
+                let mut out = Vec::new();
+                let mut at = lanes;
+                while at > 0 {
+                    let w = dp[at].2;
+                    out.push(CoverLaunch { width: w, live: w });
+                    at -= w;
+                }
+                (out, dp[lanes].0)
+            });
+            match (padded, exact) {
+                (Some((single, s_us)), Some((ex, e_us))) => {
+                    let limit =
+                        s_us.saturating_mul(u64::from(100 - SINGLE_LAUNCH_MARGIN_PCT)) / 100;
+                    if e_us < limit {
+                        Some(ex)
+                    } else {
+                        Some(single)
+                    }
+                }
+                (Some((single, _)), None) => Some(single),
+                (None, Some((ex, _))) => Some(ex),
+                (None, None) => None,
+            }
+        };
+        let wide_ladder: Vec<usize> = (1..=20).map(|i| i * 2).collect();
+        let ladders: [&[usize]; 6] = [
+            &LADDER,
+            &TEN_CAPACITIES,
+            &[1, 2, 4, 16, 32],
+            &[4],
+            &[3, 5, 7],
+            &wide_ladder,
+        ];
+        for ladder in ladders {
+            // Includes `lanes > 64` to exercise the heap DP fallback and
+            // `wide_ladder` (> 16 coins) to exercise the heap coins fallback.
+            for lanes in 0..=80 {
+                let expected = ref_cover(lanes, ladder);
+                let plan = cover_plan(lanes, ladder, &costs);
+                match (&plan, &expected) {
+                    (None, None) => {}
+                    (Some(CoverPlan::Empty), Some(v)) => assert!(v.is_empty()),
+                    (Some(CoverPlan::Single(one)), Some(v)) => {
+                        assert_eq!(v.as_slice(), &[*one]);
+                    }
+                    (Some(CoverPlan::Multi(many)), Some(v)) => {
+                        assert!(many.len() >= 2);
+                        assert_eq!(many, v);
+                    }
+                    _ => {
+                        panic!("mismatch lanes={lanes} ladder={ladder:?}: {plan:?} vs {expected:?}")
+                    }
+                }
+                assert_eq!(
+                    cover(lanes, ladder, &costs),
+                    expected,
+                    "lanes={lanes} ladder={ladder:?}"
+                );
+            }
+        }
     }
 }

@@ -8,7 +8,6 @@ use super::*;
 fn rung(start: usize, sequence: i64) -> crate::contract_stage::Report {
     crate::contract_stage::Report {
         graph: "prefill64".to_string(),
-        bytes: 64,
         skipped: Vec::new(),
         sample: false,
         pending_input: false,
@@ -246,7 +245,6 @@ fn a_world_rank_fails_a_slice_turn_it_did_not_stage() {
 fn trailing_snapshot(at: usize, sequence: i64) -> crate::contract_stage::Report {
     crate::contract_stage::Report {
         graph: "snapshot1".to_string(),
-        bytes: 0,
         prompt_end: at,
         boundary: Some(at),
         ..rung(at, sequence)
@@ -303,17 +301,21 @@ fn rank(world: bool) -> Serving {
 /// A ladder can end at its sampling rung with the checkpoint rung still
 /// planned: the rung completes the lane's grammar, or publishes nothing and
 /// fails the lane by name. That is the lane's own outcome on every rank (the
-/// drained path stops there too), not a moved window: the slice ends, the
-/// lane is answered as on a boundary that planned the tail alone, and the
-/// sibling behind it keeps its turn. A world rank used to fail the whole
-/// boundary here ("plans prefill window [64, 64) but this rank staged None".
+/// drained path stops there too), not a moved window: the slice ends and the
+/// sibling behind it keeps its turn. A single-rank boot answers the lane as
+/// on a boundary that planned the tail alone. A world rank does not answer a
+/// lane-local failure at the seam: the next step plan is the only
+/// rank-independent terminal, so the lane waits in `joining` (the grammar
+/// completion is not a failure and still answers here). A world rank used to
+/// fail the whole boundary here ("plans prefill window [64, 64) but this rank
+/// staged None").
 #[test]
 fn a_ladder_that_ends_inside_its_slice_ends_the_slice_on_every_rank() {
     for world in [false, true] {
         for grammar in [true, false] {
             let case = format!("world={world} grammar={grammar}");
             let mut serving = rank(world);
-            let (server, client) = pair();
+            let (server, mut client) = pair();
             let ladder = vec![silent_tail(0, 1), trailing_snapshot(64, 2)];
             let mut sibling = joiner(5);
             sibling.prefill = Some(Box::new(pending_prefill_ladder(0, 64)));
@@ -337,6 +339,15 @@ fn a_ladder_that_ends_inside_its_slice_ends_the_slice_on_every_rank() {
                 vec![3, 5],
                 "{case}: the checkpoint rung behind the ended ladder does not launch"
             );
+            if world && !grammar {
+                // The plan that names the terminal for this lane has not run
+                // yet; the seam answers nothing and the sibling keeps its
+                // turn.
+                assert_eq!(slots(&joining), vec![3], "{case}: the lane waits");
+                assert_eq!(slots(&lives), vec![0, 5], "{case}: the sibling decodes");
+                assert_no_bytes(&mut client);
+                continue;
+            }
             assert!(joining.is_empty(), "{case}: {:?}", slots(&joining));
             assert_eq!(slots(&lives), vec![0, 5], "{case}: the sibling decodes");
             let reply = read_reply(client);
@@ -400,4 +411,171 @@ fn a_world_rank_answers_a_ladder_that_ended_mid_slice_on_the_next_plan() {
     assert!(first_error.is_none(), "{first_error:#?}");
     let reply = read_reply(client);
     assert_eq!(json_body(&reply)["choices"][0]["finish_reason"], "stop");
+}
+
+/// Four ranks plan an MTP joiner's three-rung ladder beside one decoding lane,
+/// boundary by boundary, until the lane decodes. Every rank reports the same
+/// following rungs, the first plan orders the whole ladder as one slice, the
+/// sidecar installs at the first boundary, and the next plan adopts the lane.
+/// Every rank runs the same turns.
+#[test]
+fn four_ranks_slice_an_mtp_join() {
+    const RANKS: usize = 4;
+    let run = || {
+        let world = crate::rank_group::RankWorld::with_gate_timeout(
+            vec![0, 1, 2, 3],
+            Duration::from_secs(5),
+        )
+        .expect("a four-rank test world");
+        let results = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for rank in 0..RANKS {
+                let world = Arc::clone(&world);
+                let results = &results;
+                scope.spawn(move || {
+                    let mut serving = replay_serving(false, &[], false);
+                    serving.contracts.model.vocabulary = 248_320;
+                    serving.world = true;
+                    serving.rank = rank;
+                    serving.test_world = Some(world);
+                    serving.generation = 9;
+                    let mut joiner = test_live(pair().0);
+                    joiner.slot = 1;
+                    joiner.streaming = false;
+                    joiner.budget = 4;
+                    joiner.ids = vec![7; 64];
+                    joiner.mtp_prefill = Some(Box::new(mtp_chunked_ladder(64, 0, 1, 1, 0, 64, 3)));
+                    let mut joining = vec![joiner];
+                    let mut lives = vec![{
+                        let mut lane = test_live(pair().0);
+                        lane.slot = 3;
+                        lane.streaming = false;
+                        lane
+                    }];
+                    let pool = std::collections::BTreeSet::new();
+                    let mut first_error = None;
+                    let mut turns = Vec::new();
+                    let mut installed = None;
+                    let mut boundary = 0;
+                    while !joining.is_empty() {
+                        boundary += 1;
+                        assert!(boundary <= 4, "rank {rank}: the join never landed");
+                        let plan = serving
+                            .submit_step_plan(&lives, &joining, boundary, false, &pool)
+                            .expect("the step plan");
+                        let work = plan.work.as_ref().expect("a prefill decision");
+                        turns.push(
+                            work.prefill
+                                .iter()
+                                .map(|turn| (turn.start, turn.end))
+                                .collect::<Vec<_>>(),
+                        );
+                        serving
+                            .prefill_joiner_turns(&mut joining, &mut lives, &plan, &mut first_error)
+                            .expect("the planned turns launch");
+                        let staged = joining
+                            .iter()
+                            .find(|lane| lane.slot == 1)
+                            .is_some_and(|lane| lane.mtp_prefill.is_some());
+                        if installed.is_none() && !staged {
+                            installed = Some(boundary);
+                        }
+                    }
+                    assert!(first_error.is_none(), "rank {rank}: {first_error:#?}");
+                    assert_eq!(slots(&lives), vec![1, 3], "rank {rank}: the joiner decodes");
+                    let lane = lives.iter().find(|lane| lane.slot == 1).expect("joined");
+                    assert!(lane.mtp.is_some(), "rank {rank}: the sidecar installed");
+                    results.lock().unwrap().push((turns, installed, boundary));
+                });
+            }
+        });
+        assert_eq!(world.abort_reason(), None);
+        let results = results.into_inner().unwrap();
+        assert_eq!(results.len(), RANKS);
+        assert!(
+            results.iter().all(|row| row == &results[0]),
+            "every rank ran the same turns: {results:?}"
+        );
+        results[0].clone()
+    };
+    let rungs = [(0, 22), (22, 44), (44, 64)];
+    assert_eq!(
+        run(),
+        (vec![rungs.to_vec(), Vec::new()], Some(1), 2),
+        "the ladder is one slice and the next plan adopts the lane"
+    );
+}
+
+/// A deferred host return deliberately stages no ladder until the all-ready
+/// plan promotes it. The boundary's split is the last guard that could route
+/// it to the decode set: it must stay a joiner through admission, promotion,
+/// restage and a stale resync, because a row with no restored bytes cannot
+/// launch.
+#[test]
+fn a_pending_host_return_splits_into_joining_never_decode() {
+    let mut lane = test_live(pair().0);
+    lane.slot = 1;
+    lane.resume.prefix_len = 128;
+    lane.resume.prefix_slot = HOST_RETURN_PENDING_SLOT;
+    lane.resume.snapshot_slot = HOST_RETURN_PENDING_SLOT;
+    lane.host_origin = Some([7; 32]);
+    assert!(lane.host_return_pending());
+    assert!(lane.prefill.is_none() && lane.mtp_prefill.is_none());
+    let mut lives = vec![lane];
+    let mut joining = Vec::new();
+    Serving::split_joining(&mut lives, &mut joining);
+    assert!(lives.is_empty(), "a deferred return entered the decode set");
+    assert_eq!(joining.len(), 1);
+    assert!(joining[0].host_return_pending());
+    assert_eq!(joining[0].resume.prefix_len, 128);
+
+    // A promoted return carries a staged ladder and is still a joiner; so is
+    // a restaged miss ladder. Neither is a decode lane before its plan.
+    let mut promoted = test_live(pair().0);
+    promoted.slot = 2;
+    promoted.prefill = Some(Box::new(two_rung_ladder()));
+    let restaged = joiner(3);
+    let mut lives = vec![promoted, restaged];
+    let mut joining = Vec::new();
+    Serving::split_joining(&mut lives, &mut joining);
+    assert!(lives.is_empty());
+    assert_eq!(slots(&joining), vec![2, 3]);
+}
+
+#[test]
+fn split_joining_fast_paths_preserve_exact_order() {
+    let ordered = |lanes: &[Live]| -> Vec<i64> { lanes.iter().map(|lane| lane.slot).collect() };
+    let mk_decode = |slot: i64| {
+        let mut l = test_live(pair().0);
+        l.slot = slot;
+        l
+    };
+
+    // All-decoding steady state: zero moves, preserves order and existing joiners.
+    let mut lives = vec![mk_decode(0), mk_decode(1), mk_decode(2)];
+    let mut joining = vec![joiner(9)];
+    Serving::split_joining(&mut lives, &mut joining);
+    assert_eq!(ordered(&lives), vec![0, 1, 2]);
+    assert_eq!(ordered(&joining), vec![9]);
+
+    // Tail-only joiners: drained in order after existing joiners.
+    let mut lives = vec![mk_decode(0), mk_decode(1), joiner(2), joiner(3)];
+    let mut joining = vec![joiner(9)];
+    Serving::split_joining(&mut lives, &mut joining);
+    assert_eq!(ordered(&lives), vec![0, 1]);
+    assert_eq!(ordered(&joining), vec![9, 2, 3]);
+
+    // Interleaved joiners: both decoding and joining retain exact relative order.
+    let mut lives = vec![
+        joiner(0),
+        mk_decode(1),
+        joiner(2),
+        mk_decode(3),
+        joiner(4),
+        mk_decode(5),
+    ];
+    let mut joining = vec![joiner(9)];
+    Serving::split_joining(&mut lives, &mut joining);
+    assert_eq!(ordered(&lives), vec![1, 3, 5]);
+    assert_eq!(ordered(&joining), vec![9, 0, 2, 4]);
 }

@@ -1,7 +1,7 @@
 //! Boot-time pre-instantiation of the dense decode width ladder.
 //!
 //! The package declares one executable per captured decode width (`decode1`,
-//! `decode2`, `decode4`,.... A server that only builds the graph the first
+//! `decode2`, `decode4`, ...). A server that only builds the graph the first
 //! request happens to select pays a cold compile the first time a wider or
 //! narrower wave arrives, which shows up as a latency spike exactly when the
 //! batch shape changes. This module plans the whole reachable ladder at boot:
@@ -194,11 +194,10 @@ pub(crate) fn rung_keys(
     }
 }
 
-/// What the M22 plan does across the positions one cache bucket covers.
 ///
 /// The graph cache key names only the position bucket, not the exact position,
 /// so a bucket may share one executable only when every position in its range
-/// selects the same plan. A bucket's range is `bucket / 2, bucket]` with
+/// selects the same plan. A bucket's range is `(bucket / 2, bucket]` (with
 /// position 0 counted in bucket 1). `decode_plan_geometries` compares the plan
 /// at both ends of that range; the split count is monotonic in position, so
 /// equal endpoints mean the whole range is equal.

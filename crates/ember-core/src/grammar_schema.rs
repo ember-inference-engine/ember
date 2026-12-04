@@ -76,16 +76,67 @@ pub const MAX_SCHEMA_VALIDATIONS: usize = 2 * MAX_SCHEMA_BYTES;
 /// constraint: non-schema roots, the nesting limit and the byte limit.
 const DOCUMENT_KEYWORD: &str = "$schema";
 
+/// One segment of the active JSON-pointer path during validation.
+///
+/// Kept as a borrowed stack on the happy path and formatted into an escaped
+/// JSON-pointer `String` only when returning a [`SchemaRefusal`].
+#[derive(Clone, Copy)]
+enum PathSeg<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
 /// Walk state shared by the recursive validator.
 struct ValidationState<'a> {
     root: &'a Value,
+    /// Current JSON-pointer segments from `#`; formatted only on refusal.
+    path: Vec<PathSeg<'a>>,
     /// References on the current path, used only to break cycles.
-    refs: Vec<String>,
+    refs: Vec<&'a str>,
     /// References already validated successfully, keyed by the target's depth
     /// so a target accepted at one depth is re-checked if reached deeper.
-    validated: HashSet<(String, usize)>,
+    validated: HashSet<(&'a str, usize)>,
     visits: usize,
     budget: usize,
+}
+
+impl ValidationState<'_> {
+    #[cold]
+    fn format_path(&self) -> String {
+        if self.path.is_empty() {
+            return "#".to_string();
+        }
+        let mut out = String::with_capacity(1 + self.path.len() * 12);
+        out.push('#');
+        for seg in &self.path {
+            out.push('/');
+            match *seg {
+                PathSeg::Key(token) => {
+                    if !token.contains('~') && !token.contains('/') {
+                        out.push_str(token);
+                    } else {
+                        for ch in token.chars() {
+                            match ch {
+                                '~' => out.push_str("~0"),
+                                '/' => out.push_str("~1"),
+                                _ => out.push(ch),
+                            }
+                        }
+                    }
+                }
+                PathSeg::Index(idx) => {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut out, "{idx}");
+                }
+            }
+        }
+        out
+    }
+
+    #[cold]
+    fn refuse(&self, keyword: &str, reason: impl Into<String>) -> SchemaRefusal {
+        SchemaRefusal::new(self.format_path(), keyword, reason)
+    }
 }
 
 /// JSON Schema primitive type names accepted by `type`.
@@ -175,15 +226,16 @@ pub fn validate(schema: &Value) -> Result<(), SchemaRefusal> {
 fn validate_with_budget(schema: &Value, budget: usize) -> (Result<(), SchemaRefusal>, usize) {
     let mut state = ValidationState {
         root: schema,
+        path: Vec::with_capacity(16),
         refs: Vec::new(),
         validated: HashSet::new(),
         visits: 0,
         budget,
     };
-    let result = validate_schema(schema, 0, "#", DOCUMENT_KEYWORD, &mut state);
+    let result = validate_schema(schema, 0, DOCUMENT_KEYWORD, &mut state);
     let visits = state.visits;
     let result = result.and_then(|()| {
-        let size = canonical_bytes(schema).len();
+        let size = canonical_byte_len(schema);
         if size > MAX_SCHEMA_BYTES {
             Err(SchemaRefusal::new(
                 "#",
@@ -207,16 +259,117 @@ fn validate_with_budget(schema: &Value, budget: usize) -> (Result<(), SchemaRefu
 /// have identical canonical bytes. Call [`validate`] first when the input is
 /// untrusted: this function does not bound nesting depth.
 pub fn canonical_bytes(schema: &Value) -> Vec<u8> {
-    let canonical = canonical_value(schema);
-    serde_json::to_vec(&canonical).expect("a serde_json::Value always serializes")
+    let mut out = Vec::with_capacity(256);
+    write_canonical_value(schema, &mut out).expect("writing to Vec<u8> never fails");
+    out
 }
 
-/// SHA-256 of [`canonical_bytes`].
+/// Exact byte length of [`canonical_bytes`] without allocating or cloning the
+/// schema DOM.
+fn canonical_byte_len(schema: &Value) -> usize {
+    #[inline]
+    fn json_str_len(s: &str) -> usize {
+        let bytes = s.as_bytes();
+        let mut len = bytes.len() + 2;
+        for &b in bytes {
+            if b < 0x20 || b == b'"' || b == b'\\' {
+                len += match b {
+                    b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 1,
+                    _ => 5, // `\u00XX`
+                };
+            }
+        }
+        len
+    }
+
+    fn value_len(value: &Value) -> usize {
+        match value {
+            Value::Null => 4,
+            Value::Bool(true) => 4,
+            Value::Bool(false) => 5,
+            Value::Number(n) => {
+                struct Count(usize);
+                impl std::io::Write for Count {
+                    #[inline]
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        self.0 += buf.len();
+                        Ok(buf.len())
+                    }
+                    #[inline]
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let mut c = Count(0);
+                serde_json::to_writer(&mut c, n).expect("number serialization never fails");
+                c.0
+            }
+            Value::String(s) => json_str_len(s),
+            Value::Array(items) => {
+                let mut len = 2 + items.len().saturating_sub(1);
+                for item in items {
+                    len += value_len(item);
+                }
+                len
+            }
+            Value::Object(map) => {
+                // Canonical byte length is invariant to key permutation.
+                let mut len = 2 + map.len().saturating_sub(1) + map.len();
+                for (k, v) in map {
+                    len += json_str_len(k) + value_len(v);
+                }
+                len
+            }
+        }
+    }
+
+    value_len(schema)
+}
+
+/// SHA-256 of [`canonical_bytes`], streamed directly into the hasher without
+/// cloning the schema DOM or allocating a serialized buffer.
 pub fn schema_sha256(schema: &Value) -> [u8; 32] {
-    let digest = Sha256::digest(canonical_bytes(schema));
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    struct ShaWriter {
+        hasher: Sha256,
+        buf: [u8; 1024],
+        len: usize,
+    }
+    impl ShaWriter {
+        fn flush_buf(&mut self) {
+            if self.len > 0 {
+                self.hasher.update(&self.buf[..self.len]);
+                self.len = 0;
+            }
+        }
+    }
+    impl std::io::Write for ShaWriter {
+        #[inline]
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if data.len() > self.buf.len() - self.len {
+                self.flush_buf();
+                if data.len() >= self.buf.len() {
+                    self.hasher.update(data);
+                    return Ok(data.len());
+                }
+            }
+            self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+            self.len += data.len();
+            Ok(data.len())
+        }
+        #[inline]
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flush_buf();
+            Ok(())
+        }
+    }
+    let mut writer = ShaWriter {
+        hasher: Sha256::new(),
+        buf: [0u8; 1024],
+        len: 0,
+    };
+    write_canonical_value(schema, &mut writer).expect("sha256 writer never fails");
+    writer.flush_buf();
+    writer.hasher.finalize().into()
 }
 
 /// Lowercase hex SHA-256 of [`canonical_bytes`].
@@ -224,32 +377,102 @@ pub fn schema_sha256_hex(schema: &Value) -> String {
     hex::encode(schema_sha256(schema))
 }
 
-fn canonical_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-            let mut out = Map::new();
-            for key in keys {
-                out.insert(key.clone(), canonical_value(&map[key]));
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonical_value).collect()),
-        other => other.clone(),
+#[inline]
+fn write_canonical_str(s: &str, w: &mut impl std::io::Write) -> std::io::Result<()> {
+    let bytes = s.as_bytes();
+    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+        w.write_all(b"\"")?;
+        w.write_all(bytes)?;
+        w.write_all(b"\"")
+    } else {
+        serde_json::to_writer(&mut *w, s).map_err(std::io::Error::other)
     }
 }
 
-fn validate_schema(
-    schema: &Value,
+#[inline]
+fn map_keys_sorted(map: &Map<String, Value>) -> bool {
+    let mut prev: Option<&[u8]> = None;
+    for key in map.keys() {
+        let kb = key.as_bytes();
+        if let Some(p) = prev {
+            if kb < p {
+                return false;
+            }
+        }
+        prev = Some(kb);
+    }
+    true
+}
+
+fn write_canonical_value(value: &Value, w: &mut impl std::io::Write) -> std::io::Result<()> {
+    match value {
+        Value::Null => w.write_all(b"null"),
+        Value::Bool(true) => w.write_all(b"true"),
+        Value::Bool(false) => w.write_all(b"false"),
+        Value::Number(n) => serde_json::to_writer(&mut *w, n).map_err(std::io::Error::other),
+        Value::String(s) => write_canonical_str(s, w),
+        Value::Array(items) => {
+            w.write_all(b"[")?;
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    w.write_all(b",")?;
+                }
+                write_canonical_value(item, w)?;
+            }
+            w.write_all(b"]")
+        }
+        Value::Object(map) => {
+            w.write_all(b"{")?;
+            if map.len() <= 1 || map_keys_sorted(map) {
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        w.write_all(b",")?;
+                    }
+                    write_canonical_str(k, w)?;
+                    w.write_all(b":")?;
+                    write_canonical_value(v, w)?;
+                }
+            } else if map.len() <= 16 {
+                let mut stack = [("", &Value::Null); 16];
+                let len = map.len();
+                for (slot, (k, v)) in stack[..len].iter_mut().zip(map.iter()) {
+                    *slot = (k.as_str(), v);
+                }
+                stack[..len].sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                for (i, &(k, v)) in stack[..len].iter().enumerate() {
+                    if i > 0 {
+                        w.write_all(b",")?;
+                    }
+                    write_canonical_str(k, w)?;
+                    w.write_all(b":")?;
+                    write_canonical_value(v, w)?;
+                }
+            } else {
+                let mut entries: Vec<(&str, &Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                for (i, &(k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        w.write_all(b",")?;
+                    }
+                    write_canonical_str(k, w)?;
+                    w.write_all(b":")?;
+                    write_canonical_value(v, w)?;
+                }
+            }
+            w.write_all(b"}")
+        }
+    }
+}
+
+fn validate_schema<'a>(
+    schema: &'a Value,
     depth: usize,
-    path: &str,
     introduced_by: &str,
-    state: &mut ValidationState<'_>,
+    state: &mut ValidationState<'a>,
 ) -> Result<(), SchemaRefusal> {
     if depth > MAX_SCHEMA_DEPTH {
-        return Err(SchemaRefusal::new(
-            path,
+        return Err(state.refuse(
             introduced_by,
             format!("schema nesting exceeds MAX_SCHEMA_DEPTH ({MAX_SCHEMA_DEPTH})"),
         ));
@@ -271,8 +494,7 @@ fn validate_schema(
         Value::Bool(_) => return Ok(()),
         Value::Object(map) => map,
         other => {
-            return Err(SchemaRefusal::new(
-                path,
+            return Err(state.refuse(
                 introduced_by,
                 format!(
                     "a schema must be an object or a boolean, found {}",
@@ -282,199 +504,214 @@ fn validate_schema(
         }
     };
 
-    let mut keys: Vec<&String> = map.keys().collect();
-    keys.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-
-    for key in keys {
-        let value = &map[key];
-        let kw_path = push_pointer(path, key);
-        match key.as_str() {
-            // Core.
-            "type" => check_type(value, &kw_path)?,
-            "const" => {} // any JSON value is a legal constant
-            "enum" => {
-                let Some(items) = value.as_array() else {
-                    return Err(refuse(&kw_path, key, "must be an array of values"));
-                };
-                if items.is_empty() {
-                    return Err(refuse(&kw_path, key, "must not be empty"));
-                }
-            }
-            "anyOf" | "allOf" => {
-                let subs = non_empty_schema_array(value, &kw_path, key)?;
-                for (index, sub) in subs.iter().enumerate() {
-                    let sub_path = push_pointer(&kw_path, &index.to_string());
-                    validate_schema(sub, depth + 1, &sub_path, key, state)?;
-                }
-            }
-            "$ref" => check_ref(value, depth, &kw_path, state)?,
-            "$defs" | "definitions" | "properties" | "patternProperties" => {
-                let Some(entries) = value.as_object() else {
-                    return Err(refuse(&kw_path, key, "must be an object of schemas"));
-                };
-                for (name, sub) in entries {
-                    let sub_path = push_pointer(&kw_path, name);
-                    validate_schema(sub, depth + 1, &sub_path, key, state)?;
-                }
-            }
-
-            // Object.
-            "required" => check_required(value, &kw_path)?,
-            "additionalProperties" => check_schema_or_bool(value, depth, &kw_path, key, state)?,
-            "minProperties" | "maxProperties" => check_count(value, &kw_path, key)?,
-
-            // Array.
-            "items" => check_items(value, depth, &kw_path, key, state)?,
-            "prefixItems" => {
-                let Some(items) = value.as_array() else {
-                    return Err(refuse(
-                        &kw_path,
-                        key,
-                        "must be an array of schemas (a tuple prefix)",
-                    ));
-                };
-                for (index, sub) in items.iter().enumerate() {
-                    let sub_path = push_pointer(&kw_path, &index.to_string());
-                    validate_schema(sub, depth + 1, &sub_path, key, state)?;
-                }
-            }
-            "additionalItems" => check_schema_or_bool(value, depth, &kw_path, key, state)?,
-            "minItems" | "maxItems" => check_count(value, &kw_path, key)?,
-
-            // String.
-            "minLength" | "maxLength" => check_count(value, &kw_path, key)?,
-            "pattern" => {
-                if !value.is_string() {
-                    return Err(refuse(&kw_path, key, "must be a regular-expression string"));
-                }
-            }
-            "format" => check_format(value, &kw_path)?,
-
-            // Number.
-            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
-                if !value.is_number() {
-                    return Err(refuse(&kw_path, key, "must be a number"));
-                }
-            }
-            "multipleOf" => match value.as_f64() {
-                Some(step) if step.is_finite() && step > 0.0 => {}
-                _ => {
-                    return Err(refuse(&kw_path, key, "must be a positive, finite number"));
-                }
-            },
-
-            // Annotations: accepted and ignored by generation.
-            "$schema" | "$id" | "id" | "$anchor" | "$comment" | "title" | "description"
-            | "default" | "examples" | "readOnly" | "writeOnly" | "contentMediaType"
-            | "contentEncoding" => {}
-
-            // Explicit refusals, with the reason the subset exists.
-            "oneOf" => {
-                return Err(refuse(
-                    &kw_path,
-                    key,
-                    "not supported: llguidance does not coerce oneOf alternatives; use anyOf",
-                ));
-            }
-            "not" => {
-                return Err(refuse(
-                    &kw_path,
-                    key,
-                    "not supported: a negated schema is not part of the enforced subset",
-                ));
-            }
-            "if" | "then" | "else" => {
-                return Err(refuse(
-                    &kw_path,
-                    key,
-                    "not supported: conditional schemas are not part of the enforced subset",
-                ));
-            }
-            "dependentSchemas" | "dependentRequired" => {
-                return Err(refuse(
-                    &kw_path,
-                    key,
-                    "not supported: dependencies are not part of the enforced subset",
-                ));
-            }
-            "unevaluatedProperties" | "unevaluatedItems" => {
-                return Err(refuse(
-                    &kw_path,
-                    key,
-                    "not supported: unevaluated-location keywords are not part of the enforced subset",
-                ));
-            }
-            "contains" | "minContains" | "maxContains" => {
-                return Err(refuse(
-                    &kw_path,
-                    key,
-                    "not supported: contains bounds are not part of the enforced subset",
-                ));
-            }
-            "uniqueItems" => {
-                return Err(refuse(
-                    &kw_path,
-                    key,
-                    "not supported: uniqueItems is not part of the enforced subset",
-                ));
-            }
-            "propertyNames" => {
-                return Err(refuse(
-                    &kw_path,
-                    key,
-                    "not supported: propertyNames is not part of the enforced subset",
-                ));
-            }
-            "$dynamicRef" | "$recursiveRef" | "$recursiveAnchor" => {
-                return Err(refuse(
-                    &kw_path,
-                    key,
-                    "not supported: dynamic and recursive references are not part of the enforced subset",
-                ));
-            }
-            "contentSchema" => {
-                return Err(refuse(
-                    &kw_path,
-                    key,
-                    "not supported: contentSchema is not part of the enforced subset",
-                ));
-            }
-
-            other => {
-                return Err(refuse(
-                    &kw_path,
-                    other,
-                    "unknown keyword: not part of the enforced JSON Schema subset",
-                ));
-            }
+    if map.len() <= 16 {
+        let mut stack: [(&'a str, &'a Value); 16] = [("", &Value::Null); 16];
+        let len = map.len();
+        for (slot, (k, v)) in stack[..len].iter_mut().zip(map.iter()) {
+            *slot = (k.as_str(), v);
+        }
+        if len > 1
+            && !stack[..len]
+                .windows(2)
+                .all(|w| w[0].0.as_bytes() <= w[1].0.as_bytes())
+        {
+            stack[..len].sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        }
+        for &(key, value) in &stack[..len] {
+            validate_keyword(key, value, depth, state)?;
+        }
+    } else {
+        let mut entries: Vec<(&'a str, &'a Value)> =
+            map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        for (key, value) in entries {
+            validate_keyword(key, value, depth, state)?;
         }
     }
     Ok(())
 }
 
-fn check_type(value: &Value, kw_path: &str) -> Result<(), SchemaRefusal> {
-    let valid_name = |name: &str| TYPES.contains(&name);
-    let ok = match value {
-        Value::String(name) => valid_name(name),
-        Value::Array(items) => {
-            let names: Option<Vec<&str>> = items.iter().map(Value::as_str).collect();
-            match names {
-                Some(mut names) => {
-                    names.sort_unstable();
-                    names.dedup();
-                    let unique = names.len() == items.len();
-                    !names.is_empty() && unique && names.iter().all(|name| valid_name(name))
-                }
-                None => false,
+fn validate_keyword<'a>(
+    key: &'a str,
+    value: &'a Value,
+    depth: usize,
+    state: &mut ValidationState<'a>,
+) -> Result<(), SchemaRefusal> {
+    state.path.push(PathSeg::Key(key));
+    let res = match key {
+        // Core.
+        "type" => check_type(value, state),
+        "const" => Ok(()), // any JSON value is a legal constant
+        "enum" => {
+            let Some(items) = value.as_array() else {
+                return Err(state.refuse(key, "must be an array of values"));
+            };
+            if items.is_empty() {
+                return Err(state.refuse(key, "must not be empty"));
             }
+            Ok(())
+        }
+        "anyOf" | "allOf" => {
+            let subs = non_empty_schema_array(value, key, state)?;
+            for (index, sub) in subs.iter().enumerate() {
+                state.path.push(PathSeg::Index(index));
+                let r = validate_schema(sub, depth + 1, key, state);
+                state.path.pop();
+                r?;
+            }
+            Ok(())
+        }
+        "$ref" => check_ref(value, depth, state),
+        "$defs" | "definitions" | "properties" | "patternProperties" => {
+            let Some(entries) = value.as_object() else {
+                return Err(state.refuse(key, "must be an object of schemas"));
+            };
+            for (name, sub) in entries {
+                state.path.push(PathSeg::Key(name.as_str()));
+                let r = validate_schema(sub, depth + 1, key, state);
+                state.path.pop();
+                r?;
+            }
+            Ok(())
+        }
+
+        // Object.
+        "required" => check_required(value, state),
+        "additionalProperties" => check_schema_or_bool(value, depth, key, state),
+        "minProperties" | "maxProperties" => check_count(value, key, state),
+
+        // Array.
+        "items" => check_items(value, depth, key, state),
+        "prefixItems" => {
+            let Some(items) = value.as_array() else {
+                return Err(state.refuse(key, "must be an array of schemas (a tuple prefix)"));
+            };
+            for (index, sub) in items.iter().enumerate() {
+                state.path.push(PathSeg::Index(index));
+                let r = validate_schema(sub, depth + 1, key, state);
+                state.path.pop();
+                r?;
+            }
+            Ok(())
+        }
+        "additionalItems" => check_schema_or_bool(value, depth, key, state),
+        "minItems" | "maxItems" => check_count(value, key, state),
+
+        // String.
+        "minLength" | "maxLength" => check_count(value, key, state),
+        "pattern" => {
+            if !value.is_string() {
+                return Err(state.refuse(key, "must be a regular-expression string"));
+            }
+            Ok(())
+        }
+        "format" => check_format(value, state),
+
+        // Number.
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
+            if !value.is_number() {
+                return Err(state.refuse(key, "must be a number"));
+            }
+            Ok(())
+        }
+        "multipleOf" => match value.as_f64() {
+            Some(step) if step.is_finite() && step > 0.0 => Ok(()),
+            _ => Err(state.refuse(key, "must be a positive, finite number")),
+        },
+
+        // Annotations: accepted and ignored by generation.
+        "$schema" | "$id" | "id" | "$anchor" | "$comment" | "title" | "description" | "default"
+        | "examples" | "readOnly" | "writeOnly" | "contentMediaType" | "contentEncoding" => Ok(()),
+
+        // Explicit refusals, with the reason the subset exists.
+        "oneOf" => Err(state.refuse(
+            key,
+            "not supported: llguidance does not coerce oneOf alternatives; use anyOf",
+        )),
+        "not" => Err(state.refuse(
+            key,
+            "not supported: a negated schema is not part of the enforced subset",
+        )),
+        "if" | "then" | "else" => Err(state.refuse(
+            key,
+            "not supported: conditional schemas are not part of the enforced subset",
+        )),
+        "dependentSchemas" | "dependentRequired" => Err(state.refuse(
+            key,
+            "not supported: dependencies are not part of the enforced subset",
+        )),
+        "unevaluatedProperties" | "unevaluatedItems" => Err(state.refuse(
+            key,
+            "not supported: unevaluated-location keywords are not part of the enforced subset",
+        )),
+        "contains" | "minContains" | "maxContains" => Err(state.refuse(
+            key,
+            "not supported: contains bounds are not part of the enforced subset",
+        )),
+        "uniqueItems" => Err(state.refuse(
+            key,
+            "not supported: uniqueItems is not part of the enforced subset",
+        )),
+        "propertyNames" => Err(state.refuse(
+            key,
+            "not supported: propertyNames is not part of the enforced subset",
+        )),
+        "$dynamicRef" | "$recursiveRef" | "$recursiveAnchor" => Err(state.refuse(
+            key,
+            "not supported: dynamic and recursive references are not part of the enforced subset",
+        )),
+        "contentSchema" => Err(state.refuse(
+            key,
+            "not supported: contentSchema is not part of the enforced subset",
+        )),
+
+        other => Err(state.refuse(
+            other,
+            "unknown keyword: not part of the enforced JSON Schema subset",
+        )),
+    };
+    state.path.pop();
+    res
+}
+
+fn type_bit(name: &str) -> Option<u8> {
+    match name {
+        "null" => Some(1 << 0),
+        "boolean" => Some(1 << 1),
+        "number" => Some(1 << 2),
+        "integer" => Some(1 << 3),
+        "string" => Some(1 << 4),
+        "array" => Some(1 << 5),
+        "object" => Some(1 << 6),
+        _ => None,
+    }
+}
+
+fn check_type(value: &Value, state: &ValidationState<'_>) -> Result<(), SchemaRefusal> {
+    let ok = match value {
+        Value::String(name) => type_bit(name).is_some(),
+        Value::Array(items) => {
+            let mut mask = 0u8;
+            let mut valid = !items.is_empty();
+            for item in items {
+                let Some(bit) = item.as_str().and_then(type_bit) else {
+                    valid = false;
+                    break;
+                };
+                if (mask & bit) != 0 {
+                    valid = false;
+                    break;
+                }
+                mask |= bit;
+            }
+            valid
         }
         _ => false,
     };
     if ok {
         Ok(())
     } else {
-        Err(refuse(
-            kw_path,
+        Err(state.refuse(
             "type",
             format!(
                 "must be one of {} as a string, or a non-empty array of unique such names",
@@ -484,44 +721,59 @@ fn check_type(value: &Value, kw_path: &str) -> Result<(), SchemaRefusal> {
     }
 }
 
-fn check_required(value: &Value, kw_path: &str) -> Result<(), SchemaRefusal> {
+fn check_required(value: &Value, state: &ValidationState<'_>) -> Result<(), SchemaRefusal> {
     let Some(names) = value.as_array() else {
-        return Err(refuse(kw_path, "required", "must be an array of strings"));
+        return Err(state.refuse("required", "must be an array of strings"));
     };
-    if names.iter().any(|name| !name.is_string()) {
-        return Err(refuse(kw_path, "required", "must contain only strings"));
+    if names.len() <= 16 {
+        let mut seen = [""; 16];
+        for (count, item) in names.iter().enumerate() {
+            let Some(name) = item.as_str() else {
+                return Err(state.refuse("required", "must contain only strings"));
+            };
+            if seen[..count].contains(&name) {
+                return Err(state.refuse("required", "must not repeat a property name"));
+            }
+            seen[count] = name;
+        }
+        return Ok(());
     }
-    let mut seen: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
+    let mut seen: Vec<&str> = Vec::with_capacity(names.len());
+    for item in names {
+        let Some(name) = item.as_str() else {
+            return Err(state.refuse("required", "must contain only strings"));
+        };
+        seen.push(name);
+    }
     let len = seen.len();
     seen.sort_unstable();
     seen.dedup();
     if seen.len() != len {
-        return Err(refuse(
-            kw_path,
-            "required",
-            "must not repeat a property name",
-        ));
+        return Err(state.refuse("required", "must not repeat a property name"));
     }
     Ok(())
 }
 
-fn check_count(value: &Value, kw_path: &str, keyword: &str) -> Result<(), SchemaRefusal> {
+fn check_count(
+    value: &Value,
+    keyword: &str,
+    state: &ValidationState<'_>,
+) -> Result<(), SchemaRefusal> {
     if value.as_u64().is_some() {
         Ok(())
     } else {
-        Err(refuse(kw_path, keyword, "must be a non-negative integer"))
+        Err(state.refuse(keyword, "must be a non-negative integer"))
     }
 }
 
-fn check_format(value: &Value, kw_path: &str) -> Result<(), SchemaRefusal> {
+fn check_format(value: &Value, state: &ValidationState<'_>) -> Result<(), SchemaRefusal> {
     let Some(name) = value.as_str() else {
-        return Err(refuse(kw_path, "format", "must be a string"));
+        return Err(state.refuse("format", "must be a string"));
     };
     if KNOWN_FORMATS.contains(&name) {
         Ok(())
     } else {
-        Err(refuse(
-            kw_path,
+        Err(state.refuse(
             "format",
             format!(
                 "unknown format `{name}`: the grammar compiler supports {}",
@@ -532,18 +784,16 @@ fn check_format(value: &Value, kw_path: &str) -> Result<(), SchemaRefusal> {
 }
 
 /// `additionalProperties` / `additionalItems`: a boolean or a sub-schema.
-fn check_schema_or_bool(
-    value: &Value,
+fn check_schema_or_bool<'a>(
+    value: &'a Value,
     depth: usize,
-    kw_path: &str,
     keyword: &str,
-    state: &mut ValidationState<'_>,
+    state: &mut ValidationState<'a>,
 ) -> Result<(), SchemaRefusal> {
     match value {
         Value::Bool(_) => Ok(()),
-        Value::Object(_) => validate_schema(value, depth + 1, kw_path, keyword, state),
-        other => Err(refuse(
-            kw_path,
+        Value::Object(_) => validate_schema(value, depth + 1, keyword, state),
+        other => Err(state.refuse(
             keyword,
             format!("must be a boolean or a schema, found {}", json_kind(other)),
         )),
@@ -551,26 +801,24 @@ fn check_schema_or_bool(
 }
 
 /// `items`: a single schema, a tuple array of schemas, or a boolean.
-fn check_items(
-    value: &Value,
+fn check_items<'a>(
+    value: &'a Value,
     depth: usize,
-    kw_path: &str,
     keyword: &str,
-    state: &mut ValidationState<'_>,
+    state: &mut ValidationState<'a>,
 ) -> Result<(), SchemaRefusal> {
     match value {
-        Value::Bool(_) | Value::Object(_) => {
-            validate_schema(value, depth + 1, kw_path, keyword, state)
-        }
+        Value::Bool(_) | Value::Object(_) => validate_schema(value, depth + 1, keyword, state),
         Value::Array(items) => {
             for (index, sub) in items.iter().enumerate() {
-                let sub_path = push_pointer(kw_path, &index.to_string());
-                validate_schema(sub, depth + 1, &sub_path, keyword, state)?;
+                state.path.push(PathSeg::Index(index));
+                let r = validate_schema(sub, depth + 1, keyword, state);
+                state.path.pop();
+                r?;
             }
             Ok(())
         }
-        other => Err(refuse(
-            kw_path,
+        other => Err(state.refuse(
             keyword,
             format!(
                 "must be a schema, a boolean, or an array of schemas, found {}",
@@ -582,18 +830,14 @@ fn check_items(
 
 fn non_empty_schema_array<'a>(
     value: &'a Value,
-    kw_path: &str,
     keyword: &str,
+    state: &ValidationState<'_>,
 ) -> Result<&'a Vec<Value>, SchemaRefusal> {
     let Some(items) = value.as_array() else {
-        return Err(refuse(
-            kw_path,
-            keyword,
-            "must be a non-empty array of schemas",
-        ));
+        return Err(state.refuse(keyword, "must be a non-empty array of schemas"));
     };
     if items.is_empty() {
-        return Err(refuse(kw_path, keyword, "must not be empty"));
+        return Err(state.refuse(keyword, "must not be empty"));
     }
     Ok(items)
 }
@@ -601,18 +845,16 @@ fn non_empty_schema_array<'a>(
 /// `$ref` must be a local fragment that resolves inside the root document to
 /// something schema-shaped. External URIs and plain-name anchors are refused
 /// because neither can be compiled from the request alone.
-fn check_ref(
-    value: &Value,
+fn check_ref<'a>(
+    value: &'a Value,
     depth: usize,
-    kw_path: &str,
-    state: &mut ValidationState<'_>,
+    state: &mut ValidationState<'a>,
 ) -> Result<(), SchemaRefusal> {
     let Some(reference) = value.as_str() else {
-        return Err(refuse(kw_path, "$ref", "must be a string"));
+        return Err(state.refuse("$ref", "must be a string"));
     };
     if reference != "#" && !reference.starts_with("#/") {
-        return Err(refuse(
-            kw_path,
+        return Err(state.refuse(
             "$ref",
             format!(
                 "`{reference}` is not a local fragment: only `#` and `#/...` are supported \
@@ -622,15 +864,13 @@ fn check_ref(
     }
     let fragment = &reference[1..];
     let Some(target) = resolve_pointer(state.root, fragment) else {
-        return Err(refuse(
-            kw_path,
+        return Err(state.refuse(
             "$ref",
             format!("`{reference}` does not resolve: no value at JSON pointer `{fragment}`"),
         ));
     };
     if !matches!(target, Value::Object(_) | Value::Bool(_)) {
-        return Err(refuse(
-            kw_path,
+        return Err(state.refuse(
             "$ref",
             format!(
                 "`{reference}` resolves to {}, not a schema",
@@ -644,15 +884,15 @@ fn check_ref(
     // target's depth, because a target accepted at one depth can exceed
     // MAX_SCHEMA_DEPTH at a deeper one. A reference already on the path is a
     // legal recursive schema; the stack breaks the cycle.
-    let cache_key = (reference.to_string(), depth + 1);
+    let cache_key = (reference, depth + 1);
     if state.validated.contains(&cache_key) {
         return Ok(());
     }
-    if state.refs.iter().any(|seen| seen == reference) {
+    if state.refs.contains(&reference) {
         return Ok(());
     }
-    state.refs.push(reference.to_string());
-    let result = validate_schema(target, depth + 1, kw_path, "$ref", state);
+    state.refs.push(reference);
+    let result = validate_schema(target, depth + 1, "$ref", state);
     state.refs.pop();
     if result.is_ok() {
         state.validated.insert(cache_key);
@@ -669,23 +909,22 @@ fn resolve_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
     }
     let mut current = root;
     for token in pointer[1..].split('/') {
-        let token = token.replace("~1", "/").replace("~0", "~");
-        current = match current {
-            Value::Object(map) => map.get(&token)?,
-            Value::Array(items) => items.get(token.parse::<usize>().ok()?)?,
-            _ => return None,
-        };
+        if !token.contains('~') {
+            current = match current {
+                Value::Object(map) => map.get(token)?,
+                Value::Array(items) => items.get(token.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+        } else {
+            let unescaped = token.replace("~1", "/").replace("~0", "~");
+            current = match current {
+                Value::Object(map) => map.get(&unescaped)?,
+                Value::Array(items) => items.get(unescaped.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+        }
     }
     Some(current)
-}
-
-fn push_pointer(base: &str, token: &str) -> String {
-    let escaped = token.replace('~', "~0").replace('/', "~1");
-    if base == "#" {
-        format!("#/{escaped}")
-    } else {
-        format!("{base}/{escaped}")
-    }
 }
 
 /// Rebase every local `$ref` in a schema that is being embedded at `prefix`.
@@ -762,10 +1001,6 @@ fn prefixed_reference(reference: &str, prefix: &str) -> Option<String> {
     out.push_str(prefix);
     out.push_str(rest);
     Some(out)
-}
-
-fn refuse(path: &str, keyword: &str, reason: impl Into<String>) -> SchemaRefusal {
-    SchemaRefusal::new(path, keyword, reason)
 }
 
 fn json_kind(value: &Value) -> &'static str {
@@ -1021,6 +1256,22 @@ mod tests {
             let refusal = err(schema.clone());
             assert_eq!(refusal.keyword, keyword, "keyword for {schema}");
             assert_eq!(refusal.path, path, "path for {schema}");
+        }
+    }
+
+    #[test]
+    fn refusal_pointer_locates_the_keyword_in_the_submitted_schema() {
+        for name in ["x", "café", "a/b~c", "café/menu~draft", "工具~/𐍈"] {
+            let schema = json!({"properties": {(name): {"oneOf": [true, false]}}});
+            let refusal = validate(&schema).unwrap_err();
+            assert_eq!(refusal.keyword, "oneOf");
+            let pointer = refusal.path.strip_prefix('#').unwrap();
+            assert_eq!(
+                schema.pointer(pointer),
+                Some(&schema["properties"][name]["oneOf"]),
+                "reported path {} for property {name}",
+                refusal.path
+            );
         }
     }
 
@@ -1343,5 +1594,82 @@ mod tests {
         let second = err(json!({"oneOf": [], "not": {}}));
         assert_eq!(first, second);
         assert_eq!(first.keyword, "not", "`not` sorts before `oneOf`");
+    }
+
+    #[test]
+    fn streaming_canonical_and_sha256_match_reference_dom_across_escapes_and_ordering() {
+        fn ref_canonical(value: &Value) -> Value {
+            match value {
+                Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                    let mut out = Map::new();
+                    for key in keys {
+                        out.insert(key.clone(), ref_canonical(&map[key]));
+                    }
+                    Value::Object(out)
+                }
+                Value::Array(items) => Value::Array(items.iter().map(ref_canonical).collect()),
+                other => other.clone(),
+            }
+        }
+
+        // Exercise >16 keys (heap sort path), <=16 unsorted keys (stack sort),
+        // already-sorted keys, control chars 0x00..=0x1f, quotes, backslashes,
+        // Unicode, ints, floats, booleans, null, and escaped JSON-pointer refs.
+        let mut big_props = Map::new();
+        for i in (0..20).rev() {
+            big_props.insert(format!("prop_{i:02}"), json!({"type": "string"}));
+        }
+        let all_ctrl: String = (0u8..=0x25).map(char::from).collect();
+        let schema = json!({
+            "type": "object",
+            "title": format!("quote\"slash\\ctrl{all_ctrl}日本語"),
+            "$defs": {
+                "a/b~c": {
+                    "type": ["string", "null"],
+                    "default": [1, -42, 3.5, true, false, null, {"z": "\u{0000}\u{0008}\u{000c}\n\r\t", "a": "ok"}]
+                }
+            },
+            "properties": big_props,
+            "additionalProperties": {"$ref": "#/$defs/a~1b~0c"},
+            "required": ["prop_00", "prop_01", "prop_02"]
+        });
+
+        validate(&schema).expect("complex escaped schema is valid");
+        let expected = serde_json::to_vec(&ref_canonical(&schema)).unwrap();
+        let got = canonical_bytes(&schema);
+        assert_eq!(got, expected);
+        assert_eq!(canonical_byte_len(&schema), expected.len());
+        assert_eq!(schema_sha256(&schema)[..], Sha256::digest(&expected)[..]);
+
+        // Verify lazy path formatting escapes `~` and `/` identically on refusal,
+        // including multi-byte UTF-8 keys mixed with JSON Pointer escapes.
+        let bad = json!({
+            "type": "object",
+            "properties": {
+                "x~y/z": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"oneOf": [{"type": "integer"}]}
+                    ]
+                }
+            }
+        });
+        let refusal = err(bad);
+        assert_eq!(refusal.path, "#/properties/x~0y~1z/anyOf/1/oneOf");
+        assert_eq!(refusal.keyword, "oneOf");
+
+        let utf8_bad = json!({
+            "type": "object",
+            "properties": {
+                "café/menu~draft": {
+                    "oneOf": [{"type": "string"}]
+                }
+            }
+        });
+        let utf8_refusal = err(utf8_bad);
+        assert_eq!(utf8_refusal.path, "#/properties/café~1menu~0draft/oneOf");
+        assert_eq!(utf8_refusal.keyword, "oneOf");
     }
 }

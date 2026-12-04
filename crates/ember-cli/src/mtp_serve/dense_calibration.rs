@@ -1,9 +1,5 @@
 //! The one-lane dense window's cross-boot prior: the policy half of
 //! [`crate::mtp_calibration`].
-//!
-//! Split out of `mtp_serve.rs`, whose allowlisted size ceiling
-//! (the file-size allowlist) leaves no room for the carried-window policy.
-//! These are inherent impls, so the method paths are unchanged.
 
 use super::*;
 
@@ -15,13 +11,12 @@ impl RateWindow {
     pub fn totals(&self) -> (u64, u64, usize) {
         let mut tokens = 0u64;
         let mut micros = 0u64;
-        let mut samples = 0usize;
-        for sample in self.samples.iter().flatten() {
+        let valid = self.valid();
+        for sample in valid {
             tokens += sample.tokens as u64;
             micros += sample.micros;
-            samples += 1;
         }
-        (tokens, micros, samples)
+        (tokens, micros, valid.len())
     }
 }
 
@@ -39,10 +34,11 @@ impl DenseFallbackPolicy {
         }
         if (1..=MAX_COHORT_LANES).contains(&lanes) && micros > 0 {
             if lanes == 1 && self.dense_seeded {
-                self.dense[1] = RateWindow::default();
+                self.dense.clear_at(1);
                 self.dense_seeded = false;
             }
-            self.dense[lanes].push(CohortSample::new(lanes, lanes, micros));
+            self.dense
+                .push_at(lanes, CohortSample::new(lanes, lanes, micros));
         }
     }
 
@@ -65,7 +61,7 @@ impl DenseFallbackPolicy {
             return false;
         }
         let tokens = usize::try_from(tokens).unwrap_or(usize::MAX);
-        self.dense[1].push(CohortSample::new(1, tokens, micros));
+        self.dense.push_at(1, CohortSample::new(1, tokens, micros));
         self.dense_seeded = true;
         self.dense_skips = DENSE_PROBE_SKIP_LIMIT;
         true

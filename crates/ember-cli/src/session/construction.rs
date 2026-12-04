@@ -1,7 +1,13 @@
 //! Session construction: the package entry points that build an admitted session.
-use super::*;
-/// As [`prepare_session`], but able to take the mapping from the publisher's own
-/// VMM trace instead of reconstructing it.
+#[cfg(test)]
+use super::{prepare_session_admitted, RankBootMode, Session};
+#[cfg(test)]
+use anyhow::Result;
+#[cfg(test)]
+use std::path::Path;
+
+/// Open a test session with full package verification.
+#[cfg(test)]
 pub(crate) fn prepare_session_with(
     package: &Path,
     publisher: &Path,
@@ -24,13 +30,7 @@ pub(crate) fn prepare_session_with(
     )
 }
 
-/// The one place a package's declared CUDA context reaches the driver.
-///
-/// Every production path that opens a device goes through this seam: the
-/// loader below for `serve`/`infer`, and the ad-hoc `commands` paths. It stays
-/// a separate function so a caller cannot drift back to plain `Cuda::new`
-/// silently - the context is the package's signed configuration, and dropping
-/// it changes flags, cache mode and limits without any visible failure.
+/// Open the device with the signed CUDA context from the package.
 pub(crate) fn open_session_device(
     gpu: i32,
     context: &ember_core::manifest::CudaContext,
@@ -61,13 +61,8 @@ pub(crate) fn reset_configured_cache() {
     LAST_CONFIGURED_CACHE.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// The shared loader, plus the assets the caller's surface requires. `serve`
-/// passes `["tokenizer"]`; a replay/infer path that can run from token ids
-/// passes none. The check runs after signature/content verification and before
-/// `LoadPlan`/`Cuda::new`, so a missing asset is refused before device mapping.
-///
-/// This entry keeps today's full payload-2 authentication. `serve` uses
-/// [`prepare_session_admitted`] with the boot's `--paranoid`/receipt policy.
+/// Test entry point with full verification and explicit required assets.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_session_with_required(
     package: &Path,

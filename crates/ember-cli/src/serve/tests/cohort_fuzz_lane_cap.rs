@@ -43,9 +43,6 @@
 //! core with a disjoint band. A mismatch prints its seed, wave, the four
 //! choices and the four reports' differing inputs, then the seed is not
 //! retried.
-//!
-//! `cohort_fuzz_wide` reuses this simulator to check the carried partition
-//! against each rank's post-join, post-retire lanes.
 use super::*;
 use crate::launch_plan::{plan_step, StepPlan, StepReport};
 use crate::mtp_serve::{
@@ -166,9 +163,7 @@ impl Crossing {
     }
 }
 
-/// A deterministic SplitMix64 stream. The harness must reproduce a seed on
-/// every host, so every schedule choice comes from this stream; the only
-/// wall-clock input is a sample's age against the 30 s round-cost TTL.
+/// Reproduce both the schedule and the per-rank sample ages from the seed.
 pub(super) struct Rng {
     state: u64,
 }
@@ -248,15 +243,6 @@ impl World {
         Self::assemble(mtp_seam_catalog(), || replay_serving(false, &[], false))
     }
 
-    /// The opt-in measured-wide profile arm boots the same four-rank
-    /// simulator with the profile catalogue and the profile boot's identity.
-    pub(super) fn new_wide() -> Self {
-        Self::assemble(
-            super::wide_profile::profile_catalog(),
-            super::wide_profile::profile_serving,
-        )
-    }
-
     fn assemble(catalog: SpeculativeCatalog, mut boot: impl FnMut() -> Serving) -> Self {
         let graphs: Vec<(String, usize)> = catalog
             .graphs
@@ -324,8 +310,7 @@ impl World {
             // A rank's clock/sample age is the divergence input: the same
             // record is fresh on some ranks and past its TTL on another.
             let age_bias = rng.below(34);
-            let mut costs = RoundCosts::new();
-            let mut measured = RoundCosts::new();
+            let mut costs = RoundCosts::new().freeze_at(now);
             let take = graph_count.min(self.graphs.len() as u64) as usize;
             for (name, _width) in self.graphs.iter().take(take) {
                 let fresh = rng.chance(80);
@@ -340,23 +325,14 @@ impl World {
                         tokens,
                         RoundKind::Steady,
                     );
-                    measured.observe_at(
-                        now - Duration::from_secs(age),
-                        name,
-                        micros,
-                        tokens,
-                        RoundKind::Steady,
-                    );
                 }
             }
-            serving.mtp_round_costs = costs;
-            serving.measured_round_costs = measured;
+            serving.mtp_round_costs = costs.clone();
+            serving.measured_round_costs = costs;
             serving.spec_round = None;
             serving.wide_round = None;
             serving.legacy_round = None;
             serving.fallback_round = false;
-            serving.stretch_step = 0;
-            serving.stretch_steps = 1;
             serving.projected_wide = None;
             serving.current_plan = None;
             serving.prepared_step_plan = None;
@@ -1125,8 +1101,6 @@ fn run_seed_traced(
     None
 }
 
-/// The PR gate: a small, deterministic seed band. A mismatch prints its seed
-/// and the four choices; the test fails with the first one.
 #[test]
 fn mask_world_fuzz_smoke() {
     let _serial = fuzz_gate_serial();
@@ -1174,7 +1148,7 @@ fn mask_world_fuzz_smoke() {
 /// carries one round on every rank. Ignored on main, where the same band finds
 /// the pre- split; the decision sweep already reports that count.
 #[test]
-#[ignore = "lone-lane vote: run with --ignored"]
+#[ignore = "lone-lane vote: run with the lone-round gate with --ignored"]
 fn mask_world_lone_smoke() {
     let mut world = World::new();
     let mut coverage = Coverage::default();
@@ -1390,8 +1364,8 @@ fn degrade_serving(
         ..mtp_seam_policy(&catalog)
     };
     serving.mtp_costs.cohort_mask_limit = crate::mtp_cohort::DEFAULT_COHORT_MASK_LIMIT;
-    let mut costs = RoundCosts::new();
-    for named in &catalog.graphs {
+    let mut costs = RoundCosts::new().with_ttl(Duration::MAX);
+    for named in catalog.graphs() {
         let micros = if named.graph.width == 1 {
             1_000_000
         } else {
@@ -1511,7 +1485,7 @@ fn run_degrade_rank(
             if std::env::var_os("FUZZ_TRACE").is_some() {
                 eprintln!(
                     "[ degrade trace ] rank {rank} control {control} round {round} plan wide {:?} \
-                     legacy {:?} sidecars {:?} dense_inflight {} masked {:?} fallback {} stretch {}/{}",
+                     legacy {:?} sidecars {:?} dense_inflight {} masked {:?} fallback {}",
                     serving.wide_round.as_ref().map(|wide| wide
                         .groups
                         .iter()
@@ -1527,9 +1501,7 @@ fn run_degrade_rank(
                         .collect::<Vec<_>>(),
                     serving.dense_inflight.is_some(),
                     serving.current_plan.as_ref().map(|plan| plan.masked_decode),
-                    serving.fallback_round,
-                    serving.stretch_step,
-                    serving.stretch_steps
+                    serving.fallback_round
                 );
             }
             if round == seed.diverge_wave {
@@ -1759,7 +1731,7 @@ fn check_degrade_seed(seed: u64) -> Result<Option<bool>> {
 /// is skipped. Run it with `--ignored` on the / heads, where it
 /// verifies the degrade path.
 #[test]
-#[ignore = "needs the pre-staging agreement; inactive on main"]
+#[ignore = "needs the pre-staging agreement"]
 fn mask_world_degrade_smoke() {
     for seed in 0..4 {
         check_degrade_seed(3_000_000 + seed).unwrap_or_else(|error| panic!("{error:#}"));

@@ -14,17 +14,6 @@
 //!   compressed-K plane at `+0x1b8400000`;
 //! * plane sizes are `262 144 × 2 688 B` (672 MiB) for K and V and
 //!   `262 144 × 360 B` (90 MiB) for compressed K — one page of 262 144 tokens;
-//!
-//! These are token *geometries*, not the mapped extents. A captured VMM trace
-//! (`vmm.rs`) shows 640 MiB mapped per K/V plane as one 66 MiB
-//! chunk plus 287 two-MiB pages, 80 MiB per compressed-K plane, and all 7 447 of
-//! those pages aliased into a 16.48 GiB pool at the reservation's base; the
-//! snapshot kernels address the cache through that pool. `ember infer --vmm`
-//! replays the trace, and this module stays for the geometry and the patch
-//! records, which are still exact.
-//! * 180 patch records (90 of 192 B carrying twelve pointers, 90 of 16 B carrying
-//!   one land in the layer blobs at `device-543` / `device-544`.
-//!
 //! Reproducing the publisher's *layout* rather than inventing one is deliberate:
 //! the patch records are then exactly the ones it wrote, so the replay does not
 //! have to derive their unknown second column.

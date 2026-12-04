@@ -171,12 +171,15 @@ pub(super) struct RecordWitness {
     pub(super) frame: i64,
 }
 
-/// Why the completion-record witness could not be established. The abort
-/// reason is already recorded; `kind` and `message` are the client-facing 502.
+/// Why the completion-record witness could not be established. The abort (or a
+/// wave failure, for a read that failed after every body agreed) is already
+/// recorded; `kind` and `message` are the client-facing error.
 pub(super) struct RecordFailure {
     pub(super) kind: &'static str,
     pub(super) message: String,
 }
+
+pub(super) const WAVE_FAILED_KIND: &str = "rank_world_wave_failed";
 
 impl RecordFailure {
     pub(super) fn aborted(message: String) -> Self {
@@ -193,6 +196,16 @@ impl RecordFailure {
         }
     }
 
+    /// A record *read* failed on a wave whose lanes all answered 200 and
+    /// whose bodies agreed: the wave is recorded as failed and the caller
+    /// answers only its lanes instead of aborting the world.
+    pub(super) fn wave_failed(message: String) -> Self {
+        Self {
+            kind: WAVE_FAILED_KIND,
+            message,
+        }
+    }
+
     pub(super) fn kind(&self) -> &'static str {
         self.kind
     }
@@ -200,51 +213,301 @@ impl RecordFailure {
     pub(super) fn message(&self) -> &str {
         &self.message
     }
+
+    /// Whether this failure is a recorded wave failure rather than an abort.
+    pub(super) fn is_wave_failed(&self) -> bool {
+        self.kind == WAVE_FAILED_KIND
+    }
 }
 
 /// Read every rank's live completion-record table and require one digest and
 /// frame across the world. Only a wave whose every lane answered 200 gets this
 /// witness: a per-lane sampling failure has no publication to compare.
-pub(super) fn record_witness(ports: &[u16], world: &RankWorld) -> Result<RecordWitness, RecordFailure> {
+///
+/// `wave_scoped` is true at a site that has already proven every lane answered
+/// 200 and the bodies agreed ([`compare_lane`] `Agree`): a read failure there
+/// is the dispatch's own failure, answered `rank_world_wave_failed`, because no
+/// lane ran work its peers did not run. False inside a disagreement
+/// classification, where bodies differ and the same read failure cannot prove
+/// symmetric work: the read aborts the world. Neither branch writes
+/// [`RankWorld::fail_wave`]: that record is rank-written evidence about the
+/// whole wave, and a front-side read failure must never become an input to
+/// [`recorded_wave_failure`] for a sibling lane.
+/// Zero-DOM JSON field extractors matching `serde_json::Value::get(..).and_then(..)`
+/// semantics identically: a missing key, non-object root, or wrong-typed value
+/// falls back to `None` while invalid JSON still returns `Err`.
+macro_rules! ignore_other_json_types {
+    ($ret:expr, $($skip:ident),* $(,)?) => {
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        ignore_other_json_types!(@arm $ret; bool, visit_bool, bool; $($skip),*);
+        ignore_other_json_types!(@arm $ret; i64, visit_i64, i64; $($skip),*);
+        ignore_other_json_types!(@arm $ret; u64, visit_u64, u64; $($skip),*);
+        ignore_other_json_types!(@arm $ret; f64, visit_f64, f64; $($skip),*);
+        ignore_other_json_types!(@arm $ret; str, visit_str, &str; $($skip),*);
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok($ret) }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok($ret) }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok($ret)
+        }
+        ignore_other_json_types!(@map $ret; $($skip),*);
+    };
+    (@arm $ret:expr; $tag:ident, $method:ident, $ty:ty; $($skip:ident),*) => {
+        ignore_other_json_types!(@arm_check $ret; $tag, $method, $ty; [$($skip),*]);
+    };
+    (@arm_check $ret:expr; $tag:ident, $method:ident, $ty:ty; []) => {
+        fn $method<E: serde::de::Error>(self, _: $ty) -> Result<Self::Value, E> { Ok($ret) }
+    };
+    (@arm_check $ret:expr; bool, $method:ident, $ty:ty; [bool $(, $rest:ident)*]) => {};
+    (@arm_check $ret:expr; i64, $method:ident, $ty:ty; [i64 $(, $rest:ident)*]) => {};
+    (@arm_check $ret:expr; u64, $method:ident, $ty:ty; [u64 $(, $rest:ident)*]) => {};
+    (@arm_check $ret:expr; str, $method:ident, $ty:ty; [str $(, $rest:ident)*]) => {};
+    (@arm_check $ret:expr; $tag:ident, $method:ident, $ty:ty; [$head:ident $(, $rest:ident)*]) => {
+        ignore_other_json_types!(@arm_check $ret; $tag, $method, $ty; [$($rest),*]);
+    };
+    (@map $ret:expr; map $(, $rest:ident)*) => {};
+    (@map $ret:expr; $head:ident $(, $rest:ident)*) => {
+        ignore_other_json_types!(@map $ret; $($rest),*);
+    };
+    (@map $ret:expr;) => {
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+            Ok($ret)
+        }
+    };
+}
+
+struct LenientString(Option<String>);
+impl<'de> serde::Deserialize<'de> for LenientString {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientString;
+            ignore_other_json_types!(LenientString(None), str);
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientString(Some(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientString(Some(v)))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct LenientI64(Option<i64>);
+impl<'de> serde::Deserialize<'de> for LenientI64 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientI64;
+            ignore_other_json_types!(LenientI64(None), i64, u64);
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(LenientI64(Some(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientI64(i64::try_from(v).ok()))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct LenientUsize(Option<usize>);
+impl<'de> serde::Deserialize<'de> for LenientUsize {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientUsize;
+            ignore_other_json_types!(LenientUsize(None), u64);
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientUsize(usize::try_from(v).ok()))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct LenientBool(Option<bool>);
+impl<'de> serde::Deserialize<'de> for LenientBool {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientBool;
+            ignore_other_json_types!(LenientBool(None), bool);
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(LenientBool(Some(v)))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct RecordBody {
+    digest: String,
+    frame: i64,
+}
+impl Default for RecordBody {
+    fn default() -> Self {
+        Self {
+            digest: String::new(),
+            frame: -1,
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for RecordBody {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = RecordBody;
+            ignore_other_json_types!(RecordBody::default(), map);
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = RecordBody::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "digest" => out.digest = map.next_value::<LenientString>()?.0.unwrap_or_default(),
+                        "frame" => out.frame = map.next_value::<LenientI64>()?.0.unwrap_or(-1),
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct CohortBody {
+    lanes: usize,
+    exact: bool,
+    digest: String,
+}
+impl<'de> serde::Deserialize<'de> for CohortBody {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = CohortBody;
+            ignore_other_json_types!(CohortBody::default(), map);
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = CohortBody::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "lanes" => out.lanes = map.next_value::<LenientUsize>()?.0.unwrap_or(0),
+                        "exact" => out.exact = map.next_value::<LenientBool>()?.0.unwrap_or(false),
+                        "digest" => out.digest = map.next_value::<LenientString>()?.0.unwrap_or_default(),
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct LaneBody {
+    exact: bool,
+    digest: Option<String>,
+    tokens: Option<usize>,
+    usage: Option<usize>,
+}
+impl<'de> serde::Deserialize<'de> for LaneBody {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LaneBody;
+            ignore_other_json_types!(LaneBody::default(), map);
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = LaneBody::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "exact" => out.exact = map.next_value::<LenientBool>()?.0 == Some(true),
+                        "digest" => out.digest = map.next_value::<LenientString>()?.0,
+                        "tokens" => out.tokens = map.next_value::<LenientUsize>()?.0,
+                        "usage" => out.usage = map.next_value::<LenientUsize>()?.0,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Issue one read-only internal GET to every rank in parallel while returning
+/// the raw responses strictly in rank order `0..ports.len()`.
+fn fanout_internal_get(ports: &[u16], path: &str) -> Vec<Result<Response, String>> {
+    wire::fanout_get(ports, path)
+}
+
+pub(super) fn record_witness(
+    ports: &[u16],
+    world: &RankWorld,
+    wave_scoped: bool,
+) -> Result<RecordWitness, RecordFailure> {
+    let fail_read = |rank: usize, reason: String| -> RecordFailure {
+        let message = format!("{reason}; no text was published");
+        if wave_scoped {
+            RecordFailure::wave_failed(message)
+        } else {
+            world.abort(rank, reason);
+            RecordFailure::aborted(message)
+        }
+    };
+    let responses = fanout_internal_get(ports, "/internal/record");
     let mut digests = Vec::with_capacity(ports.len());
-    for (rank, port) in ports.iter().enumerate() {
-        match inner_get(*port, "/internal/record") {
-            Ok(body) => {
-                let value: serde_json::Value = match serde_json::from_slice(&body) {
+    for (rank, result) in responses.into_iter().enumerate() {
+        match result {
+            Ok(resp) if resp.status == 200 => {
+                let parsed: RecordBody = match serde_json::from_slice(resp.body()) {
                     Ok(value) => value,
                     Err(error) => {
-                        world.abort(rank, format!("rank {rank} record is not JSON: {error}"));
-                        return Err(RecordFailure::aborted(format!(
-                            "rank {rank} record is not JSON; no text was published"
-                        )));
+                        return Err(fail_read(
+                            rank,
+                            format!("rank {rank} record is not JSON: {error}"),
+                        ));
                     }
                 };
-                let digest = value
-                    .get("digest")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let frame = value.get("frame").and_then(|f| f.as_i64()).unwrap_or(-1);
-                digests.push((digest, frame));
+                digests.push((parsed.digest, parsed.frame));
+            }
+            Ok(resp) => {
+                return Err(fail_read(
+                    rank,
+                    format!(
+                        "rank {rank} record read failed: /internal/record answered {}",
+                        resp.status
+                    ),
+                ));
             }
             Err(error) => {
-                world.abort(rank, format!("rank {rank} record read failed: {error}"));
-                return Err(RecordFailure::aborted(format!(
-                    "rank {rank} record read failed: {error}; no text was published"
-                )));
+                return Err(fail_read(
+                    rank,
+                    format!("rank {rank} record read failed: {error}"),
+                ));
             }
         }
     }
     let Some((first_digest, first_frame)) = digests.first().cloned() else {
-        world.abort(0, "rank 0 published no completion record digest");
-        return Err(RecordFailure::aborted(
-            "rank 0 published no completion record digest; no text was published".to_string(),
+        return Err(fail_read(
+            0,
+            "rank 0 published no completion record digest".to_string(),
         ));
     };
     if first_digest.is_empty() {
-        world.abort(0, "rank 0 published no completion record digest");
-        return Err(RecordFailure::aborted(
-            "rank 0 published no completion record digest; no text was published".to_string(),
+        return Err(fail_read(
+            0,
+            "rank 0 published no completion record digest".to_string(),
         ));
     }
     for (rank, (digest, frame)) in digests.iter().enumerate().skip(1) {
@@ -282,7 +545,16 @@ pub(super) enum CohortOutcome {
     /// ambiguous, or inexact. The caller keeps body/status agreement and says
     /// so; nothing is aborted on absent evidence.
     Unavailable(String),
-    /// A read failed or the ranks' records disagree; the world is aborted.
+    /// The record read itself failed (transport, non-200, unparseable body,
+    /// missing `lanes`, empty digest). Nothing was written to the rank record:
+    /// the caller must not commit this cohort and lets the body gate decide:
+    /// agreeing or metadata-only bodies give one typed
+    /// `rank_world_wave_failed`, a sampled difference aborts. The failure is
+    /// local to this cohort's read; a sibling lane's `recorded_wave_failure`
+    /// must not see it.
+    ReadFailed(String),
+    /// The records read fine but disagree: the committed rows differ, so the
+    /// world is aborted.
     Failed(RecordFailure),
 }
 
@@ -299,99 +571,70 @@ pub(super) enum CohortOutcome {
 /// The whole-table `/internal/record` digest is deliberately not used here: it
 /// is untagged, and a wave that finishes other lanes advances it.
 ///
-/// The read is one internal GET per rank, answered by the rank's front from the
-/// shared witness table (`serve/front.rs`) even while the wave runs; only the
-/// dispatch route would wait for a wave-idle boundary. Serving it early does
-/// not weaken the evidence: the record it names is frozen at finalization
-/// .
+///
+/// A read *failure* (transport, non-200, unparseable body, missing `lanes`, an
+/// empty digest) is not a divergence: the record simply could not be read.
+/// It returns [`CohortOutcome::ReadFailed`] and writes no rank record, so the
+/// caller keeps the body gate in charge: agreeing or metadata-only bodies fail
+/// only this cohort, while a sampled difference still aborts. The failure stays
+/// local to this cohort's read; it must never reach
+/// [`recorded_wave_failure`] for a sibling lane. A record that reads fine but
+/// disagrees stays a [`CohortOutcome::Failed`] abort.
 pub(super) fn cohort_record_witness(ports: &[u16], stamps: &[&str], world: &RankWorld) -> CohortOutcome {
     debug_assert!(
         stamps.iter().all(|stamp| !stamp.contains(',')),
         "a stamp cannot contain the query separator"
     );
+    let fail_read = |reason: String| -> CohortOutcome {
+        CohortOutcome::ReadFailed(format!("{reason}; no text was published"))
+    };
     let query = format!("/internal/lane?stamps={}", stamps.join(","));
+    let responses = fanout_internal_get(ports, &query);
     let mut digests = Vec::with_capacity(ports.len());
-    for (rank, port) in ports.iter().enumerate() {
-        match inner_get_status(*port, &query) {
-            Ok((200, body)) => {
-                let value: serde_json::Value = match serde_json::from_slice(&body) {
+    for (rank, result) in responses.into_iter().enumerate() {
+        match result {
+            Ok(resp) if resp.status == 200 => {
+                let parsed: CohortBody = match serde_json::from_slice(resp.body()) {
                     Ok(value) => value,
                     Err(error) => {
-                        world.abort(
-                            rank,
-                            format!("rank {rank} cohort record is not JSON: {error}"),
-                        );
-                        return CohortOutcome::Failed(RecordFailure::aborted(format!(
-                            "rank {rank} cohort record is not JSON; no text was published"
-                        )));
+                        return fail_read(format!(
+                            "rank {rank} cohort record is not JSON: {error}"
+                        ));
                     }
                 };
-                let lanes = value
-                    .get("lanes")
-                    .and_then(|lanes| lanes.as_u64())
-                    .and_then(|lanes| usize::try_from(lanes).ok())
-                    .unwrap_or(0);
-                let exact = value
-                    .get("exact")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let digest = value
-                    .get("digest")
-                    .and_then(|digest| digest.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if lanes != stamps.len() || digest.is_empty() {
-                    world.abort(
-                        rank,
-                        format!(
-                            "rank {rank} answered {lanes} cohort lane records for {} lanes",
-                            stamps.len()
-                        ),
-                    );
-                    return CohortOutcome::Failed(RecordFailure::aborted(format!(
-                        "rank {rank} answered {lanes} cohort lane records for {} lanes; no text \
-                         was published",
+                if parsed.lanes != stamps.len() || parsed.digest.is_empty() {
+                    return fail_read(format!(
+                        "rank {rank} answered {} cohort lane records for {} lanes",
+                        parsed.lanes,
                         stamps.len()
-                    )));
+                    ));
                 }
-                if !exact {
+                if !parsed.exact {
                     return CohortOutcome::Unavailable(format!(
                         "rank {rank}'s record for the cohort is not exact (a suppressed terminal \
                          id)"
                     ));
                 }
-                digests.push(digest);
+                digests.push(parsed.digest);
             }
-            Ok((404, _)) => {
+            Ok(resp) if resp.status == 404 => {
                 return CohortOutcome::Unavailable(format!(
                     "rank {rank} has no record for every lane of the cohort"
                 ));
             }
-            Ok((status, _)) => {
-                world.abort(
-                    rank,
-                    format!("rank {rank} cohort record read answered {status}"),
-                );
-                return CohortOutcome::Failed(RecordFailure::aborted(format!(
-                    "rank {rank} cohort record read answered {status}; no text was published"
-                )));
+            Ok(resp) => {
+                return fail_read(format!(
+                    "rank {rank} cohort record read answered {}",
+                    resp.status
+                ));
             }
             Err(error) => {
-                world.abort(
-                    rank,
-                    format!("rank {rank} cohort record read failed: {error}"),
-                );
-                return CohortOutcome::Failed(RecordFailure::aborted(format!(
-                    "rank {rank} cohort record read failed: {error}; no text was published"
-                )));
+                return fail_read(format!("rank {rank} cohort record read failed: {error}"));
             }
         }
     }
     let Some(first) = digests.first().cloned() else {
-        world.abort(0, "no rank published a cohort lane record");
-        return CohortOutcome::Failed(RecordFailure::aborted(
-            "no rank published a cohort lane record; no text was published".to_string(),
-        ));
+        return fail_read("no rank published a cohort lane record".to_string());
     };
     for (rank, digest) in digests.iter().enumerate().skip(1) {
         if digest != &first {
@@ -428,6 +671,23 @@ pub(super) enum Disagreement {
     Abort,
 }
 
+/// A recorded pre-launch wave failure that may answer this wave instead of
+/// aborting the world.
+///
+/// The record is trusted only when **no rank answered 200**: a 200 proves a
+/// lane launched, so the symmetric-work guarantee that makes `fail_wave` safe
+/// does not hold. A record with a 200 anywhere keeps today's abort path, as do
+/// a digest mismatch, a published lane and a missing record. `any_200` is
+/// computed over the whole wave (every lane of every rank), not only the lane
+/// whose bodies differed.
+///
+pub(super) fn recorded_wave_failure(world: &RankWorld, wave: u64, any_200: bool) -> Option<String> {
+    if any_200 {
+        return None;
+    }
+    world.wave_failure(wave)
+}
+
 /// Classify a lane disagreement from the only evidence that survives it: the
 /// ranks' completion-record witness. A publish attempt that already put bytes
 /// on a client never qualifies, even if the witness agrees.
@@ -440,7 +700,9 @@ pub(super) fn classify_disagreement(
     if !all_ok || published {
         return Disagreement::Abort;
     }
-    match record_witness(ports, world) {
+    // The bodies differ, so a read failure cannot prove the divergent work was
+    // symmetric: this read aborts the world and writes no wave record.
+    match record_witness(ports, world, false) {
         Ok(witness) => Disagreement::MetadataOnly(witness),
         Err(failure) => Disagreement::WitnessFailure(failure),
     }
@@ -462,16 +724,15 @@ pub(super) struct LaneRecord {
 /// request suppressed a terminal id (`ignore_eos`/`min_tokens`) cannot prove
 /// the intermediate sampled ids from its published answer, so it says
 /// `exact: false` and the caller falls back to the body comparison.
-pub(super) fn read_lane_record(port: u16, stamp: &str) -> Option<LaneRecord> {
-    let body = inner_get(port, &format!("/internal/lane?stamp={stamp}")).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
-    if value.get("exact").and_then(serde_json::Value::as_bool) != Some(true) {
+fn parse_lane_record_body(body: &[u8]) -> Option<LaneRecord> {
+    let parsed: LaneBody = serde_json::from_slice(body).ok()?;
+    if !parsed.exact {
         return None;
     }
     Some(LaneRecord {
-        digest: value.get("digest")?.as_str()?.to_string(),
-        tokens: usize::try_from(value.get("tokens")?.as_u64()?).ok()?,
-        usage: usize::try_from(value.get("usage")?.as_u64()?).ok()?,
+        digest: parsed.digest?,
+        tokens: parsed.tokens?,
+        usage: parsed.usage?,
     })
 }
 
@@ -561,15 +822,15 @@ pub(super) fn first_body_disagreement(
     let fallback = || {
         differing
             .first()
-            .map(|(rank, response)| (*rank, divergence_site(&first.body, &response.body)))
+            .map(|(rank, response)| (*rank, divergence_site(first.body(), response.body())))
             .unwrap_or((0, String::new()))
     };
     if first.status != 200 {
         return Some(fallback());
     }
     for (rank, response) in differing {
-        if response.status != 200 || !sampled_content_agrees(&first.body, &response.body) {
-            return Some((*rank, divergence_site(&first.body, &response.body)));
+        if response.status != 200 || !sampled_content_agrees(first.body(), response.body()) {
+            return Some((*rank, divergence_site(first.body(), response.body())));
         }
     }
     None
@@ -613,7 +874,7 @@ pub(super) fn classify_continuous_disagreement(
 ) -> ContinuousVerdict {
     let first_differing = differing
         .first()
-        .map(|(rank, response)| (*rank, divergence_site(&first.body, &response.body)));
+        .map(|(rank, response)| (*rank, divergence_site(first.body(), response.body())));
     if published {
         let (rank, site) = first_differing.unwrap_or((0, String::new()));
         return ContinuousVerdict::Abort { rank, site };
@@ -636,17 +897,20 @@ pub(super) fn classify_continuous_disagreement(
             }
         },
         crate::continuous::CohortKind::Join => {
-            // The ticket's hard line holds whatever the lane record says: any
-            // text difference on any differing rank aborts. A record that
-            // disagreed with its own body would be contradictory evidence, not
-            // a licence to keep the world up.
             if let Some((rank, site)) = first_body_disagreement(first, differing) {
                 return ContinuousVerdict::Abort { rank, site };
             }
             if let Some(stamp) = stamp {
-                let records: Vec<Option<LaneRecord>> = ports
-                    .iter()
-                    .map(|port| read_lane_record(*port, stamp))
+                let query = format!("/internal/lane?stamp={stamp}");
+                let records: Vec<Option<LaneRecord>> = fanout_internal_get(ports, &query)
+                    .into_iter()
+                    .map(|res| {
+                        let resp = res.ok()?;
+                        if resp.status != 200 {
+                            return None;
+                        }
+                        parse_lane_record_body(resp.body())
+                    })
                     .collect();
                 if records.iter().all(Option::is_some) {
                     let records: Vec<LaneRecord> = records.into_iter().flatten().collect();
@@ -878,6 +1142,900 @@ pub(super) enum BodyAgreement {
     Undecodable,
 }
 
+/// Fast RFC 8259 JSON whitespace skip.
+#[inline]
+fn json_skip_ws(s: &[u8], i: &mut usize) {
+    while *i < s.len() && matches!(s[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+/// Scan and strictly validate one RFC 8259 JSON string at `s[*i] == b'"'`.
+/// Returns `(content_start, content_end, has_escape)` and advances `*i` past
+/// the closing quote.
+#[inline]
+fn scan_json_string(s: &[u8], i: &mut usize) -> Option<(usize, usize, bool)> {
+    if s.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let start = *i;
+    let mut has_escape = false;
+    while *i < s.len() {
+        let b = s[*i];
+        if b == b'"' {
+            let end = *i;
+            *i += 1;
+            return Some((start, end, has_escape));
+        }
+        if b < 0x20 {
+            return None;
+        }
+        if b == b'\\' {
+            has_escape = true;
+            *i += 1;
+            let esc = *s.get(*i)?;
+            match esc {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                    *i += 1;
+                }
+                b'u' => {
+                    *i += 1;
+                    let code = parse_hex4(s.get(*i..*i + 4)?)?;
+                    *i += 4;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if s.get(*i..*i + 2) != Some(b"\\u") {
+                            return None;
+                        }
+                        *i += 2;
+                        let low = parse_hex4(s.get(*i..*i + 4)?)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        *i += 4;
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        *i += 1;
+    }
+    None
+}
+
+#[inline]
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    let mut out = 0u16;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        out = (out << 4) | u16::from(digit);
+    }
+    Some(out)
+}
+
+/// Maximum container nesting depth handled by the zero-DOM fast comparator.
+/// Kept strictly below `serde_json`'s 128-container recursion limit so deeply
+/// nested bodies always fall back to `decode_body` and inherit `serde_json`'s
+/// exact boundary behavior.
+const MAX_FAST_JSON_DEPTH: usize = 64;
+
+/// Scan and strictly validate one RFC 8259 JSON number. Rejects very long
+/// integers/tokens and validates exponents through `serde_json::Number` so the
+/// fast path never accepts a number that `decode_body` rejects as out of range.
+#[inline]
+fn scan_json_number(s: &[u8], i: &mut usize) -> Option<()> {
+    let start = *i;
+    if s.get(*i) == Some(&b'-') {
+        *i += 1;
+    }
+    let int_start = *i;
+    match *s.get(*i)? {
+        b'0' => *i += 1,
+        b'1'..=b'9' => {
+            *i += 1;
+            while *i < s.len() && s[*i].is_ascii_digit() {
+                *i += 1;
+            }
+        }
+        _ => return None,
+    }
+    let int_digits = *i - int_start;
+    let mut is_float = false;
+    if s.get(*i) == Some(&b'.') {
+        is_float = true;
+        *i += 1;
+        let frac_start = *i;
+        while *i < s.len() && s[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        if *i == frac_start {
+            return None;
+        }
+    }
+    let has_exp = matches!(s.get(*i), Some(b'e' | b'E'));
+    if has_exp {
+        is_float = true;
+        *i += 1;
+        if matches!(s.get(*i), Some(b'+' | b'-')) {
+            *i += 1;
+        }
+        let exp_start = *i;
+        while *i < s.len() && s[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        if *i == exp_start {
+            return None;
+        }
+    }
+    if *i - start > 64 {
+        return None;
+    }
+    if has_exp {
+        // Delegate scientific notation to `serde_json::Number` so mantissa +
+        // exponent overflow/underflow matches `decode_body` identically.
+        serde_json::from_slice::<serde_json::Number>(&s[start..*i]).ok()?;
+    } else if !is_float && int_digits > 18 {
+        return None;
+    }
+    Some(())
+}
+
+/// Scan and strictly validate any RFC 8259 JSON value without allocating.
+fn scan_json_value(s: &[u8], i: &mut usize, depth: usize) -> Option<()> {
+    if depth >= MAX_FAST_JSON_DEPTH {
+        return None;
+    }
+    json_skip_ws(s, i);
+    match *s.get(*i)? {
+        b'"' => {
+            scan_json_string(s, i)?;
+            Some(())
+        }
+        b'-' | b'0'..=b'9' => scan_json_number(s, i),
+        b't' => {
+            if s.get(*i..*i + 4) == Some(b"true") {
+                *i += 4;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'f' => {
+            if s.get(*i..*i + 5) == Some(b"false") {
+                *i += 5;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'n' => {
+            if s.get(*i..*i + 4) == Some(b"null") {
+                *i += 4;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'[' => {
+            *i += 1;
+            json_skip_ws(s, i);
+            if s.get(*i) == Some(&b']') {
+                *i += 1;
+                return Some(());
+            }
+            // Fast path for compact non-negative integer arrays such as
+            // `prompt_token_ids: [12,345,...]`: validates exact RFC 8259
+            // integer syntax without per-element recursion and falls back to
+            // the generic loop on whitespace, floats, negatives, or nested
+            // values.
+            while let Some(&b) = s.get(*i) {
+                let elem_start = *i;
+                if b == b'0' {
+                    *i += 1;
+                } else if (b'1'..=b'9').contains(&b) {
+                    *i += 1;
+                    while *i < s.len() && s[*i].is_ascii_digit() {
+                        *i += 1;
+                    }
+                    if *i - elem_start > 18 {
+                        *i = elem_start;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                match s.get(*i) {
+                    Some(&b',') => {
+                        *i += 1;
+                    }
+                    Some(&b']') => {
+                        *i += 1;
+                        return Some(());
+                    }
+                    _ => {
+                        *i = elem_start;
+                        break;
+                    }
+                }
+            }
+            loop {
+                scan_json_value(s, i, depth + 1)?;
+                json_skip_ws(s, i);
+                match *s.get(*i)? {
+                    b',' => {
+                        *i += 1;
+                    }
+                    b']' => {
+                        *i += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'{' => {
+            *i += 1;
+            json_skip_ws(s, i);
+            if s.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                json_skip_ws(s, i);
+                scan_json_string(s, i)?;
+                json_skip_ws(s, i);
+                if s.get(*i) != Some(&b':') {
+                    return None;
+                }
+                *i += 1;
+                scan_json_value(s, i, depth + 1)?;
+                json_skip_ws(s, i);
+                match *s.get(*i)? {
+                    b',' => {
+                        *i += 1;
+                    }
+                    b'}' => {
+                        *i += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Skip optional rank-local `"snapshot_slot"` / `"prefix"` entries directly
+/// inside an `"ember"` object, advancing past the entry (and comma if any).
+/// Returns `Some(true)` if the object reached `}` (closed), `Some(false)` if a
+/// non-dropped member begins at `*i`, or `None` on malformed/ambiguous syntax.
+fn skip_dropped_ember_entries(
+    s: &[u8],
+    i: &mut usize,
+    need_comma: &mut bool,
+    depth: usize,
+) -> Option<bool> {
+    loop {
+        json_skip_ws(s, i);
+        if s.get(*i) == Some(&b'}') {
+            *i += 1;
+            return Some(true);
+        }
+        let saved = *i;
+        if *need_comma {
+            if s.get(*i) != Some(&b',') {
+                return None;
+            }
+            *i += 1;
+            json_skip_ws(s, i);
+        }
+        let (ks, ke, esc) = scan_json_string(s, i)?;
+        let key = if !esc {
+            std::str::from_utf8(&s[ks..ke]).ok()?
+        } else {
+            *i = saved;
+            return Some(false);
+        };
+        if !matches!(key, "snapshot_slot" | "prefix") {
+            *i = saved;
+            return Some(false);
+        }
+        json_skip_ws(s, i);
+        if s.get(*i) != Some(&b':') {
+            return None;
+        }
+        *i += 1;
+        scan_json_value(s, i, depth + 1)?;
+        *need_comma = true;
+    }
+}
+
+/// Compare two JSON arrays in lockstep without allocating a DOM. Returns
+/// `Some(true)` only when both arrays are proven valid RFC 8259 JSON whose
+/// normalized forms are identical; returns `None` to fall back to `decode_body`.
+/// Per-lane validation cache shared across peer comparisons against rank 0's
+/// immutable response body.
+#[derive(Default)]
+struct FirstBodyCache {
+    /// Cached `std::str::from_utf8(a)` validation result (`Some(true)` = valid
+    /// UTF-8, `Some(false)` = invalid).
+    valid_utf8: Option<bool>,
+    /// Largest RFC 8259 value span `(start, end, depth)` already validated in
+    /// the trimmed rank-0 body, so peers 2..N skip re-scanning a large
+    /// identical array such as `prompt_token_ids` and only run `memcmp`.
+    valid_span: Option<(usize, usize, usize)>,
+    /// Cached NDJSON trimmed line spans `(start, end, validated)` in rank 0's
+    /// body (`Some(Some(lines))` when rank 0 has >=2 non-empty lines).
+    ndjson_lines: Option<Option<Vec<(usize, usize, bool)>>>,
+    /// Cached SSE frame spans `(event_span, data_span, validated)` in rank 0's
+    /// body (when rank 0 has no `\r` and parses cleanly as SSE;
+    /// `data_span == None` represents `[DONE]`).
+    sse_frames: Option<Option<Vec<(Option<(usize, usize)>, Option<(usize, usize)>, bool)>>>,
+    /// Lazy fallback DOM decode of rank 0, populated only if a peer cannot be
+    /// proven on the zero-DOM fast path.
+    decoded: Option<Option<DecodedBody>>,
+}
+
+fn compare_json_arrays_lockstep(
+    a: &[u8],
+    ia: &mut usize,
+    b: &[u8],
+    ib: &mut usize,
+    depth: usize,
+    valid_span: &mut Option<(usize, usize, usize)>,
+) -> Option<bool> {
+    if depth >= MAX_FAST_JSON_DEPTH || a.get(*ia) != Some(&b'[') || b.get(*ib) != Some(&b'[') {
+        return None;
+    }
+    *ia += 1;
+    *ib += 1;
+    json_skip_ws(a, ia);
+    json_skip_ws(b, ib);
+    if a.get(*ia) == Some(&b']') && b.get(*ib) == Some(&b']') {
+        *ia += 1;
+        *ib += 1;
+        return Some(true);
+    }
+    loop {
+        json_skip_ws(a, ia);
+        json_skip_ws(b, ib);
+        let va_start = *ia;
+        let vb_start = *ib;
+        if a.get(va_start) == b.get(vb_start) {
+            if let Some((cs, ce, cd)) = *valid_span {
+                if cs == va_start && depth <= cd {
+                    *ia = ce;
+                } else {
+                    scan_json_value(a, ia, depth + 1)?;
+                }
+            } else {
+                scan_json_value(a, ia, depth + 1)?;
+            }
+            let vlen = *ia - va_start;
+            if vlen >= 256 && valid_span.is_none_or(|(cs, ce, _)| vlen > ce - cs) {
+                *valid_span = Some((va_start, *ia, depth));
+            }
+            if b.get(vb_start..vb_start + vlen) == Some(&a[va_start..*ia]) {
+                *ib = vb_start + vlen;
+            } else {
+                *ia = va_start;
+                if a.get(*ia) == Some(&b'{') {
+                    if !compare_json_objects_lockstep(
+                        a,
+                        ia,
+                        b,
+                        ib,
+                        false,
+                        false,
+                        depth + 1,
+                        valid_span,
+                    )? {
+                        return None;
+                    }
+                } else if a.get(*ia) == Some(&b'[') {
+                    if !compare_json_arrays_lockstep(a, ia, b, ib, depth + 1, valid_span)? {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+        } else {
+            return None;
+        }
+        json_skip_ws(a, ia);
+        json_skip_ws(b, ib);
+        match (a.get(*ia), b.get(*ib)) {
+            (Some(&b','), Some(&b',')) => {
+                *ia += 1;
+                *ib += 1;
+            }
+            (Some(&b']'), Some(&b']')) => {
+                *ia += 1;
+                *ib += 1;
+                return Some(true);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Compare two JSON objects in lockstep under `normalize_volatile` +
+/// `normalize_rank_local_refusals`, allocating zero heap memory.
+///
+/// Any byte-identical valid JSON sub-value (such as a 173k `prompt_token_ids`
+/// array) is proven equal in one syntax scan + `memcmp` without constructing a
+/// `serde_json::Value` tree, because normalization is a pure function of its
+/// input. Any structural difference, reordered key, `/health` seed merge, or
+/// non-volatile mismatch returns `None` so the caller falls back to the exact
+/// `decode_body` reference path.
+#[allow(clippy::too_many_arguments)]
+fn compare_json_objects_lockstep(
+    a: &[u8],
+    ia: &mut usize,
+    b: &[u8],
+    ib: &mut usize,
+    in_ember: bool,
+    in_engram_warm: bool,
+    depth: usize,
+    valid_span: &mut Option<(usize, usize, usize)>,
+) -> Option<bool> {
+    if depth >= MAX_FAST_JSON_DEPTH || a.get(*ia) != Some(&b'{') || b.get(*ib) != Some(&b'{') {
+        return None;
+    }
+    *ia += 1;
+    *ib += 1;
+    let mut need_comma_a = false;
+    let mut need_comma_b = false;
+    loop {
+        if in_ember {
+            let done_a = skip_dropped_ember_entries(a, ia, &mut need_comma_a, depth)?;
+            let done_b = skip_dropped_ember_entries(b, ib, &mut need_comma_b, depth)?;
+            if done_a && done_b {
+                return Some(true);
+            }
+            if done_a || done_b {
+                return None;
+            }
+        } else {
+            json_skip_ws(a, ia);
+            json_skip_ws(b, ib);
+            match (a.get(*ia), b.get(*ib)) {
+                (Some(&b'}'), Some(&b'}')) => {
+                    *ia += 1;
+                    *ib += 1;
+                    return Some(true);
+                }
+                (Some(&b'}'), _) | (_, Some(&b'}')) => return None,
+                _ => {}
+            }
+        }
+        if need_comma_a {
+            if a.get(*ia) != Some(&b',') {
+                return None;
+            }
+            *ia += 1;
+            json_skip_ws(a, ia);
+        }
+        if need_comma_b {
+            if b.get(*ib) != Some(&b',') {
+                return None;
+            }
+            *ib += 1;
+            json_skip_ws(b, ib);
+        }
+        let (ksa, kea, esca) = scan_json_string(a, ia)?;
+        let (ksb, keb, escb) = scan_json_string(b, ib)?;
+        if esca || escb || a[ksa..kea] != b[ksb..keb] {
+            return None;
+        }
+        let key = std::str::from_utf8(&a[ksa..kea]).ok()?;
+        // Defer `/health` seed-merge and `self_test` removal to `decode_body`.
+        if matches!(key, "graphs_ready" | "self_test") {
+            return None;
+        }
+        json_skip_ws(a, ia);
+        json_skip_ws(b, ib);
+        if a.get(*ia) != Some(&b':') || b.get(*ib) != Some(&b':') {
+            return None;
+        }
+        *ia += 1;
+        *ib += 1;
+        json_skip_ws(a, ia);
+        json_skip_ws(b, ib);
+        let va_start = *ia;
+        let vb_start = *ib;
+        let mut matched = false;
+        if a.get(va_start) == b.get(vb_start) {
+            if let Some((cs, ce, cd)) = *valid_span {
+                if cs == va_start && depth <= cd {
+                    *ia = ce;
+                } else {
+                    scan_json_value(a, ia, depth + 1)?;
+                }
+            } else {
+                scan_json_value(a, ia, depth + 1)?;
+            }
+            let vlen = *ia - va_start;
+            if vlen >= 256 && valid_span.is_none_or(|(cs, ce, _)| vlen > ce - cs) {
+                *valid_span = Some((va_start, *ia, depth));
+            }
+            if b.get(vb_start..vb_start + vlen) == Some(&a[va_start..*ia]) {
+                // Ensure the matched slice in `b` ends at a real JSON token
+                // boundary (comma or closing brace, after whitespace), not in
+                // the middle of a longer number such as `12` vs `123`.
+                let mut probe = vb_start + vlen;
+                json_skip_ws(b, &mut probe);
+                if matches!(b.get(probe), Some(b',' | b'}')) {
+                    *ib = vb_start + vlen;
+                    matched = true;
+                }
+            }
+            if !matched {
+                *ia = va_start;
+            }
+        }
+        if !matched {
+            if in_engram_warm {
+                if matches!(key, "state" | "resident_bytes" | "unsettled_bytes") {
+                    scan_json_value(a, ia, depth + 1)?;
+                    scan_json_value(b, ib, depth + 1)?;
+                } else if a.get(*ia) == Some(&b'{') && b.get(*ib) == Some(&b'{') {
+                    if !compare_json_objects_lockstep(
+                        a,
+                        ia,
+                        b,
+                        ib,
+                        false,
+                        false,
+                        depth + 1,
+                        valid_span,
+                    )? {
+                        return None;
+                    }
+                } else if a.get(*ia) == Some(&b'[') && b.get(*ib) == Some(&b'[') {
+                    if !compare_json_arrays_lockstep(a, ia, b, ib, depth + 1, valid_span)? {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            } else if is_timestamp_field(key) || is_measurement_field(key) {
+                scan_json_value(a, ia, depth + 1)?;
+                scan_json_value(b, ib, depth + 1)?;
+            } else if is_id_field(key) && a.get(*ia) == Some(&b'"') && b.get(*ib) == Some(&b'"') {
+                let (sa, ea, ha) = scan_json_string(a, ia)?;
+                let (sb, eb, hb) = scan_json_string(b, ib)?;
+                if ha || hb {
+                    return None;
+                }
+                let id_a = std::str::from_utf8(&a[sa..ea]).ok()?;
+                let id_b = std::str::from_utf8(&b[sb..eb]).ok()?;
+                if !is_minted_id(id_a) || !is_minted_id(id_b) {
+                    return None;
+                }
+            } else if key == "ember" && a.get(*ia) == Some(&b'{') && b.get(*ib) == Some(&b'{') {
+                if !compare_json_objects_lockstep(a, ia, b, ib, true, false, depth + 1, valid_span)?
+                {
+                    return None;
+                }
+            } else if key == "engram_warm" && a.get(*ia) == Some(&b'{') && b.get(*ib) == Some(&b'{')
+            {
+                if !compare_json_objects_lockstep(a, ia, b, ib, false, true, depth + 1, valid_span)?
+                {
+                    return None;
+                }
+            } else if a.get(*ia) == Some(&b'{') && b.get(*ib) == Some(&b'{') {
+                if !compare_json_objects_lockstep(
+                    a,
+                    ia,
+                    b,
+                    ib,
+                    false,
+                    false,
+                    depth + 1,
+                    valid_span,
+                )? {
+                    return None;
+                }
+            } else if a.get(*ia) == Some(&b'[') && b.get(*ib) == Some(&b'[') {
+                if !compare_json_arrays_lockstep(a, ia, b, ib, depth + 1, valid_span)? {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        need_comma_a = true;
+        need_comma_b = true;
+    }
+}
+
+/// Trim leading and trailing RFC 8259 JSON whitespace from `bytes`.
+#[inline]
+fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if matches!(last, b' ' | b'\t' | b'\r' | b'\n') {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Fast zero-DOM proof that two JSON object bodies agree after volatile and
+/// rank-local normalization. Returns `Some(true)` only on a complete RFC 8259
+/// proof; returns `None` for any fallback case (NDJSON, SSE, reordered keys,
+/// disagreements, or syntax errors).
+#[cfg(test)]
+pub(super) fn json_objects_agree_fast(a: &[u8], b: &[u8]) -> Option<bool> {
+    let mut cache = FirstBodyCache::default();
+    json_objects_agree_fast_cached(a, b, &mut cache)
+}
+
+fn json_objects_agree_fast_cached(a: &[u8], b: &[u8], cache: &mut FirstBodyCache) -> Option<bool> {
+    let a_utf8 = *cache
+        .valid_utf8
+        .get_or_insert_with(|| std::str::from_utf8(a).is_ok());
+    if !a_utf8 {
+        return None;
+    }
+    let ta = trim_ascii_ws(a);
+    let tb = trim_ascii_ws(b);
+    if ta.first() != Some(&b'{') || tb.first() != Some(&b'{') {
+        return None;
+    }
+    if std::str::from_utf8(tb).is_err() {
+        return None;
+    }
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let agreed = compare_json_objects_lockstep(
+        ta,
+        &mut ia,
+        tb,
+        &mut ib,
+        false,
+        false,
+        0,
+        &mut cache.valid_span,
+    )?;
+    if !agreed {
+        return None;
+    }
+    json_skip_ws(ta, &mut ia);
+    json_skip_ws(tb, &mut ib);
+    (ia == ta.len() && ib == tb.len()).then_some(true)
+}
+
+#[inline]
+fn validate_json_whole(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    if scan_json_value(bytes, &mut i, 0).is_none() {
+        return false;
+    }
+    json_skip_ws(bytes, &mut i);
+    i == bytes.len()
+}
+
+/// Compare two JSON payload slices without DOM allocation when both are objects
+/// differing only in volatile/rank-local fields.
+#[inline]
+fn json_payload_pair_agrees(a: &[u8], b: &[u8]) -> bool {
+    let ta = trim_ascii_ws(a);
+    let tb = trim_ascii_ws(b);
+    if ta.first() != Some(&b'{') || tb.first() != Some(&b'{') {
+        return false;
+    }
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let mut span = None;
+    let Some(true) =
+        compare_json_objects_lockstep(ta, &mut ia, tb, &mut ib, false, false, 0, &mut span)
+    else {
+        return false;
+    };
+    json_skip_ws(ta, &mut ia);
+    json_skip_ws(tb, &mut ib);
+    ia == ta.len() && ib == tb.len()
+}
+
+/// Fast zero-DOM proof that two multi-line NDJSON bodies (e.g. Ollama streams
+/// whose terminal line carries rank-local durations) agree. Returns `Some(true)`
+/// only on a complete RFC 8259 proof; any disagreement or non-object difference
+/// falls back to `decode_body`.
+fn ndjson_bodies_agree_fast_cached(a: &[u8], b: &[u8], cache: &mut FirstBodyCache) -> Option<bool> {
+    let a_utf8 = *cache
+        .valid_utf8
+        .get_or_insert_with(|| std::str::from_utf8(a).is_ok());
+    if !a_utf8 {
+        return None;
+    }
+    let lines_a = cache
+        .ndjson_lines
+        .get_or_insert_with(|| {
+            let text_a = std::str::from_utf8(a).ok()?;
+            let base = text_a.as_ptr() as usize;
+            let mut spans = Vec::new();
+            for raw in text_a.lines() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let first = *trimmed.as_bytes().first()?;
+                if !matches!(
+                    first,
+                    b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
+                ) {
+                    return None;
+                }
+                let start = trimmed.as_ptr() as usize - base;
+                spans.push((start, start + trimmed.len(), false));
+            }
+            (spans.len() >= 2).then_some(spans)
+        })
+        .as_mut()?;
+    let text_b = std::str::from_utf8(b).ok()?;
+    let mut iter_a = lines_a.iter_mut();
+    for raw_b in text_b.lines() {
+        let trimmed_b = raw_b.trim();
+        if trimmed_b.is_empty() {
+            continue;
+        }
+        let (sa, ea, validated_a) = iter_a.next()?;
+        let slice_a = &a[*sa..*ea];
+        let slice_b = trimmed_b.as_bytes();
+        if slice_a == slice_b {
+            if !*validated_a {
+                if !validate_json_whole(slice_a) {
+                    return None;
+                }
+                *validated_a = true;
+            }
+            continue;
+        }
+        if !json_payload_pair_agrees(slice_a, slice_b) {
+            return None;
+        }
+        *validated_a = true;
+    }
+    iter_a.next().is_none().then_some(true)
+}
+
+/// Parse one `\n`-only SSE block (`decode_sse` semantics) into byte spans into
+/// `text`. Returns `Ok(None)` for comment/blank-only keep-alive blocks,
+/// `Ok(Some((event, data)))` where `data == None` means `[DONE]`, and `Err(())`
+/// for any unsupported line or missing `data:` (triggering fallback).
+#[inline]
+fn parse_sse_block_spans(
+    text: &str,
+    raw: &str,
+) -> std::result::Result<Option<(Option<(usize, usize)>, Option<(usize, usize)>)>, ()> {
+    let raw = raw.trim_matches('\n');
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let base = text.as_ptr() as usize;
+    let mut event: Option<(usize, usize)> = None;
+    let mut data: Option<&str> = None;
+    let mut carries_field = false;
+    for line in raw.lines() {
+        if line.starts_with(':') {
+            continue;
+        } else if let Some(value) = line.strip_prefix("event: ") {
+            let s = value.as_ptr() as usize - base;
+            event = Some((s, s + value.len()));
+            carries_field = true;
+        } else if let Some(value) = line.strip_prefix("data: ") {
+            data = Some(value);
+            carries_field = true;
+        } else if line.trim().is_empty() {
+            // A blank line inside a block is not a field.
+        } else {
+            return Err(());
+        }
+    }
+    if !carries_field {
+        return Ok(None);
+    }
+    let payload = data.ok_or(())?;
+    if payload == "[DONE]" {
+        Ok(Some((event, None)))
+    } else {
+        let s = payload.as_ptr() as usize - base;
+        Ok(Some((event, Some((s, s + payload.len())))))
+    }
+}
+
+/// Fast zero-DOM proof that two LF-delimited SSE bodies (such as OpenAI,
+/// Responses, or Anthropic streams whose `: keep-alive` counts or terminal
+/// rank-local timing fields differ across ranks) agree.
+fn sse_bodies_agree_fast_cached(a: &[u8], b: &[u8], cache: &mut FirstBodyCache) -> Option<bool> {
+    let a_utf8 = *cache
+        .valid_utf8
+        .get_or_insert_with(|| std::str::from_utf8(a).is_ok());
+    if !a_utf8 {
+        return None;
+    }
+    let frames_a = cache
+        .sse_frames
+        .get_or_insert_with(|| {
+            if a.contains(&b'\r') {
+                return None;
+            }
+            let text_a = std::str::from_utf8(a).ok()?;
+            let mut frames = Vec::new();
+            for raw in text_a.split("\n\n") {
+                let parsed = parse_sse_block_spans(text_a, raw).ok()?;
+                let Some((event, data)) = parsed else {
+                    continue;
+                };
+                frames.push((event, data, data.is_none()));
+            }
+            Some(frames)
+        })
+        .as_mut()?;
+    if b.contains(&b'\r') {
+        return None;
+    }
+    let text_b = std::str::from_utf8(b).ok()?;
+    let mut iter_a = frames_a.iter_mut();
+    for raw_b in text_b.split("\n\n") {
+        let parsed = parse_sse_block_spans(text_b, raw_b).ok()?;
+        let Some((event_b, data_b)) = parsed else {
+            continue;
+        };
+        let (event_a, data_a, validated_a) = iter_a.next()?;
+        let events_match = match (*event_a, event_b) {
+            (None, None) => true,
+            (Some((sa, ea)), Some((sb, eb))) => a[sa..ea] == b[sb..eb],
+            _ => false,
+        };
+        if !events_match {
+            return None;
+        }
+        match (*data_a, data_b) {
+            (None, None) => {}
+            (Some((sa, ea)), Some((sb, eb))) => {
+                let slice_a = &a[sa..ea];
+                let slice_b = &b[sb..eb];
+                if slice_a == slice_b {
+                    if !*validated_a {
+                        if !validate_json_whole(slice_a) {
+                            return None;
+                        }
+                        *validated_a = true;
+                    }
+                    continue;
+                }
+                if !json_payload_pair_agrees(slice_a, slice_b) {
+                    return None;
+                }
+                *validated_a = true;
+            }
+            _ => return None,
+        }
+    }
+    iter_a.next().is_none().then_some(true)
+}
+
 /// Compare two rank responses after replacing every field a rank necessarily
 /// mints differently. The model's choices, usage, frame sequence and completion
 /// record are still compared exactly; only per-rank bookkeeping is normalised.
@@ -885,7 +2043,15 @@ pub(super) enum BodyAgreement {
 /// A body with no decoded form on either side is [`BodyAgreement::Undecodable`]
 /// rather than a disagreement: it proves nothing about the content, so it never
 /// aborts the world. Two blank bodies are both "no content" and agree.
+#[cfg(test)]
 pub(super) fn compare_bodies(a: &[u8], b: &[u8]) -> BodyAgreement {
+    let mut cache = FirstBodyCache::default();
+    compare_bodies_cached(a, b, &mut cache)
+}
+
+/// [`compare_bodies`] reusing per-lane rank-0 validation and decode state
+/// across multiple peer comparisons.
+fn compare_bodies_cached(a: &[u8], b: &[u8], cache: &mut FirstBodyCache) -> BodyAgreement {
     if a == b {
         return BodyAgreement::Agree;
     }
@@ -895,8 +2061,15 @@ pub(super) fn compare_bodies(a: &[u8], b: &[u8]) -> BodyAgreement {
         (true, false) | (false, true) => return BodyAgreement::Disagree,
         (false, false) => {}
     }
-    match (decode_body(a), decode_body(b)) {
-        (Some(a), Some(b)) if a == b => BodyAgreement::Agree,
+    if json_objects_agree_fast_cached(a, b, cache) == Some(true)
+        || ndjson_bodies_agree_fast_cached(a, b, cache) == Some(true)
+        || sse_bodies_agree_fast_cached(a, b, cache) == Some(true)
+    {
+        return BodyAgreement::Agree;
+    }
+    let decoded_a = cache.decoded.get_or_insert_with(|| decode_body(a));
+    match (decoded_a.as_ref(), decode_body(b)) {
+        (Some(a), Some(b)) if a == &b => BodyAgreement::Agree,
         (Some(_), Some(_)) => BodyAgreement::Disagree,
         _ => BodyAgreement::Undecodable,
     }
@@ -919,7 +2092,18 @@ pub(super) enum RankComparison {
     Undecodable,
 }
 
+#[cfg(test)]
 pub(super) fn compare_rank(first: &Response, other: &Response, streaming: bool) -> RankComparison {
+    let mut cache = FirstBodyCache::default();
+    compare_rank_cached(first, other, streaming, &mut cache)
+}
+
+fn compare_rank_cached(
+    first: &Response,
+    other: &Response,
+    streaming: bool,
+    cache: &mut FirstBodyCache,
+) -> RankComparison {
     if streaming && is_event_stream_response(first) && is_event_stream_response(other) {
         if response_status_line(&first.raw) != response_status_line(&other.raw)
             || response_content_type(&first.raw) != response_content_type(&other.raw)
@@ -929,7 +2113,7 @@ pub(super) fn compare_rank(first: &Response, other: &Response, streaming: bool) 
     } else if first.status != other.status {
         return RankComparison::Differs;
     }
-    match compare_bodies(&first.body, &other.body) {
+    match compare_bodies_cached(first.body(), other.body(), cache) {
         BodyAgreement::Agree => RankComparison::Agree,
         BodyAgreement::Disagree => RankComparison::Differs,
         BodyAgreement::Undecodable => RankComparison::Undecodable,
@@ -957,17 +2141,18 @@ pub(super) fn compare_lane<'a>(
     others: impl IntoIterator<Item = (usize, &'a Response)>,
     streaming: bool,
 ) -> LaneComparison {
+    let mut cache = FirstBodyCache::default();
     let mut undecodable = None;
     let mut differing = Vec::new();
     for (rank, other) in others {
-        match compare_rank(first, other, streaming) {
+        match compare_rank_cached(first, other, streaming, &mut cache) {
             RankComparison::Agree => {}
             RankComparison::Differs => {
-                differing.push((rank, divergence_site(&first.body, &other.body)));
+                differing.push((rank, divergence_site(first.body(), other.body())));
             }
             RankComparison::Undecodable => {
                 if undecodable.is_none() {
-                    undecodable = Some((rank, divergence_site(&first.body, &other.body)));
+                    undecodable = Some((rank, divergence_site(first.body(), other.body())));
                 }
             }
         }
@@ -1006,13 +2191,14 @@ pub(super) const EMBER_ID: &str = "<ember-id>";
 ///   (`item_<id>_<index>`, `call_<id>_<index>`). A new renderer family needs no
 ///   change here.
 /// * **wall clocks**: `created` (OpenAI seconds) and `created_at` (Responses
-///   seconds, Ollama RFC 3339.
+///   seconds, Ollama RFC 3339).
 /// * **measurements**: any `*_ms`, `*_seconds` or `*_duration` (`ttft_ms`,
-///   `itl_ms`, `replay_seconds`, Ollama's `total_duration`/`eval_duration`/....
-/// * **Engram warm progress**: `engram_warm.state` and
-///   `engram_warm.resident_bytes`. The pass is process-wide background work,
-///   and the rank fronts answer `/health` on their own threads: one probe's
-///   four polls can sample different resident bytes or straddle the finish.
+///   `itl_ms`, `replay_seconds`, Ollama's `total_duration`/`eval_duration`/...).
+/// * **Engram warm progress**: `engram_warm.state`,
+///   `engram_warm.resident_bytes` and `engram_warm.unsettled_bytes`. The pass
+///   is process-wide background work, and the rank fronts answer `/health` on
+///   their own threads: one probe's four polls can sample different resident
+///   bytes, different settle scans, or straddle the finish.
 ///   The planned `total_bytes` is identical across ranks by construction, so
 ///   a different total is a real plan/shard divergence and stays exact. Rank
 ///   0's body is the one the world publishes.
@@ -1028,6 +2214,11 @@ pub(super) const EMBER_ID: &str = "<ember-id>";
 pub(super) fn normalize_volatile(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(mut map) => {
+            // The boot self-test state is process state, not a rank fact: two
+            // ranks can straddle Running/Finished at one poll, and a starting
+            // 503 body carries the same field. The world front publishes its
+            // own answer.
+            map.remove("self_test");
             // The four `graphs_*` fields are rank-local seed progress; only
             // their exact catalogue total is shared by the world.
             let graphs_total = if map.contains_key("graphs_ready") {
@@ -1283,5 +2474,52 @@ pub(crate) fn sse_responses_agree(rank0: &[u8], rank1: &[u8]) -> bool {
     match (wrap(rank0), wrap(rank1)) {
         (Ok(first), Ok(other)) => stream_responses_agree(&first, &other),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod fast_stream_verdict_tests {
+    use super::*;
+
+    #[test]
+    fn fast_sse_and_ndjson_paths_match_decode_body_on_agree_disagree_and_malformed() {
+        // SSE: differing keep-alives, minted ids, created timestamps, rank-local ember, and [DONE].
+        let sse0 = b": keep-alive\n\nevent: message\ndata: {\"id\":\"chatcmpl-ember-0001\",\"created\":100,\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"id\":\"chatcmpl-ember-0001\",\"created\":100,\"ember\":{\"elapsed_ms\":12}}\n\ndata: [DONE]\n\n";
+        let sse1 = b": keep-alive\n\n: keep-alive\n\nevent: message\ndata: {\"id\":\"chatcmpl-ember-0002\",\"created\":101,\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"id\":\"chatcmpl-ember-0002\",\"created\":101,\"ember\":{\"elapsed_ms\":99}}\n\ndata: [DONE]\n\n";
+        let mut cache = FirstBodyCache::default();
+        assert_eq!(
+            sse_bodies_agree_fast_cached(sse0, sse1, &mut cache),
+            Some(true)
+        );
+        assert_eq!(compare_bodies(sse0, sse1), BodyAgreement::Agree);
+
+        // SSE: real content mismatch must still report Disagree.
+        let sse_bad = b": keep-alive\n\nevent: message\ndata: {\"id\":\"chatcmpl-ember-0002\",\"created\":101,\"choices\":[{\"delta\":{\"content\":\"bye\"}}]}\n\ndata: {\"id\":\"chatcmpl-ember-0002\",\"created\":101,\"ember\":{\"elapsed_ms\":99}}\n\ndata: [DONE]\n\n";
+        assert_eq!(compare_bodies(sse0, sse_bad), BodyAgreement::Disagree);
+
+        // SSE: identical malformed payload with differing keep-alive count must report Undecodable.
+        let sse_mal0 = b": keep-alive\n\ndata: {bad\n\n";
+        let sse_mal1 = b": keep-alive\n\n: keep-alive\n\ndata: {bad\n\n";
+        assert_eq!(
+            compare_bodies(sse_mal0, sse_mal1),
+            BodyAgreement::Undecodable
+        );
+
+        // NDJSON: Ollama multi-line stream differing only in rank-local durations agrees on fast path.
+        let nd0 = b"{\"model\":\"m\",\"message\":{\"content\":\"a\"},\"done\":false}\n{\"model\":\"m\",\"created_at\":\"2026-12-01T00:00:00Z\",\"done\":true,\"total_duration\":100,\"eval_duration\":50}\n";
+        let nd1 = b"{\"model\":\"m\",\"message\":{\"content\":\"a\"},\"done\":false}\n{\"model\":\"m\",\"created_at\":\"2026-12-01T00:00:01Z\",\"done\":true,\"total_duration\":200,\"eval_duration\":99}\n";
+        let mut nd_cache = FirstBodyCache::default();
+        assert_eq!(
+            ndjson_bodies_agree_fast_cached(nd0, nd1, &mut nd_cache),
+            Some(true)
+        );
+        assert_eq!(compare_bodies(nd0, nd1), BodyAgreement::Agree);
+
+        // NDJSON: real content mismatch reports Disagree; malformed line reports Undecodable.
+        let nd_diff = b"{\"model\":\"m\",\"message\":{\"content\":\"b\"},\"done\":false}\n{\"model\":\"m\",\"created_at\":\"2026-12-01T00:00:01Z\",\"done\":true,\"total_duration\":200,\"eval_duration\":99}\n";
+        assert_eq!(compare_bodies(nd0, nd_diff), BodyAgreement::Disagree);
+        let nd_mal0 = b"{\"ok\":1}\n{bad\n";
+        let nd_mal1 = b"{\"ok\":1}\n\n{bad\n";
+        assert_eq!(compare_bodies(nd_mal0, nd_mal1), BodyAgreement::Undecodable);
     }
 }

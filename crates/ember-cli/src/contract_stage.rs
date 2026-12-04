@@ -21,7 +21,10 @@ use ember_core::{Frame, FrameWrite, LoadPlan, ModelContract, StageCtx};
 mod prefill_pipe;
 mod publisher;
 
-pub use publisher::{default_ladder_publisher, mtp_prefill_ladder};
+pub use publisher::{
+    default_ladder_publisher, mtp_ladder_closes_after_snapshot, mtp_media_prefill_ladder,
+    mtp_prefill_ladder,
+};
 #[rustfmt::skip]
 mod audio;
 #[rustfmt::skip]
@@ -36,6 +39,7 @@ mod plan;
 mod vision;
 #[rustfmt::skip]
 mod window;
+mod terminal;
 pub(crate) use self::audio::*;
 pub(crate) use self::batch::*;
 pub(crate) use self::chunk::*;
@@ -48,7 +52,7 @@ pub(crate) use self::window::*;
 #[derive(Debug)]
 pub struct Report {
     pub graph: String,
-    pub bytes: usize,
+    #[cfg(test)]
     pub skipped: Vec<String>,
     /// Whether this launch samples a token. The planner computes it from the
     /// graph kind and window: a prefill only samples on its final chunk, while
@@ -62,7 +66,7 @@ pub struct Report {
     /// completion record/status, not from the page: an empty record with a
     /// non-terminal status is the fail-closed return.
     pub pending_input: bool,
-    /// The prompt positions a prefill launch stages, `[start, end`. Empty for
+    /// The prompt positions a prefill launch stages, `[start, end)`. Empty for
     /// every non-prefill launch. The Engram reader stages the *next* prefill's
     /// rows after this launch, so it needs this exact window rather than a
     /// whole-prompt hash.
@@ -95,6 +99,10 @@ pub(crate) mod kind {
     pub const SNAPSHOT: u64 = 3;
     pub const PREFILL: u64 = 4;
     pub const DECODE: u64 = 5;
+    /// `GraphOperation::RESUME` (6): sample the first token of a request
+    /// whose whole prompt a restore already supplied, from the state the
+    /// prompt-end snapshot saved. It stages no tokens and runs no prefill.
+    pub const RESUME: u64 = 6;
     pub const VISION: u64 = 7;
     pub const AUDIO: u64 = 13;
     pub const SPECULATIVE: u64 = 8;
@@ -103,6 +111,14 @@ pub(crate) mod kind {
     /// its pending page when it names one.
     pub const MIXED: u64 = 9;
     pub const SCORED_PREFILL: u64 = 12;
+    pub const TERMINAL_PREFILL: u64 = ember_core::contract::TERMINAL_PREFILL;
+
+    /// `PREFILL` or `TERMINAL_PREFILL`: an operation that stages a prompt
+    /// chunk with the prefill input set.
+    #[must_use]
+    pub fn is_prefill(kind: u64) -> bool {
+        ember_core::contract::is_prefill_operation(kind)
+    }
 }
 
 /// The parsed payload-format-2 package, if this path is one.
@@ -148,11 +164,6 @@ pub(crate) fn payload2(package: &Path) -> Option<Arc<ember_core::Payload2>> {
 
 /// The declarations a package carries in its manifest tail, read once.
 ///
-/// One read of the tail (up to 8 MiB) feeds three parses: the model contract,
-/// the frontend settings and the serving contract. A server takes ownership of
-/// this at boot and passes it to every request; reading it per request cost
-/// about 220 ms of a 270 ms short request on the reference package
-/// .
 pub struct PackageContracts {
     /// The package this was read from, for errors and diagnostics.
     pub path: std::path::PathBuf,
@@ -181,7 +192,7 @@ pub struct PackageContracts {
 ///
 /// Without the surface, `request_audio` refuses every audio request by name
 /// (`the package has no audio surface`) before a ladder is built, and
-/// `smallest_decode` keeps the records out of the text ladder. packager's
+/// `smallest_decode` keeps the records out of the text ladder. packaged's
 /// `--include-audio` packages are exactly this shape: five `audio64..750`
 /// contracts, no `AudioCapacity` (the upstream `ModelContract` has no audio
 /// field), and no audio `GraphOperation` either (upstream reserves 13), so
@@ -209,14 +220,6 @@ fn validate_audio_graphs(model: &ModelContract) -> Result<()> {
 
 /// A vision package must declare a positive per-request image bound.
 ///
-/// `max_images` is the only aggregate bound checked before an image is read or
-/// decoded. A package that declares a VISION graph but omits field 2
-/// parses as `max_images = 0`, which no longer means "no limit": with no count
-/// bound the raw pass would read and decode one entry per JSON entry, reopening
-/// the allocation amplification closed. Refuse such a package at boot rather
-/// than serve it with an unbounded image list. A package without a VISION graph
-/// may omit the field; its images are bounded to one and refused after
-/// preprocessing by the missing-graph check.
 fn validate_vision_capacity(model: &ModelContract) -> Result<()> {
     if model.graphs.iter().any(|graph| graph.kind == kind::VISION) && model.vision.max_images == 0 {
         anyhow::bail!(
@@ -286,15 +289,16 @@ impl PackageContracts {
         })
     }
 
-    /// Whether the graph is declared operation `PREFILL` (4). The cohort GEMV
-    /// patch is a prefill choice; a decode graph's GEMV rows are lanes, not
-    /// prompt tokens, and is never patched by it.
+    /// Whether the graph is declared operation `PREFILL` (4) or
+    /// `TERMINAL_PREFILL` (14). The cohort GEMV patch is a prefill choice; a
+    /// decode graph's GEMV rows are lanes, not prompt tokens, and is never
+    /// patched by it.
     #[must_use]
     pub fn is_prefill(&self, name: &str) -> bool {
         self.model
             .graphs
             .iter()
-            .any(|graph| graph.name == name && graph.kind == kind::PREFILL)
+            .any(|graph| graph.name == name && kind::is_prefill(graph.kind))
     }
 
     /// The widest prefill bucket the package declares, or 0 when it declares
@@ -305,7 +309,7 @@ impl PackageContracts {
         self.model
             .graphs
             .iter()
-            .filter(|graph| graph.kind == kind::PREFILL)
+            .filter(|graph| is_ladder_prefill(&self.model.graphs, graph))
             .filter_map(|graph| capacity_of(&graph.name))
             .max()
             .unwrap_or(0)
@@ -324,7 +328,7 @@ impl PackageContracts {
         self.model
             .graphs
             .iter()
-            .filter(|graph| graph.kind == kind::PREFILL)
+            .filter(|graph| is_ladder_prefill(&self.model.graphs, graph))
             .filter_map(|graph| prefill_graph_capacity(graph, plan))
             .max()
             .unwrap_or(0)
@@ -368,12 +372,6 @@ impl PackageContracts {
             );
         }
         Ok(cache as usize)
-    }
-
-    /// The package's declared page size, at least one token.
-    #[must_use]
-    pub fn page_tokens(&self) -> usize {
-        self.model.cache.page_tokens.max(1) as usize
     }
 
     /// The package's own stop ids, so `finish_reason` can tell a stop from a cap.
@@ -459,8 +457,6 @@ pub struct Placement {
     /// refuses a lease shorter than the prompt or one naming an id outside the mapped
     /// planes, rather than staging a table the request cannot use.
     pub pages: Vec<i32>,
-    /// Pages every KV plane of this boot backs, when the boot mapped its own planes.
-    /// `page_window` refuses a request that would name a page past it.
     pub backed_pages: Option<u64>,
     /// The vision feature slot this request leased. One request owns one slot for
     /// all of its images; a request with no image stages `-1`. `feature_slots`
@@ -511,10 +507,6 @@ mod audio_surface_tests;
 #[rustfmt::skip]
 #[cfg(test)]
 mod grammar_indexing_tests;
-
-#[rustfmt::skip]
-#[cfg(test)]
-mod grammar_ladder_tests;
 
 #[rustfmt::skip]
 #[cfg(test)]
@@ -714,10 +706,12 @@ mod sampler_sentinel_tests;
 #[cfg(test)]
 mod prefill_chunk_tests;
 
+#[cfg(test)]
+mod terminal_prefill_tests;
+
 #[rustfmt::skip]
 #[cfg(test)]
 mod prefill_shape_tests;
 
-#[rustfmt::skip]
 #[cfg(test)]
-mod prefill_batch_tests;
+mod exact_resume_tests;

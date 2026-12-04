@@ -1,21 +1,23 @@
 //! Decode dispatch agreement. A CUDA exec and its staged frame are not interchangeable.
 use super::*;
-use crate::rank_group::{DenseInputs, StageIntent, StageWork};
+use crate::rank_group::{DegradeReason, DenseInputs, StageIntent, StageWork};
 use std::sync::Arc;
 
 impl Serving {
+    /// The decode-stage vote. `Some(reason)` when every rank degrades this
+    /// step to the dense (or width-one) launch.
     pub(super) fn agree_decode_before_staging(
         &mut self,
         live: &mut [Live],
         trace_step: i64,
         fingerprint: BatchFingerprint,
         pipeline: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<DegradeReason>> {
         if !self.mtp {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(world) = self.rank_world().filter(|world| world.degree() > 1) else {
-            return Ok(false);
+            return Ok(None);
         };
         let work = if let Some(wide) = &self.wide_round {
             if !wide.matches(live) {
@@ -76,6 +78,7 @@ impl Serving {
                 .collect(),
             dense_fingerprint: fingerprint,
             work,
+            pipeline_refusal: self.spec_queue.pipeline_refusal,
         };
         let degraded = world.agree_decode_step(self.rank, intent, || {
             // Never discard a readback. Dense lookahead is drained before this
@@ -96,6 +99,7 @@ impl Serving {
                     .map_or_else(Vec::new, |p| p.cover.clone()),
                 submission: self.submission,
                 mode: self.decode_wave,
+                width_one: !self.dense_decode,
                 lanes: live
                     .iter()
                     .map(|l| {
@@ -105,7 +109,8 @@ impl Serving {
                     .collect(),
             })
         })?;
-        if degraded {
+        self.acct_stage_board();
+        if degraded.is_some() {
             self.abandon_staged_spec_round()?;
             if self.spec_post_sync_tail.has_read() {
                 self.spec_post_sync_tail.finish_without_successor()?;
@@ -115,8 +120,16 @@ impl Serving {
             self.spec_round = None;
             self.legacy_round = None;
             self.wide_round = None;
-            // Includes a lone sidecar: dense cannot update its draft cursor.
-            mtp::demote_cohort_dense(live);
+            // A dense package's dense step cannot update a draft cursor, so
+            // the sidecars go, a lone one included. A package with no dense
+            // decode graphs steps the degraded wave on the width-one cover
+            // (`decode_width_one_cover`), which needs them: a lane without
+            // one would finish with the stranded-lane error.
+            if self.dense_decode {
+                // A deferred publication reads the sidecar's usage.
+                self.settle_owed_publications(live)?;
+                mtp::demote_cohort_dense(live);
+            }
         }
         Ok(degraded)
     }

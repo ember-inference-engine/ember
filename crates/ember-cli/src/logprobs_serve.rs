@@ -1,12 +1,6 @@
 //! Serving-side logprob contract: request validation, response mapping, finite
 //! enforcement, and logits-dump provenance.
 //!
-//! This module is deliberately pure: it does not own a socket, a CUDA context,
-//! or the launch loop. It is the exact contract `serve.rs` will call when the
-//! program owner opens the integration window
-//! . The pure decoder, geometry, flag upload and OpenAI shape live in
-//! `ember_core::logprobs`; this module turns them into the pieces a server
-//! handler needs:
 //!
 //! * parse `logprobs` / `top_logprobs` (and the other chat logprob controls)
 //!   **before** any SSE header, returning a status/code/body the existing
@@ -19,11 +13,6 @@
 //! * record the acceptance dump's sha256, byte size and launch index, so no
 //!   numerical receipt can cite an unpinned file.
 //!
-//! This is the `/v1/chat/completions` contract. Chat streaming and non-stream
-//! replies carry the same `{"content": [...]}` object. The legacy completions
-//! form (`tokens`, `token_logprobs`, `top_logprobs`, `text_offset`) is built
-//! here as `legacy_logprobs_value` for the M24 proven-producer path
-//! .
 //!
 //! No GPU, live endpoint or numerical-quality claim is made here. The tests are
 //! CPU-only and pin exact strings, sizes and hashes.
@@ -247,6 +236,9 @@ pub fn parse_chat_logprobs(
     parse_chat_logprobs_with_surface(req, geometry, None)
 }
 
+const TOP_LOGPROBS_RANGE_EXPECTED: &str = "an integer from 0 through 20";
+const _: () = assert!(MAX_TOP_LOGPROBS == 20);
+
 /// Validate only the protocol controls on a chat request, before any
 /// package-surface decision. This is the shared entry the scored-prefill
 /// refusal path uses so an out-of-range request keeps its `invalid_request`
@@ -254,16 +246,8 @@ pub fn parse_chat_logprobs(
 pub fn validate_chat_logprobs_protocol_request(req: &Value) -> Result<(), LogprobHttpError> {
     let logprobs = optional_bool(req, "logprobs")?;
     let stream = optional_bool(req, "stream")?.unwrap_or(false);
-    let top_logprobs = optional_integer(
-        req,
-        "top_logprobs",
-        &format!("an integer from 0 through {MAX_TOP_LOGPROBS}"),
-    )?;
-    let prompt_logprobs = optional_integer(
-        req,
-        "prompt_logprobs",
-        &format!("an integer from 0 through {MAX_TOP_LOGPROBS}"),
-    )?;
+    let top_logprobs = optional_integer(req, "top_logprobs", TOP_LOGPROBS_RANGE_EXPECTED)?;
+    let prompt_logprobs = optional_integer(req, "prompt_logprobs", TOP_LOGPROBS_RANGE_EXPECTED)?;
     if stream && prompt_logprobs.is_some() {
         return Err(LogprobHttpError::invalid(
             "prompt_logprobs are not available when stream=true; use echo with logprobs",
@@ -289,16 +273,8 @@ pub fn parse_chat_logprobs_with_surface(
 ) -> Result<Option<ChatLogprobRequest>, LogprobHttpError> {
     let logprobs = optional_bool(req, "logprobs")?;
     let stream = optional_bool(req, "stream")?.unwrap_or(false);
-    let top_logprobs = optional_integer(
-        req,
-        "top_logprobs",
-        &format!("an integer from 0 through {MAX_TOP_LOGPROBS}"),
-    )?;
-    let prompt_logprobs = optional_integer(
-        req,
-        "prompt_logprobs",
-        &format!("an integer from 0 through {MAX_TOP_LOGPROBS}"),
-    )?;
+    let top_logprobs = optional_integer(req, "top_logprobs", TOP_LOGPROBS_RANGE_EXPECTED)?;
+    let prompt_logprobs = optional_integer(req, "prompt_logprobs", TOP_LOGPROBS_RANGE_EXPECTED)?;
     if stream && prompt_logprobs.is_some() {
         return Err(LogprobHttpError::invalid(
             "prompt_logprobs are not available when stream=true; use echo with logprobs",
@@ -394,11 +370,6 @@ pub fn published_entries<'a>(
     Ok(&decoded[..published.len()])
 }
 
-/// Build `choices[0].logprobs = {"content": [...]}`, using only the entries the
-/// published token stream covers. The same object is attached to a non-streaming
-/// chat reply and to each streaming choice frame; the concatenated `content`
-/// arrays of a stream equal the non-streaming list in order and value
-/// .
 ///
 /// `bytes_of` is the package tokenizer's per-token byte lookup
 /// (`Tokenizer::token_bytes`); `bytes` is authoritative because a byte-fallback
@@ -414,6 +385,25 @@ pub fn chat_logprobs_value(
     let entries = published_entries(decoded, published)?;
     ensure_finite(entries)?;
     chat_content(entries, options, bytes_of)
+        .map_err(|error| LogprobHttpError::invalid_output(error.to_string()))
+}
+
+/// Zero-allocation streaming variant of [`chat_logprobs_value`]: applies the
+/// same published-entry and finiteness checks and builds a direct `Serialize`
+/// wire view borrowing decoded token slices from `bytes_of` with zero
+/// intermediate `serde_json::Map`, `Value`, `String`, or `Vec<u8>` allocations.
+pub fn chat_logprobs_wire<'a, F>(
+    decoded: &'a [TokenLogprob],
+    published: &[u32],
+    options: ResponseOptions,
+    bytes_of: F,
+) -> Result<ember_core::logprobs::ChatContentWire<'a, F>, LogprobHttpError>
+where
+    F: Fn(u32) -> Option<&'a [u8]>,
+{
+    let entries = published_entries(decoded, published)?;
+    ensure_finite(entries)?;
+    ember_core::logprobs::chat_content_wire(entries, options, bytes_of)
         .map_err(|error| LogprobHttpError::invalid_output(error.to_string()))
 }
 
@@ -433,59 +423,60 @@ pub fn legacy_logprobs_value(
     bytes_of: &dyn Fn(u32) -> Option<Vec<u8>>,
 ) -> Result<(Value, usize), LogprobHttpError> {
     ensure_finite(entries)?;
+    let mut cache: std::collections::HashMap<u32, (String, usize)> =
+        std::collections::HashMap::with_capacity(entries.len().min(256));
+    let mut resolve_token = |id: u32| -> Result<(String, usize), LogprobHttpError> {
+        if let Some((token, byte_len)) = cache.get(&id) {
+            return Ok((token.clone(), *byte_len));
+        }
+        let bytes = bytes_of(id).ok_or_else(|| {
+            LogprobHttpError::invalid_output(format!("logprob token {id} has no tokenizer bytes"))
+        })?;
+        let byte_len = bytes.len();
+        let token = if options.token_ids {
+            format!("token_id:{id}")
+        } else {
+            match std::str::from_utf8(&bytes) {
+                Ok(s) => s.to_owned(),
+                Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
+            }
+        };
+        cache.insert(id, (token.clone(), byte_len));
+        Ok((token, byte_len))
+    };
+    let f32_value =
+        |lp: f32| serde_json::Number::from_f64(f64::from(lp)).map_or(Value::Null, Value::Number);
     let mut tokens = Vec::with_capacity(entries.len());
     let mut token_logprobs = Vec::with_capacity(entries.len());
     let mut top_logprobs = Vec::with_capacity(entries.len());
     let mut text_offset = Vec::with_capacity(entries.len());
     let mut at = offset;
     for entry in entries {
-        let bytes = bytes_of(entry.token).ok_or_else(|| {
-            LogprobHttpError::invalid_output(format!(
-                "logprob token {} has no tokenizer bytes",
-                entry.token
-            ))
-        })?;
-        let token = if options.token_ids {
-            format!("token_id:{}", entry.token)
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        tokens.push(token);
-        token_logprobs.push(serde_json::json!(entry.logprob));
-        text_offset.push(at);
-        at = at.checked_add(bytes.len()).ok_or_else(|| {
+        let (token, byte_len) = resolve_token(entry.token)?;
+        tokens.push(Value::String(token));
+        token_logprobs.push(f32_value(entry.logprob));
+        text_offset.push(Value::Number(at.into()));
+        at = at.checked_add(byte_len).ok_or_else(|| {
             LogprobHttpError::invalid_output("completions logprob text offset overflows")
         })?;
         let take = if options.selection {
             entry.top.len()
         } else {
-            options.top
+            options.top.min(entry.top.len())
         };
-        let mut alternatives = serde_json::Map::new();
+        let mut alternatives = serde_json::Map::with_capacity(take);
         for &(id, logprob) in entry.top.iter().take(take) {
-            let bytes = bytes_of(id).ok_or_else(|| {
-                LogprobHttpError::invalid_output(format!(
-                    "logprob token {id} has no tokenizer bytes"
-                ))
-            })?;
-            let token = if options.token_ids {
-                format!("token_id:{id}")
-            } else {
-                String::from_utf8_lossy(&bytes).into_owned()
-            };
-            alternatives.insert(token, serde_json::json!(logprob));
+            let (token, _) = resolve_token(id)?;
+            alternatives.insert(token, f32_value(logprob));
         }
         top_logprobs.push(Value::Object(alternatives));
     }
-    Ok((
-        json!({
-            "tokens": tokens,
-            "token_logprobs": token_logprobs,
-            "top_logprobs": top_logprobs,
-            "text_offset": text_offset,
-        }),
-        at - offset,
-    ))
+    let mut root = serde_json::Map::with_capacity(4);
+    root.insert("tokens".into(), Value::Array(tokens));
+    root.insert("token_logprobs".into(), Value::Array(token_logprobs));
+    root.insert("top_logprobs".into(), Value::Array(top_logprobs));
+    root.insert("text_offset".into(), Value::Array(text_offset));
+    Ok((Value::Object(root), at - offset))
 }
 
 /// Attach the non-streaming value to `choices[0].logprobs`.
@@ -1312,5 +1303,55 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code(), "logprobs_writer_unproven");
+    }
+
+    #[test]
+    fn legacy_logprobs_memoized_preserves_offsets_repeats_and_invalid_utf8() {
+        let bytes = |id: u32| match id {
+            1 => Some(b"hi".to_vec()),
+            2 => Some(vec![0xFF, b'a']),
+            _ => None,
+        };
+        let entries = vec![
+            TokenLogprob {
+                token: 1,
+                logprob: -0.25,
+                top: vec![(1, -0.25), (2, -1.5)],
+            },
+            TokenLogprob {
+                token: 2,
+                logprob: -1.5,
+                top: vec![(2, -1.5), (1, -0.25)],
+            },
+            TokenLogprob {
+                token: 1,
+                logprob: -0.5,
+                top: vec![(1, -0.5)],
+            },
+        ];
+        let (val, covered) = legacy_logprobs_value(
+            &entries,
+            10,
+            ResponseOptions {
+                top: 2,
+                token_ids: false,
+                selection: false,
+            },
+            &bytes,
+        )
+        .unwrap();
+        assert_eq!(covered, 6);
+        assert_eq!(val["tokens"], json!(["hi", "\u{FFFD}a", "hi"]));
+        assert_eq!(val["text_offset"], json!([10, 12, 14]));
+        assert_eq!(val["token_logprobs"], json!([-0.25, -1.5, -0.5]));
+        assert_eq!(
+            val["top_logprobs"][0],
+            json!({"hi": -0.25, "\u{FFFD}a": -1.5})
+        );
+        assert_eq!(
+            val["top_logprobs"][1],
+            json!({"\u{FFFD}a": -1.5, "hi": -0.25})
+        );
+        assert_eq!(val["top_logprobs"][2], json!({"hi": -0.5}));
     }
 }

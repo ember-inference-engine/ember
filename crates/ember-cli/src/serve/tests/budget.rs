@@ -310,6 +310,7 @@ fn a_batch_prefill_plan_does_not_materialize_the_output_budget() {
             0,
             false,
             false,
+            false,
         )
         .expect("the batch prefill plan");
     assert!(
@@ -322,7 +323,7 @@ fn a_batch_prefill_plan_does_not_materialize_the_output_budget() {
     );
 
     let (single, _) = serving
-        .plan_ladder(4, 8, &resume, &[], None, false, true, 0, false, true)
+        .plan_ladder(4, 8, &resume, &[], None, false, true, 0, false, false, true)
         .expect("the single-request plan");
     assert!(
         single.iter().any(|name| name.contains("decode")),

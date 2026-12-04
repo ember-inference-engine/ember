@@ -1,32 +1,7 @@
 //! Cohort prefill: one launch for a batch of prompts, and the phase-3 DSV41
 //! FP8 GEMV it patches in.
 //!
-//! The DSV41 package ships `batch_capacity: 1` for every one of its twenty
-//! prefill graphs. A `batch_capacity: 1` graph
-//! stages one request's prompt rows; handing it two requests' rows writes
-//! lane 1 over lane 0 and every later lane decodes from lane 0's state. This
-//! module therefore has two halves:
 //!
-//! * a **gate** that reads the signed execution widths and refuses a cohort
-//!   unless the package declares a prefill graph wide enough for the lanes and
-//!   the packed tokens. There is no silent fallback: a package with only
-//!   `batch_capacity: 1` prefill graphs stays on the serial `prepare_live`
-//!   ladder it has today;
-//! * the **all-or-nothing node plan** for replacing the package's
-//!   `dsv41_fp8_gemv_kernel` nodes with the phase-3
-//!   `dsv41_fp8_gemv_batched_kernel`, which computes `lanes × m` rows against
-//!   one weight plane. It is a PTX module the package does not carry, loaded
-//!   by the driver exactly like `decode_attn`'s M22 module: if the image fails
-//!   to load, a node's catalog width is not the frozen eight-argument ABI, or
-//!   one node is malformed, no node is patched.
-//!
-//! The phase-3 kernel is bit-identical to its own batch-1 kernel per row
-//! . It
-//! is **not** bit-identical to the publisher's tilelang `fp8_gemm` block
-//! order, so a patched graph must be compared against the patched serial
-//! graph, not against an unpatched one. `--prefill-batch force` is the
-//! development arm for that comparison; `auto` only takes a graph the package
-//! itself declares wide enough.
 
 use crate::decode_attn::NodeView;
 
@@ -35,9 +10,6 @@ pub(crate) const MODULE: &str = "ember-prefill-batch";
 /// The exported entry point.
 pub(crate) const KERNEL: &str = "dsv41_fp8_gemv_batched_kernel";
 
-/// PTX image for `dsv41_fp8_gemv_batched_kernel`, regenerated from
-/// `packager/kernels/dsv41_fp8_gemv_phase3.cu` by
-/// the PTX build script (nvcc 13.4, `-arch=sm_120`).
 const PTX: &str = include_str!("prefill_batch.ptx");
 
 /// The kernel image as a NUL-terminated C string for `cuModuleLoadData`.
@@ -75,8 +47,14 @@ pub(crate) struct BatchGraph {
 impl BatchGraph {
     /// Build the candidate list from the signed execution rows. Only a
     /// `prefill` graph with `batch_capacity > 1` is a candidate; a `mixed`
-    /// graph mixes prompt and decode rows and is not this path's contract.
+    /// graph mixes prompt and decode rows and is not this path's contract. A
+    /// catalog that declares `terminal_prefill` has none: its ordinary prefill
+    /// graphs may be encoder-only (`contract_stage::is_ladder_prefill`), and a
+    /// terminal graph stages one prompt row.
     pub(crate) fn from_execution(graphs: &[ember_core::manifest::ExecutionGraphRow]) -> Vec<Self> {
+        if graphs.iter().any(|row| row.kind == "terminal_prefill") {
+            return Vec::new();
+        }
         let mut candidates: Vec<Self> = graphs
             .iter()
             .filter(|row| row.kind == "prefill" && row.batch_capacity > 1)
@@ -133,10 +111,6 @@ impl Refusal {
 
 /// Pick the smallest declared graph that holds the cohort and its packed rows.
 ///
-/// The batch capacity is a hard bound: a graph whose `batch_capacity` is 1
-/// cannot take two lanes even when its token capacity is large. The token
-/// bound is the graph's packed capacity, not its name: that
-/// narrow-capture package's `prefill256` holds 133 rows).
 pub(crate) fn select(
     graphs: &[BatchGraph],
     lanes: usize,
@@ -341,6 +315,18 @@ mod tests {
             BatchGraph::from_execution(&rows[..2]).len(),
             0,
             "a batch-1 package has no candidate at all"
+        );
+        let mut terminal = rows.clone();
+        terminal.push(execution(
+            "terminal_prefill8192",
+            "terminal_prefill",
+            1,
+            8192,
+            0,
+        ));
+        assert!(
+            BatchGraph::from_execution(&terminal).is_empty(),
+            "a terminal export's wide prefill rows are encoder-only"
         );
     }
 

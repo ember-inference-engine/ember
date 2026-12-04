@@ -76,6 +76,172 @@ pub(super) fn fake_rank(body: &'static str, digest: &'static str) -> u16 {
     port
 }
 
+/// A [`fake_rank`] whose `/internal/record` answers `status` (a record *read*
+/// failure) instead of a digest, while every generation still answers `body`
+/// in `content_type`. It records the wave ids it saw, so a test can identify
+/// the failed wave and prove the front wrote no rank record for it.
+pub(super) fn failing_record_rank(
+    body: &'static str,
+    content_type: &'static str,
+    status: &'static str,
+    seen: Arc<std::sync::Mutex<Vec<u64>>>,
+) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind failing record rank");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+            let head = read_fake_head(&mut stream);
+            let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
+            let _method = request_line.next().unwrap_or("");
+            let path = request_line.next().unwrap_or("");
+            let (status, content_type, payload) = if path == "/internal/record" {
+                (
+                    status,
+                    "application/json",
+                    "{\"error\":\"record unavailable\"}".to_string(),
+                )
+            } else if path.starts_with("/internal/lane") {
+                (
+                    "404 Not Found",
+                    "application/json",
+                    "{\"error\":\"no cohort record\"}".to_string(),
+                )
+            } else {
+                if let Some(wave_id) =
+                    header_of(&head, "x-ember-wave-id").and_then(|value| value.parse::<u64>().ok())
+                {
+                    seen.lock().unwrap().push(wave_id);
+                }
+                ("200 OK", content_type, body.to_string())
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    port
+}
+
+/// A fake rank whose `/internal/lane` read answers `500`: the continuous
+/// cohort witness cannot be read from it. Generations and `/internal/record`
+/// stay healthy, so only the witness read fails.
+pub(super) fn failing_lane_record_rank(
+    body: &'static str,
+    content_type: &'static str,
+    digest: &'static str,
+) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind failing lane record rank");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+            let head = read_fake_head(&mut stream);
+            let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
+            let _method = request_line.next().unwrap_or("");
+            let path = request_line.next().unwrap_or("");
+            let (status, content_type, payload) = if path == "/internal/record" {
+                (
+                    "200 OK",
+                    "application/json",
+                    format!("{{\"rank\":0,\"frame\":0,\"digest\":\"{digest}\"}}"),
+                )
+            } else if path.starts_with("/internal/lane") {
+                (
+                    "500 Internal Server Error",
+                    "application/json",
+                    "{\"error\":\"lane record unavailable\"}".to_string(),
+                )
+            } else {
+                ("200 OK", content_type, body.to_string())
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    port
+}
+
+/// A rank for the cross-lane record test: lane 0 answers `serve_body` 200,
+/// lane 1 answers `refuse_status`/`refuse_body`, and `/internal/lane` answers
+/// `record_status` (a valid one-lane digest, or a failure). Its lane-1 answer
+/// waits for the test to read lane 0's terminal response. Every connection
+/// has its own thread, so lane 0's witness read is not blocked behind lane 1.
+pub(super) fn wave_record_probe_rank(
+    serve_body: &'static str,
+    refuse_status: &'static str,
+    refuse_body: &'static str,
+    record_status: &'static str,
+    lane_one: Arc<AnswerGate>,
+) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind wave record probe rank");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let lane_one = Arc::clone(&lane_one);
+            std::thread::spawn(move || {
+                let head = read_fake_head(&mut stream);
+                let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
+                let _method = request_line.next().unwrap_or("");
+                let path = request_line.next().unwrap_or("");
+                let (status, content_type, payload) = if path == "/internal/record" {
+                    (
+                        "200 OK",
+                        "application/json",
+                        "{\"rank\":0,\"frame\":0,\"digest\":\"aa\"}".to_string(),
+                    )
+                } else if path.starts_with("/internal/lane") {
+                    if record_status == "200 OK" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            "{\"lanes\":1,\"exact\":true,\"digest\":\"aa\"}".to_string(),
+                        )
+                    } else {
+                        (
+                            record_status,
+                            "application/json",
+                            "{\"error\":\"lane record unavailable\"}".to_string(),
+                        )
+                    }
+                } else {
+                    let lane = header_of(&head, "x-ember-wave-lane")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(usize::MAX);
+                    if lane == 1 {
+                        lane_one.wait();
+                        (refuse_status, "application/json", refuse_body.to_string())
+                    } else {
+                        ("200 OK", "text/event-stream", serve_body.to_string())
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    port
+}
+
 /// A fake rank that answers every generation with one fixed status and
 /// body, and every internal read with an agreeing record. Four of them
 /// drive the production front over four replies the real ranks produce
@@ -116,17 +282,95 @@ pub(super) fn refusal_rank(status: &'static str, body: &'static str, digest: &'s
     port
 }
 
+/// A fake rank that answers every wave lane with one fixed status and body,
+/// and records a pre-launch wave failure on the shared world under the wave
+/// id the front stamped. It stands in for a real rank whose cohort admission
+/// refused with this rank's own typed body (`PageLeaseBusy` vs
+/// `SnapshotCapacity`): both ranks vote the same refused cohort, so the bodies
+/// differ while no lane launched.
+pub(super) fn wave_failure_rank(
+    status: &'static str,
+    body: &'static str,
+    world: Arc<RankWorld>,
+    reason: &'static str,
+    seen: Arc<std::sync::Mutex<Vec<u64>>>,
+) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind wave failure rank");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+            let head = read_fake_head(&mut stream);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            let wave_id = head.lines().skip(1).find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("x-ember-wave-id")
+                    .then(|| value.trim().parse::<u64>().ok())
+                    .flatten()
+            });
+            let (status, payload) = if path == "/internal/record" {
+                (
+                    "200 OK",
+                    "{\"rank\":0,\"frame\":0,\"digest\":\"aa\"}".to_string(),
+                )
+            } else if path.starts_with("/internal/lane") {
+                (
+                    "404 Not Found",
+                    "{\"error\":\"no cohort record\"}".to_string(),
+                )
+            } else if let Some(wave_id) = wave_id {
+                world.fail_wave(wave_id, reason.to_string());
+                if let Ok(mut seen) = seen.lock() {
+                    seen.push(wave_id);
+                }
+                (status, body.to_string())
+            } else {
+                ("200 OK", "{\"status\":\"ok\"}".to_string())
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    port
+}
+
+pub(super) const PAGE_LEASE_BUSY_BODY: &str =
+    "{\"error\":{\"message\":\"the requested KV pages are \
+still in use; retry after active requests finish\",\"type\":\"server_error\",\"code\":\
+\"page_lease_busy\"}}";
+pub(super) const SNAPSHOT_CAPACITY_BODY: &str =
+    "{\"error\":{\"message\":\"no snapshot row is currently \
+available; retry after active requests finish\",\"type\":\"server_error\",\"code\":\
+\"snapshot_capacity\"}}";
+
+#[rustfmt::skip]
+mod failures;
+
 /// A fake rank that runs the rank dispatch's untagged-cohort seam for every
 /// request it receives, using the same `refuses_untagged` predicate as
 /// `serve.rs`. A tagged generation is a wave lane and answers 200; an
 /// untagged generation is the cohort the seam refuses; the world front's own
-/// reads (`/internal/record`, `/v1/models`, `/`, `/metrics`) launch nothing
-/// and are served. Counts them so a test can prove what reached the rank.
+/// reads (`/internal/record`, `/v1/models`, `/`, `/metrics`,
+/// `/v1/ember/digest`) launch nothing and are served. Counts them so a test
+/// can prove what reached the rank.
 #[derive(Default)]
 pub(super) struct SeamCounts {
     pub(super) generations: AtomicUsize,
     pub(super) records: AtomicUsize,
     pub(super) models: AtomicUsize,
+    pub(super) digests: AtomicUsize,
     pub(super) refusals: AtomicUsize,
 }
 
@@ -174,6 +418,12 @@ pub(super) fn seam_rank(digest: &'static str) -> (u16, Arc<SeamCounts>) {
                 ("200 OK", "<html></html>".to_string())
             } else if path == "/metrics" {
                 ("200 OK", "ember_requests_total 0\n".to_string())
+            } else if path == "/v1/ember/digest" {
+                served.digests.fetch_add(1, Ordering::SeqCst);
+                (
+                    "200 OK",
+                    "{\"schema\":\"ember-digest/1\",\"since_boot\":{\"requests\":0}}".to_string(),
+                )
             } else {
                 served.generations.fetch_add(1, Ordering::SeqCst);
                 ("200 OK", "{\"choices\":[{\"text\":\" OK\"}]}".to_string())
@@ -607,23 +857,20 @@ pub(super) fn stamping_streaming_rank(
     (port, seen)
 }
 
-/// A condvar gate for a held streaming lane: the rank writes a header and
-/// the first block, then waits for the test to set the flag.
-pub(super) type StreamGate = Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
-
 /// A streaming rank that serves connections concurrently and can hold one
 /// wave's answer until the test releases it. Every held connection signals
 /// `started` once its header and first block are on the wire, so a test can
 /// prove a running lane is still open while a join completes.
 pub(super) fn gated_streaming_rank(
-    frames: &'static str,
+    frames: impl Into<Arc<str>>,
     digest: &'static str,
-    held_wave: u64,
-    gate: StreamGate,
+    held_wave: Option<u64>,
+    gate: Arc<AnswerGate>,
     started: std::sync::mpsc::Sender<()>,
 ) -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind gated streaming rank");
     let port = listener.local_addr().unwrap().port();
+    let frames = frames.into();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let stream = match stream {
@@ -632,8 +879,9 @@ pub(super) fn gated_streaming_rank(
             };
             let gate = Arc::clone(&gate);
             let started = started.clone();
+            let frames = Arc::clone(&frames);
             std::thread::spawn(move || {
-                serve_gated_stream(stream, frames, digest, held_wave, gate, started)
+                serve_gated_stream(stream, &frames, digest, held_wave, gate, started)
             });
         }
     });
@@ -675,14 +923,14 @@ pub(super) fn read_fake_head(stream: &mut TcpStream) -> String {
 }
 
 /// Serve one connection of [`gated_streaming_rank`]. A request tagged with
-/// `held_wave` gets its header and first SSE block, waits on the gate, and
-/// then receives the rest; every other wave is answered whole.
+/// `held_wave` (or any lane when it is `None`) gets its header and first SSE
+/// block, waits on the gate, and then receives the rest.
 pub(super) fn serve_gated_stream(
     mut stream: TcpStream,
-    frames: &'static str,
+    frames: &str,
     digest: &'static str,
-    held_wave: u64,
-    gate: StreamGate,
+    held_wave: Option<u64>,
+    gate: Arc<AnswerGate>,
     started: std::sync::mpsc::Sender<()>,
 ) {
     let head = read_fake_head(&mut stream);
@@ -707,27 +955,14 @@ pub(super) fn serve_gated_stream(
     let wave: u64 = header_of(&head, "x-ember-wave-id")
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
-    if wave == held_wave {
+    if held_wave.is_none_or(|held| wave == held) {
         let split = frames.find("\n\n").map_or(frames.len(), |at| at + 2);
         let (first, rest) = frames.split_at(split);
         let _ = stream.write_all(header.as_bytes());
         let _ = stream.write_all(first.as_bytes());
         let _ = stream.flush();
         let _ = started.send(());
-        let (lock, released) = &*gate;
-        let mut open = lock.lock().expect("stream gate lock");
-        // A bounded wait keeps a failed test from pinning this thread.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !*open {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let (guard, _) = released
-                .wait_timeout(open, deadline - now)
-                .expect("stream gate wait");
-            open = guard;
-        }
+        gate.wait();
         let _ = stream.write_all(rest.as_bytes());
         let _ = stream.flush();
     } else {
@@ -983,11 +1218,7 @@ pub(super) fn drive_request(ports: &[u16], path: &str, body: &str) -> (Vec<u8>, 
         body.len()
     );
     client.write_all(request.as_bytes()).unwrap();
-    let mut response = Vec::new();
-    client
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
-    let _ = client.read_to_end(&mut response);
+    let response = read_client_bytes(client);
     thread.join().unwrap().unwrap();
     (response, world)
 }
@@ -1013,11 +1244,7 @@ pub(super) fn drive_on(
         body.len()
     );
     client.write_all(request.as_bytes()).unwrap();
-    let mut response = Vec::new();
-    client
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
-    let _ = client.read_to_end(&mut response);
+    let response = read_client_bytes(client);
     thread.join().unwrap().unwrap();
     response
 }
@@ -1051,310 +1278,8 @@ pub(super) fn continuous_running_world(initial: u64) -> Arc<RankWorld> {
     running_world(2, initial)
 }
 
-#[test]
-pub(super) fn identical_rank_bodies_and_record_digests_publish_rank_zero() {
-    let ports = [
-        fake_rank("{\"choices\":[{\"text\":\" OK\"}]}", "aa"),
-        fake_rank("{\"choices\":[{\"text\":\" OK\"}]}", "aa"),
-    ];
-    let (response, world) = drive(&ports);
-    let text = String::from_utf8_lossy(&response);
-    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-    assert!(
-        text.ends_with("{\"choices\":[{\"text\":\" OK\"}]}"),
-        "{text}"
-    );
-    assert!(world.abort_reason().is_none());
-}
-
-///  blocker 1: a two-rank world completes several waves with
-/// the front's own untagged reads between them. Every successful wave makes
-/// the front read `/internal/record` on each rank (`dispatch_wave`'s record
-/// witness), and `GET /v1/models`, `GET /` and `GET /metrics` are the other
-/// routes it writes untagged to the rank ports. A seam that refuses every
-/// untagged row aborts the world on the first cohort and answers those routes
-/// 400; the rank dispatch must refuse only the untagged *generation* cohort.
-#[test]
-pub(super) fn a_two_rank_world_serves_the_fronts_reads_between_waves() {
-    let (port0, counts0) = seam_rank("aa");
-    let (port1, counts1) = seam_rank("aa");
-    let ports = [port0, port1];
-    let world = RankWorld::new(world_gpus(2)).unwrap();
-    for wave in 0..3 {
-        let sink = TestSink::default();
-        let item = Incoming {
-            stream: ClientStream::Sink(sink.clone()),
-            request: Request {
-                method: "POST".into(),
-                path: "/v1/completions".into(),
-                headers: Vec::new(),
-                body: b"{\"prompt\":\"hello\"}".to_vec(),
-                stream: false,
-            },
-            head_at: Instant::now(),
-        };
-        dispatch_wave(vec![item], &ports, &world).expect("wave dispatch");
-        let text = String::from_utf8_lossy(&sink.bytes()).to_string();
-        assert!(text.starts_with("HTTP/1.1 200"), "wave {wave}: {text}");
-        assert!(!text.contains("untagged_cohort"), "wave {wave}: {text}");
-        assert!(
-            world.abort_reason().is_none(),
-            "wave {wave}: {:?}",
-            world.abort_reason()
-        );
-        // The reads the front writes to the rank ports between cohorts.
-        for path in ["/v1/models", "/", "/metrics"] {
-            let response = drive_on(&world, &ports, "GET", path, "");
-            let text = String::from_utf8_lossy(&response).to_string();
-            assert!(
-                text.starts_with("HTTP/1.1 200"),
-                "{path} after wave {wave}: {text}"
-            );
-            assert!(
-                !text.contains("untagged_cohort"),
-                "{path} after wave {wave}: {text}"
-            );
-            assert!(
-                world.abort_reason().is_none(),
-                "{path} after wave {wave}: {:?}",
-                world.abort_reason()
-            );
-        }
-    }
-    for (rank, counts) in [counts0, counts1].iter().enumerate() {
-        assert_eq!(
-            counts.generations.load(Ordering::SeqCst),
-            3,
-            "rank {rank}: one lane per wave"
-        );
-        assert_eq!(
-            counts.records.load(Ordering::SeqCst),
-            3,
-            "rank {rank}: the record witness after every wave"
-        );
-        assert_eq!(
-            counts.models.load(Ordering::SeqCst),
-            3,
-            "rank {rank}: GET /v1/models between every wave"
-        );
-        assert_eq!(
-            counts.refusals.load(Ordering::SeqCst),
-            0,
-            "rank {rank}: no untagged row was a cohort"
-        );
-    }
-}
-
-#[test]
-pub(super) fn a_multi_token_pending_page_world_publishes_only_on_digest_agreement() {
-    // Four same-process ranks run the real contract staging and sampler
-    // simulation. Each publishes nine content tokens and a stop id; the
-    // front may publish only because every body and record digest agrees.
-    let eos = vec![crate::contract_stage::pending_page_cpu::FIRST_TOKEN + 9];
-    let ports = [
-        sampling_rank(10, eos.clone()),
-        sampling_rank(10, eos.clone()),
-        sampling_rank(10, eos.clone()),
-        sampling_rank(10, eos),
-    ];
-    let (response, world) = drive(&ports);
-    let text = String::from_utf8_lossy(&response);
-    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-    assert!(text.contains("\"text\":\"abcdefghi\""), "{text}");
-    assert!(text.contains("\"finish_reason\":\"stop\""), "{text}");
-    assert!(
-        text.contains("\"token_ids\":[66, 67, 68, 69, 70, 71, 72, 73, 74]"),
-        "{text}"
-    );
-    assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
-}
-
-/// A rank that produced a different multi-token completion revokes the
-/// whole world's publication: the front answers 502 and no model text is
-/// published, exactly as it does for a disagreeing one-token body.
-#[test]
-pub(super) fn a_disagreeing_multi_token_rank_publishes_no_text() {
-    let eos = vec![crate::contract_stage::pending_page_cpu::FIRST_TOKEN + 9];
-    let ports = [sampling_rank(10, eos.clone()), sampling_rank(10, vec![])];
-    let (response, world) = drive(&ports);
-    let text = String::from_utf8_lossy(&response);
-    assert!(text.starts_with("HTTP/1.1 502"), "{text}");
-    assert!(text.contains("rank_world_disagrees"), "{text}");
-    assert!(
-        !text.contains("abcdefghi"),
-        "no model text may be published: {text}"
-    );
-    assert!(world.abort_reason().is_some());
-}
-
-#[test]
-pub(super) fn per_request_ids_and_timings_do_not_disagree() {
-    let rank0 = "{\"id\":\"cmpl-ember-a1\",\"object\":\"text_completion\",\
-                     \"created\":1700000000,\"choices\":[{\"text\":\" OK\"}],\
-                     \"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3},\
-                     \"ember\":{\"replay_seconds\":0.25,\"cached_tokens\":0,\"snapshot_slot\":1,\
-                       \"ttft_ms\":12.5,\"itl_ms\":[30.0,31.0]}}";
-    let rank1 = "{\"id\":\"cmpl-ember-b2\",\"object\":\"text_completion\",\
-                     \"created\":1700000001,\"choices\":[{\"text\":\" OK\"}],\
-                     \"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3},\
-                     \"ember\":{\"replay_seconds\":0.5,\"cached_tokens\":0,\"snapshot_slot\":1,\
-                       \"ttft_ms\":13.5,\"itl_ms\":[33.0,34.0]}}";
-    let ports = [fake_rank(rank0, "aa"), fake_rank(rank1, "aa")];
-    let (response, world) = drive(&ports);
-    let text = String::from_utf8_lossy(&response);
-    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-    assert!(text.ends_with(rank0), "rank 0's body is published: {text}");
-    assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
-    assert!(!bodies_agree(
-        rank0.as_bytes(),
-        rank1.replace("\" OK\"", "\" WRONG\"").as_bytes()
-    ));
-}
-
-pub(super) fn leaked(body: String) -> &'static str {
-    Box::leak(body.into_boxed_str())
-}
-
-/// The successful body's `ember` block carries the snapshot row and the
-/// prefix decision a rank allocated for itself. The world plan owns the
-/// answer, usage and cached span; it does not own those two diagnostics.
-/// Four ranks whose answers agree must publish, not abort, even when those
-/// local fields differ.
-#[test]
-pub(super) fn per_rank_admission_diagnostics_do_not_disagree() {
-    let body = |snapshot: i64, reason: &str| {
-        leaked(format!(
-            "{{\"id\":\"cmpl-ember-a1\",\"object\":\"text_completion\",\
-                 \"created\":1700000000,\"choices\":[{{\"text\":\" OK\"}}],\
-                 \"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}},\
-                 \"ember\":{{\"replay_seconds\":0.25,\"cached_tokens\":0,\
-                 \"snapshot_slot\":{snapshot},\"ttft_ms\":12.5,\
-                 \"prefix\":{{\"decision\":\"miss\",\"reason\":\"{reason}\"}}}}}}"
-        ))
-    };
-    let ports = [
-        fake_rank(body(1, "page_window"), "aa"),
-        fake_rank(body(2, "identity"), "aa"),
-        fake_rank(body(3, "snapshot_capacity"), "aa"),
-        fake_rank(body(4, "page_window"), "aa"),
-    ];
-    let (response, world) = drive(&ports);
-    let text = String::from_utf8_lossy(&response);
-    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-    assert!(
-        text.contains("\"snapshot_slot\":1"),
-        "rank 0's body is published: {text}"
-    );
-    assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
-}
-
-/// Four ranks refuse the same request for want of KV pages. Each body names
-/// its own free count; the refusal is the same world fact. The front must
-/// publish rank 0's 503, not abort on the local numbers.
-#[test]
-pub(super) fn per_rank_pool_refusal_numbers_do_not_disagree() {
-    let body = |free: usize| {
-        leaked(format!(
-            "{{\"error\":{{\"message\":\"kv pool exhausted: the request needs 32 KV page(s), \
-                 {free} are free (short by {}); wait for in-flight requests to finish, lower \
-                 max_tokens, or raise the pool capacity\",\"type\":\"server_error\",\
-                 \"param\":null,\"code\":\"kv_pool_exhausted\"}}}}",
-            32 - free
-        ))
-    };
-    let ports = [
-        refusal_rank("503 Service Unavailable", body(31), "aa"),
-        refusal_rank("503 Service Unavailable", body(30), "aa"),
-        refusal_rank("503 Service Unavailable", body(29), "aa"),
-        refusal_rank("503 Service Unavailable", body(28), "aa"),
-    ];
-    let (response, world) = drive(&ports);
-    let text = String::from_utf8_lossy(&response);
-    assert!(text.starts_with("HTTP/1.1 503"), "{text}");
-    assert!(
-        text.contains("31 are free"),
-        "rank 0's body is published: {text}"
-    );
-    assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
-}
-
-/// The Anthropic envelope has no `error.code` and Ollama puts the message
-/// under `error`; the typed text prefix is what makes both surfaces agree
-/// across ranks.
-#[test]
-pub(super) fn non_openai_refusal_envelopes_ignore_rank_local_numbers() {
-    let anthropic = |free: usize| {
-        format!(
-            "{{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\
-                 \"message\":\"kv pool exhausted: the request needs 32 KV page(s), {free} are \
-                 free (short by {}); retry after in-flight requests finish\"}}}}",
-            32 - free
-        )
-    };
-    let ollama = |page: u64| {
-        format!(
-            "{{\"error\":\"page tag mismatch at row 0 slot 0: page {page} expected tag 6, \
-                 found 7; the row was re-leased\"}}"
-        )
-    };
-    assert!(bodies_agree(
-        anthropic(31).as_bytes(),
-        anthropic(29).as_bytes()
-    ));
-    assert!(bodies_agree(ollama(40).as_bytes(), ollama(43).as_bytes()));
-    let compose = |pinned: usize| {
-        format!(
-            "{{\"error\":{{\"message\":\"a hit pins {pinned} prefix page(s) but \
-                 advertises 4; refusing to stage a short table\",\"type\":\"server_error\",\
-                 \"param\":null,\"code\":\"restore_compose\"}}}}"
-        )
-    };
-    assert!(bodies_agree(compose(3).as_bytes(), compose(2).as_bytes()));
-    // `stream_options.include_usage` copies the whole `ember` block into
-    // the final SSE frame; the same diagnostics must not split a started
-    // stream (an abort, because those bytes cannot be retracted).
-    let usage_frame = |snapshot: i64, reason: &str| {
-        format!(
-            "data: {{\"choices\":[],\"ember\":{{\"snapshot_slot\":{snapshot},\
-                 \"prefix\":{{\"decision\":\"miss\",\"reason\":\"{reason}\"}}}}}}\n\n\
-                 data: [DONE]\n\n"
-        )
-    };
-    assert!(bodies_agree(
-        usage_frame(1, "page_window").as_bytes(),
-        usage_frame(2, "identity").as_bytes()
-    ));
-}
-
-/// The page-tag failure names this rank's page id and pool tags. The typed
-/// code and the launch row/slot are the world facts; four ranks that hit
-/// the same ownership fault must publish one 500, not abort the world.
-#[test]
-pub(super) fn per_rank_page_tag_numbers_do_not_disagree() {
-    let body = |page: u64, tag: u64| {
-        leaked(format!(
-            "{{\"error\":{{\"message\":\"page tag mismatch at row 0 slot 0: page {page} \
-                 expected tag {}, found {}; the row was re-leased\",\"type\":\"server_error\",\
-                 \"param\":null,\"code\":\"page_tag_mismatch\"}}}}",
-            tag + 1,
-            tag + 2
-        ))
-    };
-    let ports = [
-        refusal_rank("500 Internal Server Error", body(40, 5), "aa"),
-        refusal_rank("500 Internal Server Error", body(41, 6), "aa"),
-        refusal_rank("500 Internal Server Error", body(42, 7), "aa"),
-        refusal_rank("500 Internal Server Error", body(43, 8), "aa"),
-    ];
-    let (response, world) = drive(&ports);
-    let text = String::from_utf8_lossy(&response);
-    assert!(text.starts_with("HTTP/1.1 500"), "{text}");
-    assert!(
-        text.contains("page 40 expected tag 6, found 7"),
-        "rank 0's body is published: {text}"
-    );
-    assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
-}
+#[rustfmt::skip]
+mod world;
 
 /// One rank's clock/id/duration book. Two ranks differ in every field the
 /// renderers mint, exactly as the real four-rank server does.
@@ -1453,11 +1378,6 @@ pub(super) fn flavor_chat_frames(flavor: Flavor) -> Vec<u8> {
     ])
 }
 
-/// A chat reply carrying the fields added to a response: the
-/// `x-request-id` header (owned by the rank wrapper) and, when the request
-/// asked, the three `return_token_ids` body fields. The measured durations
-/// still differ, exactly as on a real four-rank world; the front's stamp
-/// keeps the ids and clocks identical.
 pub(super) fn request_id_reply(streaming: bool, flavor: Flavor) -> (&'static str, Vec<u8>) {
     let id = format!("chatcmpl-ember-{}", flavor.id);
     if streaming {
@@ -1553,6 +1473,7 @@ pub(super) fn flavor_responses(flavor: Flavor, answer: &str) -> serde_json::Valu
         &serde_json::json!({}),
         true,
         &crate::protocols::ResponsesToolChoice::Auto,
+        &[],
         None,
     )
 }
@@ -1639,8 +1560,7 @@ pub(super) fn flavor_ollama_generate(flavor: Flavor) -> serde_json::Value {
 }
 
 /// The reply one fake rank renders for a route. `streaming` is the body's
-/// `stream` flag after the front's buffering rewrite; only the two relayed
-/// routes ever see `true` there.
+/// `stream` flag as forwarded to the rank.
 pub(super) fn flavor_reply(path: &str, streaming: bool, flavor: Flavor) -> (&'static str, Vec<u8>) {
     let json = |value: serde_json::Value| ("application/json", value.to_string().into_bytes());
     match path {
@@ -1652,6 +1572,7 @@ pub(super) fn flavor_reply(path: &str, streaming: bool, flavor: Flavor) -> (&'st
             ("text/event-stream", flavor_completions_frames(flavor))
         }
         "/v1/completions" => json(flavor_completions(flavor)),
+        "/v1/responses" if streaming => ("text/event-stream", flavor_responses_frames(flavor)),
         "/v1/responses" => json(flavor_responses(flavor, "hi")),
         "/v1/messages" | "/anthropic/v1/messages" => json(flavor_messages(flavor)),
         "/api/chat" => json(flavor_ollama_chat(flavor)),

@@ -12,12 +12,8 @@
 //!| `engram_compressed_vocab_size` | 99,092 compressed ids over a token map |
 //!| `engram_pad_id` | 2 — the n-gram pad is `token_map[2]`, not the tokenizer eos |
 //!
-//! The reference hash is the checkpoint's own
-//! `inference/engram.py::NgramHashState.forward` (recovered verbatim at
-//! `/models/deepseek-ai/DeepSeek-V4.1-Flash-1017/inference/engram.py`; a
-//! pure-Python port lives in `reference.py` and regenerates
-//! the golden vectors). It differs from the Qwen PLE reader (`crate::ple`,
-//! GPU-mailed EOS-XOR keys, one table, segment reset) in every named
+//! The hash follows `inference/engram.py::NgramHashState.forward`. Unlike PLE
+//! (GPU-mailed EOS-XOR keys, one table, segment reset) in every named
 //! dimension: tokens are compressed through a signed token map before
 //! hashing, look-back stops at the sequence start and at DEAD tokens and
 //! never spans one, there is no EOS/segment reset, and both layers' tables
@@ -30,15 +26,18 @@
 //! because format 6 has no other reader for it). Row bytes come from the
 //! signed encoding — a FP8 table never borrows the NVFP4 `width/2` stride.
 
+mod facts;
 mod hash;
 pub mod resident;
 mod source;
 mod stage;
 
-pub use hash::{EngramHasher, DEAD};
+pub use crate::payload2::EngramRowLayout;
+pub use hash::{CompiledEngramHasher, EngramHasher, DEAD, DEAD_ROW};
 pub use resident::{EngramResidentWarm, WarmPlan};
 pub use source::{
-    fetch_rows_via_package, MappedWeights, RowPins, RowReadPool, RowSource, RunRead, SourceStats,
+    fetch_rows_via_package, MappedWeights, RowPins, RowReadPool, RowSource, RunRead,
+    SharedEngramPlanes, SourceStats,
 };
 pub use stage::{LaunchStaging, MailboxStaging, MailboxTableStaging, TableStaging};
 
@@ -167,8 +166,10 @@ pub struct TableBuffers {
 }
 
 /// The rank-local span the mapped planes cover (`first_row 0` and the full
-/// row count for a shared table, which is the DSV41 shape). Hash offsets are
-/// span-local, so a shared table's row ids are also its global row ids.
+/// row count for a shared table, which is the DSV41 shape). A span-local
+/// table's hash offsets index this span directly, so a shared table's row ids
+/// are also its global row ids; a head-partitioned table's offsets are global
+/// and [`EngramTable::span_offset`] rebases them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct SelectedSpan {
     pub rank: u32,
@@ -191,18 +192,67 @@ pub struct EngramTable {
     pub buffers: TableBuffers,
     pub selected: SelectedSpan,
     pub global_scale: f32,
+    /// How the signed hash offsets address the selected span. Not serialized
+    /// for the span-local layout, so existing catalogs print unchanged.
+    #[serde(skip_serializing_if = "EngramRowLayout::is_span_local")]
+    pub row_layout: EngramRowLayout,
+    /// Canonical hash columns this rank stages, ascending, when the package
+    /// stages a rank-local compact width. `None` is the full layout (every
+    /// canonical column, owned or DEAD). Not serialized for the full layout,
+    /// so existing catalogs print unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged: Option<Box<[u32]>>,
 }
 
 impl EngramTable {
+    /// The selected span's row offset for hash `column`, or `None` when
+    /// another rank owns that head (head-partitioned tables only). Hashed rows
+    /// of an unowned head are [`DEAD_ROW`]; the device request remap
+    /// publishes -1 for them and the consumer reads zero rows.
+    pub fn span_offset(&self, column: usize) -> Option<u64> {
+        let offset = self.hash.offsets[column];
+        match self.row_layout {
+            EngramRowLayout::SpanLocal => Some(offset),
+            EngramRowLayout::HeadPartitioned => offset
+                .checked_sub(self.selected.first_row)
+                .filter(|local| *local < self.selected.rows),
+        }
+    }
+
     /// `(weight row bytes, scale row bytes)` from the signed encoding.
     pub fn row_geometry(&self) -> (u64, u64) {
         let (_, _, weight, scale) = self.encoding.geometry();
         (weight, scale)
     }
 
-    /// Lookup columns (24 for the V4.1 tables).
+    /// Canonical lookup columns (24 for the V4.1 tables). A compact table
+    /// still hashes over this geometry; [`Self::staged_heads`] is what it
+    /// stages.
     pub fn heads(&self) -> usize {
         self.hash.heads()
+    }
+
+    /// Hash columns this rank stages: the compact width when the package
+    /// declares one, else the canonical head count.
+    pub fn staged_heads(&self) -> usize {
+        self.staged
+            .as_ref()
+            .map_or(self.heads(), |columns| columns.len())
+    }
+
+    /// Canonical columns this rank stages, ascending. Every canonical column
+    /// for the full layout; the owned subset for compact.
+    pub fn staged_columns(&self) -> impl Iterator<Item = usize> + '_ {
+        let owned = self.staged.as_deref();
+        (0..self.heads()).filter(move |column| {
+            owned.is_none_or(|owned| owned.iter().any(|&owned| owned as usize == *column))
+        })
+    }
+
+    /// Whether this rank stages a compact subset of the canonical columns
+    /// instead of the full 24-head layout.
+    pub fn is_compact(&self) -> bool {
+        self.staged.is_some()
     }
 
     /// A host hasher for this table. Refused for mailbox-indexed tables:
@@ -219,6 +269,19 @@ impl EngramTable {
         }
         EngramHasher::new(self, catalog)
     }
+
+    /// Compile and cache this table's host hash reciprocals for reuse across
+    /// launches without borrowing `self` or `catalog`.
+    pub fn compile_hasher(&self, catalog: &EngramCatalog) -> Result<CompiledEngramHasher> {
+        if catalog.token_map.is_empty() {
+            return Err(Error::Manifest(format!(
+                "engram table {} is indexed by the GPU EOS-XOR mailbox; the host must \
+                 not hash raw token ids for it",
+                self.layer
+            )));
+        }
+        CompiledEngramHasher::new(self, catalog)
+    }
 }
 
 /// A validated Engram catalog: the token map every table hashes over, plus
@@ -234,11 +297,13 @@ pub struct EngramCatalog {
 }
 
 impl EngramCatalog {
-    /// The catalog of a payload-format-2 package, from its already-validated
-    /// `DeploymentBody.engram` staging. The payload image length bounds the
-    /// planes.
-    pub fn from_payload2(p2: &Payload2) -> Result<Self> {
+    /// The catalog `rank` serves, from that rank's already-validated
+    /// `DeploymentBody.engram` staging. A partitioned table stages a
+    /// different span and shard planes per rank; rank 0's staging bounds
+    /// only rank 0's row ids. The payload image length bounds the planes.
+    pub fn from_payload2(p2: &Payload2, rank: u32) -> Result<Self> {
         let staged = p2
+            .rank_view(rank)?
             .engram
             .as_ref()
             .ok_or_else(|| Error::Manifest("package declares no Engram catalog".into()))?;
@@ -415,6 +480,11 @@ fn wire_to_staged(wire: &crate::payload2::EngramWire) -> Payload2Engram {
             scales_offset: table.scales.as_ref().map(|s| s.slice.offset).unwrap_or(0),
             weights_bytes: table.weights.as_ref().map(|w| w.slice.nbytes).unwrap_or(0),
             scales_bytes: table.scales.as_ref().map(|s| s.slice.nbytes).unwrap_or(0),
+            // Format 6 declares no partitions (`from_format6_index` refuses
+            // shards), so its offsets index the whole table and it never has
+            // a compact width.
+            row_layout: EngramRowLayout::SpanLocal,
+            staged_heads: None,
         })
         .collect();
     Payload2Engram {
@@ -546,6 +616,8 @@ fn convert_table(
             table.offsets.len()
         )));
     }
+    let mut owned_heads = 0usize;
+    let mut owned_columns: Vec<u32> = Vec::new();
     for (column, ((&prime, &offset), &order)) in table
         .primes
         .iter()
@@ -559,19 +631,90 @@ fn convert_table(
                 table.layer
             )));
         }
-        if offset
-            .checked_add(prime)
-            .is_none_or(|end| end > table.selected_rows)
-        {
-            return Err(Error::Manifest(format!(
-                "Engram table {} column {column} spans rows [{offset}, {}) outside its {} \
-                 selected row(s)",
-                table.layer,
-                offset.saturating_add(prime),
-                table.selected_rows
-            )));
+        match table.row_layout {
+            EngramRowLayout::SpanLocal => {
+                if offset
+                    .checked_add(prime)
+                    .is_none_or(|end| end > table.selected_rows)
+                {
+                    return Err(Error::Manifest(format!(
+                        "Engram table {} column {column} spans rows [{offset}, {}) outside its \
+                         {} selected row(s)",
+                        table.layer,
+                        offset.saturating_add(prime),
+                        table.selected_rows
+                    )));
+                }
+            }
+            EngramRowLayout::HeadPartitioned => {
+                // A head is read whole by one rank: it lies inside the
+                // selected span or entirely outside it, never across it.
+                let start = table.selected_first_row;
+                let end_of_span = start + table.selected_rows;
+                let inside = offset >= start && offset < end_of_span;
+                let fits = offset.checked_add(prime).is_some_and(|end| {
+                    end <= table.rows
+                        && if inside {
+                            end <= end_of_span
+                        } else {
+                            end <= start || offset >= end_of_span
+                        }
+                });
+                if !fits {
+                    return Err(Error::Manifest(format!(
+                        "Engram table {} column {column} spans rows [{offset}, {}) across rank \
+                         {}'s head partition [{start}, {end_of_span}) of {} row(s)",
+                        table.layer,
+                        offset.saturating_add(prime),
+                        table.selected_rank,
+                        table.rows
+                    )));
+                }
+                owned_heads += usize::from(inside);
+                if inside {
+                    owned_columns
+                        .push(u32::try_from(column).expect("an Engram table has at most 24 heads"));
+                }
+            }
         }
     }
+    if table.row_layout == EngramRowLayout::HeadPartitioned && owned_heads == 0 {
+        return Err(Error::Manifest(format!(
+            "Engram table {} rank {} partition owns no hash head",
+            table.layer, table.selected_rank
+        )));
+    }
+    // `None` is the full layout. A declared compact width must be exactly the
+    // columns the shard span owns; that is the same derivation the plan and
+    // the payload gate use, with no head-index table anywhere.
+    let staged = if table.staged_heads.is_none() || table.staged_heads() == heads {
+        None
+    } else {
+        let declared = table.staged_heads();
+        if table.row_layout != EngramRowLayout::HeadPartitioned {
+            return Err(Error::Manifest(format!(
+                "Engram table {} declares compact {declared} hash column(s) but its row layout \
+                 is {:?}; only a head-partitioned table stages a subset of its canonical heads",
+                table.layer, table.row_layout
+            )));
+        }
+        if declared == 0 || declared > heads {
+            return Err(Error::Manifest(format!(
+                "Engram table {} declares compact {declared} hash column(s) outside its \
+                 {heads} canonical head(s)",
+                table.layer
+            )));
+        }
+        if owned_columns.len() != declared {
+            return Err(Error::Manifest(format!(
+                "Engram table {} declares compact {declared} hash column(s) but its selected \
+                 span owns {}; the shard offsets do not agree with the declared width",
+                table.layer,
+                owned_columns.len()
+            )));
+        }
+        Some(owned_columns.into_boxed_slice())
+    };
     for &multiplier in &table.multipliers {
         if multiplier == 0
             || multiplier
@@ -614,6 +757,8 @@ fn convert_table(
             rows: table.selected_rows,
         },
         global_scale: table.global_scale,
+        row_layout: table.row_layout,
+        staged,
     })
 }
 
@@ -655,37 +800,106 @@ impl EngramBootSources {
     /// scale-plane length, so a geometry mismatch cannot silently read weights
     /// or miss part of the scale table.
     pub fn open(p2: &crate::payload2::Payload2, catalog: &EngramCatalog) -> crate::Result<Self> {
+        Self::open_shared(p2, catalog, None)
+    }
+
+    /// Open one row source per catalog table in parallel across tables,
+    /// optionally deduplicating identical read-only weight mappings and
+    /// resident scale planes across ranks via `shared`.
+    ///
+    /// Preserves exact catalog table order and deterministic lowest-table-index
+    /// error precedence.
+    pub fn open_shared(
+        p2: &crate::payload2::Payload2,
+        catalog: &EngramCatalog,
+        shared: Option<&SharedEngramPlanes>,
+    ) -> crate::Result<Self> {
+        struct OpenedTable {
+            source: RowSource,
+            scale_resident: u64,
+            scale_huge: u64,
+            weight_read: u64,
+            mapped_weight: u64,
+        }
+        let open_one = |table: &EngramTable| -> crate::Result<OpenedTable> {
+            let (mut source, pre_resident) = RowSource::for_payload2_shared(p2, table, shared)?;
+            let (scale_resident, weight_read) = if pre_resident {
+                let len = source.scales_len();
+                if len != table.scales.bytes {
+                    return Err(crate::Error::Container(format!(
+                        "Engram table {} scale residency holds {len} B but the signed scale \
+                         plane holds {} B",
+                        table.layer, table.scales.bytes
+                    )));
+                }
+                if source.stats.bytes_read != 0 && source.stats.bytes_read != table.scales.bytes {
+                    return Err(crate::Error::Container(format!(
+                        "Engram table {} scale residency read {} B but the signed scale plane \
+                         holds {} B",
+                        table.layer, source.stats.bytes_read, table.scales.bytes
+                    )));
+                }
+                (table.scales.bytes, 0)
+            } else {
+                if source.stats.bytes_read != 0 {
+                    return Err(crate::Error::Container(format!(
+                        "Engram table {} read {} bytes before its scales were requested",
+                        table.layer, source.stats.bytes_read
+                    )));
+                }
+                let before = source.stats.bytes_read;
+                source.make_scales_resident()?;
+                let read = source.stats.bytes_read - before;
+                if read != table.scales.bytes {
+                    return Err(crate::Error::Container(format!(
+                        "Engram table {} scale residency read {read} B but the signed scale \
+                         plane holds {} B",
+                        table.layer, table.scales.bytes
+                    )));
+                }
+                (read, source.stats.bytes_read - before - read)
+            };
+            let scale_huge = source.scales_huge_bytes();
+            let mapped_weight = source.mapped_weight_bytes;
+            Ok(OpenedTable {
+                source,
+                scale_resident,
+                scale_huge,
+                weight_read,
+                mapped_weight,
+            })
+        };
+
+        let results: Vec<crate::Result<OpenedTable>> = if catalog.tables.len() <= 1 {
+            catalog.tables.iter().map(open_one).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(catalog.tables.len() - 1);
+                for table in &catalog.tables[1..] {
+                    handles.push(scope.spawn(move || open_one(table)));
+                }
+                let first = open_one(&catalog.tables[0]);
+                let mut out = Vec::with_capacity(catalog.tables.len());
+                out.push(first);
+                for handle in handles {
+                    out.push(handle.join().expect("Engram table boot worker panicked"));
+                }
+                out
+            })
+        };
+
         let mut sources = Vec::with_capacity(catalog.tables.len());
         let mut scale_bytes_read = 0u64;
         let mut scale_huge_bytes = 0u64;
         let mut weight_bytes_read = 0u64;
         let mut mapped_weight_bytes = 0u64;
-        for table in &catalog.tables {
-            let mut source = RowSource::for_payload2(p2, table)?;
-            if source.stats.bytes_read != 0 {
-                return Err(crate::Error::Container(format!(
-                    "Engram table {} read {} bytes before its scales were requested",
-                    table.layer, source.stats.bytes_read
-                )));
-            }
-            let before = source.stats.bytes_read;
-            source.make_scales_resident()?;
-            let read = source.stats.bytes_read - before;
-            if read != table.scales.bytes {
-                return Err(crate::Error::Container(format!(
-                    "Engram table {} scale residency read {read} B but the signed scale plane \
-                     holds {} B",
-                    table.layer, table.scales.bytes
-                )));
-            }
-            scale_bytes_read += read;
-            scale_huge_bytes += source.scales_huge_bytes();
-            // Weight rows stay untouched until a request stages them. Any
-            // byte beyond the scale read is a boot-time weight read and is
-            // reported for the evidence line.
-            weight_bytes_read += source.stats.bytes_read - before - read;
-            mapped_weight_bytes += source.mapped_weight_bytes;
-            sources.push(source);
+        for result in results {
+            let opened = result?;
+            scale_bytes_read += opened.scale_resident;
+            scale_huge_bytes += opened.scale_huge;
+            weight_bytes_read += opened.weight_read;
+            mapped_weight_bytes += opened.mapped_weight;
+            sources.push(opened.source);
         }
         let resident = resident::plan(p2, catalog, &sources)?;
         Ok(Self {
@@ -707,7 +921,7 @@ mod tests {
     use super::*;
 
     /// The golden synthetic geometry: two FP8 tables (layers 1 and 14), the
-    /// signed token map and hash constants from `golden.rs`, sized so every
+    /// synthetic token map and hash constants from `golden.rs`, sized so every
     /// column's prime bucket fits.
     pub(super) fn golden_staged(rows_1: u64, rows_14: u64) -> Payload2Engram {
         let table =
@@ -741,6 +955,8 @@ mod tests {
                     scales_offset: rows * weight_row,
                     weights_bytes: rows * weight_row,
                     scales_bytes: rows * scale_row,
+                    row_layout: Default::default(),
+                    staged_heads: None,
                 }
             };
         Payload2Engram {
@@ -1060,5 +1276,162 @@ mod tests {
             error.to_string().contains("resolves to 2 stored extents"),
             "{error}"
         );
+    }
+
+    /// four-rank's TP4 Engram layout (hyperflare-recipes
+    /// `components/embedding_partition.py`): rank `r` owns heads `r, r+W, …`,
+    /// packed in head order from its partition's first row. Returns each
+    /// rank's `(first_row, rows)` and every head's global offset.
+    fn head_partitions(primes: &[u64], world: usize) -> (Vec<(u64, u64)>, Vec<u64>) {
+        let mut spans = Vec::with_capacity(world);
+        let mut offsets = vec![0; primes.len()];
+        let mut first_row = 0;
+        for rank in 0..world {
+            let mut rows = 0;
+            for head in (rank..primes.len()).step_by(world) {
+                offsets[head] = first_row + rows;
+                rows += primes[head];
+            }
+            spans.push((first_row, rows));
+            first_row += rows;
+        }
+        (spans, offsets)
+    }
+
+    /// Layer 1 of the golden catalog, re-laid out head-partitioned and
+    /// selected for `rank` of `world`.
+    fn head_partitioned_rank(rank: usize, world: usize) -> (Payload2Engram, Vec<u64>) {
+        let (rows_1, rows_14) = golden_rows();
+        let (spans, offsets) = head_partitions(&golden::PRIMES_1, world);
+        let mut staged = golden_staged(rows_1, rows_14);
+        staged.tables.truncate(1);
+        let table = &mut staged.tables[0];
+        let (first_row, rows) = spans[rank];
+        table.row_layout =
+            EngramRowLayout::classify(spans.iter().map(|&(_, rows)| rows), &table.primes, &offsets);
+        table.offsets = offsets.clone();
+        table.selected_rank = rank as u32;
+        table.selected_first_row = first_row;
+        table.selected_rows = rows;
+        table.weights_bytes = rows * 256;
+        table.scales_offset = rows * 256;
+        table.scales_bytes = rows * 8;
+        (staged, offsets)
+    }
+
+    #[test]
+    fn tp4_partition_reproduces_the_signed_tp4_offsets() {
+        // Layer 1 of voipmonitor's gb202 TP4 package (HF rev 72a332e7): the
+        // signed primes, offsets and shard rows. Stock Ember refused it
+        // because head 1 starts at row 96_001_386, past rank 0's partition.
+        const PRIMES: [u64; 24] = [
+            16000057, 16000079, 16000081, 16000097, 16000121, 16000129, 16000133, 16000183,
+            16000189, 16000207, 16000211, 16000253, 16000277, 16000289, 16000307, 16000321,
+            16000339, 16000381, 16000393, 16000399, 16000403, 16000409, 16000447, 16000463,
+        ];
+        const OFFSETS: [u64; 24] = [
+            0, 96001386, 192002880, 288004452, 16000057, 112001465, 208002961, 304004549, 32000178,
+            128001594, 224003094, 320004732, 48000367, 144001801, 240003305, 336004985, 64000644,
+            160002090, 256003612, 352005306, 80000983, 176002471, 272004005, 368005705,
+        ];
+        let (spans, offsets) = head_partitions(&PRIMES, 4);
+        assert_eq!(offsets, OFFSETS);
+        assert_eq!(
+            spans,
+            [
+                (0, 96001386),
+                (96001386, 96001494),
+                (192002880, 96001572),
+                (288004452, 96001716)
+            ]
+        );
+        let rows = spans.iter().map(|&(_, rows)| rows);
+        assert_eq!(
+            EngramRowLayout::classify(rows.clone(), &PRIMES, &OFFSETS),
+            EngramRowLayout::HeadPartitioned
+        );
+        // The same primes laid out as one cumulative span are span-local.
+        let cumulative: Vec<u64> = PRIMES
+            .iter()
+            .scan(0, |end, &prime| {
+                *end += prime;
+                Some(*end - prime)
+            })
+            .collect();
+        assert_eq!(
+            EngramRowLayout::classify(std::iter::once(384_006_168), &PRIMES, &cumulative),
+            EngramRowLayout::SpanLocal
+        );
+    }
+
+    #[test]
+    fn head_partitioned_rows_are_the_device_remap_of_the_canonical_hash() {
+        // The device mailbox publishes `canonical + destination - canon_first`
+        // for an owned head and -1 otherwise (upstream
+        // `test_deepseek41_dspark_cuda.py`); the host ids must be the same
+        // rows, so the rank-local id is `offsets[h] - first_row + x`.
+        const WORLD: usize = 4;
+        let (rows_1, rows_14) = golden_rows();
+        let canonical = golden_staged(rows_1, rows_14);
+        let canonical = EngramCatalog::from_staged(&canonical, golden_payload_len(&canonical))
+            .expect("canonical catalog");
+        let pad = i64::from(golden::PAD_TOKEN_ID);
+        let tokens = [5, 8, 13, pad, 21, 34, 8];
+        let expected = canonical.tables[0]
+            .hasher(&canonical)
+            .and_then(|hasher| hasher.row_ids(&tokens))
+            .expect("canonical rows");
+        let heads = golden::PRIMES_1.len();
+        let mut owners = vec![0usize; expected.len()];
+        for rank in 0..WORLD {
+            let (staged, offsets) = head_partitioned_rank(rank, WORLD);
+            assert_eq!(
+                staged.tables[0].row_layout,
+                EngramRowLayout::HeadPartitioned
+            );
+            let first_row = staged.tables[0].selected_first_row;
+            let catalog = EngramCatalog::from_staged(&staged, golden_payload_len(&staged))
+                .expect("rank catalog");
+            let rows = catalog.tables[0]
+                .hasher(&catalog)
+                .and_then(|hasher| hasher.row_ids(&tokens))
+                .expect("rank rows");
+            assert_eq!(rows.len(), expected.len());
+            for (index, (&row, &canonical)) in rows.iter().zip(&expected).enumerate() {
+                let head = index % heads;
+                if head % WORLD == rank {
+                    owners[index] += 1;
+                    let local = canonical - golden::OFFSETS_1[head] + offsets[head] - first_row;
+                    assert_eq!(row, local, "rank {rank} position {index}");
+                    assert!(row < staged.tables[0].selected_rows);
+                } else {
+                    assert_eq!(row, DEAD_ROW, "rank {rank} position {index}");
+                }
+            }
+        }
+        assert!(owners.iter().all(|&count| count == 1), "{owners:?}");
+    }
+
+    #[test]
+    fn head_partitioned_spans_must_hold_whole_heads() {
+        let (mut staged, _) = head_partitioned_rank(1, 4);
+        let table = &mut staged.tables[0];
+        table.selected_first_row += 1;
+        let error = EngramCatalog::from_staged(&staged, golden_payload_len(&staged))
+            .expect_err("a head straddles the selected span");
+        assert!(error.to_string().contains("across rank 1"), "{error}");
+
+        // A span past every head owns none of them.
+        let (mut staged, _) = head_partitioned_rank(3, 4);
+        let table = &mut staged.tables[0];
+        table.rows += 64;
+        table.selected_first_row = table.rows - 64;
+        table.selected_rows = 64;
+        table.weights_bytes = 64 * 256;
+        table.scales_offset = 64 * 256;
+        table.scales_bytes = 64 * 8;
+        let error = EngramCatalog::from_staged(&staged, golden_payload_len(&staged))
+            .expect_err("a rank with no head");
+        assert!(error.to_string().contains("owns no hash head"), "{error}");
     }
 }

@@ -197,7 +197,7 @@ impl DeferredWave {
 /// zero free lanes while `drain_waiting` is true, and the front forms no new
 /// join cohorts. The cohort present at the park is finite, so the world reaches
 /// this gate after its drain — one cohort tail plus at most two boundaries, not
-/// the whole run.
+/// the whole run (FLIPCHECK risk 5).
 ///
 /// Wave mode does not use this seam: its wave ends when the lanes drain, and
 /// [`Serving::run_deferred`] runs there.
@@ -315,12 +315,9 @@ pub(crate) fn batch_grammar_writes<'a>(
     words: usize,
 ) -> Vec<ember_core::FrameWrite> {
     rows.into_iter()
-        .map(|(slot, mask)| {
-            let mask = mask.map_or_else(
-                || crate::grammar_serve::disabled_mask(words),
-                |m| m.to_vec(),
-            );
-            crate::grammar_serve::mask_write(0, slot as usize, words, &mask)
+        .map(|(slot, mask)| match mask {
+            Some(m) => crate::grammar_serve::mask_write(0, slot as usize, words, m),
+            None => crate::grammar_serve::disabled_mask_write(0, slot as usize, words),
         })
         .collect()
 }

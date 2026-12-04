@@ -216,6 +216,35 @@ pub(super) fn gather_following_arrivals<I: WaveIo>(
     drain_ready(io, deferred, wave, width, path);
 }
 
+/// Single-pass FIFO drain of up to `width - wave.len()` deferred requests
+/// matching `path`, preserving exact order of both `wave` and `deferred`.
+fn drain_deferred_matching(
+    deferred: &mut std::collections::VecDeque<Incoming>,
+    wave: &mut Vec<Incoming>,
+    width: usize,
+    path: &str,
+) {
+    let need = width.saturating_sub(wave.len());
+    if need == 0 || deferred.is_empty() {
+        return;
+    }
+    let Some(first) = deferred.iter().position(|item| item.request.path == path) else {
+        return;
+    };
+    if need == 1 {
+        wave.push(deferred.remove(first).expect("position found"));
+        return;
+    }
+    let tail = deferred.split_off(first);
+    for item in tail {
+        if wave.len() < width && item.request.path == path {
+            wave.push(item);
+        } else {
+            deferred.push_back(item);
+        }
+    }
+}
+
 /// Move every already-queued request with `path` into `wave`, up to `width`.
 /// Requests for other routes are parked in `deferred`.
 pub(super) fn drain_ready<I: WaveIo>(
@@ -225,11 +254,8 @@ pub(super) fn drain_ready<I: WaveIo>(
     width: usize,
     path: &str,
 ) {
+    drain_deferred_matching(deferred, wave, width, path);
     while wave.len() < width {
-        if let Some(position) = deferred.iter().position(|item| item.request.path == path) {
-            wave.push(deferred.remove(position).expect("position found"));
-            continue;
-        }
         match io.try_recv() {
             Some(item) if item.request.path == path => wave.push(item),
             Some(item) => deferred.push_back(item),
@@ -247,11 +273,8 @@ pub(super) fn wait_companions<I: WaveIo>(
     path: &str,
     deadline: Instant,
 ) {
+    drain_deferred_matching(deferred, wave, width, path);
     while wave.len() < width {
-        if let Some(position) = deferred.iter().position(|item| item.request.path == path) {
-            wave.push(deferred.remove(position).expect("position found"));
-            continue;
-        }
         if io.now() >= deadline {
             break;
         }
@@ -285,31 +308,241 @@ pub(super) static FRONT_EPOCH_NANOS: std::sync::LazyLock<u64> = std::sync::LazyL
         .unwrap_or(0)
 });
 
-/// Clone a wave's requests and put the front's stamp on each lane. The stamp is
-/// computed once here, not once per rank, so every rank's copy is byte-identical.
-pub(super) fn stamped_requests<'a>(
-    requests: impl IntoIterator<Item = &'a Request>,
-    wave_id: u64,
-) -> Vec<Request> {
+/// Interruptible stop signal and event-driven client-disconnect watcher for a
+/// continuous cohort. On Linux, uses a non-blocking self-pipe with `poll(2)`
+/// (`POLLRDHUP`) so the watcher sleeps with zero periodic wakeups and detects
+/// both client disconnects and cohort completion immediately.
+struct CancelWatch {
+    stopped: Mutex<bool>,
+    wake: std::sync::Condvar,
+    #[cfg(target_os = "linux")]
+    wake_pipe: Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
+    #[cfg(test)]
+    before_wait: Option<std::sync::mpsc::Sender<()>>,
+}
+
+#[cfg(target_os = "linux")]
+fn make_wake_pipe() -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element stack array for `pipe2`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return None;
+    }
+    // SAFETY: `pipe2` returned 0, so `fds[0]` and `fds[1]` are fresh, valid,
+    // exclusively owned file descriptors that are transferred into `OwnedFd`.
+    let (rd, wr) = unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        )
+    };
+    Some((rd, wr))
+}
+
+impl CancelWatch {
+    fn new() -> Self {
+        Self {
+            stopped: Mutex::new(false),
+            wake: std::sync::Condvar::new(),
+            #[cfg(target_os = "linux")]
+            wake_pipe: make_wake_pipe(),
+            #[cfg(test)]
+            before_wait: None,
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self
+            .stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn stop(&self) {
+        let mut stopped = self
+            .stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*stopped {
+            *stopped = true;
+            self.wake.notify_all();
+            #[cfg(target_os = "linux")]
+            if let Some((_, ref wr)) = self.wake_pipe {
+                use std::os::fd::AsRawFd;
+                let byte = 1u8;
+                // SAFETY: `wr` is a live owned non-blocking pipe write fd for
+                // the duration of `&self`, and `&byte` is a valid 1-byte buffer.
+                let _ = unsafe { libc::write(wr.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn signal_before_wait(&self) {
+        if let Some(ready) = &self.before_wait {
+            let _ = ready.send(());
+        }
+    }
+
+    /// Wait up to `timeout` for a stop signal; returns `true` once stopped.
+    fn wait_stop(&self, timeout: Duration) -> bool {
+        let guard = self
+            .stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard {
+            return true;
+        }
+        #[cfg(test)]
+        self.signal_before_wait(); // Still holding `stopped`; stop cannot beat this wait.
+        let (guard, _) = self
+            .wake
+            .wait_timeout_while(guard, timeout, |stopped| !*stopped)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard
+    }
+
+    /// Watch `watched` client sockets until [`Self::stop`] is called or every
+    /// lane has disconnected, invoking `on_disconnect(lane)` once per closed
+    /// client socket.
+    fn watch_disconnects(
+        &self,
+        watched: &[(usize, TcpStream)],
+        mut on_disconnect: impl FnMut(usize),
+    ) {
+        if watched.is_empty() || self.is_stopped() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((ref wake_rd, _)) = self.wake_pipe {
+            use std::os::fd::AsRawFd;
+            let mut active: Vec<(usize, &TcpStream)> = Vec::with_capacity(watched.len());
+            for (lane, stream) in watched {
+                if peer_closed(stream) {
+                    on_disconnect(*lane);
+                } else {
+                    active.push((*lane, stream));
+                }
+            }
+            let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(active.len() + 1);
+            while !active.is_empty() && !self.is_stopped() {
+                pollfds.clear();
+                pollfds.push(libc::pollfd {
+                    fd: wake_rd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                for &(_, stream) in &active {
+                    pollfds.push(libc::pollfd {
+                        fd: stream.as_raw_fd(),
+                        events: libc::POLLRDHUP,
+                        revents: 0,
+                    });
+                }
+                #[cfg(test)]
+                self.signal_before_wait(); // Past the stop check, with the wake pipe in pollfds.
+                // SAFETY: `pollfds` is a contiguous initialized slice of
+                // `pollfds.len()` entries referencing `wake_rd` and `watched`
+                // sockets that all outlive this call.
+                let rc =
+                    unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if pollfds[0].revents != 0 {
+                    break;
+                }
+                for idx in (0..active.len()).rev() {
+                    let revents = pollfds[idx + 1].revents;
+                    if revents != 0
+                        && ((revents
+                            & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                            != 0
+                            || peer_closed(active[idx].1))
+                    {
+                        let (lane, _) = active.swap_remove(idx);
+                        on_disconnect(lane);
+                    }
+                }
+            }
+            return;
+        }
+        let mut active: Vec<(usize, &TcpStream)> = watched
+            .iter()
+            .map(|(lane, stream)| (*lane, stream))
+            .collect();
+        while !active.is_empty() {
+            for idx in (0..active.len()).rev() {
+                if peer_closed(active[idx].1) {
+                    let (lane, _) = active.swap_remove(idx);
+                    on_disconnect(lane);
+                }
+            }
+            if active.is_empty() || self.wait_stop(Duration::from_millis(5)) {
+                break;
+            }
+        }
+    }
+}
+
+/// Ensures [`CancelWatch::stop`] runs before the enclosing `thread::scope`
+/// joins the watcher thread, including on early returns or panics.
+struct CancelWatchGuard<'a>(&'a CancelWatch);
+
+impl Drop for CancelWatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+fn current_stamp_pair() -> (u64, u64) {
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let epoch = *FRONT_EPOCH_NANOS;
-    requests
-        .into_iter()
-        .enumerate()
-        .map(|(lane, request)| {
-            let mut copy = clone_request(request);
-            copy.headers
-                .retain(|(name, _)| !name.eq_ignore_ascii_case(STAMP_HEADER));
-            copy.headers.push((
-                STAMP_HEADER.into(),
-                format!("{created:x}.{epoch:x}{wave_id:016x}{lane:08x}"),
-            ));
-            copy
-        })
+    (created, *FRONT_EPOCH_NANOS)
+}
+
+fn format_stamp(created: u64, epoch: u64, wave_id: u64, lane: usize) -> String {
+    format!("{created:x}.{epoch:x}{wave_id:016x}{lane:08x}")
+}
+
+/// Mint one wave's canonical stamp strings without cloning any request body.
+pub(super) fn make_wave_stamps(lanes: usize, wave_id: u64) -> Vec<String> {
+    let (created, epoch) = current_stamp_pair();
+    (0..lanes)
+        .map(|lane| format_stamp(created, epoch, wave_id, lane))
         .collect()
+}
+
+/// Put the front's canonical stamp onto `request` in place without cloning its body.
+pub(super) fn stamp_single_request(request: &mut Request, wave_id: u64, lane: usize) {
+    let (created, epoch) = current_stamp_pair();
+    let stamp = format_stamp(created, epoch, wave_id, lane);
+    request
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case(STAMP_HEADER));
+    request.headers.push((STAMP_HEADER.into(), stamp));
+}
+
+/// Stamp every lane of `wave` in place and mirror the stamp into its capture,
+/// without cloning any request body.
+pub(super) fn stamp_wave_requests(wave: &mut [Incoming], wave_id: u64) {
+    let (created, epoch) = current_stamp_pair();
+    for (lane, item) in wave.iter_mut().enumerate() {
+        let stamp = format_stamp(created, epoch, wave_id, lane);
+        item.request
+            .headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case(STAMP_HEADER));
+        if let Some(capture) = item.capture.as_mut() {
+            capture.set_stamp(Some(stamp.as_str()));
+        }
+        item.request.headers.push((STAMP_HEADER.into(), stamp));
+    }
 }
 
 /// Send one wave to every rank, compare the responses, and publish rank 0's
@@ -334,12 +567,20 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
     let mut kept = Vec::with_capacity(wave.len());
     for mut item in wave.drain(..) {
         match buffer_unrelayed_stream(&item.request) {
-            Ok(request) => {
-                item.request = request;
-                kept.push(item);
+            Ok(Some(request)) => {
+                if let Some(capture) = item.capture.as_mut() {
+                    capture.note_rewrite(&mut item.request, request);
+                } else {
+                    item.request = request;
+                }
             }
-            Err(e) => write_json_error(&mut item.stream, 400, "bad_request", &e),
+            Ok(None) => {}
+            Err(e) => {
+                write_json_error(&mut item.stream, 400, "bad_request", &e);
+                continue;
+            }
         }
+        kept.push(item);
     }
     if kept.is_empty() {
         return Ok(());
@@ -351,29 +592,33 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
         return dispatch_stream_wave(wave, ports, world);
     }
     let wave_id = NEXT_WAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _forget = ForgetWaveOnDrop(world, wave_id);
     let wave_start = Instant::now();
-    let requests = stamped_requests(wave.iter().map(|item| &item.request), wave_id);
-    let lanes = requests.len();
-    let per_rank: Vec<Result<Vec<Response>, (usize, String)>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = ports
-            .iter()
-            .enumerate()
-            .map(|(rank, port)| {
-                let requests = &requests;
-                scope.spawn(move || {
-                    send_wave(*port, requests, wave_id).map_err(|error| (rank, error))
+    stamp_wave_requests(&mut wave, wave_id);
+    let lanes = wave.len();
+    let per_rank: Vec<Result<Vec<Response>, (usize, String)>> = {
+        let request_refs: Vec<&Request> = wave.iter().map(|item| &item.request).collect();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = ports
+                .iter()
+                .enumerate()
+                .map(|(rank, port)| {
+                    let request_refs = &request_refs;
+                    scope.spawn(move || {
+                        send_wave(*port, request_refs, wave_id).map_err(|error| (rank, error))
+                    })
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err((0, "rank forward thread panicked".to_string())))
-            })
-            .collect()
-    });
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err((0, "rank forward thread panicked".to_string())))
+                })
+                .collect()
+        })
+    };
     let send_us = wave_start.elapsed().as_micros();
     let mut responses = Vec::with_capacity(per_rank.len());
     for entry in per_rank {
@@ -381,7 +626,7 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
             Ok(rank_responses) => responses.push(rank_responses),
             Err((rank, error)) => {
                 world.abort(rank, format!("rank request failed: {error}"));
-                publish_wave_error(
+                publish_aborted_wave(
                     &mut wave,
                     "rank_world_aborted",
                     &format!("rank {rank} did not answer: {error}; no text was published"),
@@ -396,7 +641,7 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
         .any(|rank_responses| rank_responses.len() != lanes)
     {
         world.abort(0, "a rank answered fewer requests than its wave carried");
-        publish_wave_error(
+        publish_aborted_wave(
             &mut wave,
             "rank_world_aborted",
             "a rank answered fewer requests than its wave carried; no text was published",
@@ -407,6 +652,12 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
         && responses
             .iter()
             .all(|rank_responses| rank_responses.iter().all(|response| response.status == 200));
+    // A wave-scoped failure record may replace the abort only when no lane on
+    // any rank was answered 200: the record's guarantee is that no lane
+    // launched. A 200 anywhere keeps the terminal abort path.
+    let any_200 = responses
+        .iter()
+        .any(|rank_responses| rank_responses.iter().any(|response| response.status == 200));
     let mut unverified: Vec<Option<(usize, String)>> = vec![None; lanes];
     for lane in 0..lanes {
         let first = &responses[0][lane];
@@ -432,6 +683,17 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
                     "rank {rank} disagreed with rank 0 on wave lane {lane}; no text was \
                      published"
                 );
+                if let Some(reason) = recorded_wave_failure(world, wave_id, any_200) {
+                    serve_err!(
+                        "[  warn  ] Rank wave failed.  rank {rank} wave lane {lane} differs at \
+                         {path} (status {} vs {}); the ranks recorded a pre-launch failure for \
+                         wave {wave_id}, so only that wave fails: {reason}",
+                        response.status,
+                        first.status
+                    );
+                    publish_wave_failure(&mut wave, &reason);
+                    return Ok(());
+                }
                 match classify_disagreement(ports, world, all_ok, false) {
                     Disagreement::MetadataOnly(witness) => {
                         serve_err!(
@@ -450,7 +712,7 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
                              {path}; no consistent completion record: {}; the world is aborted",
                             failure.message()
                         );
-                        publish_wave_error(&mut wave, failure.kind(), failure.message());
+                        publish_aborted_wave(&mut wave, failure.kind(), failure.message());
                     }
                     Disagreement::Abort => {
                         serve_err!(
@@ -467,11 +729,11 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
                                  at {path} (status {} vs {}, {} vs {} bytes)",
                                 response.status,
                                 first.status,
-                                response.body.len(),
-                                first.body.len()
+                                response.body().len(),
+                                first.body().len()
                             ),
                         );
-                        publish_wave_error(&mut wave, "rank_world_disagrees", &message);
+                        publish_aborted_wave(&mut wave, "rank_world_disagrees", &message);
                     }
                 }
                 return Ok(());
@@ -500,17 +762,32 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
     // bad prompt abort every rank after the front had already answered its
     // siblings.
     if responses[0].iter().all(|response| response.status == 200) {
-        match record_witness(ports, world) {
+        // A record *read* failure may answer only this wave when every lane
+        // answered 200 and the bodies agreed: no lane then ran work its peers
+        // did not run, so the failure is the read's, not the device's. An
+        // undecodable body leaves that guarantee unproven and keeps the abort.
+        let wave_scoped = all_ok && unverified.iter().all(Option::is_none);
+        match record_witness(ports, world, wave_scoped) {
             Ok(witness) => serve_out!(
                 "[    OK    ] Rank records.  {} ranks agree on digest {} (frame {}, {} wave lanes, {} bytes of JSON)",
                 witness.ranks,
                 &witness.digest[..witness.digest.len().min(16)],
                 witness.frame,
                 lanes,
-                responses[0][0].body.len()
+                responses[0][0].body().len()
             ),
+            Err(failure) if failure.is_wave_failed() => {
+                serve_err!(
+                    "[  warn  ] Rank wave failed.  every wave lane's body agreed, but the \
+                     completion-record read failed: {}; only this wave fails and the world \
+                     stays up",
+                    failure.message()
+                );
+                publish_wave_failure(&mut wave, failure.message());
+                return Ok(());
+            }
             Err(failure) => {
-                publish_wave_error(&mut wave, failure.kind(), failure.message());
+                publish_aborted_wave(&mut wave, failure.kind(), failure.message());
                 return Ok(());
             }
         }
@@ -532,14 +809,28 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
                      no text was published"
                 ),
             );
+            super::client_capture::mark(item, "world_unverified", false);
             continue;
         }
         if item.stream.write_all(&response.raw).is_err() {
+            super::client_capture::client_gone(item);
             continue;
         }
-        let _ = item.stream.flush();
+        if item.stream.flush().is_err() {
+            super::client_capture::client_gone(item);
+            continue;
+        }
+        super::client_capture::mark(
+            item,
+            if response.status == 200 {
+                "complete"
+            } else {
+                "rank_error"
+            },
+            response.status == 200,
+        );
     }
-    if std::env::var("EMBER_TRACE_WAVE").is_ok() {
+    if trace_wave_enabled() {
         serve_err!(
             "[ wave ] id {wave_id} lanes {lanes} send_us {send_us} verify_us {verify_us} \
              digest_us {digest_us} publish_us {}",
@@ -552,6 +843,21 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
 pub(super) struct ForgetCanceledOnDrop<'a>(&'a crate::continuous::WorldAdmission, u64);
 
 impl Drop for ForgetCanceledOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.forget_wave(self.1);
+    }
+}
+
+/// Drop a retired wave's failure record when its dispatch ends.
+///
+/// The record exists for exactly the dispatch that can read it: a front that
+/// forgot it on an early return would let a later wave with the same id read a
+/// stale cause (ids never repeat, but the map must still stay bounded). The
+/// guard is created after the wave id is minted, so every return path covers
+/// it.
+pub(super) struct ForgetWaveOnDrop<'a>(pub(super) &'a RankWorld, pub(super) u64);
+
+impl Drop for ForgetWaveOnDrop<'_> {
     fn drop(&mut self) {
         self.0.forget_wave(self.1);
     }
@@ -585,12 +891,20 @@ pub(super) fn dispatch_wave_continuous(
     let mut kept = Vec::with_capacity(wave.len());
     for mut item in wave.drain(..) {
         match buffer_unrelayed_stream(&item.request) {
-            Ok(request) => {
-                item.request = request;
-                kept.push(item);
+            Ok(Some(request)) => {
+                if let Some(capture) = item.capture.as_mut() {
+                    capture.note_rewrite(&mut item.request, request);
+                } else {
+                    item.request = request;
+                }
             }
-            Err(e) => write_json_error(&mut item.stream, 400, "bad_request", &e),
+            Ok(None) => {}
+            Err(e) => {
+                write_json_error(&mut item.stream, 400, "bad_request", &e);
+                continue;
+            }
         }
+        kept.push(item);
     }
     if kept.is_empty() {
         admission.forget_wave(wave_id);
@@ -606,34 +920,31 @@ pub(super) fn dispatch_wave_continuous(
     // Measured before any rank write: the front's own share of the client's
     // pre-stamp wait, reported under `EMBER_TRACE_WAVE` beside the cohort. An
     // untraced boot arms no clock (the wave trace's switch, read once).
-    let trace = std::env::var("EMBER_TRACE_WAVE").is_ok();
+    let trace = trace_wave_enabled();
     let hold = trace
         .then(|| front_hold(wave.iter().map(|item| item.head_at), Instant::now()))
         .flatten();
     let _forget_canceled = ForgetCanceledOnDrop(admission, wave_id);
-    let requests = stamped_requests(wave.iter().map(|item| &item.request), wave_id);
+    let _forget = ForgetWaveOnDrop(world, wave_id);
+    stamp_wave_requests(&mut wave, wave_id);
     // A client that disconnects while its lane waits to be admitted is a
     // queued cancellation. The watcher marks the lane here; the rank's
     // boundary drops it from the cohort. A lane already reserved by the
     // boundary cannot be withdrawn (`WorldAdmission::cancel` is a no-op then).
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch = CancelWatch::new();
     let watched: Vec<(usize, TcpStream)> = wave
         .iter()
         .enumerate()
         .filter_map(|(lane, item)| item.stream.try_clone_tcp().map(|stream| (lane, stream)))
         .collect();
     let responses: Vec<Vec<Option<Response>>> = std::thread::scope(|scope| {
+        let _stop_watch = CancelWatchGuard(&watch);
         if !watched.is_empty() {
-            let stop = Arc::clone(&stop);
+            let watch = &watch;
             scope.spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    for (lane, stream) in &watched {
-                        if peer_closed(stream) {
-                            admission.cancel(crate::continuous::LaneKey::new(wave_id, *lane));
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                watch.watch_disconnects(&watched, |lane| {
+                    admission.cancel(crate::continuous::LaneKey::new(wave_id, lane));
+                });
             });
         }
         // Every rank must receive the cohort before any rank's response is
@@ -642,17 +953,18 @@ pub(super) fn dispatch_wave_continuous(
         // therefore deadlock a multi-rank cohort before its first boundary —
         // rank 0 waits for peers this loop has not written yet. Spawn all
         // ranks first, then collect their results in rank order.
-        let per_rank: Vec<Result<Vec<Option<Response>>, (usize, String)>> =
+        let per_rank: Vec<Result<Vec<Option<Response>>, (usize, String)>> = {
+            let request_refs: Vec<&Request> = wave.iter().map(|item| &item.request).collect();
             std::thread::scope(|inner| {
                 let handles: Vec<_> = ports
                     .iter()
                     .enumerate()
                     .map(|(rank, port)| {
-                        let requests = &requests;
+                        let request_refs = &request_refs;
                         (
                             rank,
                             inner.spawn(move || {
-                                send_wave_continuous(*port, requests, wave_id, admission)
+                                send_wave_continuous(*port, request_refs, wave_id, admission)
                                     .map_err(|error| (rank, error))
                             }),
                         )
@@ -666,15 +978,16 @@ pub(super) fn dispatch_wave_continuous(
                         })
                     })
                     .collect()
-            });
-        stop.store(true, Ordering::SeqCst);
+            })
+        };
+        watch.stop();
         let mut out = Vec::with_capacity(per_rank.len());
         for entry in per_rank {
             match entry {
                 Ok(responses) => out.push(responses),
                 Err((rank, error)) => {
                     world.abort(rank, format!("rank request failed: {error}"));
-                    publish_wave_error(
+                    publish_aborted_wave(
                         &mut wave,
                         "rank_world_aborted",
                         &format!("rank {rank} did not answer: {error}; no text was published"),
@@ -690,13 +1003,20 @@ pub(super) fn dispatch_wave_continuous(
     }
     if responses.iter().any(|rank| rank.len() != lanes) {
         world.abort(0, "a rank answered fewer requests than its cohort carried");
-        publish_wave_error(
+        publish_aborted_wave(
             &mut wave,
             "rank_world_aborted",
             "a rank answered fewer requests than its cohort carried; no text was published",
         );
         return Ok(lanes);
     }
+    // The cohort was announced as a join, but the wave it was written into may
+    // have failed before any rank adopted it: the ranks then promoted it to
+    // their next initial wave and re-ran it under the same id. The coordinator
+    // is the only holder of that reclassification, which happens after this
+    // dispatch started. Re-read it before any kind branch so the re-run gets
+    // the initial cohort witness and classification.
+    let kind = admission.cohort_kind(wave_id).unwrap_or(kind);
     // A stale boundary refuses only the join lanes it settled. The coordinator
     // holds the typed reason, so the front can answer the lane even when one
     // rank dropped the job before the stale call reached it. Rank responses for
@@ -715,15 +1035,16 @@ pub(super) fn dispatch_wave_continuous(
         && responses
             .iter()
             .all(|rank_responses| rank_responses.iter().flatten().all(|r| r.status == 200));
-    // The cohort's own completion witness: every rank's record for exactly
-    // these lanes, keyed by the stamp the front put on each lane. A record is
-    // written once at its lane's finalization, so a join finishing another lane
-    // while the front reads cannot advance this cohort's evidence. The read is
-    // answered by each rank's front from the shared witness table, so it does
-    // not wait for a wave-idle boundary; it still reads the frozen records, so
-    // it cannot change what they say. The shared
-    // `/internal/record` table is deliberately not this witness.
-    let stamps: Option<Vec<&str>> = requests.iter().map(request_stamp).collect();
+    // The record may replace the abort only when no lane on any rank was
+    // answered 200; a 200 proves a launch, so the record's symmetric-work
+    // guarantee does not hold.
+    let any_200 = responses
+        .iter()
+        .any(|rank_responses| rank_responses.iter().flatten().any(|r| r.status == 200));
+    let stamps: Option<Vec<&str>> = wave
+        .iter()
+        .map(|item| request_stamp(&item.request))
+        .collect();
     let cohort = if kind == crate::continuous::CohortKind::Initial
         && all_ok
         && refused.iter().all(Option::is_none)
@@ -739,10 +1060,23 @@ pub(super) fn dispatch_wave_continuous(
         None
     };
     let mut cohort_note: Option<String> = None;
+    let mut wave_failed: Option<String> = None;
     let witness = match cohort {
         Some(CohortOutcome::Agrees(witness)) => Some(witness),
         Some(CohortOutcome::Unavailable(why)) => {
             cohort_note = Some(why);
+            None
+        }
+        Some(CohortOutcome::ReadFailed(why)) => {
+            // The read failed, not the ranks: no rank record is written, and
+            // the body gate decides each lane. To the classifier this is an
+            // unavailable witness, so a sampled difference still aborts.
+            serve_err!(
+                "[  warn  ] Rank wave failed.  the initial cohort's lane record read failed: \
+                 {why}; every agreeing lane fails typed and the world stays up"
+            );
+            cohort_note = Some(why.clone());
+            wave_failed = Some(why);
             None
         }
         Some(CohortOutcome::Failed(failure)) => {
@@ -751,7 +1085,7 @@ pub(super) fn dispatch_wave_continuous(
                  {}; the world is aborted",
                 failure.message()
             );
-            publish_wave_error(&mut wave, failure.kind(), failure.message());
+            publish_aborted_wave(&mut wave, failure.kind(), failure.message());
             return Ok(lanes);
         }
         None => None,
@@ -762,6 +1096,7 @@ pub(super) fn dispatch_wave_continuous(
         (None, None) => InitialWitness::NotAttempted,
     };
     let mut suppressed: Vec<Option<String>> = vec![None; lanes];
+    let mut wave_failures: Vec<Option<String>> = vec![None; lanes];
     for lane in 0..lanes {
         if refused[lane].is_some() {
             continue;
@@ -800,7 +1135,7 @@ pub(super) fn dispatch_wave_continuous(
                 rank,
                 format!("rank {rank} published no response for lane {lane}"),
             );
-            publish_wave_error(
+            publish_aborted_wave(
                 &mut wave,
                 "rank_world_aborted",
                 "a rank omitted a lane that was not canceled; no text was published",
@@ -808,7 +1143,13 @@ pub(super) fn dispatch_wave_continuous(
             return Ok(lanes);
         }
         match comparison {
-            LaneComparison::Agree => {}
+            LaneComparison::Agree => {
+                // The bodies agree, but the cohort's record could not be read:
+                // this lane has no publication proof and must not commit.
+                if let Some(message) = &wave_failed {
+                    wave_failures[lane] = Some(message.clone());
+                }
+            }
             LaneComparison::Differs { ranks } => {
                 // Classify every differing rank: a metadata-only rank 1 must
                 // never mask a real sampling difference on rank 3.
@@ -827,6 +1168,15 @@ pub(super) fn dispatch_wave_continuous(
                     .iter()
                     .map(|(rank, site)| format!("rank {rank} at {site}"))
                     .collect();
+                if let Some(reason) = recorded_wave_failure(world, wave_id, any_200) {
+                    serve_err!(
+                        "[  warn  ] Rank wave failed.  {} on lane {lane}; the ranks recorded a \
+                         pre-launch failure for wave {wave_id}, so only that wave fails: {reason}",
+                        sites.join(", ")
+                    );
+                    publish_wave_failure(&mut wave, &reason);
+                    return Ok(lanes);
+                }
                 match classify_continuous_disagreement(
                     kind,
                     ports,
@@ -834,9 +1184,23 @@ pub(super) fn dispatch_wave_continuous(
                     &differing,
                     initial,
                     false,
-                    request_stamp(&requests[lane]),
+                    request_stamp(&wave[lane].request),
                 ) {
                     ContinuousVerdict::MetadataOnly(evidence) => {
+                        if let Some(message) = &wave_failed {
+                            // The body gate proved nothing sampled differs, but
+                            // the cohort's record could not be read: the lane
+                            // fails typed instead of publishing on unproven
+                            // committed rows. No abort.
+                            serve_err!(
+                                "[  warn  ] Rank wave failed.  {} lane {lane} differs only in \
+                                 metadata, but the cohort's lane record read failed: {message}; \
+                                 the lane fails typed and the world stays up",
+                                sites.join(", ")
+                            );
+                            wave_failures[lane] = Some(message.clone());
+                            continue;
+                        }
                         let reason = evidence.reason();
                         serve_err!(
                             "[  warn  ] Rank diverge.  {} lane {lane}; {reason}; the world stays \
@@ -859,8 +1223,8 @@ pub(super) fn dispatch_wave_continuous(
                              the world is aborted",
                             response.status,
                             first.status,
-                            response.body.len(),
-                            first.body.len()
+                            response.body().len(),
+                            first.body().len()
                         );
                         world.abort(
                             rank,
@@ -869,11 +1233,11 @@ pub(super) fn dispatch_wave_continuous(
                                  {site} (status {} vs {}, {} vs {} bytes)",
                                 response.status,
                                 first.status,
-                                response.body.len(),
-                                first.body.len()
+                                response.body().len(),
+                                first.body().len()
                             ),
                         );
-                        publish_wave_error(
+                        publish_aborted_wave(
                             &mut wave,
                             "rank_world_disagrees",
                             &format!(
@@ -913,8 +1277,9 @@ pub(super) fn dispatch_wave_continuous(
     }
     // Record the cohort witness outcome once, before any lane publishes: an
     // agreeing witness is the evidence for this cohort; an unavailable one
-    // keeps body/status agreement and says why it could not witness.
-    if kind == crate::continuous::CohortKind::Initial {
+    // keeps body/status agreement and says why it could not witness. A read
+    // failure already logged its own wave-failure line.
+    if kind == crate::continuous::CohortKind::Initial && wave_failed.is_none() {
         match (&witness, &cohort_note) {
             (Some(witness), _) => serve_out!(
                 "[    OK    ] Rank records.  {} ranks agree on cohort digest {} ({} initial lanes)",
@@ -932,6 +1297,12 @@ pub(super) fn dispatch_wave_continuous(
     for (lane, item) in wave.iter_mut().enumerate() {
         if let Some(reason) = &refused[lane] {
             write_json_error(&mut item.stream, 500, "admission_boundary_stale", reason);
+            super::client_capture::mark(item, "error", false);
+            continue;
+        }
+        if let Some(message) = &wave_failures[lane] {
+            write_wave_failed_error(&mut item.stream, message);
+            super::client_capture::mark(item, "world_wave_failed", false);
             continue;
         }
         if let Some((rank, _)) = &unverified[lane] {
@@ -944,17 +1315,36 @@ pub(super) fn dispatch_wave_continuous(
                      no text was published"
                 ),
             );
+            super::client_capture::mark(item, "world_unverified", false);
             continue;
         }
         if let Some(message) = &suppressed[lane] {
             write_json_error(&mut item.stream, 502, "rank_world_disagrees", message);
+            super::client_capture::mark(item, "world_disagrees", false);
             continue;
         }
         let Some(response) = responses[0][lane].as_ref() else {
+            if admission.is_canceled(crate::continuous::LaneKey::new(wave_id, lane)) {
+                super::client_capture::client_gone(item);
+            } else {
+                super::client_capture::mark(item, "incomplete", false);
+            }
             continue;
         };
-        let _ = item.stream.write_all(&response.raw);
-        let _ = item.stream.flush();
+        let wrote = item.stream.write_all(&response.raw).is_ok() && item.stream.flush().is_ok();
+        if !wrote {
+            super::client_capture::client_gone(item);
+            continue;
+        }
+        super::client_capture::mark(
+            item,
+            if response.status == 200 {
+                "complete"
+            } else {
+                "rank_error"
+            },
+            response.status == 200,
+        );
     }
     if trace {
         serve_err!(
@@ -971,9 +1361,9 @@ pub(super) fn dispatch_wave_continuous(
 /// Dispatch a continuous cohort that has at least one relayed streaming lane.
 ///
 /// Every rank receives the cohort before any lane relay starts. Rank 0 of a
-/// relayed lane forwards its SSE blocks live and holds only its commit block
-/// ([`StreamCommit`]: `data: [DONE]` or `event: message_stop`) until every
-/// rank's frames agree; a buffered sibling is read whole and compared on status
+/// relayed lane forwards its SSE blocks live and holds its commit suffix
+/// ([`StreamCommit`]) until every rank's frames agree. For Responses that
+/// includes dispatchable function-call items. A buffered sibling is compared on status
 /// and body. An `Initial` lane's completion witness is its own record
 /// ([`cohort_record_witness`], one stamp), read after that lane's relay returns
 /// and before the lane's verdict is applied, so its commit block does not wait
@@ -998,86 +1388,73 @@ pub(super) fn dispatch_stream_wave_continuous(
     kind: crate::continuous::CohortKind,
 ) -> anyhow::Result<usize> {
     let lane_count = wave.len();
-    let trace = std::env::var("EMBER_TRACE_WAVE").is_ok();
+    let trace = trace_wave_enabled();
     let hold = trace
         .then(|| front_hold(wave.iter().map(|item| item.head_at), Instant::now()))
         .flatten();
     let _forget_canceled = ForgetCanceledOnDrop(admission, wave_id);
-    let mut lanes: Vec<StreamLane<'_, ClientStream>> = wave
-        .iter_mut()
-        .map(|item| {
-            let Incoming {
-                stream, request, ..
-            } = item;
-            StreamLane {
-                client: stream,
-                request,
-            }
-        })
-        .collect();
+    let _forget = ForgetWaveOnDrop(world, wave_id);
     // Every lane gets the front's canonical request identity, exactly as the
     // buffered wave and continuous paths do. Without the stamp each rank mints
     // its own `RequestStamp::now()` id: the lane's chunk `id` field is
     // normalised by the comparator, but a typed terminal frame that embeds the
     // lane id in `error.message` would still be rank-dependent - the 253-byte
     // decode settlement that aborted boot 1.
-    let requests = stamped_requests(lanes.iter().map(|lane| lane.request), wave_id);
+    // The public record's join key is the engine's own identity for this lane:
+    // set before any byte can reach the client, without cloning the body.
+    stamp_wave_requests(&mut wave, wave_id);
     // The commit block each relayed lane withholds until the cohort agrees;
     // `None` is a lane the front compares whole (`compare_lane`'s flag).
-    let commits: Vec<Option<StreamCommit>> = requests
+    let commits: Vec<Option<StreamCommit>> = wave
         .iter()
-        .map(|request| {
-            request
+        .map(|item| {
+            item.request
                 .relays_stream()
-                .then(|| StreamCommit::of(&request.path))
+                .then(|| StreamCommit::of(&item.request.path))
         })
         .collect();
     debug_assert!(
-        requests
-            .iter()
-            .all(|request| !request.stream || request.relays_stream()),
+        wave.iter()
+            .all(|item| !item.request.stream || item.request.relays_stream()),
         "an unrelayed stream must be buffered before it reaches the relay"
     );
     // A client that disconnects while its lane waits to be admitted is a
     // queued cancellation. The watcher must outlive every lane relay: the rank
     // observes the cancellation only at its next boundary, and that is what
     // turns a queued lane's missing stream into absence.
-    let watched: Vec<(usize, TcpStream)> = lanes
-        .iter_mut()
+    let watched: Vec<(usize, TcpStream)> = wave
+        .iter()
         .enumerate()
-        .filter_map(|(lane, item)| item.client.try_clone_tcp().map(|stream| (lane, stream)))
+        .filter_map(|(lane, item)| item.stream.try_clone_tcp().map(|stream| (lane, stream)))
         .collect();
     let start = Instant::now();
+    let watch = CancelWatch::new();
     std::thread::scope(|scope| -> anyhow::Result<usize> {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _stop_watch = CancelWatchGuard(&watch);
         if !watched.is_empty() {
-            let stop = Arc::clone(&stop);
+            let watch = &watch;
             scope.spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    for (lane, stream) in &watched {
-                        if peer_closed(stream) {
-                            admission.cancel(crate::continuous::LaneKey::new(wave_id, *lane));
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                watch.watch_disconnects(&watched, |lane| {
+                    admission.cancel(crate::continuous::LaneKey::new(wave_id, lane));
+                });
             });
         }
         // Every rank must receive the cohort before any rank's response is
         // waited on: `enter_wave` is world-wide, so a per-rank spawn+join would
         // deadlock before the first boundary. Write all ranks concurrently and
         // collect their streams in rank order.
-        let write_results: Vec<Result<Vec<TcpStream>, (usize, String)>> =
+        let write_results: Vec<Result<Vec<TcpStream>, (usize, String)>> = {
+            let request_refs: Vec<&Request> = wave.iter().map(|item| &item.request).collect();
             std::thread::scope(|inner| {
                 let handles: Vec<_> = ports
                     .iter()
                     .enumerate()
                     .map(|(rank, port)| {
-                        let requests = &requests;
+                        let request_refs = &request_refs;
                         (
                             rank,
                             inner.spawn(move || {
-                                send_wave_continuous_streams(*port, requests, wave_id)
+                                send_wave_continuous_streams(*port, request_refs, wave_id)
                                     .map_err(|error| (rank, error))
                             }),
                         )
@@ -1091,18 +1468,28 @@ pub(super) fn dispatch_stream_wave_continuous(
                         })
                     })
                     .collect()
-            });
+            })
+        };
         let mut rank_streams = Vec::with_capacity(ports.len());
         for entry in write_results {
             match entry {
                 Ok(streams) => rank_streams.push(streams),
                 Err((rank, error)) => {
-                    stop.store(true, Ordering::SeqCst);
+                    watch.stop();
                     world.abort(rank, format!("rank request failed: {error}"));
                     let message =
                         format!("rank {rank} did not answer: {error}; no text was published");
-                    for lane in lanes.iter_mut() {
-                        write_json_error(lane.client, 502, "rank_world_aborted", &message);
+                    for item in wave.iter_mut() {
+                        // The relay has not run, so no lane has a status line.
+                        write_lane_abort_error(
+                            &mut item.stream,
+                            crate::protocols::WireProtocol::from_path(&item.request.path),
+                            "rank_world_aborted",
+                            &message,
+                        );
+                        if let Some(capture) = item.capture.as_mut() {
+                            capture.mark("world_abort", false);
+                        }
                     }
                     return Ok(lane_count);
                 }
@@ -1122,15 +1509,28 @@ pub(super) fn dispatch_stream_wave_continuous(
         // frames: the client gets one typed 500 after the relay drains. A
         // refusal recorded while the relay runs is re-read below; a lane whose
         // 200 header was already forwarded is closed, not answered with a
-        // second status line (`fail_pending_joins` marks lanes after a failed
-        // wave, so that case is reachable).
+        // second status line (`promote_pending_joins` still refuses the lanes
+        // of a partially adopted cohort, so that case is reachable).
         let refused_before: Vec<Option<String>> = (0..lane_count)
             .map(|lane| admission.refusal(crate::continuous::LaneKey::new(wave_id, lane)))
             .collect();
-        let mut clients: Vec<Option<&mut ClientStream>> = lanes
-            .iter_mut()
-            .map(|lane| Some(&mut *lane.client))
-            .collect();
+        // Each lane thread owns its client and its public record and borrows
+        // its request without cloning the body. They live on disjoint fields
+        // of each `Incoming`, so split all three in one pass.
+        let mut clients: Vec<Option<&mut ClientStream>> = Vec::with_capacity(lane_count);
+        let mut captures = Vec::with_capacity(lane_count);
+        let mut lane_requests: Vec<&Request> = Vec::with_capacity(lane_count);
+        for item in wave.iter_mut() {
+            let Incoming {
+                stream,
+                request,
+                capture,
+                ..
+            } = item;
+            clients.push(Some(stream));
+            captures.push(capture.as_mut());
+            lane_requests.push(&*request);
+        }
         // The first abort any lane records. Every lane reads it before it
         // decides, and again before it publishes, so a lane that finishes
         // after the world aborted takes the one typed terminal answer.
@@ -1141,20 +1541,21 @@ pub(super) fn dispatch_stream_wave_continuous(
                 let Some(client) = clients[lane].take() else {
                     continue;
                 };
+                let capture = captures[lane].take();
                 let streams = std::mem::take(&mut lane_streams[lane]);
                 let lane_commit = commits[lane];
                 let publish = refused_before[lane].is_none();
-                let request = clone_request(&requests[lane]);
+                let request = lane_requests[lane];
                 let refused = refused_before[lane].clone();
                 let abort = Arc::clone(&abort);
                 handles.push(inner.spawn(move || {
                     let mut relay = relay_lane(streams, ports, lane_commit, publish, client);
                     let verdict = match abort.lock().ok().and_then(|slot| slot.clone()) {
-                        Some((kind, message)) => LaneVerdict::Error { kind, message },
+                        Some((kind, message)) => LaneVerdict::Abort { kind, message },
                         None => match decide_continuous_lane(
                             lane,
                             &relay,
-                            &request,
+                            request,
                             lane_commit,
                             kind,
                             ports,
@@ -1170,7 +1571,7 @@ pub(super) fn dispatch_stream_wave_continuous(
                                         *slot = Some((kind, message.clone()));
                                     }
                                 }
-                                LaneVerdict::Error { kind, message }
+                                LaneVerdict::Abort { kind, message }
                             }
                         },
                     };
@@ -1179,20 +1580,20 @@ pub(super) fn dispatch_stream_wave_continuous(
                     let verdict = match verdict {
                         LaneVerdict::Commit | LaneVerdict::PublishRaw => {
                             match abort.lock().ok().and_then(|slot| slot.clone()) {
-                                Some((kind, message)) => LaneVerdict::Error { kind, message },
+                                Some((kind, message)) => LaneVerdict::Abort { kind, message },
                                 None => verdict,
                             }
                         }
                         other => other,
                     };
-                    apply_lane_verdict(client, &request, &mut relay, verdict);
+                    apply_lane_verdict(client, request, capture, &mut relay, verdict);
                 }));
             }
             for handle in handles {
                 let _ = handle.join();
             }
         });
-        stop.store(true, Ordering::SeqCst);
+        watch.stop();
         if trace {
             serve_err!(
                 "[ wave ] id {wave_id} lanes {lane_count} send_us {} continuous stream",
@@ -1234,4 +1635,180 @@ pub(super) fn peer_closed(stream: &TcpStream) -> bool {
         error.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
     )
+}
+
+#[cfg(test)]
+mod cancel_watch_tests {
+    use super::*;
+
+    const WATCHDOG: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn cancel_watch_wakes_immediately_on_stop_and_guard_drop() {
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let watch = Arc::new(CancelWatch {
+            before_wait: Some(ready),
+            ..CancelWatch::new()
+        });
+        let (done, finished) = std::sync::mpsc::channel();
+        let watcher = Arc::clone(&watch);
+        let handle = std::thread::spawn(move || {
+            // Exercise the notification, not periodic timeout fallback.
+            let stopped = watcher.wait_stop(Duration::MAX);
+            done.send(stopped).unwrap();
+        });
+        waiting.recv_timeout(WATCHDOG).expect("entered wait_stop");
+        drop(CancelWatchGuard(&watch));
+        assert!(finished.recv_timeout(WATCHDOG).expect("guard woke waiter"));
+        handle.join().expect("watcher join");
+    }
+
+    #[test]
+    fn cancel_watch_detects_disconnect_once_and_ignores_trailing_bytes() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut clients = Vec::with_capacity(4);
+        let mut watched = Vec::with_capacity(4);
+        for lane in 0..4usize {
+            let c = std::net::TcpStream::connect(addr).unwrap();
+            let (s, _) = listener.accept().unwrap();
+            clients.push(Some(c));
+            watched.push((lane, s));
+        }
+        // The trailing bytes are readable before the watcher's first scan.
+        // Keep that socket open throughout: only lane 2 may be reported.
+        clients[1]
+            .as_mut()
+            .unwrap()
+            .write_all(b"pipelined")
+            .unwrap();
+        assert_eq!(watched[1].1.peek(&mut [0]).unwrap(), 1);
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let watch = Arc::new(CancelWatch {
+            before_wait: Some(ready),
+            ..CancelWatch::new()
+        });
+        let (seen, observed) = std::sync::mpsc::channel();
+        let (resume, acknowledged) = std::sync::mpsc::channel();
+        let watcher = Arc::clone(&watch);
+        let handle = std::thread::spawn(move || {
+            watcher.watch_disconnects(&watched, |lane| {
+                seen.send(lane).unwrap();
+                acknowledged.recv().expect("acknowledge disconnect");
+            });
+        });
+        let _guard = CancelWatchGuard(&watch);
+        waiting
+            .recv_timeout(WATCHDOG)
+            .expect("initial scan complete");
+        drop(clients[2].take());
+        assert_eq!(observed.recv_timeout(WATCHDOG).expect("disconnect"), 2);
+        // Discard any earlier wait entries (fallback polls or interrupted
+        // syscalls). The callback cannot return to its next wait until resumed.
+        while waiting.try_recv().is_ok() {}
+        resume.send(()).unwrap();
+        waiting.recv_timeout(WATCHDOG).expect("watch still active");
+        watch.stop();
+        assert_eq!(
+            observed.recv_timeout(WATCHDOG),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "stop must end the watch without another disconnect"
+        );
+        handle.join().expect("watcher join");
+    }
+
+    #[test]
+    fn drain_ready_and_wait_companions_preserve_fifo_order_across_interleaved_routes() {
+        struct ScriptedIo {
+            now: Instant,
+            items: std::collections::VecDeque<Incoming>,
+        }
+        impl WaveIo for ScriptedIo {
+            fn now(&self) -> Instant {
+                self.now
+            }
+            fn busy(&self) -> bool {
+                false
+            }
+            fn pending_heads(&self) -> usize {
+                0
+            }
+            fn try_recv(&mut self) -> Option<Incoming> {
+                self.items.pop_front()
+            }
+            fn recv(&mut self) -> WaveWake {
+                self.items
+                    .pop_front()
+                    .map_or(WaveWake::Disconnected, WaveWake::Item)
+            }
+            fn recv_until(&mut self, _deadline: Instant) -> WaveWake {
+                self.items
+                    .pop_front()
+                    .map_or(WaveWake::Timeout, WaveWake::Item)
+            }
+            fn sleep_until(&mut self, _deadline: Instant) {}
+        }
+
+        let now = Instant::now();
+        let make = |id: u8, path: &str| Incoming {
+            stream: ClientStream::Sink(TestSink::default()),
+            request: Request {
+                method: "POST".into(),
+                path: path.into(),
+                headers: Vec::new(),
+                body: vec![id],
+                stream: false,
+            },
+            head_at: now,
+            _lane: crate::serve::drain::Lane::untracked(),
+            capture: None,
+        };
+
+        // Case 1: deferred has more matching items than width (stops at width, keeps remainder in order).
+        let mut deferred = std::collections::VecDeque::from(vec![
+            make(1, "/other"),
+            make(2, "/chat"),
+            make(3, "/other"),
+            make(4, "/chat"),
+            make(5, "/chat"),
+            make(6, "/other"),
+        ]);
+        let mut io = ScriptedIo {
+            now,
+            items: std::collections::VecDeque::from(vec![make(7, "/chat")]),
+        };
+        let mut wave = Vec::new();
+        drain_ready(&mut io, &mut deferred, &mut wave, 2, "/chat");
+        let wave_ids: Vec<u8> = wave.iter().map(|i| i.request.body[0]).collect();
+        let def_ids: Vec<u8> = deferred.iter().map(|i| i.request.body[0]).collect();
+        assert_eq!(wave_ids, vec![2, 4]);
+        assert_eq!(def_ids, vec![1, 3, 5, 6]);
+        assert_eq!(io.items.len(), 1);
+
+        // Case 2: wait_companions drains remaining deferred matches then pulls from io,
+        // parking non-matching io items in order.
+        let mut io2 = ScriptedIo {
+            now,
+            items: std::collections::VecDeque::from(vec![
+                make(8, "/other"),
+                make(9, "/chat"),
+                make(10, "/other"),
+                make(11, "/chat"),
+            ]),
+        };
+        let mut wave2 = Vec::new();
+        wait_companions(
+            &mut io2,
+            &mut deferred,
+            &mut wave2,
+            3,
+            "/chat",
+            now + Duration::from_secs(1),
+        );
+        let wave2_ids: Vec<u8> = wave2.iter().map(|i| i.request.body[0]).collect();
+        let def2_ids: Vec<u8> = deferred.iter().map(|i| i.request.body[0]).collect();
+        assert_eq!(wave2_ids, vec![5, 9, 11]);
+        assert_eq!(def2_ids, vec![1, 3, 6, 8, 10]);
+    }
 }

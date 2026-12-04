@@ -16,11 +16,16 @@ use ember_core::{GraphContract, LoadPlan, Metadata, ModelContract};
 use crate::mtp_cohort::{adaptive_lengths, cost_width, fixed_lengths, ValueRate};
 use crate::mtp_width::{WidthChoice, WidthController, WIDTH_COST_CALIBRATION_SAMPLES};
 
+mod cohort_defaults;
+pub(crate) mod crowded;
+mod depth_history;
 mod lane;
 mod one_lane;
 mod planner;
 mod policy;
+mod select;
 mod spec;
+pub(crate) mod split_depth;
 
 #[rustfmt::skip]
 #[cfg(test)]
@@ -36,11 +41,28 @@ mod probe_tests;
 
 #[cfg(test)]
 mod cohort_tests;
+
+#[cfg(test)]
+mod sampler_tests;
+
+#[cfg(test)]
+mod unserved_graph_tests;
+
+#[cfg(test)]
+mod wide_tests;
+
+pub(crate) use self::depth_history::{
+    AcceptanceProfile, AcceptanceProfileSnapshot, MULTI_LANE_AGENT_TEXT_PRIOR,
+};
 pub(crate) use self::lane::*;
 pub(crate) use self::one_lane::one_lane_calibration;
 pub(crate) use self::planner::*;
 pub(crate) use self::policy::*;
+pub(crate) use self::select::{
+    legacy_choice, partition_groups, DenseAlternative, LegacyChoice, SelectionCatalog,
+    SelectionGroupKind, COHORT_PLAN_MIN_LANES,
+};
 pub(crate) use self::spec::*;
 
 #[cfg(test)]
-pub(crate) use tests::packed_device_catalog;
+pub(crate) use tests::{packed_catalog, packed_device_catalog};

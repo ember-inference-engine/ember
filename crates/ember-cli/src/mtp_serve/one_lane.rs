@@ -5,7 +5,6 @@ use ember_core::{Package, Payload2};
 use std::path::{Path, PathBuf};
 
 const CARD: &str = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition SM120";
-// Measured signed package, not a primary-file digest.
 const MEASURED_ID: [u8; 32] = [
     0x8a, 0x6b, 0x8d, 0x08, 0x85, 0x8d, 0xf6, 0x61, 0x3b, 0xa5, 0xa1, 0x13, 0x0b, 0x37, 0x74, 0x04,
     0xeb, 0x19, 0x33, 0x60, 0x81, 0xc7, 0xe9, 0x94, 0xaa, 0xb3, 0x1a, 0x81, 0x7f, 0xb8, 0xe1, 0x8d,
@@ -24,7 +23,7 @@ fn measured_reference() -> Option<PathBuf> {
                 .filter(|v| !v.is_empty())
                 .map(|v| PathBuf::from(v).join(".config"))
         })
-        .map(|dir| dir.join("ember/one-lane-9j.safetensors"))
+        .map(|dir| dir.join("ember/one-lane-reference.safetensors"))
 }
 
 pub(crate) fn one_lane_calibration(
@@ -61,7 +60,7 @@ fn match_reference(package: &Payload2, publisher: &[u8; 32], path: &Path) -> Res
         .context("expected a signed payload-2 reference")?;
     ensure!(
         reference.package_id == MEASURED_ID,
-        "not the measured 9J reference"
+        "not the measured calibration reference"
     );
     if package.signer != reference.signer {
         return Ok(None);

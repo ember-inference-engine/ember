@@ -18,13 +18,73 @@ pub fn ladder(
     )
 }
 
+/// Pre-indexed per-buffer packed-token capacities for `O(1)` lookup inside
+/// [`prefill_graph_capacity_indexed`], matching `packed_token_capacity`.
+pub(super) struct BufferCapacityIndex<'a> {
+    tokens_by_name: std::collections::HashMap<&'a str, Option<u64>, FxBuildHasher>,
+}
+
+impl<'a> BufferCapacityIndex<'a> {
+    pub(super) fn new(plan: &'a LoadPlan) -> Self {
+        let mut tokens_by_name =
+            std::collections::HashMap::with_capacity_and_hasher(plan.buffers.len(), FxBuildHasher);
+        for buffer in &plan.buffers {
+            tokens_by_name
+                .entry(buffer.name.as_str())
+                .or_insert_with(|| {
+                    let width = ember_core::plan::dtype_width(&buffer.dtype);
+                    if width == 0 {
+                        return None;
+                    }
+                    let row = buffer
+                        .shape
+                        .get(1..)
+                        .map_or(1, |shape| shape.iter().product::<u64>())
+                        .max(1);
+                    Some(buffer.capacity / width / row)
+                });
+        }
+        Self { tokens_by_name }
+    }
+
+    pub(super) fn packed_token_capacity(
+        &self,
+        contract: &ember_core::GraphContract,
+    ) -> Option<u64> {
+        let mut capacity: Option<u64> = None;
+        for input in &contract.inputs {
+            if input.indexing != ember_core::stage_contract::indexing::PACKED_TOKEN {
+                continue;
+            }
+            if !matches!(input.source, 7 | 9 | 10) {
+                continue;
+            }
+            let tokens = (*self.tokens_by_name.get(input.name.as_str())?)?;
+            capacity = Some(capacity.map_or(tokens, |current: u64| current.min(tokens)));
+        }
+        capacity.filter(|tokens| *tokens > 0)
+    }
+
+    pub(super) fn prefill_graph_capacity(
+        &self,
+        contract: &ember_core::GraphContract,
+    ) -> Option<usize> {
+        if !kind::is_prefill(contract.kind) {
+            return None;
+        }
+        self.packed_token_capacity(contract)
+            .and_then(|tokens| usize::try_from(tokens).ok())
+            .or_else(|| capacity_of(&contract.name))
+    }
+}
+
 /// The token capacity of one prefill graph from the plan's buffers.
 ///
 /// The graph's name is only the fallback: a package may capture `prefill256`
 /// with a token buffer sized for a 133-token prompt, and a 134-token chunk
 /// would run past that buffer even though the name says 256.
 pub(super) fn prefill_graph_capacity(contract: &ember_core::GraphContract, plan: &LoadPlan) -> Option<usize> {
-    if contract.kind != kind::PREFILL {
+    if !kind::is_prefill(contract.kind) {
         return None;
     }
     ember_core::stage_contract::packed_token_capacity(contract, plan)
@@ -36,13 +96,6 @@ pub(super) fn prefill_graph_capacity(contract: &ember_core::GraphContract, plan:
 /// smallest declared bucket that can, or split the window when no bucket is
 /// that wide.
 ///
-/// The serve ladder chooses a bucket by its name (`prefill256` holds 256
-/// tokens), but the graph the package actually exported stages only the rows
-/// its self-contained buffer can hold. In the narrow-capture
-/// package that `prefill256` holds 133 rows; every prompt of 134 or more
-/// tokens overflowed it, and the sampler's fail-closed return became an
-/// anonymous HTTP 500 the full-run receipt: all 58 prefill failures are
-/// >=134 prompt tokens, all 1261 completions <=133).
 ///
 /// Only a window the named graph cannot hold is changed, so a package whose
 /// buffers match its names keeps its exact ladder.
@@ -55,24 +108,39 @@ pub(super) fn fit_prefill_windows(
     start_offset: usize,
     media: bool,
 ) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
-    let mut buckets: Vec<(usize, String)> = pkg
-        .model
-        .graphs
-        .iter()
-        .filter(|graph| graph.kind == kind::PREFILL)
-        .filter(|graph| !media || !crate::prefill_policy::is_piped_prefill(&graph.name))
-        .filter_map(|graph| {
-            prefill_graph_capacity(graph, plan)
-                .filter(|capacity| *capacity > 0)
-                .map(|capacity| (capacity, graph.name.clone()))
-        })
-        .collect();
-    buckets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let widest = buckets.last().map_or(0, |(capacity, _)| *capacity);
+    let terminals = TerminalIndex::new(&pkg.model.graphs);
+    let buf_caps = BufferCapacityIndex::new(plan);
+    let mut cached_buckets: Option<Vec<(usize, String)>> = None;
+    let build_buckets = || {
+        let mut buckets: Vec<(usize, String)> = pkg
+            .model
+            .graphs
+            .iter()
+            .filter(|graph| terminals.is_ladder_prefill(graph))
+            .filter(|graph| !media || !crate::prefill_policy::is_piped_prefill(&graph.name))
+            .filter_map(|graph| {
+                buf_caps
+                    .prefill_graph_capacity(graph)
+                    .filter(|capacity| *capacity > 0)
+                    .map(|capacity| (capacity, graph.name.clone()))
+            })
+            .collect();
+        buckets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        buckets
+    };
+    let mut graphs_by_name: std::collections::HashMap<
+        &str,
+        &ember_core::GraphContract,
+        FxBuildHasher,
+    > = std::collections::HashMap::with_capacity_and_hasher(pkg.model.graphs.len(), FxBuildHasher);
+    for graph in &pkg.model.graphs {
+        graphs_by_name.entry(graph.name.as_str()).or_insert(graph);
+    }
     let mut out_names = Vec::with_capacity(names.len());
     let mut out_windows = Vec::with_capacity(names.len());
     let mut staged = start_offset;
     for (index, name) in names.iter().enumerate() {
+        let contract = graphs_by_name.get(*name).copied();
         let window = match windows.get(index).copied().flatten() {
             Some(window) => Some(window),
             None => {
@@ -81,12 +149,12 @@ pub(super) fn fit_prefill_windows(
                 // that window here so a graph narrower than its name is fitted
                 // too; otherwise a windowless `prefill256` silently stages the
                 // whole 134-token prompt into a 133-token buffer.
-                let Some(contract) = pkg.model.graphs.iter().find(|g| g.name == *name) else {
+                let Some(contract) = contract else {
                     out_names.push((*name).to_string());
                     out_windows.push(None);
                     continue;
                 };
-                if contract.kind != kind::PREFILL {
+                if !kind::is_prefill(contract.kind) {
                     out_names.push((*name).to_string());
                     out_windows.push(None);
                     continue;
@@ -110,12 +178,12 @@ pub(super) fn fit_prefill_windows(
         };
         staged = staged.max(end);
         let len = end.saturating_sub(start);
-        let Some(contract) = pkg.model.graphs.iter().find(|graph| graph.name == *name) else {
+        let Some(contract) = contract else {
             out_names.push((*name).to_string());
             out_windows.push(Some((start, end)));
             continue;
         };
-        let capacity = prefill_graph_capacity(contract, plan).unwrap_or(len);
+        let capacity = buf_caps.prefill_graph_capacity(contract).unwrap_or(len);
         if capacity == 0 || len <= capacity {
             out_names.push((*name).to_string());
             out_windows.push(Some((start, end)));
@@ -123,6 +191,8 @@ pub(super) fn fit_prefill_windows(
         }
         // The named graph is narrower than its window. Prefer one wider
         // bucket; only when the package declares none split at the widest.
+        let buckets = cached_buckets.get_or_insert_with(build_buckets);
+        let widest = buckets.last().map_or(0, |(capacity, _)| *capacity);
         if let Some((_, chosen)) = buckets.iter().find(|(capacity, _)| *capacity >= len) {
             out_names.push(chosen.clone());
             out_windows.push(Some((start, end)));
@@ -150,13 +220,25 @@ pub(super) fn fit_prefill_windows(
             at += want;
         }
     }
-    avoid_prefill256_final(
-        &pkg.model.graphs,
-        plan,
-        &buckets,
-        prompt_len,
+    if crate::prefill_policy::avoid_prefill256_final() {
+        let buckets = cached_buckets.get_or_insert_with(build_buckets);
+        avoid_prefill256_final(
+            &pkg.model.graphs,
+            plan,
+            buckets,
+            prompt_len,
+            &mut out_names,
+            &mut out_windows,
+        );
+    }
+    terminal::defer_to_terminal_indexed(
+        pkg,
+        &terminals,
+        &buf_caps,
+        &graphs_by_name,
         &mut out_names,
         &mut out_windows,
+        media,
     );
     Ok((out_names, out_windows))
 }
@@ -184,7 +266,7 @@ pub(super) fn avoid_prefill256_final(
     let Some(index) = names.iter().rposition(|name| {
         graphs
             .iter()
-            .any(|graph| graph.name == *name && graph.kind == kind::PREFILL)
+            .any(|graph| graph.name == *name && kind::is_prefill(graph.kind))
     }) else {
         return;
     };
@@ -225,7 +307,7 @@ pub(super) fn avoid_prefill256_final(
 /// The grammar buffers must be declared at the indexing the stager writes them
 /// at: `admission_grammar_mask`/`admission_grammar_enabled` are `ActiveRow`
 /// (one row per active lane), `sampling_grammar_mask` is `RequestRow` (one row
-/// per request slot. Measured on every latest package's contract.
+/// per request slot). Measured on every packaged-latest package's contract.
 ///
 /// A package that binds either buffer at another indexing would receive the
 /// mask at another lane's or slot's row - a stale constraint that no shape check
@@ -234,6 +316,11 @@ pub(super) fn check_grammar_indexing(model: &ModelContract) -> Result<()> {
     use ember_core::contract::indexing_name;
     use ember_core::stage_contract::{grammar_input, indexing, GrammarInput};
     for graph in &model.graphs {
+        // A graph outside every served family is present/not used and never
+        // staged, so its input indexing cannot corrupt a frame.
+        if !ember_core::is_served_graph_name(&graph.name) {
+            continue;
+        }
         for input in &graph.inputs {
             // Classify by the declared source and the graph's operation, not by
             // buffer name: a renamed buffer reaches the same stager and must
@@ -315,13 +402,13 @@ pub(super) fn check_grammar_writes(launches: &[(&str, bool, bool, bool)]) -> Res
 ///
 /// `None` when the package declares no `request_pending_token`, or the slot is
 /// outside the declared buffer; such a package cannot have this output page.
-pub(super) fn sampler_sentinel_write(plan: &LoadPlan, launch: usize, slot: i64) -> Option<FrameWrite> {
-    let buffer = plan
-        .buffers
-        .iter()
-        .find(|b| b.name == "request_pending_token")?;
+pub(super) fn sampler_sentinel_write_for_capacity(
+    capacity: u64,
+    launch: usize,
+    slot: i64,
+) -> Option<FrameWrite> {
     let offset = u64::try_from(slot).ok()?.checked_mul(8)?;
-    if offset.checked_add(8)? > buffer.capacity {
+    if offset.checked_add(8)? > capacity {
         return None;
     }
     Some(FrameWrite {
@@ -335,6 +422,18 @@ pub(super) fn sampler_sentinel_write(plan: &LoadPlan, launch: usize, slot: i64) 
         synchronous: false,
         stream: None,
     })
+}
+
+pub(super) fn sampler_sentinel_write(
+    plan: &LoadPlan,
+    launch: usize,
+    slot: i64,
+) -> Option<FrameWrite> {
+    let buffer = plan
+        .buffers
+        .iter()
+        .find(|b| b.name == "request_pending_token")?;
+    sampler_sentinel_write_for_capacity(buffer.capacity, launch, slot)
 }
 
 /// Whether a graph binds the sampler output page as a *host input*. Such a
@@ -366,11 +465,6 @@ pub(crate) fn consumes_pending_page(contract: &ember_core::GraphContract) -> boo
         ) && contract.pending_token.as_deref() == Some("request_pending_token"))
 }
 
-/// The ladder with the request's grammar: `Some((mask_words, enabled))` stages
-/// the real packed mask row and the enable flag through every launch the ladder
-/// builds (init admission and prefill chunks alike), so the last prefill
-/// chunk's sample is constrained from token 0. `None` is byte-identical to the
-/// ladder without a grammar.
 #[allow(clippy::too_many_arguments)]
 pub fn ladder_with_grammar(
     pkg: &PackageContracts,
@@ -387,6 +481,7 @@ pub fn ladder_with_grammar(
 ) -> Result<(Frame, Vec<Report>)> {
     ladder_with_audio_and_grammar(
         pkg, plan, names, ids, resume, budget, sampling, images, None, windows, placement, grammar,
+        1,
     )
 }
 
@@ -406,7 +501,39 @@ pub fn ladder_with_audio(
     placement: Placement,
 ) -> Result<(Frame, Vec<Report>)> {
     ladder_with_audio_and_grammar(
-        pkg, plan, names, ids, resume, budget, sampling, images, audio, windows, placement, None,
+        pkg, plan, names, ids, resume, budget, sampling, images, audio, windows, placement, None, 1,
+    )
+}
+
+/// Stage a text ladder whose first launch carries `first_sequence`, not 1.
+///
+#[allow(clippy::too_many_arguments)]
+pub fn ladder_at_sequence(
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    names: &[&str],
+    ids: &[u32],
+    resume: Option<Resume>,
+    budget: u32,
+    sampling: &ember_core::stage::Sampling,
+    windows: &[Option<(usize, usize)>],
+    placement: Placement,
+    first_sequence: i64,
+) -> Result<(Frame, Vec<Report>)> {
+    ladder_with_audio_and_grammar(
+        pkg,
+        plan,
+        names,
+        ids,
+        resume,
+        budget,
+        sampling,
+        &[],
+        None,
+        windows,
+        placement,
+        None,
+        first_sequence.max(1),
     )
 }
 
@@ -424,6 +551,7 @@ pub(super) fn ladder_with_audio_and_grammar(
     windows: &[Option<(usize, usize)>],
     placement: Placement,
     grammar: Option<(&[u32], bool)>,
+    first_sequence: i64,
 ) -> Result<(Frame, Vec<Report>)> {
     if let Some(audio) = audio {
         validate_audio_request(pkg, plan, ids, audio)?;
@@ -462,11 +590,27 @@ pub(super) fn ladder_with_audio_and_grammar(
             pkg.path.display()
         );
     }
-    let mut writes: Vec<FrameWrite> = Vec::new();
-    let mut reports = Vec::new();
+    let mut writes: Vec<FrameWrite> = Vec::with_capacity(names.len() * 8);
+    let mut reports = Vec::with_capacity(names.len());
     let mut decode = 0usize;
     // Vision launches come in the same order as the images they stage.
     let mut vision_seen = 0usize;
+    let mut feature_offset: i64 = 0;
+    let mut prefill_token_ids_staged: usize = 0;
+    let mut contracts_by_name: std::collections::HashMap<&str, &ember_core::GraphContract> =
+        std::collections::HashMap::with_capacity(contracts.len());
+    for contract in contracts {
+        contracts_by_name
+            .entry(contract.name.as_str())
+            .or_insert(contract);
+    }
+    let image_token = frontend
+        .image
+        .and_then(|i| i.image_token_id)
+        .or(model.frontend.image_token.map(|t| t as u32))
+        .unwrap_or(ember_core::stage::IMAGE_TOKEN);
+    let audio_token = model.audio.as_ref().map_or(0, |a| a.audio_token);
+    let eos_count = placement.eos_count.unwrap_or(frontend.eos_token_ids.len());
     // The prompt length is where the first decode step starts; a prefix cache would
     // start it at the cached endpoint instead.
     let prompt_len = ids.len();
@@ -502,12 +646,15 @@ pub(super) fn ladder_with_audio_and_grammar(
                 .flatten()
                 .map(|(a, b)| b.saturating_sub(a) as u64)
                 .or_else(|| {
-                    name.strip_prefix("prefill")
+                    crate::prefill_policy::prefill_rung_tail(name)
                         .and_then(|d| d.parse::<u64>().ok())
                 })
         })
         .max();
-    let staged = chunked.unwrap_or(prompt_len as u64);
+    // A full hit (`kind::RESUME`) stages no prompt token at all: the restore
+    // supplied every one, so the prompt is not measured against the buffer.
+    let full_hit = resume.is_some_and(|r| r.prefix_len == prompt_len);
+    let staged = chunked.unwrap_or(if full_hit { 0 } else { prompt_len as u64 });
     if limit > 0 && staged > limit {
         return Err(anyhow::Error::new(ContextStage {
             prompt: prompt_len as u64,
@@ -540,7 +687,8 @@ pub(super) fn ladder_with_audio_and_grammar(
         placement.backed_pages,
         &placement.pages,
     )?;
-    if std::env::var("EMBER_TRACE_LADDER").is_ok() {
+    let trace_ladder = std::env::var("EMBER_TRACE_LADDER").is_ok();
+    if trace_ladder {
         serve_out!(
             "[    OK    ] Pages.   prompt {prompt_len} + budget {} at {} tokens/page -> \
              {} page(s) {}..{}",
@@ -561,9 +709,9 @@ pub(super) fn ladder_with_audio_and_grammar(
     // neither in a grammar request) would otherwise sample against stale bytes.
     let mut grammar_launches: Vec<(&str, bool, bool, bool)> = Vec::new();
     for (launch, name) in names.iter().enumerate() {
-        let contract = contracts
-            .iter()
-            .find(|c| &c.name == name)
+        let contract = contracts_by_name
+            .get(name.as_str())
+            .copied()
             .with_context(|| {
                 format!(
                     "the package declares no graph named {name}; it has {}",
@@ -580,16 +728,16 @@ pub(super) fn ladder_with_audio_and_grammar(
             .kind
         {
             kind::INIT => (&[], 0, 0, false),
-            kind::PREFILL | kind::SCORED_PREFILL => {
+            kind::PREFILL | kind::TERMINAL_PREFILL | kind::SCORED_PREFILL => {
                 // A window given by the ladder wins over the bucket: a publisher
                 // splits its prompt where its snapshot is worth taking, and that
                 // point is not a bucket boundary (44 of 53 tokens here).
                 let (start, end) = match windows.get(launch).copied().flatten() {
                     Some((a, b)) => (a.min(ids.len()), b.min(ids.len())),
                     None => {
-                        let start = if contract.kind == kind::PREFILL {
+                        let start = if kind::is_prefill(contract.kind) {
                             let cached = resume.map_or(0, |r| r.prefix_len);
-                            (cached + prefill_start(&writes, ids.len())).min(ids.len())
+                            (cached + prefill_token_ids_staged.min(ids.len())).min(ids.len())
                         } else {
                             0
                         };
@@ -630,6 +778,19 @@ pub(super) fn ladder_with_audio_and_grammar(
                 resume.map_or(prompt_len as i64, |r| r.prefix_len as i64),
                 false,
             ),
+            // A full hit's first token: the restore supplied the whole prompt,
+            // so the resume launch stages no tokens and samples at the prompt's
+            // end. Any other prefix would sample from a state that has not
+            // consumed the prompt.
+            kind::RESUME => {
+                let restored = resume.map_or(0, |r| r.prefix_len);
+                anyhow::ensure!(
+                    restored == prompt_len,
+                    "graph {name} resumes a whole prompt, but {restored} of {prompt_len} \
+                     tokens were restored"
+                );
+                (&[], prompt_len, prompt_len as i64, true)
+            }
             // The vision graph reads the image's tensors and a scalar slot; it
             // carries no tokens of its own, and it runs before the prefill that
             // references the features it produced.
@@ -638,7 +799,7 @@ pub(super) fn ladder_with_audio_and_grammar(
                 anyhow::bail!("graph {name} has operation {other}, which the ladder does not place")
             }
         };
-        if std::env::var("EMBER_TRACE_LADDER").is_ok() {
+        if trace_ladder {
             serve_out!(
                 "[    OK    ] Ladder.  {:<18} kind {:<2} tokens {}..{} ({}), consumed {consumed}",
                 contract.name,
@@ -657,7 +818,7 @@ pub(super) fn ladder_with_audio_and_grammar(
             padded_submission_rows: false,
             slot: placement.slot,
             generation: resume.map_or(1, |r| r.generation),
-            seq: launch as i64 + 1,
+            seq: first_sequence + launch as i64,
             tokens,
             prompt: ids,
             positions_start,
@@ -697,26 +858,18 @@ pub(super) fn ladder_with_audio_and_grammar(
             },
             // Features accumulate across images: image k's tokens point into the
             // slot at the offset the previous images filled.
-            feature_offset: images
-                .iter()
-                .take(vision_seen)
-                .map(|i| i.image_tokens as i64)
-                .sum(),
-            image_token: frontend
-                .image
-                .and_then(|i| i.image_token_id)
-                .or(model.frontend.image_token.map(|t| t as u32))
-                .unwrap_or(ember_core::stage::IMAGE_TOKEN),
+            feature_offset,
+            image_token,
             audio,
             audio_feature_slot: placement.audio_feature_slot,
             audio_feature_offset: 0,
-            audio_token: model.audio.as_ref().map_or(0, |a| a.audio_token),
+            audio_token,
             sampling,
             max_new_tokens: budget,
             // The package's own stop ids: staging none lets a request that reaches
             // its natural end run on to the token budget.
             eos_ids: &frontend.eos_token_ids,
-            eos_count: placement.eos_count.unwrap_or(frontend.eos_token_ids.len()),
+            eos_count,
             sample,
             grammar,
         };
@@ -757,15 +910,15 @@ pub(super) fn ladder_with_audio_and_grammar(
             ));
         }
         let (prompt_start, prompt_end) = match contract.kind {
-            kind::PREFILL | kind::SCORED_PREFILL => {
+            kind::PREFILL | kind::TERMINAL_PREFILL | kind::SCORED_PREFILL => {
                 (positions_start, positions_start + tokens.len())
             }
             _ => (0, 0),
         };
         reports.push(Report {
             graph: name.to_string(),
-            bytes: planned.total_bytes(),
-            skipped: planned.skipped.clone(),
+            #[cfg(test)]
+            skipped: planned.skipped,
             sample,
             pending_input: consumes_pending_page(contract),
             prompt_start,
@@ -774,8 +927,16 @@ pub(super) fn ladder_with_audio_and_grammar(
             sequence: ctx.seq,
             boundary: (contract.kind == kind::SNAPSHOT).then_some(consumed.max(0) as usize),
         });
+        for write in &planned.writes {
+            if write.buffer == "token_ids" {
+                prefill_token_ids_staged += write.len / 8;
+            }
+        }
         writes.extend(planned.writes);
         if contract.kind == kind::VISION {
+            if let Some(img) = launcher {
+                feature_offset += img.image_tokens as i64;
+            }
             vision_seen += 1;
         }
         if contract.kind == kind::DECODE {
@@ -789,14 +950,7 @@ pub(super) fn ladder_with_audio_and_grammar(
     // the fail-closed sentinel there before the launch so a sampler that
     // publishes nothing leaves -1 instead of a stale id (or 0).
     for (launch, report) in reports.iter().enumerate() {
-        if !report.sample {
-            continue;
-        }
-        let consumes = contracts
-            .iter()
-            .find(|c| c.name == report.graph)
-            .is_some_and(consumes_pending_page);
-        if consumes {
+        if !report.sample || report.pending_input {
             continue;
         }
         if let Some(write) = sampler_sentinel_write(plan, launch, placement.slot) {
@@ -839,7 +993,7 @@ pub(super) fn ladder_with_vision<'a>(
             pkg.model
                 .graphs
                 .iter()
-                .any(|g| g.name == *name && g.kind == kind::PREFILL)
+                .any(|g| g.name == *name && kind::is_prefill(g.kind))
         })
         .unwrap_or(0);
     let mut insert_at = at;
@@ -899,19 +1053,6 @@ pub fn default_ladder_with_media(
 /// package names its graphs the same way (`init1`, `prefill128`, `decode1`), so
 /// the same policy applies. Graphs with `-no-mtp` twins are preferred in their
 /// plain form: the speculative path needs the runtime's own draft handling.
-/// Whether to leave the state-command graphs out of a ladder.
-///
-/// A foreign package whose maintenance graphs take a different command block than the
-/// one this runtime stages refuses its init with `INVALID_COMMAND`, and the request
-/// stops there before any model work happens. Skipping the state launches lets the
-/// prefill and decode (and, with an image, the vision launch) be exercised on their
-/// own, which is how the packager lane reproduces a vision report without that gate.
-/// It is a diagnostic, not a serving mode: the request's state row is then whatever
-/// the package wrote at load, so tokens from such a run must not be trusted.
-pub fn skip_state() -> bool {
-    std::env::var("EMBER_SKIP_STATE").is_ok()
-}
-
 pub fn default_ladder(
     pkg: &PackageContracts,
     prompt_len: usize,
@@ -921,12 +1062,10 @@ pub fn default_ladder(
     let contracts = &model.graphs;
     let has = |n: &str| contracts.iter().any(|c| c.name == n);
     let mut ladder = Vec::new();
-    if !skip_state() {
-        if has("init1") {
-            ladder.push("init1".to_string());
-        } else if let Some(c) = contracts.iter().find(|c| c.kind == kind::INIT) {
-            ladder.push(c.name.clone());
-        }
+    if has("init1") {
+        ladder.push("init1".to_string());
+    } else if let Some(c) = contracts.iter().find(|c| c.kind == kind::INIT) {
+        ladder.push(c.name.clone());
     }
     // The smallest prefill bucket that holds the prompt, falling back to the
     // largest one when the prompt exceeds every bucket (the prefill then splits
@@ -946,17 +1085,6 @@ pub fn default_ladder(
     // One snapshot graph, used to close the request too: the higher-numbered ones
     // are wider-batch twins of the same operation.
     let snapshot = smallest_twin(contracts, kind::SNAPSHOT);
-    if skip_state() {
-        if let Some(name) = contracts
-            .iter()
-            .find(|c| c.kind == kind::DECODE && !inert_audio_graph(model, c))
-        {
-            for _ in 0..budget.saturating_sub(1) {
-                ladder.push(name.name.clone());
-            }
-        }
-        return Ok(ladder);
-    }
     if let Some(name) = snapshot.clone() {
         ladder.push(name);
     }
@@ -979,4 +1107,3 @@ pub fn default_ladder(
     }
     Ok(ladder)
 }
-

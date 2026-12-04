@@ -43,51 +43,6 @@ use super::*;
             WireProtocol::Messages
         );
     }
-
-    #[test]
-    fn auth_accepts_bearer_and_anthropic_key_and_requires_agreement() {
-        assert_eq!(authorize(WireProtocol::Chat, None, None, None), Ok(()));
-        assert_eq!(
-            authorize(WireProtocol::Chat, Some("k"), Some("Bearer k"), None),
-            Ok(())
-        );
-        let error =
-            authorize(WireProtocol::Chat, Some("k"), Some("Bearer nope"), None).unwrap_err();
-        assert_eq!(error, openai_error(401, "missing or invalid API key"));
-        // Anthropic accepts x-api-key alone.
-        assert_eq!(
-            authorize(WireProtocol::Messages, Some("k"), None, Some("k")),
-            Ok(())
-        );
-        // ... and both must match when both are supplied.
-        assert!(authorize(
-            WireProtocol::Messages,
-            Some("k"),
-            Some("Bearer nope"),
-            Some("k")
-        )
-        .is_err());
-        // A non-Bearer Authorization header is invalid even with a good x-api-key.
-        assert!(authorize(
-            WireProtocol::Messages,
-            Some("k"),
-            Some("Basic k"),
-            Some("k")
-        )
-        .is_err());
-        // OpenAI routes ignore x-api-key.
-        assert!(authorize(WireProtocol::Chat, Some("k"), None, Some("k")).is_err());
-        assert_eq!(
-            authorize(WireProtocol::Ollama, Some("k"), Some("Bearer k"), None),
-            Ok(())
-        );
-        // Discovery auth errors keep the OpenAI envelope, not {"error":...}.
-        assert_eq!(
-            authorize(WireProtocol::Ollama, Some("k"), Some("Bearer nope"), None).unwrap_err(),
-            openai_error(401, "missing or invalid API key")
-        );
-    }
-
     #[test]
     fn the_files_paths_use_the_anthropic_envelope_on_both_spellings() {
         for path in [

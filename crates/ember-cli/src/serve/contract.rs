@@ -23,6 +23,10 @@ impl Serving {
         pooled_pages: &[i32],
         prof: &mut crate::profile::Profile,
         session_boundary: usize,
+        // The request's `--exact-continue` render evidence
+        // (`ChatInput::exact_end_ok`): the ladder may checkpoint the prompt's
+        // exact end instead of the session split.
+        exact_end_ok: bool,
         test: TestControls,
     ) -> Result<StagedContract> {
         let budget = budget.max(1) as u32;
@@ -76,6 +80,7 @@ impl Serving {
             !self.mtp,
             !self.world,
             session_boundary,
+            exact_end_ok,
             test.bypasses_cache(),
             // This path runs the whole planned ladder, decodes included.
             true,
@@ -85,12 +90,11 @@ impl Serving {
         if let Some(script) = self.scripted.as_mut() {
             script.prefill_graphs = names.clone();
         }
-        if std::env::var("EMBER_TRACE_LADDER").is_ok() {
+        if super::trace_ladder_enabled() {
             serve_err!(
-                "[ladder] budget={budget} tokens={} images={} state_skipped={} -> {:?}",
+                "[ladder] budget={budget} tokens={} images={} -> {:?}",
                 ids.len(),
                 images.len(),
-                crate::contract_stage::skip_state(),
                 names
             );
         }
@@ -124,6 +128,12 @@ impl Serving {
         // Build the ladder before touching device state: `ContextStage` is a
         // request refusal and must not depend on a strict clear or page-table
         // write having happened first.
+        // `--snapshot-overflow`: a hit on a virtual row stages its restore
+        // through the turn's own destination row (`stage_overflow_restore`);
+        // the request keeps the entry's virtual slot for its finalizer.
+        // Hoisted above the plan borrow: the translation needs `&mut self`.
+        let mut staged = *resume;
+        self.stage_overflow_restore(&mut staged);
         let (frame, reports) = {
             let plan = self.load_plan();
             crate::contract_stage::ladder_with_audio(
@@ -131,7 +141,7 @@ impl Serving {
                 plan,
                 &refs,
                 ids,
-                Some(*resume),
+                Some(staged),
                 budget,
                 sampling,
                 images,
@@ -165,6 +175,7 @@ impl Serving {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_contract(
         &mut self,
+        request_id: &str,
         ids: &[u32],
         budget: i64,
         policy: EosPolicy,
@@ -186,6 +197,9 @@ impl Serving {
         // Re-planning the request after a refused restore stages the same
         // ladder shape, so it needs the same store boundary.
         session_boundary: usize,
+        // The same request's `--exact-continue` render evidence, for the same
+        // re-plan.
+        exact_end_ok: bool,
         // The request-level test switches. `forces_dense` suppresses the
         // one-lane arm calibration below: a request forced onto the dense arm
         // for a test must not feed its timing into the next request's choice.
@@ -196,6 +210,13 @@ impl Serving {
         // decode run inside this call. Publish the entry, then every launch and
         // decode round below, so a peer at the plan board sees a live rank.
         self.note_plan_progress();
+        // The one-lane dense sample must come from a request that could
+        // actually take either arm. A test-forced dense request and a request
+        // whose sampling the catalog's speculative sampler cannot run are both
+        // routed dense before the arm decision; feeding their dense step to the
+        // arm table would price a choice those requests never make. Computed
+        // once: the token loop must not re-read the catalog per launch.
+        let dense_calibration = !test.forces_dense() && self.mtp_sampling_supported(sampling);
         #[cfg(test)]
         if let Some(script) = self.scripted.as_mut() {
             script.seen_images = images.len();
@@ -204,30 +225,63 @@ impl Serving {
             let mut stopped = script.stopped;
             let cache_boundary = script.cache_boundary;
             let mut holdback = TokenHoldback::new(token_stops);
+            // Logprob replay models the device rows: an EOS is sampled but
+            // has no published token or logprob entry.
+            let logprob_rows = logprob_request.is_some();
+            let mut logprob_entries = Vec::new();
+            let mut generated = 0usize;
             for token in script.tokens.clone() {
                 self.note_plan_progress();
+                generated += 1;
+                if logprob_rows && self.eos.contains(&token) {
+                    if policy.suppresses(generated - 1) {
+                        continue;
+                    }
+                    stopped = true;
+                    break;
+                }
+                let entry = logprob_rows.then(|| TokenLogprob {
+                    token,
+                    logprob: 0.0,
+                    top: Vec::new(),
+                });
                 // The scripted ladder stands in for the device sampler, so it
                 // applies the same official hold-back the real append path
                 // uses. A token stop therefore never reaches the sink, and a
                 // cross-step sequence needs no truncation of `out`.
-                let (visible, matched) = holdback.push(token, None);
-                append_answer_tokens(&mut out, None, visible);
-                if matched {
+                if holdback.push_into(
+                    token,
+                    entry,
+                    &mut out,
+                    logprob_rows.then_some(&mut logprob_entries),
+                ) {
                     stopped = true;
                     break;
                 }
-                on_token(&out, &[])?;
+                on_token(&out, &logprob_entries).map_err(|error| {
+                    CutCheckpoint {
+                        cache_boundary,
+                        resume,
+                        hit_refused: false,
+                    }
+                    .on_write_error(error)
+                })?;
             }
-            let released = holdback.finish();
-            if !released.is_empty() {
-                append_answer_tokens(&mut out, None, released);
-                on_token(&out, &[])?;
+            if holdback.finish_into(&mut out, logprob_rows.then_some(&mut logprob_entries)) > 0 {
+                on_token(&out, &logprob_entries).map_err(|error| {
+                    CutCheckpoint {
+                        cache_boundary,
+                        resume,
+                        hit_refused: false,
+                    }
+                    .on_write_error(error)
+                })?;
             }
             return Ok(ContractRun {
-                out: out.clone(),
+                generated: if logprob_rows { generated } else { out.len() },
+                out,
                 stopped,
-                logprob_entries: Vec::new(),
-                generated: out.len(),
+                logprob_entries,
                 cache_boundary,
                 forced_steps: Vec::new(),
                 resume,
@@ -266,10 +320,6 @@ impl Serving {
         // launch loop); the caller must use the returned value, not the admitted
         // one, for its finalizer.
         let mut resume = resume;
-        if std::env::var("EMBER_TRACE_STATE").is_ok() {
-            let mc = crate::session::read_i64s(&self.s, "memory_capacity", 2).ok();
-            serve_err!("[ state ] at request time memory_capacity={mc:?}");
-        }
         // A launch that reports the package's own validation failure is retried once,
         // from the ladder's init: the failure is a device-side read of state a previous
         // process left in the arena (the VAs are fixed, so the same address comes back),
@@ -299,7 +349,6 @@ impl Serving {
         let mut stopped = false;
         let mut forced_steps: Vec<ForcedStep> = Vec::new();
         let mut forced_at = 0usize;
-        let (mut prefill_s, mut decode_s) = (0.0f64, 0.0f64);
         // Media requests carry an image span, and the lane kernel's
         // ImageRightContext argument is int32 where this package stages int64;
         // only the text-only graph variant passes a null span. Audio has no span.
@@ -307,6 +356,11 @@ impl Serving {
         // breaks the launch walk (nothing after it may run on that state) and
         // re-plans below.
         let mut refused: Option<StateTransferRefusal> = None;
+        let mut launch_index = fr.launch_index();
+        let mut extra_writes: Vec<ember_core::FrameWrite> = Vec::with_capacity(4);
+        let skip_staging = std::env::var_os("EMBER_SKIP_STAGING").is_some();
+        let trace_resume = std::env::var("EMBER_TRACE_RESUME").is_ok();
+        let trace_words = std::env::var("EMBER_TRACE_WORDS").ok();
         'attempts: loop {
             let mut failed = false;
             // A retry re-runs the ladder from init; do not carry forced progress
@@ -344,6 +398,7 @@ impl Serving {
                 } else {
                     None
                 };
+                extra_writes.clear();
                 if words > 0 {
                     if let Some(lane) = grammar.as_mut() {
                         if lane.complete {
@@ -351,17 +406,17 @@ impl Serving {
                             break;
                         }
                         if admission {
-                            fr.writes.push(crate::grammar_serve::admission_mask_write(
+                            extra_writes.push(crate::grammar_serve::admission_mask_write(
                                 k,
                                 0,
                                 words,
                                 lane.launch_mask(),
                             ));
-                            fr.writes
+                            extra_writes
                                 .push(crate::grammar_serve::admission_enabled_write(k, 0, true));
                         }
                         if sampling_launch {
-                            fr.writes.push(crate::grammar_serve::mask_write(
+                            extra_writes.push(crate::grammar_serve::mask_write(
                                 k,
                                 0,
                                 words,
@@ -369,17 +424,15 @@ impl Serving {
                             ));
                         }
                     } else {
-                        let disabled = crate::grammar_serve::disabled_mask(words);
                         if admission {
-                            fr.writes.push(crate::grammar_serve::admission_mask_write(
-                                k, 0, words, &disabled,
-                            ));
-                            fr.writes
+                            extra_writes
+                                .push(super::prefill::disabled_admission_mask_write(k, 0, words));
+                            extra_writes
                                 .push(crate::grammar_serve::admission_enabled_write(k, 0, false));
                         }
                         if sampling_launch {
-                            fr.writes
-                                .push(crate::grammar_serve::mask_write(k, 0, words, &disabled));
+                            extra_writes
+                                .push(crate::grammar_serve::disabled_mask_write(k, 0, words));
                         }
                     }
                 }
@@ -389,19 +442,32 @@ impl Serving {
                 // before the launch.
                 if let Some(token) = forced_input {
                     if let Some(write) = forced_pending_token_write(&self.s.plan, k, 0, token) {
-                        fr.writes.push(write);
+                        extra_writes.push(write);
                     }
                 }
                 // Keep every source alive until the stream drains: asynchronous copies
                 // retain their host pointers. Same-stream FIFO preserves staging order.
-                let writes = unskipped(fr.block(k), &self.s.dir);
-                let counts = staging::stage_launch_block(
-                    &writes,
+                self.wave_resident.invalidate();
+                let base_indices = launch_index.indices(k);
+                let mut stage_writes = Vec::with_capacity(base_indices.len() + extra_writes.len());
+                unskipped_into(
+                    base_indices
+                        .iter()
+                        .map(|&i| &fr.writes[i])
+                        .chain(extra_writes.iter()),
+                    &self.s.dir,
+                    skip_staging,
+                    &mut stage_writes,
+                );
+                let mut contract_stage = std::mem::take(&mut self.contract_stage);
+                let counts = staging::stage_launch_block_pinned(
+                    &mut contract_stage,
+                    &stage_writes,
                     k,
                     &report.graph,
                     forced_input.map_or(last_sample, i64::from),
-                    std::env::var("EMBER_TRACE_RESUME").is_ok(),
-                    |w| staging_va(w, &self.s.plan, &self.s.dir),
+                    trace_resume,
+                    |w| self.s.staging.staging_va(w),
                     |va, data, label| {
                         self.s
                             .cuda
@@ -409,78 +475,13 @@ impl Serving {
                             .with_context(|| format!("serve staging {label} at {va:#x}"))
                     },
                     || {
-                        self.s
-                            .cuda
-                            .stream_sync(self.stream)
+                        self.sync_stream_bounded("serve staging", None)
                             .context("serve staging stream")
                     },
-                )?;
+                );
+                self.contract_stage = contract_stage;
+                let counts = counts?;
                 htod += counts;
-                // The single-request path asks for the same staged-input dump the
-                // dense path has: without it a serial control cannot be diffed
-                // against a per-lane launch at the same step.
-                if crate::stage_dump::enabled() {
-                    crate::stage_dump::record(&self.s.plan, &writes);
-                    if let Some(contract) = self
-                        .contracts
-                        .model
-                        .graphs
-                        .iter()
-                        .find(|candidate| candidate.name == report.graph)
-                    {
-                        let lane = crate::contract_stage::BatchLane {
-                            slot: 0,
-                            state_slot: 1,
-                            generation: resume.generation,
-                            consumed: last_sample.max(0),
-                            pending: last_sample,
-                            tokens: Vec::new(),
-                            pages: Vec::new(),
-                            sampling: ember_core::stage::Sampling::default(),
-                            budget: 0,
-                        };
-                        if let Err(e) = crate::stage_dump::dump_launch(
-                            &report.graph,
-                            k as i64,
-                            &[lane],
-                            contract,
-                            &self.s.plan,
-                            &writes,
-                        ) {
-                            serve_err!("[  warn  ] stage dump: {e}");
-                        }
-                    }
-                }
-                // What the sampler will actually read, in the buffers the runtime owns:
-                // the values are not graph inputs on these packages, so a wrong or stale
-                // block here is invisible in the response until the text is nonsense.
-                if std::env::var("EMBER_TRACE_ADMISSION").is_ok() && k == 0 {
-                    let read = read_bytes(&self.s, "admission_parameters", 24);
-                    if let Err(e) = &read {
-                        serve_err!("[ admission ] read failed: {e}");
-                    }
-                    if let Ok(b) = read {
-                        let v: Vec<f32> = b
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|c| f32::from_le_bytes(*c))
-                            .collect();
-                        let top_k = read_i64s(&self.s, "admission_top_k", 1).ok();
-                        let budget = read_i64s(&self.s, "admission_max_new_tokens", 1).ok();
-                        let eos = read_i64s(&self.s, "admission_eos_token_ids", 4).ok();
-                        serve_err!(
-                            "[ admission ] params T={} top_p={} min_p={} rep={} pres={} freq={} \
-                         top_k={top_k:?} budget={budget:?} eos={eos:?}",
-                            v[0],
-                            v[1],
-                            v[2],
-                            v[3],
-                            v[4],
-                            v[5]
-                        );
-                    }
-                }
                 if matches!(report.graph.as_str(), g if g.starts_with("init") || g.starts_with("restore") || g.starts_with("snapshot"))
                 {
                     stage_state_words(&mut self.s, &report.graph, 0)?;
@@ -492,7 +493,7 @@ impl Serving {
                 // `EMBER_TRACE_WORDS=buffer[+off],...` prints what the launch will read,
                 // per launch: the state machine's arguments are written by the runtime and
                 // by earlier launches, so the value at instantiation proves nothing.
-                if let Ok(spec) = std::env::var("EMBER_TRACE_WORDS") {
+                if let Some(spec) = trace_words.as_deref() {
                     let mut line = format!("[ words ] {:<14}", report.graph);
                     for part in spec.split(',').filter(|p| !p.trim().is_empty()) {
                         let part = part.trim();
@@ -522,7 +523,6 @@ impl Serving {
                 let t_build = std::time::Instant::now();
                 let lane = lane_prefill_selected(
                     self.lane_attn_available,
-                    self.prefill_attn,
                     images.is_empty(),
                     &report.graph,
                 );
@@ -562,29 +562,17 @@ impl Serving {
                     )?;
                 }
                 let t_launch = std::time::Instant::now();
-                // Profiling (`EMBER_PROFILE`) puts a CUDA-event pair around this one
-                // launch: created here, destroyed here, on the success and the error
-                // path alike. A failed staging/build above creates none, so a request
-                // that fails cannot leak events; with profiling off nothing is created.
-                let events = if prof.enabled() {
-                    match (self.s.cuda.event_create(), self.s.cuda.event_create()) {
-                        (Ok(a), Ok(b)) => Some((a, b)),
-                        (a, b) => {
-                            if let Ok(a) = a {
-                                let _ = self.s.cuda.event_destroy(a);
-                            }
-                            if let Ok(b) = b {
-                                let _ = self.s.cuda.event_destroy(b);
-                            }
-                            None
-                        }
-                    }
+                // The always-on device/wall account puts a CUDA-event pair
+                // around this one launch; `EMBER_PROFILE` reads the same pair.
+                // A failed staging/build above creates none, so a request that
+                // fails cannot leak events; a CPU replay has no session and
+                // takes the plain path.
+                self.timeline_launch.set(None);
+                let events = if self.s.session.is_some() {
+                    self.arm_spec_launch_events()
                 } else {
                     None
                 };
-                if let Some((ev0, _)) = events {
-                    let _ = self.s.cuda.event_record(ev0, self.stream);
-                }
                 // The closing event is recorded only when the launch was accepted, and
                 // the result is kept so the pair is destroyed before it propagates.
                 let (engram_tokens, engram_live) =
@@ -602,10 +590,7 @@ impl Serving {
                     engram_live,
                 ) {
                     Ok(ticket) => {
-                        if let Some((_, ev1)) = events {
-                            let _ = self.s.cuda.event_record(ev1, self.stream);
-                        }
-                        match self.s.cuda.stream_sync(self.stream) {
+                        match self.sync_stream_bounded("serve launch", Some((report.frame, 0))) {
                             Ok(()) => (Ok(()), ticket),
                             // Keep the ticket for the `finish_engram_after`
                             // below: a failed wait still owns it.
@@ -614,28 +599,60 @@ impl Serving {
                     }
                     Err(error) => (Err(error), None),
                 };
+                self.timeline_launch.set(None);
                 let exec_sync_us = us(t_launch);
-                let gpu_us = match (events, launched.is_ok()) {
-                    (Some((ev0, ev1)), true) => self
-                        .s
-                        .cuda
-                        .event_elapsed_ms(ev0, ev1)
-                        .map(|ms| f64::from(ms) * 1000.0)
+                let events_ok = self.timeline_events_ok.get();
+                let gpu_us = match (&events, launched.is_ok(), events_ok) {
+                    (Some((begin, end)), true, true) => end
+                        .elapsed_since(begin)
+                        .map(|ns| (ns / 1_000) as f64)
                         .unwrap_or(-1.0),
                     _ => -1.0,
                 };
-                if let Some((ev0, ev1)) = events {
-                    let _ = self.s.cuda.event_destroy(ev0);
-                    let _ = self.s.cuda.event_destroy(ev1);
+                let is_prefill = report.prompt_end > report.prompt_start;
+                if let Some((begin, end)) = events {
+                    if launched.is_ok() && events_ok {
+                        if let Some((device_us, wait_us)) = self.read_device_window(&begin, &end) {
+                            let wall_us = pre_stage_us
+                                .saturating_add(build_us)
+                                .saturating_add(exec_sync_us);
+                            self.record_round_perf(
+                                1,
+                                if is_prefill {
+                                    Shape::Prefill
+                                } else {
+                                    Shape::Dense
+                                },
+                                wall_us,
+                                device_us,
+                                wait_us,
+                            );
+                        }
+                        if let Some(prev) = self.retired_timeline_end.replace(end) {
+                            self.retire_event(prev);
+                        }
+                        self.retire_event(begin);
+                    } else {
+                        // The end event was never recorded (a refused launch)
+                        // or one of the pair was lost: the next launch must not
+                        // measure a gap from an unobserved graph.
+                        self.retired_timeline_end = None;
+                    }
                 }
                 self.finish_engram_after(launched)?;
+                if let Some(log) = self.step_log.as_mut() {
+                    if report.prompt_end > report.prompt_start {
+                        log.record_contract_prefill(
+                            &report.graph,
+                            report.prompt_start,
+                            report.prompt_end,
+                            us(t_stage),
+                            exec_sync_us,
+                        );
+                    }
+                }
                 if sampling_launch {
                     self.dump_logits()?;
-                }
-                if report.graph.starts_with("decode") {
-                    decode_s += t_launch.elapsed().as_secs_f64();
-                } else {
-                    prefill_s += t_launch.elapsed().as_secs_f64();
                 }
                 let t_read = std::time::Instant::now();
                 let mut dtoh_calls = 0u32;
@@ -649,13 +666,14 @@ impl Serving {
                 let transfer =
                     state_transfer_facts(&self.contracts.model.graphs, report, &resume, generated);
                 let read = || crate::session::read_record_header_at(&self.s, report.frame, 0);
-                // A state row this request would refuse is copied again before
-                // the status and the refusal below read it.
-                let header = match (read(), transfer) {
-                    (Ok(row), Some((kind, facts))) => {
-                        settle_state_transfer_row(kind, &resume, facts, row, read)
+                // A state row this request would refuse, or one whose header
+                // does not decode, is copied again before the status and the
+                // refusal below read it.
+                let header = match transfer {
+                    Some((kind, facts)) => {
+                        settle_state_transfer_row(kind, &resume, facts, read(), read)
                     }
-                    (header, _) => header,
+                    None => read(),
                 };
                 let record_status = header.as_ref().map_or(0, |r| r.status);
                 if record_status == 3 {
@@ -666,7 +684,7 @@ impl Serving {
                 // request's generation and submission sequence, the endpoint it
                 // consumed to, and the `-1` sentinel for the sampled id. The
                 // official runtime validates every init/restore/snapshot row this
-                // way (`helios/src/scheduler.rs:2381-2397`); Ember checked only
+                // way; Ember checked only
                 // `status == 3`, so a restore row left at another endpoint with
                 // status 2 passed and the suffix then prefilled at the wrong
                 // position. A refused restore is a refused hit, not
@@ -841,7 +859,7 @@ impl Serving {
                 };
                 dtoh_calls += 1;
                 let mut read_us = us(t_read);
-                if std::env::var("EMBER_TRACE_LADDER").is_ok() {
+                if super::trace_ladder_enabled() {
                     serve_err!("[ tok ] {toks:?} eos={:?}", self.eos);
                 }
                 if let Some(input) = forced_input {
@@ -870,9 +888,12 @@ impl Serving {
                     let mut matched_stop = false;
                     for (token, entry) in publication.tokens.into_iter().zip(publication.entries) {
                         consumed += 1;
-                        let (visible, matched) = holdback.push(token, Some(entry));
-                        append_answer_tokens(&mut out, Some(&mut logprob_entries), visible);
-                        if matched {
+                        if holdback.push_into(
+                            token,
+                            Some(entry),
+                            &mut out,
+                            Some(&mut logprob_entries),
+                        ) {
                             matched_stop = true;
                             break;
                         }
@@ -897,6 +918,12 @@ impl Serving {
                     );
                     (hit, sampled, hit || suppressed > 0)
                 };
+                // One dense single-request round. Its launch's device sample
+                // was recorded at the drain above and attaches here by
+                // reference; no per-token clock or event is added.
+                if report.graph.starts_with("decode") {
+                    self.note_round_journal_dense_single(request_id, resume.generation, sampled);
+                }
                 generated += sampled;
                 if out.len() != before {
                     if logprob_request.is_some() && logprob_entries.len() != out.len() {
@@ -905,7 +932,14 @@ impl Serving {
                         )
                         .into());
                     }
-                    on_token(&out, &logprob_entries)?;
+                    on_token(&out, &logprob_entries).map_err(|error| {
+                        CutCheckpoint {
+                            cache_boundary,
+                            resume,
+                            hit_refused,
+                        }
+                        .on_write_error(error)
+                    })?;
                 }
                 let sink_us = us(t_sink);
                 if hit_stop {
@@ -939,7 +973,7 @@ impl Serving {
                 if self.is_leader()
                     && self.mtp_catalog.is_some()
                     && report.graph.starts_with("decode")
-                    && !test.forces_dense()
+                    && dense_calibration
                 {
                     let kind = crate::mtp_serve::RoundKind::from_builds(
                         self.graph_builds.saturating_sub(builds_before),
@@ -981,7 +1015,7 @@ impl Serving {
                 // The record's token vector does not carry the token that ends the answer -
                 // the runtime treats it as finished rather than as content - so the pending
                 // slot is the other place it appears. Without this the answer continued past
-                // its own end marker into a made-up next turn ("...today? Human:...").
+                // its own end marker into a made-up next turn ("...today? Human: ...").
                 // Only a launch that actually samples publishes that slot: init, restore,
                 // snapshot, vision and intermediate prefill chunks leave the previous
                 // request's token in place. Using `report.sample` (rather than "the answer
@@ -1007,7 +1041,7 @@ impl Serving {
                         stopped = true;
                     }
                 }
-                if std::env::var("EMBER_TRACE_LADDER").is_ok() {
+                if super::trace_ladder_enabled() {
                     serve_out!(
                     "[    OK    ] Serve.  launch {}/{} {:<16} out={} pending={last_sample} rec={:?}",
                     k + 1,
@@ -1017,9 +1051,6 @@ impl Serving {
                     read_record_full(&self.s, 0).map(|r| (r.0, r.1, r.2, r.3, r.5))
                 );
                 }
-                // The launch that just ran publishes what it needs next; serve those
-                // rows now, so the next launch finds them in the row cache.
-                self.serve_ple();
                 // Only build the record when the profile is on: a disabled profile
                 // must not allocate a String per decoded token on the default path.
                 if prof.enabled() {
@@ -1052,6 +1083,7 @@ impl Serving {
                                 read_us,
                                 commit_us: 0,
                                 total_us: 0,
+                                ..crate::profile::StepRec::default()
                             }
                             .close(),
                         );
@@ -1114,9 +1146,11 @@ impl Serving {
                     &[],
                     prof,
                     session_boundary,
+                    exact_end_ok,
                     test,
                 )?;
                 fr = replanned;
+                launch_index = fr.launch_index();
                 reports = replanned_reports;
                 attempt = 0;
                 out.clear();
@@ -1127,8 +1161,6 @@ impl Serving {
                 stopped = false;
                 forced_at = 0;
                 forced_steps.clear();
-                prefill_s = 0.0;
-                decode_s = 0.0;
                 continue 'attempts;
             }
             if failed && out.is_empty() && attempt < 2 {
@@ -1146,25 +1178,23 @@ impl Serving {
                 logprob_entries.clear();
                 last_sample = -1;
                 stopped = false;
-                prefill_s = 0.0;
-                decode_s = 0.0;
                 continue 'attempts;
             }
             break 'attempts;
         }
-        self.metrics.prefill_seconds = prefill_s;
-        self.metrics.decode_seconds = decode_s;
         // A held suffix that never completed a client stop is content. Release
         // it before the caller renders the buffered body and before the final
         // SSE flush, keeping `out` and the logprob rows append-only and aligned.
-        let released = holdback.finish();
-        if !released.is_empty() {
-            if logprob_request.is_some() {
-                append_answer_tokens(&mut out, Some(&mut logprob_entries), released);
-            } else {
-                append_answer_tokens(&mut out, None, released);
-            }
-            on_token(&out, &logprob_entries)?;
+        let rows = logprob_request.is_some().then_some(&mut logprob_entries);
+        if holdback.finish_into(&mut out, rows) > 0 {
+            on_token(&out, &logprob_entries).map_err(|error| {
+                CutCheckpoint {
+                    cache_boundary,
+                    resume,
+                    hit_refused,
+                }
+                .on_write_error(error)
+            })?;
         }
         if let Some(forced) = forced {
             if forced_at != forced.tokens.len() {
@@ -1173,18 +1203,6 @@ impl Serving {
                     forced.tokens.len()
                 ))
                 .into());
-            }
-        }
-        if std::env::var("EMBER_TRACE_ADMISSION").is_ok() {
-            if let Ok(b) = read_bytes(&self.s, "admission_parameters", 24) {
-                let v: Vec<f32> = b
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect();
-                let top_k = read_i64s(&self.s, "admission_top_k", 1).ok();
-                serve_err!("[ admission ] after the ladder: params {v:?} top_k={top_k:?}");
             }
         }
         Ok(ContractRun {
@@ -1226,11 +1244,12 @@ pub(crate) struct ContractRun {
 /// their token from `request_pending_token`, so a padded cover launch
 /// (`decode16` with five live lanes) writes a 16-position grid, not five. A
 /// speculative graph hashes its packed target-row capacity, which its name
-/// declares (`packed-speculative{B}x{W}-drafts{D}-tokens{P}` writes `P` rows);
-/// the serial and packed-wave launch paths take the same
-/// `plan.named.graph.packed`. Every other consuming kind must declare the
-/// packed input; guessing another capacity would read ids the graph never
-/// wrote.
+/// declares (`packed-speculative{B}x{W}-drafts{D}-tokens{P}` and split
+/// `packed-verify{B}x{W}-drafts{D}-tokens{P}` write `P` rows; phase-1
+/// `packed-proposal*` runs no target Engram layers); the serial and
+/// packed-wave launch paths take the same `plan.named.graph.packed`. Every
+/// other consuming kind must declare the packed input; guessing another
+/// capacity would read ids the graph never wrote.
 pub(crate) fn engram_tokens_for(
     contracts: &crate::contract_stage::PackageContracts,
     plan: &ember_core::LoadPlan,
@@ -1247,8 +1266,11 @@ pub(crate) fn engram_tokens_for(
             if contract.kind != crate::contract_stage::kind::SPECULATIVE {
                 return None;
             }
-            ember_core::mtp::SpecGraph::from_name(graph)
-                .and_then(|spec| u64::try_from(spec.packed).ok())
+            ember_core::mtp::SpecGraph::from_any_name(graph).and_then(|(phase, spec)| {
+                matches!(phase, None | Some(ember_core::mtp::SplitPhase::Verify))
+                    .then(|| u64::try_from(spec.packed).ok())
+                    .flatten()
+            })
         })
         .or_else(|| crate::decode_batch::graph_width(graph).map(u64::from))
         .and_then(|rows| usize::try_from(rows).ok())

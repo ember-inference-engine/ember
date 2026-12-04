@@ -78,9 +78,40 @@ fn key(pointer: &crate::record::PointerRecord, record: &Loaded) -> Result<(i32, 
     Ok((allocation.device, allocation.base))
 }
 
-/// Build one buffer per recorded allocation. Deduplication already happened in
-/// the record, so this is a checked projection, not a regrouping.
-pub fn plan(record: &Loaded) -> Result<Vec<BufferPlan>> {
+/// O(A log A) sweep-line detector for same-device half-open interval overlaps
+/// matching `a.start < b.end && b.start < a.end` (including zero-length spans
+/// strictly inside a longer span). Callers fall back to the original pair loop
+/// only on the rare error path so error messages preserve exact first-pair order.
+fn has_device_overlap(spans: &mut [(i32, u64, u64)]) -> bool {
+    if spans.len() < 2 {
+        return false;
+    }
+    spans.sort_unstable();
+    let mut prev_dev = spans[0].0;
+    let mut max_end = spans[0].2;
+    let mut max_end_start = spans[0].1;
+    for &(dev, start, end) in &spans[1..] {
+        if dev != prev_dev {
+            prev_dev = dev;
+            max_end = end;
+            max_end_start = start;
+            continue;
+        }
+        if start < max_end && (max_end_start < start || end > start) {
+            return true;
+        }
+        if end > max_end {
+            max_end = end;
+            max_end_start = start;
+        }
+    }
+    false
+}
+
+/// Validate allocation counts, before-image lengths, range bounds, and
+/// non-overlapping recorded spans without cloning before-images or allocating
+/// per-byte coverage bitmaps.
+fn validate_allocations(record: &Loaded) -> Result<()> {
     if record.before.len() != record.record.allocations.len()
         || record.after.len() != record.record.allocations.len()
     {
@@ -91,7 +122,6 @@ pub fn plan(record: &Loaded) -> Result<Vec<BufferPlan>> {
             record.after.len()
         );
     }
-    let mut plans = Vec::with_capacity(record.record.allocations.len());
     for (index, allocation) in record.record.allocations.iter().enumerate() {
         let data = &record.before[index];
         if data.len() as u64 != allocation.captured {
@@ -102,19 +132,60 @@ pub fn plan(record: &Loaded) -> Result<Vec<BufferPlan>> {
                 allocation.captured
             );
         }
-        let mut covered = vec![false; allocation.captured as usize];
+        let captured = allocation.captured as usize;
         for range in &allocation.ranges {
             let start = range.offset as usize;
             let stop = start
                 .checked_add(range.length as usize)
                 .ok_or_else(|| anyhow::anyhow!("allocation {index}: range overflows"))?;
-            if stop > covered.len() {
+            if stop > captured {
                 bail!(
                     "allocation {index}: range {}+{} is outside captured",
                     range.offset,
                     range.length
                 );
             }
+        }
+    }
+    let allocations = &record.record.allocations;
+    let mut spans: Vec<(i32, u64, u64)> = allocations
+        .iter()
+        .map(|a| (a.device, a.base, a.base.saturating_add(a.captured)))
+        .collect();
+    if has_device_overlap(&mut spans) {
+        for (i, a) in allocations.iter().enumerate() {
+            for b in &allocations[i + 1..] {
+                if a.device == b.device
+                    && a.base < b.base.saturating_add(b.captured)
+                    && b.base < a.base.saturating_add(a.captured)
+                {
+                    bail!(
+                        "recorded allocations at {:#x}+{} and {:#x}+{} overlap on device {}; \
+                         they cannot be relocated independently",
+                        a.base,
+                        a.captured,
+                        b.base,
+                        b.captured,
+                        a.device
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build one buffer per recorded allocation. Deduplication already happened in
+/// the record, so this is a checked projection, not a regrouping.
+pub fn plan(record: &Loaded) -> Result<Vec<BufferPlan>> {
+    validate_allocations(record)?;
+    let mut plans = Vec::with_capacity(record.record.allocations.len());
+    for (index, allocation) in record.record.allocations.iter().enumerate() {
+        let data = &record.before[index];
+        let mut covered = vec![false; allocation.captured as usize];
+        for range in &allocation.ranges {
+            let start = range.offset as usize;
+            let stop = start + range.length as usize;
             covered[start..stop].fill(true);
         }
         plans.push(BufferPlan {
@@ -128,36 +199,19 @@ pub fn plan(record: &Loaded) -> Result<Vec<BufferPlan>> {
             covered,
         });
     }
-    for (i, a) in plans.iter().enumerate() {
-        for b in &plans[i + 1..] {
-            if a.device == b.device
-                && a.old_base < b.old_base.saturating_add(b.captured)
-                && b.old_base < a.old_base.saturating_add(a.captured)
-            {
-                bail!(
-                    "recorded allocations at {:#x}+{} and {:#x}+{} overlap on device {}; \
-                     they cannot be relocated independently",
-                    a.old_base,
-                    a.captured,
-                    b.old_base,
-                    b.captured,
-                    a.device
-                );
-            }
-        }
-    }
     Ok(plans)
 }
 
 /// Rewrite every pointer argument against the caller's fresh buffers, refusing
 /// incomplete or contradictory relocation tables.
 pub fn apply(record: &Loaded, assignments: &[Assignment]) -> Result<Relocated> {
-    let plans = plan(record)?;
-    if plans.len() != assignments.len() {
+    validate_allocations(record)?;
+    let allocations = &record.record.allocations;
+    if allocations.len() != assignments.len() {
         bail!(
             "relocation has {} buffer(s) for {} recorded buffer(s)",
             assignments.len(),
-            plans.len()
+            allocations.len()
         );
     }
     for assignment in assignments {
@@ -176,52 +230,63 @@ pub fn apply(record: &Loaded, assignments: &[Assignment]) -> Result<Relocated> {
             );
         }
     }
-    for (i, a) in assignments.iter().enumerate() {
-        for b in &assignments[i + 1..] {
-            if a.device == b.device
-                && a.new_base < b.new_base.saturating_add(b.size)
-                && b.new_base < a.new_base.saturating_add(a.size)
-            {
-                bail!(
-                    "relocations {:#x}+{} and {:#x}+{} overlap on device {}",
-                    a.new_base,
-                    a.size,
-                    b.new_base,
-                    b.size,
-                    a.device
-                );
+    let mut assignment_spans: Vec<(i32, u64, u64)> = assignments
+        .iter()
+        .map(|a| (a.device, a.new_base, a.new_base.saturating_add(a.size)))
+        .collect();
+    if has_device_overlap(&mut assignment_spans) {
+        for (i, a) in assignments.iter().enumerate() {
+            for b in &assignments[i + 1..] {
+                if a.device == b.device
+                    && a.new_base < b.new_base.saturating_add(b.size)
+                    && b.new_base < a.new_base.saturating_add(a.size)
+                {
+                    bail!(
+                        "relocations {:#x}+{} and {:#x}+{} overlap on device {}",
+                        a.new_base,
+                        a.size,
+                        b.new_base,
+                        b.size,
+                        a.device
+                    );
+                }
             }
         }
     }
+    let mut by_key: std::collections::HashMap<(i32, u64), &Assignment> =
+        std::collections::HashMap::with_capacity(assignments.len());
+    for assignment in assignments {
+        by_key
+            .entry((assignment.device, assignment.old_base))
+            .or_insert(assignment);
+    }
     let mut relocations = Vec::with_capacity(assignments.len());
-    for plan in &plans {
-        let assignment = assignments
-            .iter()
-            .find(|assignment| {
-                assignment.device == plan.device && assignment.old_base == plan.old_base
-            })
+    for allocation in allocations {
+        let assignment = by_key
+            .get(&(allocation.device, allocation.base))
+            .copied()
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "no relocation for device {} address {:#x}",
-                    plan.device,
-                    plan.old_base
+                    allocation.device,
+                    allocation.base
                 )
             })?;
-        if assignment.size < plan.captured {
+        if assignment.size < allocation.captured {
             bail!(
                 "relocation for {:#x} is {} B but the record captures {}",
-                plan.old_base,
+                allocation.base,
                 assignment.size,
-                plan.captured
+                allocation.captured
             );
         }
         relocations.push(Relocation {
             allocation: relocations.len(),
-            device: plan.device,
-            old_base: plan.old_base,
+            device: allocation.device,
+            old_base: allocation.base,
             new_base: assignment.new_base,
             size: assignment.size,
-            size_known: plan.size_known,
+            size_known: allocation.size_known,
         });
     }
     let mut args = Vec::with_capacity(record.record.args.len());
@@ -521,5 +586,47 @@ mod tests {
         assert!(error.to_string().contains("overlap"), "{error}");
         let error = apply(&loaded, &assignments[..1]).expect_err("missing");
         assert!(error.to_string().contains("buffer(s)"), "{error}");
+    }
+
+    #[test]
+    fn has_device_overlap_matches_pairwise_oracle_across_edge_cases() {
+        let oracle = |spans: &[(i32, u64, u64)]| -> bool {
+            for (i, a) in spans.iter().enumerate() {
+                for b in &spans[i + 1..] {
+                    if a.0 == b.0 && a.1 < b.2 && b.1 < a.2 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let cases: Vec<Vec<(i32, u64, u64)>> = vec![
+            vec![],
+            vec![(0, 10, 20)],
+            // Touching boundaries are disjoint.
+            vec![(0, 10, 20), (0, 20, 30), (0, 0, 10)],
+            // Identical addresses on different devices are disjoint.
+            vec![(0, 0x1000, 0x2000), (1, 0x1000, 0x2000)],
+            // Zero-length span at boundary is disjoint, strictly inside overlaps.
+            vec![(0, 10, 20), (0, 10, 10), (0, 20, 20)],
+            vec![(0, 10, 20), (0, 15, 15)],
+            vec![(0, 10, 30), (0, 15, 30), (0, 15, 15)],
+            // Nested and partial overlaps on second device.
+            vec![(0, 0, 100), (1, 10, 50), (1, 49, 60)],
+            // Saturating end near u64::MAX.
+            vec![(0, u64::MAX - 10, u64::MAX), (0, u64::MAX - 5, u64::MAX)],
+            vec![
+                (0, u64::MAX - 10, u64::MAX - 5),
+                (0, u64::MAX - 5, u64::MAX),
+            ],
+        ];
+        for (idx, case) in cases.iter().enumerate() {
+            let mut copy = case.clone();
+            assert_eq!(
+                has_device_overlap(&mut copy),
+                oracle(case),
+                "case {idx}: {case:?}"
+            );
+        }
     }
 }

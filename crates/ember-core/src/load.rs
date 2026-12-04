@@ -21,6 +21,7 @@ use crate::manifest::Directory;
 use crate::plan::LoadPlan;
 use crate::Result;
 use serde::Serialize;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UploadStep {
@@ -42,19 +43,29 @@ pub struct LoadSchedule {
 
 impl LoadSchedule {
     pub fn build(dir: &Directory, plan: &LoadPlan) -> Result<Self> {
-        let mut steps = Vec::new();
+        let mut devices = HashMap::with_capacity(dir.devices.len());
+        for device in &dir.devices {
+            devices.entry(device.name.as_str()).or_insert(device);
+        }
+        let mut files = HashMap::with_capacity(dir.files.len());
+        for file in &dir.files {
+            files.entry(file.name.as_str()).or_insert(file);
+        }
+        let total_extents: usize = plan.allocations.iter().map(|a| a.extents).sum();
+        let mut steps = Vec::with_capacity(total_extents);
         let mut bytes = 0u64;
         let mut empty = 0usize;
 
         for alloc in &plan.allocations {
-            let device = dir
-                .device(&alloc.name)
+            let device = devices
+                .get(alloc.name.as_str())
+                .copied()
                 .ok_or_else(|| crate::Error::Manifest(format!("no device {}", alloc.name)))?;
             if device.extents.is_empty() {
                 empty += 1;
                 continue;
             }
-            let file = dir.file(&device.storage).ok_or_else(|| {
+            let file = files.get(device.storage.as_str()).copied().ok_or_else(|| {
                 crate::Error::Manifest(format!(
                     "{} names storage {} which is not in the file table",
                     device.name, device.storage

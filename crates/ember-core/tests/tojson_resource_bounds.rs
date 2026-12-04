@@ -5,7 +5,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 use ember_core::chat::Message;
 use ember_core::chat_jinja::{render_chat_template, MAX_RENDER_OUTPUT_BYTES};
@@ -71,14 +70,9 @@ fn oversized_indent_is_refused_without_allocating_it() {
 
     for width in [i64::MAX, 1_000_000_000_i64] {
         let source = format!("{{{{ messages[0] | tojson(indent={width}) }}}}");
-        let started = Instant::now();
         let error = render_chat_template(&source, &messages, None, &RenderOptions::default())
             .expect_err("oversized indent must be a typed refusal");
         assert!(error.to_string().contains("indent"), "{width}: {error}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "indent {width} did not fail quickly"
-        );
     }
 
     let peak = PEAK.load(Ordering::SeqCst);

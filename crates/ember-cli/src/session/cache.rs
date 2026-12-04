@@ -20,10 +20,6 @@ pub(crate) struct CacheRegion {
 /// The planes `map_cache_region` would place: a `cache.*` scheduler buffer whose
 /// allocation sits at a fixed address with no manifest size.
 ///
-/// Kept pure so a test can compare this set with the VAs `map_declared_planes`
-/// maps. For every package ember has served they are the same addresses, which is
-/// exactly why the region mapper must not run after the declared-plane mapper
-/// it would map each of them a second time.
 pub(crate) fn region_planes(plan: &ember_core::LoadPlan) -> Vec<(u64, u64)> {
     let mut planes: Vec<(u64, u64)> = Vec::new(); // (va, bytes per page)
     for b in &plan.buffers {
@@ -166,7 +162,7 @@ pub(crate) enum SnapshotPool {
 /// plane loop mapped nothing (`size == 0` in the manifest), and the ignition shape
 /// relies on that. The overlap test uses the ranges actually mapped, because a
 /// plane whose manifest size is 0 still occupies its mapped address range - the
-/// packager shape puts `kv-3-key` exactly at `SNAPSHOT_BASE`, and cuMemMap refuses
+/// packaged shape puts `kv-3-key` exactly at `SNAPSHOT_BASE`, and cuMemMap refuses
 /// to map the pool on top of it with `CUDA_ERROR_INVALID_VALUE`.
 pub(crate) fn snapshot_pool_decision(
     plan: &ember_core::LoadPlan,
@@ -221,21 +217,10 @@ pub(crate) fn map_cache_and_patch(
     // page-aliased version and installs it with a patch table, and that is what
     // `cache_planes()` encodes. So the layout is the signal, not the presence of planes.
     let reference_layout = plan_is_reference_layout(&s.plan);
-    // A reference-layout package's cache geometry lives in a patch table captured
-    // from the same boot; without its own cache pointers the runtime cannot map
-    // the planes. There is no safe default, so the boot asks for the table.
-    let patches = match patches {
-        Some(p) => Some(p),
-        None if reference_layout => {
-            anyhow::bail!(
-                "this package's cache layout needs a captured patch table; pass --patches"
-            );
-        }
-        None => None,
-    };
-    // What the declared-plane mapper did, when it ran. The caller needs it for two
-    // things an explicit budget used to get wrong: the pages a request may name, and
-    // the fact that a region mapper must not run on top of it.
+    // Packages using the reference layout must supply their matching patch table.
+    if reference_layout && patches.is_none() {
+        bail!("this package's cache layout needs a captured patch table; pass --patches");
+    }
     let mut declared: Option<Declared> = None;
     if vmm.is_none() && !reference_layout {
         let declared_planes = map_declared_planes(
@@ -317,12 +302,9 @@ pub(crate) fn map_cache_and_patch(
                 .map(|a| a.va)
                 .filter(|va| *va != 0)
                 .unwrap_or(ember_core::cache::SNAPSHOT_BASE);
-            let pool_floor: u64 = std::env::var("EMBER_POOL_BYTES")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(ember_core::cache::SNAPSHOT_BYTES);
+            let pool_floor: u64 = ember_core::cache::SNAPSHOT_BYTES;
             // A package may put its own cache planes at `SNAPSHOT_BASE` (the
-            // packager shape does: `kv-3-key` starts exactly there. Mapping the pool
+            // packaged shape does: `kv-3-key` starts exactly there). Mapping the pool
             // on top of a live plane is an overlapping `cuMemMap`, which CUDA reports
             // as `CUDA_ERROR_INVALID_VALUE` - indistinguishable from a bad address -
             // and it took the package down at boot before a single request. The plane
@@ -370,11 +352,8 @@ pub(crate) fn map_cache_and_patch(
             // The snapshot pool's used depth is a property of the graph family:
             // gb202's own graphs reach 245 MiB, but a package whose walk points
             // further into the pool faults on an unmapped slot that looks like a
-            // kernel bug. EMBER_POOL_BYTES is the diagnostic escape hatch.
-            let pool_bytes: u64 = std::env::var("EMBER_POOL_BYTES")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(ember_core::cache::SNAPSHOT_BYTES);
+            // kernel bug.
+            let pool_bytes: u64 = ember_core::cache::SNAPSHOT_BYTES;
             s.cuda
                 .map_at(ember_core::cache::SNAPSHOT_BASE, pool_bytes)
                 .context("mapping snapshot slots")?;
@@ -382,7 +361,7 @@ pub(crate) fn map_cache_and_patch(
             // snapshot slots once, then fences before any graph is built. This is
             // the same pass a payload-2 declared-plane boot runs; keeping it here
             // means a reference replay and a foreign package get the same guarantee.
-            if zero_reference_cache(hygiene) {
+            if hygiene.zeroes_at_boot() {
                 for pl in ember_core::cache_planes() {
                     boot.clear(&s.cuda, pl.va, pl.bytes, "reference cache plane")?;
                 }
@@ -392,9 +371,6 @@ pub(crate) fn map_cache_and_patch(
                     pool_bytes,
                     "reference snapshot pool",
                 )?;
-                if !hygiene.zeroes_at_boot() {
-                    serve_out!("[    OK    ] Cache.  zeroed as a diagnostic (EMBER_ZERO_CACHE)");
-                }
             }
             serve_out!(
                 "[    OK    ] Cache.  39 planes + snapshot slots, {:.2} GiB, {:.1}s",
@@ -431,10 +407,7 @@ pub(crate) fn map_cache_and_patch(
                     .iter()
                     .map(|pl| (pl.va, pl.va + pl.bytes)),
             );
-            let pool: u64 = std::env::var("EMBER_POOL_BYTES")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(ember_core::cache::SNAPSHOT_BYTES);
+            let pool: u64 = ember_core::cache::SNAPSHOT_BYTES;
             spans.push((
                 ember_core::cache::SNAPSHOT_BASE,
                 ember_core::cache::SNAPSHOT_BASE + pool,

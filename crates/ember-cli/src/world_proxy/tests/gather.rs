@@ -207,12 +207,10 @@ pub(super) fn a_streaming_native_tool_call_publishes_one_done() {
 }
 
 #[test]
-pub(super) fn non_chat_streaming_routes_stay_on_the_buffered_path() {
+pub(super) fn ollama_streaming_routes_stay_on_the_buffered_path() {
     const FIXED: &str = "{\"object\":\"buffered\",\"choices\":[{\"text\":\" OK\"}]}";
     const STREAMING: &str = r#"{"stream":true,"stream_options":{"include_usage":true}}"#;
-    // `/v1/messages` is no longer here: its named lifecycle relays
-    // (`a_streamed_messages_lane_relays_the_named_lifecycle`).
-    for route in ["/v1/responses", "/api/chat", "/api/generate"] {
+    for route in ["/api/chat", "/api/generate"] {
         let (port0, seen0) = recording_rank(FIXED, "aa");
         let (port1, seen1) = recording_rank(FIXED, "aa");
         let (response, world) = drive_request(&[port0, port1], route, STREAMING);
@@ -253,15 +251,17 @@ pub(super) fn non_chat_streaming_routes_stay_on_the_buffered_path() {
     for _ in 0..2 {
         let (server, client) = pair();
         wave.push(Incoming {
-            stream: ClientStream::Tcp(server),
+            stream: ClientStream::tcp(server, false),
             request: Request {
                 method: "POST".into(),
-                path: "/v1/responses".into(),
+                path: "/api/chat".into(),
                 headers: Vec::new(),
                 body: STREAMING.as_bytes().to_vec(),
                 stream: true,
             },
             head_at: Instant::now(),
+            _lane: crate::serve::drain::Lane::untracked(),
+            capture: None,
         });
         clients.push(client);
     }
@@ -286,11 +286,11 @@ pub(super) fn non_chat_streaming_routes_stay_on_the_buffered_path() {
 }
 
 #[test]
-pub(super) fn the_chat_and_anthropic_message_shapes_relay_stream() {
+pub(super) fn the_openai_and_anthropic_sse_routes_relay_stream() {
     let routes = [
         ("/v1/chat/completions", true),
         ("/v1/completions", true),
-        ("/v1/responses", false),
+        ("/v1/responses", true),
         ("/v1/messages", true),
         // The DeepSeek spelling is the same generation route and the same
         // relayed Anthropic lifecycle.
@@ -321,12 +321,144 @@ pub(super) fn the_chat_and_anthropic_message_shapes_relay_stream() {
     );
     assert_eq!(StreamCommit::of("/v1/chat/completions"), StreamCommit::Done);
     assert_eq!(StreamCommit::of("/v1/completions"), StreamCommit::Done);
+    assert_eq!(StreamCommit::of("/v1/responses"), StreamCommit::Responses);
     // The alias is not rewritten: the rank receives `stream: true` and
     // answers with the named lifecycle the front relays.
     let alias = parse_request("/anthropic/v1/messages", r#"{"stream":true}"#);
-    let kept = buffer_unrelayed_stream(&alias).expect("no rewrite");
-    assert!(kept.stream, "the alias keeps its stream flag");
-    assert_eq!(kept.body, alias.body, "the alias body is untouched");
+    assert!(
+        buffer_unrelayed_stream(&alias)
+            .expect("no rewrite")
+            .is_none(),
+        "the alias keeps its original request and body"
+    );
+    assert!(alias.stream, "the alias keeps its stream flag");
+}
+
+#[test]
+fn responses_holds_dispatchable_suffix_and_partial_terminals() {
+    let commit = StreamCommit::Responses;
+    for (name, terminal) in [
+        ("response.completed", true),
+        ("response.incomplete", true),
+        ("response.failed", true),
+        ("response.function_call_arguments.done", false),
+        ("response.output_item.done", false),
+    ] {
+        let block = format!("event: {name}\ndata: {{}}\n\n");
+        assert_eq!(commit.closes(block.as_bytes()), terminal);
+        assert!(commit.begins_hold(block.as_bytes()));
+        for end in 0..block.len() {
+            assert!(
+                commit.could_close(&block.as_bytes()[..end]),
+                "{name}: {end}"
+            );
+        }
+    }
+    let delta = b"event: response.function_call_arguments.delta\ndata: {}\n\n";
+    assert!(!commit.begins_hold(delta));
+    assert!(!commit.could_close(delta));
+}
+
+fn responses_tool_sse(arguments: &str) -> String {
+    use crate::protocols::{ResponsesStatus, ResponsesStream, ResponsesToolChoice};
+    let mut state = ResponsesStream::new(
+        "resp-ember-123",
+        7,
+        "m",
+        serde_json::json!({}),
+        true,
+        ResponsesToolChoice::Auto,
+    );
+    let mut frames = state.begin_function("call_first", "lookup");
+    frames.extend(state.function_delta(0, r#"{"city":"#));
+    frames.extend(state.function_delta(0, arguments));
+    frames.extend(state.end_function(0));
+    // The second call follows an already dispatchable item. Holding just the
+    // done frames and relaying these later deltas would reorder the sequence.
+    frames.extend(state.begin_function("call_second", "next"));
+    frames.extend(state.function_delta(1, "{}"));
+    frames.extend(state.end_function(1));
+    frames.extend(state.finish(ResponsesStatus::Completed, None, None));
+    String::from_utf8(render_frames(&frames)).unwrap()
+}
+
+#[test]
+fn four_rank_responses_streams_arguments_before_world_verdict() {
+    use std::io::BufRead;
+
+    let rank0_frames: Arc<str> = responses_tool_sse(r#""Paris"}"#).into();
+    let early_end = rank0_frames
+        .find("event: response.function_call_arguments.done")
+        .unwrap();
+    for mismatch in [false, true] {
+        let ready = Arc::new(AnswerGate::default());
+        ready.release();
+        let held = Arc::new(AnswerGate::default());
+        let (started, signals) = std::sync::mpsc::channel();
+        let ports: [u16; 4] = std::array::from_fn(|rank| {
+            let frames = if mismatch && rank == 3 {
+                Arc::from(responses_tool_sse(r#""Rome"}"#))
+            } else {
+                Arc::clone(&rank0_frames)
+            };
+            let gate = if rank == 3 { &held } else { &ready };
+            gated_streaming_rank(frames, "aa", None, Arc::clone(gate), started.clone())
+        });
+        let world = RankWorld::new(world_gpus(4)).unwrap();
+        let (mut wave, mut clients) = streaming_wave_clients_for(1, "/v1/responses");
+        wave[0].request.body = br#"{"input":"weather","stream":true,"tools":[{"type":"function","name":"lookup"},{"type":"function","name":"next"}]}"#.to_vec();
+        let client = clients.pop().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(client);
+        std::thread::scope(|scope| {
+            let dispatch = scope.spawn(|| dispatch_wave(wave, &ports, &world));
+            let _release = ReleaseOnDrop(Arc::clone(&held));
+            for _ in &ports {
+                signals
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("all ranks started");
+            }
+            let mut header = String::new();
+            while !header.ends_with("\r\n\r\n") {
+                assert_ne!(
+                    reader.read_line(&mut header).unwrap(),
+                    0,
+                    "missing SSE header"
+                );
+            }
+            assert!(header.starts_with("HTTP/1.1 200"));
+            assert!(header.to_ascii_lowercase().contains("text/event-stream"));
+            let mut early = vec![0; early_end];
+            reader
+                .read_exact(&mut early)
+                .expect("live argument deltas while rank 3 is held");
+            assert_eq!(&early, &rank0_frames.as_bytes()[..early_end]);
+            held.release();
+            let mut tail = String::new();
+            reader.read_to_string(&mut tail).unwrap();
+            dispatch.join().unwrap().unwrap();
+            if mismatch {
+                assert!(
+                    !tail.contains("response.function_call_arguments.done"),
+                    "{tail}"
+                );
+                assert!(!tail.contains("response.output_item.done"), "{tail}");
+                assert!(!tail.contains("response.completed"), "{tail}");
+                assert!(tail.starts_with("event: error\n"), "{tail}");
+                assert_eq!(tail.matches("event: ").count(), 1, "{tail}");
+                let data = tail.lines().nth(1).unwrap().strip_prefix("data: ").unwrap();
+                let error: serde_json::Value = serde_json::from_str(data).unwrap();
+                assert_eq!(error["type"], "error");
+                assert_eq!(error["code"], "rank_world_disagrees");
+                assert_eq!(error["sequence_number"], 5);
+            } else {
+                assert_eq!(tail, rank0_frames[early_end..]);
+                assert!(world.abort_reason().is_none());
+            }
+        });
+    }
 }
 
 /// The commit rule for a named stream: only `message_stop` commits, and a
@@ -364,27 +496,21 @@ pub(super) fn a_rank_that_stops_reading_turns_a_lane_write_into_a_typed_error() 
     use std::os::fd::AsRawFd;
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let port = listener.local_addr().unwrap().port();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let holder = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().expect("accept");
-        // Shrink the receive window so a multi-megabyte body cannot be
-        // absorbed by the kernel before the writer makes progress.
-        let rcvbuf: libc::c_int = 4096;
-        // SAFETY: `stream` owns a live socket descriptor; `rcvbuf` is a
-        // live `c_int` and the option value length passed is exactly its
-        // size. `setsockopt` copies the value and retains no pointer.
-        unsafe {
-            libc::setsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                (&rcvbuf as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
-        drop(stream);
-    });
+    // Set the receive window before connect so the accepted socket cannot
+    // absorb the whole body. Keep it open and unread until the write fails.
+    let rcvbuf: libc::c_int = 4096;
+    // SAFETY: the bound listener owns the descriptor and setsockopt copies
+    // exactly one live c_int without retaining its address.
+    let rc = unsafe {
+        libc::setsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&rcvbuf as *const libc::c_int).cast(),
+            std::mem::size_of_val(&rcvbuf) as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
     let request = Request {
         method: "POST".into(),
         path: "/v1/chat/completions".into(),
@@ -392,22 +518,18 @@ pub(super) fn a_rank_that_stops_reading_turns_a_lane_write_into_a_typed_error() 
         body: vec![b'x'; 32 << 20],
         stream: false,
     };
-    let started = Instant::now();
-    let result = send_wave_requests_with_timeout(
-        port,
-        &[request],
-        1,
-        std::time::Duration::from_millis(200),
-    );
-    let elapsed = started.elapsed();
-    let _ = release_tx.send(());
-    holder.join().expect("holder");
+    let (written, result) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let result = send_wave_requests_with_timeout(port, &[request], 1, Duration::from_millis(200));
+        written.send(result).unwrap();
+    });
+    let (held, _) = listener.accept().expect("accept");
+    let result = result.recv_timeout(Duration::from_secs(10))
+        .expect("the writer must report its timeout while the peer is still open");
+    drop(held);
+    writer.join().unwrap();
     let error = result.expect_err("a write that makes no progress must fail typed");
     assert!(error.contains("write to rank port"), "{error}");
-    assert!(
-        elapsed < std::time::Duration::from_secs(3),
-        "the write bound must fire: {elapsed:?}"
-    );
 }
 
 /// Every front cohort is tagged, including a one-lane one. Without the tag
@@ -432,8 +554,6 @@ pub(super) fn a_one_lane_wave_is_tagged_for_the_admission_plan() {
             }
         }
         let _ = head_tx.send(String::from_utf8_lossy(&buf).into_owned());
-        // Answer nothing: the writer only needs the request on the wire.
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     });
     let request = || Request {
         method: "POST".into(),
@@ -552,9 +672,6 @@ pub(super) const KEEPALIVE_STREAM_RANK3: &str = concat!(
     "data: [DONE]\n\n",
 );
 
-/// An SSE comment is not framing: the `: keep-alive` frames make every
-/// ranked body undecodable today, so the comparator must drop them before
-/// comparing and must still refuse `id:`/`retry:`/event-only blocks.
 #[test]
 pub(super) fn sse_comments_are_dropped_before_comparison() {
     let a = keepalive_body(2, "chatcmpl-ember-aa", 1_700_000_001, 12);
@@ -617,14 +734,17 @@ pub(super) fn engram_warm_progress_is_rank_local() {
     let health = |status: &str, state: &str, resident: u64, total: u64| {
         format!(
             "{{\"status\":\"{status}\",\"engram_warm\":{{\"state\":\"{state}\",\
-                 \"resident_bytes\":{resident},\"total_bytes\":{total}}}}}"
+                 \"resident_bytes\":{resident},\"total_bytes\":{total},\
+                 \"unsettled_bytes\":{}}}}}",
+            total - resident.min(total)
         )
     };
     let rank0 = health("ok", "warming", 1 << 30, 183 << 30);
     let rank1 = health("ok", "warming", (1 << 30) + 4096, 183 << 30);
     let rank2 = health("ok", "done", 183 << 30, 183 << 30);
-    let rank3 = health("ok", "off", 0, 183 << 30);
-    for (rank, body) in [(1, &rank1), (2, &rank2), (3, &rank3)] {
+    let rank3 = health("ok", "unsettled", 182 << 30, 183 << 30);
+    let rank4 = health("ok", "off", 0, 183 << 30);
+    for (rank, body) in [(1, &rank1), (2, &rank2), (3, &rank3), (4, &rank4)] {
         assert!(
             bodies_agree(rank0.as_bytes(), body.as_bytes()),
             "rank {rank}'s warm progress must not abort the world"
@@ -718,7 +838,7 @@ pub(super) fn an_undecodable_body_with_a_different_record_still_aborts() {
     ];
     let (response, world) = drive_request(&ports, "/v1/completions", "{\"prompt\":\"hi\"}");
     let text = String::from_utf8_lossy(&response);
-    assert!(text.starts_with("HTTP/1.1 502"), "{text}");
+    assert_retryable_abort(&text);
     assert!(world.abort_reason().is_some());
 }
 
@@ -1074,18 +1194,10 @@ pub(super) struct AnswerGate {
 }
 
 impl AnswerGate {
-    /// Block until [`Self::release`] or the test's own timeout. The timeout
-    /// only keeps a failed assertion from leaking a writer thread forever.
+    /// Only a release can let a rank send its answer.
     pub(super) fn wait(&self) {
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
-        let mut open = self.open.lock().unwrap();
-        while !*open {
-            let now = Instant::now();
-            if now >= deadline {
-                return;
-            }
-            open = self.opened.wait_timeout(open, deadline - now).unwrap().0;
-        }
+        let open = self.open.lock().unwrap();
+        drop(self.opened.wait_while(open, |open| !*open).unwrap());
     }
 
     pub(super) fn release(&self) {
@@ -1094,9 +1206,8 @@ impl AnswerGate {
     }
 }
 
-/// Releases the gate even when an assertion below panics, so the client
-/// threads finish instead of waiting out [`AnswerGate::wait`].
-pub(super) struct ReleaseOnDrop(Arc<AnswerGate>);
+/// Opens the gate on unwind, too, so a failed assertion cannot strand a rank.
+pub(super) struct ReleaseOnDrop(pub(super) Arc<AnswerGate>);
 
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
@@ -1110,13 +1221,16 @@ impl Drop for ReleaseOnDrop {
 /// continuous cohort keeps body/status agreement instead of aborting on a
 /// witness this mock cannot produce. A generation request's answer is
 /// withheld behind `gate`; the arrival is recorded before that wait.
-pub(super) fn holding_rank(arrivals: Arc<std::sync::Mutex<Vec<Instant>>>, gate: Arc<AnswerGate>) -> u16 {
+fn holding_rank(gate: Arc<AnswerGate>) -> (u16, std::sync::mpsc::Receiver<usize>) {
+    let (arrived, arrivals) = std::sync::mpsc::channel();
+    let active = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind holding rank");
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let arrivals = Arc::clone(&arrivals);
+            let arrived = arrived.clone();
+            let active = Arc::clone(&active);
             let gate = Arc::clone(&gate);
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
@@ -1126,7 +1240,7 @@ pub(super) fn holding_rank(arrivals: Arc<std::sync::Mutex<Vec<Instant>>>, gate: 
                         break pos;
                     }
                     match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => break buf.len(),
+                        Ok(0) | Err(_) => return,
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     }
                 };
@@ -1145,7 +1259,7 @@ pub(super) fn holding_rank(arrivals: Arc<std::sync::Mutex<Vec<Instant>>>, gate: 
                 let mut have = buf.len().saturating_sub(header_end + 4);
                 while have < length {
                     match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) | Err(_) => return,
                         Ok(n) => have += n,
                     }
                 }
@@ -1164,8 +1278,11 @@ pub(super) fn holding_rank(arrivals: Arc<std::sync::Mutex<Vec<Instant>>>, gate: 
                     let _ = stream.write_all(response.as_bytes());
                     return;
                 }
-                arrivals.lock().unwrap().push(Instant::now());
+                let occupancy = active.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = arrived.send(occupancy);
                 gate.wait();
+                // Stop counting the hold before making the answer visible.
+                active.fetch_sub(1, Ordering::SeqCst);
                 let body = "{\"ok\":true}";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -1176,32 +1293,69 @@ pub(super) fn holding_rank(arrivals: Arc<std::sync::Mutex<Vec<Instant>>>, gate: 
             });
         }
     });
-    port
+    (port, arrivals)
 }
 
-/// The production continuous front's pre-stamp leg is bounded under
-/// concurrency: four 128 KiB bodies sent together reach the ranks within
-/// the bound, and a second cohort sent while the first cohort's answers are
-/// still withheld reaches every rank without waiting for those answers.
-///
-/// The leg measured here starts when the front has the request's head block
-/// ([`Incoming::head_at`]; accept and the header read are before it):
-/// whole-body read → cohort gather → `announce_cohort` → fan-out write. The
-/// bounds are hang detectors — a front that waited for one cohort's rank
-/// answers before dispatching the next fails the second cohort's wait — not
-/// a microsecond regression check.
+/// With the answer gate still closed, every notification counts one
+/// additional complete body held at that rank.
+fn wait_for_lanes_at_each_rank(ranks: &[std::sync::mpsc::Receiver<usize>], lanes: usize) -> usize {
+    let mut peak = 0;
+    for (rank, arrivals) in ranks.iter().enumerate() {
+        for lane in 0..lanes {
+            let occupancy = arrivals.recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|e| panic!("rank {rank} did not receive lane {lane}: {e}"));
+            peak = peak.max(occupancy);
+        }
+    }
+    peak
+}
+
+/// These HTTP ranks don't run a decoder. Drive the initial-wave handshake
+/// explicitly once their requests arrive, leaving a live lane for joins.
+fn enter_held_initial(world: &RankWorld, ranks: usize) {
+    let admission = world.admission();
+    let wave = admission.outstanding_initial().expect("initial wave announced");
+    std::thread::scope(|scope| {
+        for rank in 0..ranks {
+            let admission = &admission;
+            scope.spawn(move || admission.enter_wave(rank, wave).unwrap());
+        }
+    });
+    for rank in 0..ranks {
+        admission.set_live(rank, 1);
+    }
+}
+
+fn post_held_lane(
+    address: std::net::SocketAddr,
+    prompt_bytes: usize,
+) -> std::thread::JoinHandle<TcpStream> {
+    std::thread::spawn(move || {
+        let body = format!("{{\"prompt\":\"{}\"}}", "x".repeat(prompt_bytes));
+        let raw = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: test\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut client = TcpStream::connect(address).expect("client connects");
+        client.write_all(raw.as_bytes()).expect("client sends");
+        client
+    })
+}
+
+/// Four concurrent large bodies and a second batch must reach every rank
+/// while all first-batch answers are still withheld. An actual arrival,
+/// not a latency target, proves the pre-stamp path can make progress.
 #[test]
 pub(super) fn a_concurrent_cohorts_pre_stamp_leg_is_bounded() {
-    const BOUND: std::time::Duration = std::time::Duration::from_millis(250);
-    let arrivals: Arc<std::sync::Mutex<Vec<Instant>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
     let gate = Arc::new(AnswerGate::default());
     let _release = ReleaseOnDrop(Arc::clone(&gate));
-    let ports: Vec<u16> = (0..4)
-        .map(|_| holding_rank(Arc::clone(&arrivals), Arc::clone(&gate)))
-        .collect();
+    let (ports, arrivals): (Vec<_>, Vec<_>) = (0..4)
+        .map(|_| holding_rank(Arc::clone(&gate)))
+        .unzip();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
+    let _initial = hold_initial_cohort(address.port(), 4);
     let world = RankWorld::new(world_gpus(4)).unwrap();
     let front_world = Arc::clone(&world);
     let front = std::thread::spawn(move || {
@@ -1215,162 +1369,101 @@ pub(super) fn a_concurrent_cohorts_pre_stamp_leg_is_bounded() {
             64,
         )
     });
-    // The mock ranks cannot drive the admission board, so this thread is
-    // the world side of the protocol: it enters every announced initial
-    // wave on all ranks and keeps a live lane advertised. That is the state
-    // a served world is in while a cohort's answers are outstanding.
-    let driver_world = Arc::clone(&world);
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let driver_stop = Arc::clone(&stop);
-    let driver = std::thread::spawn(move || {
-        while !driver_stop.load(Ordering::SeqCst) {
-            let admission = driver_world.admission();
-            if let Some(wave) = admission.outstanding_initial() {
-                std::thread::scope(|scope| {
-                    for rank in 0..4 {
-                        let world = Arc::clone(&driver_world);
-                        scope.spawn(move || {
-                            let _ = world.admission().enter_wave(rank, wave);
-                        });
-                    }
-                });
-                for rank in 0..4 {
-                    admission.set_live(rank, 1);
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    });
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    let post = |body_bytes: usize| {
-        let raw = {
-            let body = format!("{{\"prompt\":\"{}\"}}", "x".repeat(body_bytes));
-            format!(
-                "POST /v1/completions HTTP/1.1\r\nHost: test\r\n\
-                     Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-        };
-        std::thread::spawn(move || {
-            let mut client = TcpStream::connect(address).expect("client connects");
-            client
-                .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-                .expect("read timeout");
-            let sent = Instant::now();
-            client.write_all(raw.as_bytes()).expect("client sends");
-            let mut response = Vec::new();
-            let _ = client.read_to_end(&mut response);
-            (sent, Instant::now(), response)
-        })
-    };
-    let wait_for = |want: usize| {
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let have = arrivals.lock().unwrap().len();
-            if have >= want {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "only {have} lane(s) reached a rank in 10 s; the front held a cohort \
-                     behind the outstanding one"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    };
-    let first: Vec<_> = (0..4).map(|_| post(128 * 1024)).collect();
-    wait_for(16);
-    let second: Vec<_> = (0..4).map(|_| post(128 * 1024)).collect();
-    wait_for(32);
-    let mut got = arrivals.lock().unwrap().clone();
-    got.sort();
-    assert_eq!(got.len(), 32, "two cohorts of four lanes over four ranks");
-    // Every second-cohort lane reached its rank before any first-cohort
-    // answer was released, i.e. while those answers were still outstanding.
-    let release_at = Instant::now();
+    let first: Vec<_> = (0..4).map(|_| post_held_lane(address, 128 * 1024)).collect();
+    wait_for_lanes_at_each_rank(&arrivals, 4);
+    enter_held_initial(&world, 4);
+    let second: Vec<_> = (0..4).map(|_| post_held_lane(address, 128 * 1024)).collect();
+    wait_for_lanes_at_each_rank(&arrivals, 4);
     gate.release();
-    let first_done: Vec<_> = first
-        .into_iter()
-        .map(|handle| handle.join().expect("client thread"))
-        .collect();
-    let second_done: Vec<_> = second
-        .into_iter()
-        .map(|handle| handle.join().expect("client thread"))
-        .collect();
-    let first_sent = first_done
-        .iter()
-        .map(|(sent, _, _)| *sent)
-        .min()
-        .expect("four clients");
-    let second_sent = second_done
-        .iter()
-        .map(|(sent, _, _)| *sent)
-        .min()
-        .expect("four clients");
-    let first_finished = first_done
-        .iter()
-        .map(|(_, finished, _)| *finished)
-        .min()
-        .expect("four clients");
-    assert!(
-        got[16..].iter().all(|at| *at < release_at),
-        "the second cohort's arrivals were not all before the first cohort's answers \
-             were released"
-    );
-    assert!(
-        first_finished > release_at,
-        "a first-cohort answer was read before the gate opened"
-    );
-    for at in &got[16..] {
-        assert!(
-            *at < first_finished,
-            "a second-cohort lane reached a rank after the first cohort's answer was read"
-        );
-    }
-    for (sent, cohort_arrivals) in [(first_sent, &got[..16]), (second_sent, &got[16..])] {
-        for at in cohort_arrivals {
-            assert!(
-                at.duration_since(sent) < BOUND,
-                "a lane reached a rank {} us after its cohort's send (bound {} us); \
-                     the front's pre-stamp leg serialised",
-                at.duration_since(sent).as_micros(),
-                BOUND.as_micros()
-            );
-        }
-    }
-    // The untraced front publishes rank 0's response bytes unchanged.
-    for (_, _, response) in first_done.iter().chain(second_done.iter()) {
+    for client in first.into_iter().chain(second) {
+        let response = read_client_bytes(client.join().expect("client thread"));
         assert!(
             response.starts_with(b"HTTP/1.1 200") && response.ends_with(b"{\"ok\":true}"),
             "the default path changed the response bytes: {}",
-            String::from_utf8_lossy(response)
+            String::from_utf8_lossy(&response)
         );
     }
-    stop.store(true, Ordering::SeqCst);
-    driver.join().expect("driver thread");
+    assert!(arrivals.iter().all(|rank| rank.try_recv().is_err()), "unexpected extra lane");
     world.abort(0, "front-leg test complete");
     let _ = front.join();
 }
 
-/// The release gate for [`held_streaming_rank`]'s slow lane.
-#[derive(Default)]
-pub(super) struct HeldRelease {
-    pub(super) released: std::sync::Mutex<bool>,
-    pub(super) signal: std::sync::Condvar,
-}
-
-impl HeldRelease {
-    pub(super) fn release(&self) {
-        *self.released.lock().expect("release") = true;
-        self.signal.notify_all();
+/// The continuous front's in-flight bound is a lane count, not a cohort
+/// count: every rank refuses a lane only when its own `sync_channel` and
+/// permit bound fill, so the front must never dispatch more than
+/// `--max-queue` lanes at once.
+///
+/// Ordering: the collector starts with `MAX_QUEUE` completed handoffs and a
+/// parked row on each rank. Releasing the hold lets it drain a three-lane
+/// initial cohort, independent of gather timing. Withhold `enter_wave` while
+/// `WIDTH` more clients queue: the first batch's leftover lane and the three
+/// new ones fill the accept queue. When the initial wave starts, the collector
+/// forms its next cohort from those already-queued lanes. Previously it tested
+/// `inflight >= max_queue` only before collecting a full `width` cohort, so
+/// three outstanding lanes still admitted three more: each mock rank held 6
+/// lanes with `max_queue = 4` (`max_queue - 1 + width`). A rank's channel
+/// then answers the excess with 429 `queue_full` while its peers accept, and
+/// one such refusal aborts the whole world. The budget cap keeps each rank at
+/// four.
+#[test]
+pub(super) fn a_continuous_front_holds_at_most_max_queue_lanes_per_rank() {
+    const MAX_QUEUE: usize = 4;
+    const WIDTH: usize = 3;
+    let gate = Arc::new(AnswerGate::default());
+    let _release = ReleaseOnDrop(Arc::clone(&gate));
+    let (ports, arrivals): (Vec<_>, Vec<_>) = (0..2)
+        .map(|_| holding_rank(Arc::clone(&gate)))
+        .unzip();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let queued = hold_initial_cohort(address.port(), MAX_QUEUE);
+    let (parked, capacity) = std::sync::mpsc::channel();
+    let world = RankWorld::new(world_gpus(2)).unwrap();
+    {
+        let admission = world.admission();
+        admission.set_deferred(0, true);
+        admission.set_deferred(1, true);
     }
-
-    pub(super) fn wait(&self) {
-        let mut released = self.released.lock().expect("release");
-        while !*released {
-            released = self.signal.wait(released).expect("release wait");
-        }
+    let front_world = Arc::clone(&world);
+    let front = std::thread::spawn(move || {
+        BUDGET_PARKED.set(Some(parked));
+        run_continuous(
+            listener,
+            ports,
+            front_world,
+            MAX_QUEUE,
+            WIDTH,
+            std::time::Duration::from_millis(2),
+            MAX_QUEUE,
+        )
+    });
+    let mut clients: Vec<_> = (0..MAX_QUEUE).map(|_| post_held_lane(address, 1)).collect();
+    queued.wait_for_queued_lanes(MAX_QUEUE);
+    {
+        let admission = world.admission();
+        admission.set_deferred(0, false);
+        admission.set_deferred(1, false);
     }
+    assert_eq!(wait_for_lanes_at_each_rank(&arrivals, WIDTH), WIDTH);
+    clients.extend((0..WIDTH).map(|_| post_held_lane(address, 1)));
+    queued.wait_for_queued_lanes(MAX_QUEUE + WIDTH);
+    enter_held_initial(&world, 2);
+    // No answer can reduce occupancy. At the actual capacity wait the count
+    // includes every lane handed to dispatch, even one not yet read by a rank.
+    assert_eq!(
+        capacity.recv_timeout(Duration::from_secs(10)).expect("collector parked at capacity"),
+        MAX_QUEUE
+    );
+    assert_eq!(wait_for_lanes_at_each_rank(&arrivals, MAX_QUEUE - WIDTH), MAX_QUEUE);
+    gate.release();
+    for client in clients {
+        let response = read_client_bytes(client.join().expect("client thread"));
+        assert!(response.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&response));
+    }
+    assert!(wait_for_lanes_at_each_rank(&arrivals, WIDTH) <= MAX_QUEUE);
+    assert!(arrivals.iter().all(|rank| rank.try_recv().is_err()), "unexpected extra lane");
+    world.abort(0, "in-flight bound test complete");
+    let _ = front.join();
 }
 
 /// A fake rank for the completion-gate regression: each lane's SSE stream is
@@ -1378,7 +1471,7 @@ impl HeldRelease {
 /// `/internal/lane` answers one constant record for any stamp and
 /// `/internal/record` one constant table digest, so the front has a witness
 /// to read; the timing under test is the front's publish, not the record.
-pub(super) fn held_streaming_rank(digest: &'static str, release: Arc<HeldRelease>) -> u16 {
+fn held_streaming_rank(digest: &'static str, release: Arc<AnswerGate>) -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind held rank");
     let port = listener.local_addr().unwrap().port();
     let shared = Arc::clone(&release);
@@ -1451,17 +1544,14 @@ pub(super) fn held_streaming_rank(digest: &'static str, release: Arc<HeldRelease
     port
 }
 
-/// A lane that finishes must commit its own `[DONE]`, not wait for a slower
-/// sibling's stream: the C4 median turn's client−server decode gap is the
-/// front joining every lane before it publishes any commit block
-/// .
 ///
 /// Lane 0's stream ends at once; lane 1's `[DONE]` is held by the fake rank
 /// until this test releases it. The assertion is taken while lane 1 is
-/// still open: lane 0's sink must already carry its sentinel.
+/// still open: lane 0's client must receive its sentinel.
 #[test]
 pub(super) fn a_finished_lane_commits_before_a_slower_sibling_closes() {
-    let release = Arc::new(HeldRelease::default());
+    let release = Arc::new(AnswerGate::default());
+    let _release = ReleaseOnDrop(Arc::clone(&release));
     let port0 = held_streaming_rank("aa", Arc::clone(&release));
     let port1 = held_streaming_rank("aa", Arc::clone(&release));
     let world = RankWorld::new(world_gpus(2)).unwrap();
@@ -1470,17 +1560,7 @@ pub(super) fn a_finished_lane_commits_before_a_slower_sibling_closes() {
         admission.announce_cohort(1, 2, &[false, false]).unwrap(),
         crate::continuous::CohortKind::Initial
     );
-    let (wave, sinks) = {
-        let mut wave = Vec::new();
-        let mut sinks = Vec::new();
-        for _ in 0..2 {
-            let (incoming, sink) = streaming_incoming();
-            wave.push(incoming);
-            sinks.push(sink);
-        }
-        (wave, sinks)
-    };
-    let slow = Arc::clone(&release);
+    let (wave, mut clients) = streaming_wave_clients(2);
     let dispatch_world = Arc::clone(&world);
     let dispatch_admission = Arc::clone(&admission);
     let dispatch = std::thread::spawn(move || {
@@ -1493,44 +1573,31 @@ pub(super) fn a_finished_lane_commits_before_a_slower_sibling_closes() {
             crate::continuous::CohortKind::Initial,
         )
     });
-    // Wait until lane 0's content has been forwarded, then give the front
-    // longer than any plausible local write takes. Before the fix the front
-    // is still waiting on lane 1 here.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !sinks[0].bytes().windows(9).any(|w| w == b"\"content\"") {
-        assert!(Instant::now() < deadline, "lane 0 forwarded no content");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::thread::sleep(Duration::from_millis(150));
-    let early = sinks[0].bytes();
+    use std::io::BufRead;
+    let fast = clients.remove(0);
+    fast.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     assert!(
-        early
-            .windows(b"data: [DONE]".len())
-            .any(|w| w == b"data: [DONE]"),
-        "lane 0's commit waited for its slower sibling: {}",
-        String::from_utf8_lossy(&early)
+        std::io::BufReader::new(fast).lines().any(|line|
+            line.expect("lane 0 must commit while lane 1 is held") == "data: [DONE]"),
+        "lane 0 closed without committing"
     );
-    slow.release();
+    release.release();
     assert!(dispatch.join().expect("dispatch thread").is_ok());
-    let late = sinks[1].bytes();
+    let late = read_client(clients.pop().unwrap());
     assert!(
-        late.windows(b"data: [DONE]".len())
-            .any(|w| w == b"data: [DONE]"),
-        "lane 1 never committed: {}",
-        String::from_utf8_lossy(&late)
+        late.contains("data: [DONE]"),
+        "lane 1 never committed: {late}"
     );
     assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
 }
 
-/// A rank for the cohort-witness concurrency test: generation requests answer
-/// `frames`, and every `/internal/lane` answer waits until two distinct lane
-/// stamps have been asked for. Two lanes must be deciding at once to release
-/// the gate; a front that decides one lane at a time parks the first lane until
-/// the gate gives up.
-pub(super) fn gated_cohort_rank(
+/// Rank reporting each `/internal/lane` stamp to the test before parking
+/// its answer. Seeing two distinct stamps proves overlapping witness reads.
+fn gated_cohort_rank(
     frames: &'static str,
     digest: &'static str,
-    gate: Arc<(Mutex<std::collections::HashSet<String>>, std::sync::Condvar)>,
+    arrived: std::sync::mpsc::Sender<String>,
+    gate: Arc<AnswerGate>,
 ) -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind gated cohort rank");
     let port = listener.local_addr().unwrap().port();
@@ -1538,6 +1605,7 @@ pub(super) fn gated_cohort_rank(
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let gate = Arc::clone(&gate);
+            let arrived = arrived.clone();
             std::thread::spawn(move || {
                 let head = read_fake_head(&mut stream);
                 let mut line = head.lines().next().unwrap_or("").split_whitespace();
@@ -1559,37 +1627,17 @@ pub(super) fn gated_cohort_rank(
                         stamps.split(',').count()
                     };
                     let stamp = stamps.split(',').next().unwrap_or("");
-                    let (lock, cvar) = &*gate;
-                    let mut seen = lock.lock().unwrap();
-                    seen.insert(stamp.to_string());
-                    cvar.notify_all();
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while seen.len() < 2 {
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            break;
-                        }
-                        let (next, _) = cvar.wait_timeout(seen, left).unwrap();
-                        seen = next;
-                    }
-                    let together = seen.len() >= 2;
-                    drop(seen);
-                    if together {
-                        (
-                            "200 OK",
-                            serde_json::json!({
-                                "lanes": lanes,
-                                "exact": true,
-                                "digest": digest,
-                            })
-                            .to_string(),
-                        )
-                    } else {
-                        (
-                            "503 Service Unavailable",
-                            "{\"error\":\"the front decided the lanes one at a time\"}".to_string(),
-                        )
-                    }
+                    arrived.send(stamp.to_string()).unwrap();
+                    gate.wait();
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "lanes": lanes,
+                            "exact": true,
+                            "digest": digest,
+                        })
+                        .to_string(),
+                    )
                 } else {
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
@@ -1614,19 +1662,17 @@ pub(super) fn gated_cohort_rank(
 /// Each lane reads its own cohort witness on its own thread. The gate holds
 /// every `/internal/lane` answer for two distinct lane stamps, so the test
 /// passes only when the two finished lanes are deciding at the same time; the
-/// old dispatcher decided them one after another and parked the first lane
-/// until the gate's 503.
+/// old dispatcher would park on the first lane's witness.
 #[test]
 pub(super) fn a_finished_lane_reads_its_cohort_witness_before_its_slower_sibling_commits() {
-    let gate = Arc::new((
-        Mutex::new(std::collections::HashSet::<String>::new()),
-        std::sync::Condvar::new(),
-    ));
+    let (arrived, arrivals) = std::sync::mpsc::channel();
+    let gate = Arc::new(AnswerGate::default());
+    let _release = ReleaseOnDrop(Arc::clone(&gate));
     let ports = [
-        gated_cohort_rank(SSE_FRAMES, "aa", Arc::clone(&gate)),
-        gated_cohort_rank(SSE_FRAMES, "aa", Arc::clone(&gate)),
-        gated_cohort_rank(SSE_FRAMES, "aa", Arc::clone(&gate)),
-        gated_cohort_rank(SSE_FRAMES, "aa", Arc::clone(&gate)),
+        gated_cohort_rank(SSE_FRAMES, "aa", arrived.clone(), Arc::clone(&gate)),
+        gated_cohort_rank(SSE_FRAMES, "aa", arrived.clone(), Arc::clone(&gate)),
+        gated_cohort_rank(SSE_FRAMES, "aa", arrived.clone(), Arc::clone(&gate)),
+        gated_cohort_rank(SSE_FRAMES, "aa", arrived, Arc::clone(&gate)),
     ];
     let world = RankWorld::new(world_gpus(4)).unwrap();
     let admission = world.admission();
@@ -1635,16 +1681,26 @@ pub(super) fn a_finished_lane_reads_its_cohort_witness_before_its_slower_sibling
         crate::continuous::CohortKind::Initial
     );
     let (wave, clients) = streaming_wave_clients(2);
-    let start = Instant::now();
-    dispatch_wave_continuous(
-        wave,
-        &ports,
-        &world,
-        &admission,
-        1,
-        crate::continuous::CohortKind::Initial,
-    )
-    .expect("continuous initial");
+    let dispatch_world = Arc::clone(&world);
+    let dispatch = std::thread::spawn(move || {
+        dispatch_wave_continuous(
+            wave,
+            &ports,
+            &dispatch_world,
+            &admission,
+            1,
+            crate::continuous::CohortKind::Initial,
+        )
+    });
+    let mut seen = std::collections::HashSet::new();
+    while seen.len() < 2 {
+        let stamp = arrivals.recv_timeout(Duration::from_secs(10))
+            .expect("two lanes must request their witnesses before either gets an answer");
+        assert!(!stamp.is_empty(), "missing lane stamp");
+        seen.insert(stamp);
+    }
+    gate.release();
+    dispatch.join().unwrap().expect("continuous initial");
     let responses: Vec<String> = clients.into_iter().map(read_client).collect();
     for response in &responses {
         assert!(
@@ -1657,10 +1713,643 @@ pub(super) fn a_finished_lane_reads_its_cohort_witness_before_its_slower_sibling
             "each lane commits once: {response}"
         );
     }
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "the front decided the lanes one at a time: {:?}",
-        start.elapsed()
-    );
     assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
+}
+
+/// A fake rank that returns one fixed SSE body for the generation and the
+/// completion-record digest for `/internal/record`.
+fn capture_streaming_rank(body: &'static str, sends_done: bool) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind streaming rank");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = find_header_end(&buf) {
+                    break pos;
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break buf.len(),
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end.min(buf.len())]).to_string();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + 4 + length {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            if path == "/internal/record" {
+                let payload = r#"{"rank":0,"frame":0,"digest":"aa"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+            let frames = if sends_done {
+                body
+            } else {
+                body.split("data: [DONE]").next().unwrap_or(body)
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                 Cache-Control: no-cache\r\nConnection: close\r\n\r\n{frames}"
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    port
+}
+
+fn capture_world(journal: &Arc<crate::serve::journal::Journal>) -> Arc<RankWorld> {
+    let world = RankWorld::new(world_gpus(1)).unwrap();
+    world.install_request_journal(Arc::clone(journal));
+    // The fixture has no credential file: an installed `None` is the open
+    // boot, exactly as a production `--gpus` boot installs it.
+    world.install_request_auth(None);
+    world
+}
+
+fn read_captured_events(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let dir = dir.join("ember-request-records");
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flat_map(|entry| std::fs::read_to_string(entry.unwrap().path()))
+        .flat_map(|text| {
+            text.lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+pub(super) fn the_public_wire_records_prompt_reply_tools_stop_and_no_auth_header() {
+    let temp = std::env::temp_dir().join(format!(
+        "ember-front-capture-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp).unwrap();
+    let journal = Arc::new(crate::serve::journal::Journal::open_in(&temp).unwrap());
+    let body = concat!(
+        "data: {\"id\":\"chatcmpl-ember-cc\",\"model\":\"DeepSeek-V4.1-Flash\",",
+        "\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",",
+        "\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-ember-cc\",\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let port = capture_streaming_rank(body, true);
+    let world = capture_world(&journal);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind client pair");
+    let address = listener.local_addr().unwrap();
+    let client = TcpStream::connect(address).expect("connect client");
+    let (server, _) = listener.accept().expect("accept client");
+    let request_body = serde_json::json!({
+        "model": "model-alias",
+        "messages": [{"role": "user", "content": "list the files"}],
+        "tools": [{"type": "function", "function": {"name": "bash"}}],
+        "stop": ["STOP"],
+        "stream": true,
+        "temperature": 0.3
+    })
+    .to_string();
+    let wave = vec![Incoming {
+        stream: ClientStream::tcp(server, true),
+        request: Request {
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            headers: vec![
+                ("Authorization".into(), "Bearer top-secret".into()),
+                ("X-Session-Id".into(), "client-9/session-4".into()),
+            ],
+            body: request_body.as_bytes().to_vec(),
+            stream: true,
+        },
+        head_at: Instant::now(),
+        _lane: crate::serve::drain::Lane::untracked(),
+        capture: Some(crate::world_proxy::client_capture::IncomingCapture::new(
+            Arc::clone(&journal),
+            true,
+            "/v1/chat/completions",
+        )),
+    }];
+    let dispatch = {
+        let world = Arc::clone(&world);
+        std::thread::spawn(move || dispatch_wave(wave, &[port], &world))
+    };
+    let response = read_client_bytes(client);
+    dispatch.join().unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&response).contains("data: [DONE]"));
+    drop(journal);
+    let events = read_captured_events(&temp);
+    let body_event = events.iter().find(|e| e["kind"] == "body").unwrap();
+    assert!(body_event["data"]["request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("chatcmpl-ember-"));
+    assert_eq!(body_event["data"]["session"], "client-9/session-4");
+    assert!(body_event["data"]["body"]
+        .as_str()
+        .unwrap()
+        .contains("list the files"));
+    assert!(body_event["data"]["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|header| !header[0]
+            .as_str()
+            .unwrap()
+            .eq_ignore_ascii_case("authorization")));
+    assert!(!events
+        .iter()
+        .any(|event| event.to_string().contains("top-secret")));
+    let reply = events.iter().find(|e| e["kind"] == "reply").unwrap();
+    assert_eq!(reply["data"]["end"], "complete");
+    assert_eq!(reply["data"]["complete"], true);
+    assert_eq!(
+        reply["data"]["request_id"],
+        body_event["data"]["request_id"]
+    );
+    let wire = reply["data"]["wire"].as_str().unwrap();
+    assert!(wire.contains("\"name\":\"bash\""), "{wire}");
+    assert!(wire.contains("data: [DONE]"));
+    assert!(events
+        .iter()
+        .all(|event| event["data"].get("tool_calls").is_none()));
+    std::fs::remove_dir_all(&temp).ok();
+}
+
+#[test]
+pub(super) fn a_stream_without_its_commit_records_the_partial_prefix_as_incomplete() {
+    let temp = std::env::temp_dir().join(format!(
+        "ember-front-cut-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp).unwrap();
+    let journal = Arc::new(crate::serve::journal::Journal::open_in(&temp).unwrap());
+    let body = concat!(
+        "data: {\"id\":\"chatcmpl-ember-dd\",\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let port = capture_streaming_rank(body, false);
+    let world = capture_world(&journal);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind client pair");
+    let address = listener.local_addr().unwrap();
+    let client = TcpStream::connect(address).expect("connect client");
+    let (server, _) = listener.accept().expect("accept client");
+    let wave = vec![Incoming {
+        stream: ClientStream::tcp(server, true),
+        request: Request {
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            headers: Vec::new(),
+            body: br#"{"messages":[{"role":"user","content":"go"}],"stream":true}"#.to_vec(),
+            stream: true,
+        },
+        head_at: Instant::now(),
+        _lane: crate::serve::drain::Lane::untracked(),
+        capture: Some(crate::world_proxy::client_capture::IncomingCapture::new(
+            Arc::clone(&journal),
+            true,
+            "/v1/chat/completions",
+        )),
+    }];
+    let dispatch = {
+        let world = Arc::clone(&world);
+        std::thread::spawn(move || dispatch_wave(wave, &[port], &world))
+    };
+    let _response = read_client_bytes(client);
+    dispatch.join().unwrap().unwrap();
+    drop(journal);
+    let events = read_captured_events(&temp);
+    let reply = events.iter().find(|e| e["kind"] == "reply").unwrap();
+    assert_eq!(reply["data"]["end"], "incomplete", "{reply:?}");
+    assert_eq!(reply["data"]["complete"], false);
+    assert!(reply["data"]["wire"]
+        .as_str()
+        .unwrap()
+        .contains("\"content\":\"hel\""));
+    assert!(!reply["data"]["wire"].as_str().unwrap().contains("[DONE]"));
+    std::fs::remove_dir_all(&temp).ok();
+}
+
+/// A buffered chat answer for the continuous capture tests.
+const CONTINUOUS_BUFFERED_REPLY: &str = concat!(
+    "{\"id\":\"chatcmpl-ember-body\",\"object\":\"chat.completion\",",
+    "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",",
+    "\"content\":\"buffered\"},\"finish_reason\":\"stop\"}]}"
+);
+
+/// One streamed content frame with no commit block: the rank's copies end
+/// after the served prefix, so the turn is unfinished even though the client
+/// socket stayed healthy.
+const CONTINUOUS_UNFINISHED_STREAM: &str = concat!(
+    "data: {\"id\":\"chatcmpl-ember-body\",\"object\":\"chat.completion.chunk\",",
+    "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+    "data: {\"id\":\"chatcmpl-ember-body\",\"object\":\"chat.completion.chunk\",",
+    "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n"
+);
+
+/// A fake rank for the continuous public-wire tests: it serves a streamed
+/// request from `stream_body`, a buffered one from `buffered_body`, answers
+/// the two internal witness routes, and records each generation request's
+/// front stamp. The route is selected from the request body, exactly as a
+/// real rank's `stream` parse does, not from the reply.
+fn capture_continuous_rank(
+    stream_body: &'static str,
+    buffered_body: &'static str,
+    digest: &'static str,
+) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind capture rank");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let recorded = Arc::clone(&recorded);
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    if let Some(pos) = find_header_end(&buf) {
+                        break pos;
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break buf.len(),
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end.min(buf.len())]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = header_end.saturating_add(4).min(buf.len());
+                while buf.len() < body_start + length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, content_type, payload) = if path == "/internal/record" {
+                    (
+                        "200 OK",
+                        "application/json",
+                        format!("{{\"rank\":0,\"frame\":0,\"digest\":\"{digest}\"}}"),
+                    )
+                } else if path.starts_with("/internal/lane") {
+                    let stamps = path
+                        .split_once("stamps=")
+                        .map(|(_, rest)| rest)
+                        .unwrap_or("");
+                    let lanes = if stamps.is_empty() {
+                        0
+                    } else {
+                        stamps.split(',').count()
+                    };
+                    (
+                        "200 OK",
+                        "application/json",
+                        serde_json::json!({
+                            "lanes": lanes,
+                            "exact": true,
+                            "digest": digest,
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(header_of(&head, STAMP_HEADER).unwrap_or("").to_string());
+                    let body = buf
+                        .get(body_start..body_start.saturating_add(length))
+                        .unwrap_or_default();
+                    let streamed = std::str::from_utf8(body)
+                        .unwrap_or("")
+                        .contains("\"stream\":true");
+                    if streamed {
+                        ("200 OK", "text/event-stream", stream_body.to_string())
+                    } else {
+                        ("200 OK", "application/json", buffered_body.to_string())
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// One continuous wave whose lanes are real public sockets journaled at the
+/// front, exactly as `run_continuous` builds them.
+fn capture_continuous_wave(
+    journal: &Arc<crate::serve::journal::Journal>,
+    lanes: &[(bool, &'static str)],
+) -> (Vec<Incoming>, Vec<TcpStream>) {
+    let mut wave = Vec::with_capacity(lanes.len());
+    let mut clients = Vec::with_capacity(lanes.len());
+    for (stream, path) in lanes {
+        let (server, client) = pair();
+        wave.push(Incoming {
+            stream: ClientStream::tcp(server, true),
+            request: Request {
+                method: "POST".into(),
+                path: (*path).into(),
+                headers: Vec::new(),
+                body: if *stream {
+                    br#"{"stream":true}"#.to_vec()
+                } else {
+                    br#"{"stream":false}"#.to_vec()
+                },
+                stream: *stream,
+            },
+            head_at: Instant::now(),
+            _lane: crate::serve::drain::Lane::untracked(),
+            capture: Some(crate::world_proxy::client_capture::IncomingCapture::new(
+                Arc::clone(journal),
+                true,
+                path,
+            )),
+        });
+        clients.push(client);
+    }
+    (wave, clients)
+}
+
+fn capture_continuous_world(
+    journal: &Arc<crate::serve::journal::Journal>,
+    ranks: usize,
+) -> Arc<RankWorld> {
+    let world = RankWorld::new(world_gpus(ranks)).unwrap();
+    world.install_request_journal(Arc::clone(journal));
+    world.install_request_auth(None);
+    world
+}
+
+fn capture_temp(tag: &str) -> std::path::PathBuf {
+    let temp = std::env::temp_dir().join(format!(
+        "ember-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp).unwrap();
+    temp
+}
+
+/// The engine's request summary is keyed by the stamp token, not by the
+/// client's `x-request-id`, and a streamed continuous cohort must record that
+/// same identity in both its body and its reply. A delivered commit is the
+/// only thing that makes the reply `complete`.
+#[test]
+pub(super) fn a_continuous_stream_records_the_engine_id_and_its_commit() {
+    let temp = capture_temp("ember-continuous-capture");
+    let journal = Arc::new(crate::serve::journal::Journal::open_in(&temp).unwrap());
+    let (port0, seen0) = capture_continuous_rank(SSE_FRAMES, CONTINUOUS_BUFFERED_REPLY, "aa");
+    let (port1, seen1) = capture_continuous_rank(SSE_FRAMES, CONTINUOUS_BUFFERED_REPLY, "aa");
+    let world = capture_continuous_world(&journal, 2);
+    let admission = world.admission();
+    assert_eq!(
+        admission.announce_cohort(1, 1, &[false]).unwrap(),
+        crate::continuous::CohortKind::Initial
+    );
+    let (wave, clients) = capture_continuous_wave(&journal, &[(true, "/v1/chat/completions")]);
+    dispatch_wave_continuous(
+        wave,
+        &[port0, port1],
+        &world,
+        &admission,
+        1,
+        crate::continuous::CohortKind::Initial,
+    )
+    .expect("continuous stream");
+    let response: String = clients.into_iter().map(read_client).collect();
+    assert!(response.contains("data: [DONE]"), "{response}");
+
+    // Every rank received one canonical stamp; it is the engine identity.
+    let stamp0 = seen0.lock().unwrap()[0].clone();
+    assert_eq!(seen1.lock().unwrap()[0], stamp0);
+    let token = stamp0
+        .split_once('.')
+        .map(|(_, token)| token)
+        .expect("the front stamp carries a token");
+    let engine_id = format!("chatcmpl-ember-{token}");
+    assert_ne!(engine_id, "chatcmpl-ember-aa", "not the fixture's body id");
+
+    drop(journal);
+    let events = read_captured_events(&temp);
+    let body = events.iter().find(|e| e["kind"] == "body").unwrap();
+    let reply = events.iter().find(|e| e["kind"] == "reply").unwrap();
+    for event in [body, reply] {
+        assert_eq!(event["data"]["stamp"], stamp0);
+        assert_eq!(event["data"]["request_id"], engine_id);
+        assert_eq!(event["data"]["lane_id"], engine_id);
+    }
+    assert_eq!(reply["data"]["status"], 200);
+    assert_eq!(reply["data"]["end"], "complete", "{reply:?}");
+    assert_eq!(reply["data"]["complete"], true);
+    assert_eq!(reply["data"]["wire"].as_str().unwrap(), response);
+    std::fs::remove_dir_all(&temp).ok();
+}
+
+/// A cohort with one streamed and one buffered lane takes the streaming
+/// dispatcher, so both lanes need their own stamp and their own terminal
+/// record: the buffered lane published rank 0's whole body and is complete,
+/// not an unfinished stream.
+#[test]
+pub(super) fn a_buffered_lane_in_a_streaming_continuous_cohort_records_complete() {
+    let temp = capture_temp("ember-continuous-buffered");
+    let journal = Arc::new(crate::serve::journal::Journal::open_in(&temp).unwrap());
+    let (port0, _) = capture_continuous_rank(SSE_FRAMES, CONTINUOUS_BUFFERED_REPLY, "aa");
+    let (port1, _) = capture_continuous_rank(SSE_FRAMES, CONTINUOUS_BUFFERED_REPLY, "aa");
+    let world = capture_continuous_world(&journal, 2);
+    let admission = world.admission();
+    assert_eq!(
+        admission.announce_cohort(1, 2, &[false, false]).unwrap(),
+        crate::continuous::CohortKind::Initial
+    );
+    let (wave, clients) = capture_continuous_wave(
+        &journal,
+        &[
+            (true, "/v1/chat/completions"),
+            (false, "/v1/chat/completions"),
+        ],
+    );
+    dispatch_wave_continuous(
+        wave,
+        &[port0, port1],
+        &world,
+        &admission,
+        1,
+        crate::continuous::CohortKind::Initial,
+    )
+    .expect("mixed continuous cohort");
+    let responses: Vec<String> = clients.into_iter().map(read_client).collect();
+    assert!(responses[0].contains("data: [DONE]"), "{}", responses[0]);
+    assert_eq!(
+        responses[1].split_once("\r\n\r\n").map(|(_, body)| body),
+        Some(CONTINUOUS_BUFFERED_REPLY)
+    );
+
+    drop(journal);
+    let events = read_captured_events(&temp);
+    let replies: Vec<_> = events.iter().filter(|e| e["kind"] == "reply").collect();
+    assert_eq!(replies.len(), 2, "{events:?}");
+    let mut stamps = Vec::new();
+    for reply in replies {
+        assert_eq!(reply["data"]["end"], "complete", "{reply:?}");
+        assert_eq!(reply["data"]["complete"], true);
+        let stamp = reply["data"]["stamp"].as_str().unwrap().to_string();
+        let token = stamp.split_once('.').unwrap().1;
+        assert_eq!(
+            reply["data"]["request_id"],
+            format!("chatcmpl-ember-{token}")
+        );
+        assert_eq!(reply["data"]["lane_id"], format!("chatcmpl-ember-{token}"));
+        stamps.push(stamp);
+    }
+    stamps.sort();
+    stamps.dedup();
+    assert_eq!(stamps.len(), 2, "each lane has its own engine identity");
+    let bodies: Vec<_> = events.iter().filter(|e| e["kind"] == "body").collect();
+    assert_eq!(bodies.len(), 2, "{events:?}");
+    std::fs::remove_dir_all(&temp).ok();
+}
+
+/// A started stream whose rank copies stop before the commit block served
+/// bytes to the client, but the turn never succeeded. That is `incomplete`,
+/// not `complete` and not a disconnected client.
+#[test]
+pub(super) fn a_continuous_stream_without_its_commit_records_incomplete() {
+    let temp = capture_temp("ember-continuous-unfinished");
+    let journal = Arc::new(crate::serve::journal::Journal::open_in(&temp).unwrap());
+    let (port0, _) = capture_continuous_rank(CONTINUOUS_UNFINISHED_STREAM, "", "aa");
+    let world = capture_continuous_world(&journal, 1);
+    let admission = world.admission();
+    assert_eq!(
+        admission.announce_cohort(1, 1, &[false]).unwrap(),
+        crate::continuous::CohortKind::Initial
+    );
+    let (wave, clients) = capture_continuous_wave(&journal, &[(true, "/v1/chat/completions")]);
+    dispatch_wave_continuous(
+        wave,
+        &[port0],
+        &world,
+        &admission,
+        1,
+        crate::continuous::CohortKind::Initial,
+    )
+    .expect("unfinished continuous stream");
+    let response: String = clients.into_iter().map(read_client).collect();
+    assert!(response.contains("\"content\":\"partial\""), "{response}");
+    assert!(!response.contains("data: [DONE]"), "{response}");
+
+    drop(journal);
+    let events = read_captured_events(&temp);
+    let reply = events.iter().find(|e| e["kind"] == "reply").unwrap();
+    assert_eq!(reply["data"]["end"], "incomplete", "{reply:?}");
+    assert_eq!(reply["data"]["complete"], false);
+    assert!(reply["data"]["stamp"].is_string(), "{reply:?}");
+    assert_eq!(reply["data"]["wire"].as_str().unwrap(), response);
+    std::fs::remove_dir_all(&temp).ok();
+}
+
+/// A rank that accepts the lane and drops it before answering: the front
+/// answers the world abort it recorded, and the public reply is `world_abort`,
+/// never a complete turn. The stamp was assigned before the write, so the
+/// record still joins the engine identity the lane would have used.
+#[test]
+pub(super) fn a_continuous_abort_records_world_abort() {
+    let temp = capture_temp("ember-continuous-abort");
+    let journal = Arc::new(crate::serve::journal::Journal::open_in(&temp).unwrap());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind dropping rank");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+    let world = capture_continuous_world(&journal, 1);
+    let admission = world.admission();
+    assert_eq!(
+        admission.announce_cohort(1, 1, &[false]).unwrap(),
+        crate::continuous::CohortKind::Initial
+    );
+    let (wave, clients) = capture_continuous_wave(&journal, &[(true, "/v1/chat/completions")]);
+    dispatch_wave_continuous(
+        wave,
+        &[port],
+        &world,
+        &admission,
+        1,
+        crate::continuous::CohortKind::Initial,
+    )
+    .expect("aborting continuous stream");
+    let response: String = clients.into_iter().map(read_client).collect();
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(response.contains("rank_world_aborted"), "{response}");
+
+    drop(journal);
+    let events = read_captured_events(&temp);
+    let reply = events.iter().find(|e| e["kind"] == "reply").unwrap();
+    assert_eq!(reply["data"]["end"], "world_abort", "{reply:?}");
+    assert_eq!(reply["data"]["complete"], false);
+    assert_eq!(reply["data"]["status"], 503);
+    assert!(reply["data"]["stamp"].is_string(), "{reply:?}");
+    std::fs::remove_dir_all(&temp).ok();
 }

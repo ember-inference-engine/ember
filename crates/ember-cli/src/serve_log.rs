@@ -2,16 +2,27 @@
 //!
 //! Every serving-path line goes through [`out`] or [`err`], which format the
 //! whole line first and then write it under one process-wide lock
-//! ([`ember_core::log`]). This keeps the `[ batch ]` trace parseable when the
+//! ([`ember_core::log`]).  This keeps the `[ batch ]` trace parseable when the
 //! driver merges stdout and stderr onto one pipe.
-//!
-//! The trace text is frozen: `[ batch ] enqueue offset_us <digits>` is matched
-//! by the concurrent-gate parser's `TRACE_ENQUEUE_RE`. Do not add fields to
-//! this line; the driver's fields are part of the pre-registration.
 
 use std::fmt;
+use std::sync::OnceLock;
 
 pub(crate) use ember_core::log::Stream;
+
+fn env_flag(cell: &'static OnceLock<bool>, key: &str) -> bool {
+    *cell.get_or_init(|| std::env::var_os(key).is_some())
+}
+
+fn trace_plan_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    env_flag(&ENABLED, "EMBER_TRACE_PLAN")
+}
+
+fn trace_ladder_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    env_flag(&ENABLED, "EMBER_TRACE_LADDER")
+}
 
 /// Write one whole line to stdout.
 pub(crate) fn out(args: fmt::Arguments<'_>) {
@@ -25,7 +36,7 @@ pub(crate) fn err(args: fmt::Arguments<'_>) {
 
 /// The frozen gate's per-request enqueue trace.
 pub(crate) fn trace_batch_enqueue(offset_us: u128) {
-    if std::env::var("EMBER_TRACE_BATCH").is_ok() {
+    if trace_batch_enabled() {
         out(format_args!("[ batch ] enqueue offset_us {offset_us}"));
     }
 }
@@ -33,7 +44,8 @@ pub(crate) fn trace_batch_enqueue(offset_us: u128) {
 /// Whether the dense step trace is enabled. A caller that must measure the
 /// step for the line skips the clock when the boot is untraced.
 pub(crate) fn trace_batch_enabled() -> bool {
-    std::env::var_os("EMBER_TRACE_BATCH").is_some()
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    env_flag(&ENABLED, "EMBER_TRACE_BATCH")
 }
 
 /// Whether a lane's prefill arm decision is printed.
@@ -43,16 +55,12 @@ pub(crate) fn trace_batch_enabled() -> bool {
 /// why) enables `EMBER_TRACE_BATCH`, so the arm line follows that switch too.
 /// The line is one per admission, not one per token.
 pub(crate) fn trace_arms_enabled() -> bool {
-    std::env::var_os("EMBER_TRACE_TOKENS").is_some() || trace_batch_enabled()
+    static TOKENS_ENABLED: OnceLock<bool> = OnceLock::new();
+    env_flag(&TOKENS_ENABLED, "EMBER_TRACE_TOKENS") || trace_batch_enabled()
 }
 
 /// One dense decode step's width and duration, for replay attribution.
 ///
-/// the replay anatomy tool pairs this line with the plan's lane count so a
-/// replay can price a step by cover width. For a step `decode_dense_wave`
-/// launches, the duration is the one that path already measures for the cost
-/// policy. A prefetched step times its drain for this trace or for opt-in
-/// calibration; tracing alone never adds a sample to the policy.
 pub(crate) fn trace_dense_step(rank: usize, wave: u64, step: i64, lanes: usize, us: u64) {
     if trace_batch_enabled() {
         out(format_args!(
@@ -64,15 +72,8 @@ pub(crate) fn trace_dense_step(rank: usize, wave: u64, step: i64, lanes: usize, 
 /// One session-cache store a completed full prefill suppressed, for replay
 /// attribution.
 ///
-/// the replay anatomy tool groups the four ranks' lines by
-/// `(wave, reason)` inside one 50 ms window and reports the unique events next
-/// to the hit share, so a replay can attribute a drop to the gate that caused
-/// it. `reason` is the stable label behind
-/// `ember_session_store_suppressed_total{reason}`. Behind `EMBER_TRACE_PLAN`:
-/// the default boot stays silent and pays only the environment lookup on a
-/// store that a session cache already suppressed.
 pub(crate) fn trace_store_suppressed(rank: usize, wave: u64, snapshot: i64, reason: &str) {
-    if std::env::var("EMBER_TRACE_PLAN").is_ok() {
+    if trace_plan_enabled() {
         out(format_args!(
             "[ store ] rank {rank} wave {wave} snapshot {snapshot} suppressed reason {reason}"
         ));
@@ -81,13 +82,8 @@ pub(crate) fn trace_store_suppressed(rank: usize, wave: u64, snapshot: i64, reas
 
 /// One join the world demoted from a cache hit to a full prefill.
 ///
-/// Emitted where the demotion actually runs, so the line count is one per join
-/// per rank. `total` is that rank's [`crate::serve::Metrics::session_world_misses`]
-/// after this event. the replay anatomy tool groups the ranks' lines by
-/// `(wave, slot)` inside one 50 ms window. Behind `EMBER_TRACE_PLAN`; the
-/// periodic default summary line is unchanged.
 pub(crate) fn trace_world_miss(rank: usize, wave: u64, slot: i64, total: u64) {
-    if std::env::var("EMBER_TRACE_PLAN").is_ok() {
+    if trace_plan_enabled() {
         out(format_args!(
             "[ session ] rank {rank} wave {wave} slot {slot} world miss total {total}"
         ));
@@ -96,12 +92,9 @@ pub(crate) fn trace_world_miss(rank: usize, wave: u64, slot: i64, total: u64) {
 
 /// One MTP prefill rung's launch.
 ///
-/// An MTP join's publisher ladder is plan-owned: one rung per step boundary
-/// (`--admission-prefill-chunk` wide), never a synchronous drain. The line
-/// therefore always says one launch, so a trace between two `[ batch ] cohort`
-/// lines shows the ladder advancing a rung at a time instead of one line with
-/// the whole ladder. The last suffix prefill carries the admission record the
-/// acceptance parser reads; the earlier rungs name their position. Behind
+/// One line per launch, not per step boundary: a join may advance several
+/// rungs between two `[ batch ] cohort` lines. Only the final suffix prefill
+/// carries the admission record; earlier lines identify the rung. Behind
 /// `EMBER_TRACE_LADDER`.
 pub(crate) fn trace_mtp_prefill(
     slot: i64,
@@ -113,7 +106,7 @@ pub(crate) fn trace_mtp_prefill(
     // asserts the per-boundary shape asks for the capture explicitly, so an
     // unopted test (and the default browser/test thread) allocates nothing and
     // no line crosses tests.
-    let enabled = std::env::var_os("EMBER_TRACE_LADDER").is_some();
+    let enabled = trace_ladder_enabled();
     #[cfg(not(test))]
     if !enabled {
         return;
@@ -167,6 +160,258 @@ pub(crate) fn log_request_rejected(message: impl fmt::Display) {
     err(format_args!("[  warn  ] request rejected: {message}"));
 }
 
+/// The API a generation route answers with, for the request log's `api` field.
+///
+/// `/anthropic/v1/messages` and `/chat/completions` are the same handlers under
+/// their alternate spellings, so the raw path is canonicalised first. The
+/// Ollama rows use the chat template and the literal prompt path respectively,
+/// but their wire protocol is neither, so they get their own name rather than
+/// being reported as `openai-chat`.
+pub(crate) fn api_name(path: &str) -> &'static str {
+    let path = crate::serve::canonical_route(path.split('?').next().unwrap_or(path));
+    match path {
+        "/v1/completions" => "completions",
+        "/v1/messages" => "anthropic-messages",
+        "/v1/responses" => "openai-responses",
+        "/api/chat" | "/api/generate" => "ollama",
+        _ => "openai-chat",
+    }
+}
+
+/// What the client asked for, never its text: the request-shape facts the
+/// JSONL log and a failure bundle's header both carry.
+///
+/// Counts and flags only. `max_tokens` is the body's requested budget (`null`
+/// when absent), not the boot default the turn ran to; `thinking` is whether
+/// the request's own controls enable reasoning. The shape is resolved once at
+/// the record site from the request body the lane renders, so a route that
+/// normalizes its body (Messages, Completions, Responses) reports the same
+/// controls the renderer saw.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub(crate) struct RequestShape {
+    /// `openai-chat`, `anthropic-messages`, `completions`, `openai-responses`
+    /// or `ollama`.
+    pub(crate) api: &'static str,
+    /// The requested output budget; `null` when the body carried none.
+    pub(crate) max_tokens: Option<u64>,
+    pub(crate) stream: bool,
+    pub(crate) ignore_eos: bool,
+    pub(crate) temperature: Option<f64>,
+    pub(crate) top_p: Option<f64>,
+    /// How many tools the request declared (server tools excluded).
+    pub(crate) tools_declared: u32,
+    /// The kind of `tool_choice`: `auto`, `none`, `required`, `function` or
+    /// `other`; `null` when the body carried none.
+    pub(crate) tool_choice: Option<&'static str>,
+    /// Whether the request's controls enable thinking.
+    pub(crate) thinking: bool,
+    /// How many client `stop` sequences the request named.
+    pub(crate) stop_sequences: u32,
+}
+
+impl Default for RequestShape {
+    fn default() -> Self {
+        Self {
+            api: "openai-chat",
+            max_tokens: None,
+            stream: false,
+            ignore_eos: false,
+            temperature: None,
+            top_p: None,
+            tools_declared: 0,
+            tool_choice: None,
+            thinking: false,
+            stop_sequences: 0,
+        }
+    }
+}
+
+impl RequestShape {
+    /// Read the shape from the request body the lane renders.
+    ///
+    /// `budget` overrides `max_tokens` when the route kept the requested zero
+    /// budget out of its canonical body. `max_completion_tokens` is the current
+    /// OpenAI spelling and is read when `max_tokens` is absent or `null` (the
+    /// validators count `null` as absent); the chat validator refuses a
+    /// disagreement before a lane exists.
+    pub(crate) fn from_body(
+        api: &'static str,
+        body: &serde_json::Value,
+        budget: Option<u64>,
+    ) -> Self {
+        let max_tokens = budget.or_else(|| {
+            body.get("max_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    body.get("max_completion_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                })
+        });
+        let tool_choice = match body.get("tool_choice") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(kind)) => Some(match kind.as_str() {
+                "auto" => "auto",
+                "none" => "none",
+                "required" => "required",
+                _ => "other",
+            }),
+            Some(serde_json::Value::Object(_)) => Some("function"),
+            Some(_) => None,
+        };
+        let stop_sequences = match body.get("stop") {
+            Some(serde_json::Value::String(_)) => 1,
+            Some(serde_json::Value::Array(items)) => u32::try_from(items.len()).unwrap_or(u32::MAX),
+            _ => 0,
+        };
+        Self {
+            api,
+            max_tokens,
+            stream: body
+                .get("stream")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            ignore_eos: body
+                .get("ignore_eos")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            temperature: body.get("temperature").and_then(serde_json::Value::as_f64),
+            top_p: body.get("top_p").and_then(serde_json::Value::as_f64),
+            tools_declared: body
+                .get("tools")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|tools| u32::try_from(tools.len()).ok())
+                .unwrap_or(0),
+            tool_choice,
+            thinking: thinking_requested(body),
+            stop_sequences,
+        }
+    }
+}
+
+/// Whether the request's own thinking controls enable reasoning.
+///
+/// The renderer resolves the boot default and this package's template on top,
+/// so this is the request's half of that answer: `thinking_mode` wins, then an
+/// explicit boolean in any spelling, then a declared effort (which enables
+/// thinking except for the legacy templates' `none`). Validation has already
+/// refused conflicting or wrongly typed controls before a lane exists, so this
+/// reads them without allocating or re-reporting an error.
+fn thinking_requested(body: &serde_json::Value) -> bool {
+    let kwargs = body.get("chat_template_kwargs");
+    if let Some(mode) = kwargs
+        .and_then(|kwargs| kwargs.get("thinking_mode"))
+        .and_then(serde_json::Value::as_str)
+    {
+        return mode == "thinking";
+    }
+    let two_spellings = |name: &str| {
+        body.get(name)
+            .or_else(|| kwargs.and_then(|kwargs| kwargs.get(name)))
+    };
+    for name in ["thinking", "enable_thinking"] {
+        if let Some(value) = two_spellings(name) {
+            if let Some(enabled) = value.as_bool() {
+                return enabled;
+            }
+            if name == "thinking" {
+                if let Some(kind) = value.get("type").and_then(serde_json::Value::as_str) {
+                    return kind == "enabled";
+                }
+            }
+        }
+    }
+    two_spellings("reasoning_effort").is_some_and(|effort| match effort {
+        // `off` is the legacy templates' alias for `none`: both disable
+        // thinking (`legacy_effort_level` maps either to no effort).
+        serde_json::Value::String(text) => !matches!(text.as_str(), "none" | "off" | "0"),
+        serde_json::Value::Number(_) => true,
+        _ => false,
+    })
+}
+
+/// The request-side facts the JSONL log reports beside the shared counts.
+///
+/// Kept out of the `[ request ]` line so its frozen text and its unit fixture
+/// do not change; a boot with `--request-log` off never reads these beyond
+/// leaving the defaults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RequestExtras<'a> {
+    pub(crate) model: &'a str,
+    /// The agent's session header, when it sent one.
+    pub(crate) session: Option<&'a str>,
+    /// Reasoning tokens inside `completion_tokens`; 0 when the protocol does
+    /// not report them.
+    pub(crate) reasoning: u64,
+    /// Generation requests active on this rank when this one was admitted
+    /// (excluding itself).
+    pub(crate) lanes_at_admission: u16,
+    /// Generation requests active at publication, including this one.
+    pub(crate) lanes_at_finish: u16,
+    pub(crate) tool_calls: u32,
+    pub(crate) tool_calls_parsed: u32,
+    pub(crate) status: u16,
+    pub(crate) error_class: Option<&'a str>,
+    pub(crate) stream_cut: bool,
+    /// The failure bundle this turn wrote, by file name; `None` when none was.
+    pub(crate) failure_bundle: Option<&'a str>,
+    /// What the client was sent on a turn whose native tool frame failed:
+    ///
+    /// * `text_with_frames` - the raw text, whose frame markers the client can
+    ///   see, with a normal finish and no call;
+    /// * `text` - a text answer that carries no frame marker (a cap before the
+    ///   frame, a frame the parser did not quote);
+    /// * `calls` - the parsed call(s), with the anomaly named;
+    /// * `error` - a typed terminal refusal, no body.
+    ///
+    /// `None` for a turn that failed no frame.
+    pub(crate) frame_outcome: Option<&'a str>,
+    /// Native tool-frame opening markers in the assistant content the client
+    /// received. Counts only, like every other log field.
+    pub(crate) frame_markers: u32,
+    /// What the request asked for, flattened into the JSONL record's top level.
+    pub(crate) shape: RequestShape,
+    /// Whether this request restored a prompt at the previous reply's exact
+    /// end under `--exact-continue`. Request-side only; the `[ request ]`
+    /// line does not carry it.
+    pub(crate) reply_continue_hit: bool,
+}
+
+impl<'a> RequestExtras<'a> {
+    /// An answered request with no extra facts (the historical tests).
+    pub(crate) fn answered(model: &'a str) -> Self {
+        Self {
+            model,
+            session: None,
+            reasoning: 0,
+            lanes_at_admission: 0,
+            lanes_at_finish: 0,
+            tool_calls: 0,
+            tool_calls_parsed: 0,
+            status: 200,
+            error_class: None,
+            stream_cut: false,
+            failure_bundle: None,
+            frame_outcome: None,
+            frame_markers: 0,
+            shape: RequestShape::default(),
+            reply_continue_hit: false,
+        }
+    }
+}
+
+/// The failure join a finished turn publishes to the request log.
+///
+/// `failure_bundle` is the written bundle's file name, `frame_outcome` what
+/// the client was sent on a failed native frame, and `frame_markers` the
+/// opening markers in the assistant content. All three are `None`/0 for a turn
+/// that failed no frame, which is why the reply seams pass `Default`.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct FrameFacts<'a> {
+    pub(crate) failure_bundle: Option<&'a str>,
+    pub(crate) frame_outcome: Option<&'a str>,
+    pub(crate) frame_markers: u32,
+}
+
 /// One finished request's server-side numbers.
 ///
 /// This is the single record the `[ request ]` line and the per-request
@@ -174,7 +419,7 @@ pub(crate) fn log_request_rejected(message: impl fmt::Display) {
 /// report different numbers for the same request. Counts are tokens, durations
 /// are microseconds, and every field is rank-local: the four ranks agree on the
 /// counts and not on the clocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RequestRecord<'a> {
     pub(crate) rank: usize,
     /// The front's request identity ([`crate::serve::ChunkMeta::id`]).
@@ -185,12 +430,25 @@ pub(crate) struct RequestRecord<'a> {
     /// Prompt tokens actually prefilled (`prompt - cached`).
     pub(crate) prefill: u64,
     /// Wall time of the whole prefill ladder, from its first rung's start.
+    /// `prefill_measured` says whether this path actually sampled that span:
+    /// zero alone cannot distinguish a sub-microsecond prefill from a path
+    /// that never measured one.
     pub(crate) prefill_us: u64,
+    pub(crate) prefill_measured: bool,
+    pub(crate) join_runnable: usize,
     /// Arrival to admission: time spent queued behind an earlier wave.
     pub(crate) queue_us: u64,
     /// Admission to the first published token. The client-visible first-token
-    /// wait is `queue_us + ttft_us`.
+    /// wait is `queue_us + ttft_us`. `ttft_measured` is the first-token clock's
+    /// presence, not a claim inferred from output length.
     pub(crate) ttft_us: u64,
+    pub(crate) ttft_measured: bool,
+    /// Admission to the first published answer-content byte, on the same clock
+    /// as `ttft_us`. A reasoning preamble publishes tokens before the answer,
+    /// so this can be later than `ttft_us`; `0` means it was not measured.
+    /// The `[ request ]` line deliberately does not print it.
+    pub(crate) first_content_us: u64,
+    pub(crate) first_content_measured: bool,
     pub(crate) out: u64,
     /// First to last published token. The first token is the TTFT, so the
     /// decode rate is `(out - 1) / decode_us`.
@@ -198,7 +456,19 @@ pub(crate) struct RequestRecord<'a> {
     /// Dense step widths this request ran in; `0` when it never decoded.
     pub(crate) width_min: u16,
     pub(crate) width_max: u16,
+    /// Decode steps this request ran degraded by the decode-stage vote, and
+    /// the last one's reason (`None` with zero steps).
+    pub(crate) gate_degrades: u32,
+    pub(crate) gate_degrade_reason: Option<crate::rank_group::DegradeReason>,
     pub(crate) finish: &'a str,
+    /// The JSONL log's request-side facts. Defaults keep a hand-built record
+    /// (a unit fixture) complete and harmless with the log off.
+    pub(crate) extras: RequestExtras<'a>,
+    /// Whether this request is the boot self-test's internal traffic. The
+    /// line is still written (the boot log is the diagnostic), but it names
+    /// the origin so a reader can exclude it; the JSONL log is suppressed for
+    /// the whole window instead.
+    pub(crate) internal: bool,
 }
 
 impl RequestRecord<'_> {
@@ -218,13 +488,10 @@ impl RequestRecord<'_> {
 
     /// The one line per finished request, default on.
     ///
-    /// the request-metrics parser parses this exact text and the unit fixture
-    /// pins it: change both together. Every field is a `key value` pair so a
-    /// reader can ignore a future field it does not know.
     pub(crate) fn line(&self) -> String {
-        format!(
+        let mut line = format!(
             "[ request ] rank {} id {} prompt {} cached {} prefill {} prefill_us {} \
-             queue_us {} ttft_us {} out {} decode_us {} widths {}-{} finish {}",
+             queue_us {} ttft_us {} out {} decode_us {} widths {}-{} finish {} join_runnable {}",
             self.rank,
             self.id,
             self.prompt,
@@ -238,7 +505,21 @@ impl RequestRecord<'_> {
             self.width_min,
             self.width_max,
             self.finish,
-        )
+            self.join_runnable,
+        );
+        if let Some(reason) = self.gate_degrade_reason {
+            use std::fmt::Write as _;
+            let _ = write!(
+                line,
+                " gate_degrades {} gate_degrade_reason {}",
+                self.gate_degrades,
+                reason.token()
+            );
+        }
+        if self.internal {
+            line.push_str(" internal=self_test");
+        }
+        line
     }
 }
 
@@ -252,6 +533,62 @@ pub(crate) fn request_done(record: &RequestRecord<'_>) {
     #[cfg(test)]
     last_request_line(|slot| *slot = Some(line.clone()));
     out(format_args!("{line}"));
+}
+
+/// The optional `X-Session-Id` header groups related request log entries.
+pub(crate) fn session_header(headers: &str) -> Option<&str> {
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("x-session-id") {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// How many tool calls a finished reply carried.
+///
+/// The rendered body is the one place all three shapes agree; a partial call
+/// cut by the token cap still counts (it was published as a call), and a
+/// malformed call is a typed failure with no body to count.
+pub(crate) fn reply_tool_calls(resp: &serde_json::Value) -> u32 {
+    let message_calls = resp["choices"]
+        .as_array()
+        .map(|choices| {
+            choices
+                .iter()
+                .map(|choice| {
+                    choice["message"]["tool_calls"]
+                        .as_array()
+                        .map_or(0, |calls| calls.len())
+                })
+                .sum::<usize>()
+        })
+        .unwrap_or(0);
+    let output_calls = resp["output"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["type"] == "function_call")
+                .count()
+        })
+        .unwrap_or(0);
+    u32::try_from(message_calls + output_calls).unwrap_or(u32::MAX)
+}
+
+/// Reasoning tokens a finished reply's usage reports, if it does.
+pub(crate) fn reply_reasoning_tokens(resp: &serde_json::Value) -> u64 {
+    resp["usage"]["completion_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .or_else(|| resp["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -325,7 +662,7 @@ mod tests {
 
     /// The regression that fails at the old head: with `println!`/`eprintln!`
     /// bodies, stderr's piecewise writes split the enqueue lines and the
-    /// line-anchored gate parser loses them. The child is the crate's own test
+    /// line-anchored gate parser loses them.  The child is the crate's own test
     /// binary, so this exercises the production emitters, not a copy.
     #[test]
     fn concurrent_rejections_do_not_break_enqueue_lines() {
@@ -416,7 +753,7 @@ mod tests {
     }
 
     /// The step trace is a new observable only when `EMBER_TRACE_BATCH` is on:
-    /// the default boot must not gain a line. The child is the crate's own
+    /// the default boot must not gain a line.  The child is the crate's own
     /// test binary, so it runs the production emitter and format string.
     #[test]
     fn the_step_trace_is_silent_without_the_switch() {
@@ -498,10 +835,6 @@ mod tests {
         );
     }
 
-    /// The session-cache lines are new observables only when
-    /// `EMBER_TRACE_PLAN` is on: the default boot must not gain a line, and
-    /// the exact field order is the contract the replay anatomy tool reads.
-    /// The child runs the production emitters and format strings.
     #[test]
     fn the_session_cache_trace_is_silent_without_the_switch() {
         if std::env::var_os("EMBER_SESSION_TRACE_CHILD").is_some() {
@@ -543,5 +876,167 @@ mod tests {
             text.contains("[ session ] rank 0 wave 7 slot 3 world miss total 1"),
             "the traced path did not emit the world-miss line: {text}"
         );
+    }
+
+    #[test]
+    fn request_shape_records_counts_and_flags_never_text() {
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "do not log me"}],
+            "max_tokens": 16,
+            "stream": true,
+            "ignore_eos": true,
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "tools": [
+                {"type": "function", "function": {"name": "a"}},
+                {"type": "function", "function": {"name": "b"}},
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "a"}},
+            "stop": ["END", "STOP"],
+            "thinking": {"type": "enabled"},
+        });
+        let shape = super::RequestShape::from_body("openai-chat", &body, None);
+        assert_eq!(shape.api, "openai-chat");
+        assert_eq!(shape.max_tokens, Some(16));
+        assert!(shape.stream);
+        assert!(shape.ignore_eos);
+        assert_eq!(shape.temperature, Some(0.2));
+        assert_eq!(shape.top_p, Some(0.9));
+        assert_eq!(shape.tools_declared, 2);
+        assert_eq!(shape.tool_choice, Some("function"));
+        assert!(shape.thinking);
+        assert_eq!(shape.stop_sequences, 2);
+        let json = serde_json::to_value(shape).expect("shape serializes");
+        let object = json.as_object().expect("shape is an object");
+        for key in [
+            "api",
+            "max_tokens",
+            "stream",
+            "ignore_eos",
+            "temperature",
+            "top_p",
+            "tools_declared",
+            "tool_choice",
+            "thinking",
+            "stop_sequences",
+        ] {
+            assert!(object.contains_key(key), "missing {key}: {json}");
+        }
+        assert!(
+            !json.to_string().contains("do not log me"),
+            "the shape must carry no prompt text: {json}"
+        );
+    }
+
+    #[test]
+    fn request_shape_reads_the_alias_and_reports_absent_as_null() {
+        let alias = serde_json::json!({
+            "max_completion_tokens": 9,
+            "stop": "END",
+            "tool_choice": "auto",
+            "thinking": {"type": "disabled"},
+        });
+        let shape = super::RequestShape::from_body("openai-chat", &alias, None);
+        assert_eq!(shape.max_tokens, Some(9));
+        assert_eq!(shape.stop_sequences, 1);
+        assert_eq!(shape.tool_choice, Some("auto"));
+        assert!(!shape.thinking);
+
+        let absent = super::RequestShape::from_body("completions", &serde_json::json!({}), None);
+        assert_eq!(absent.max_tokens, None);
+        assert!(!absent.stream);
+        assert_eq!(absent.tools_declared, 0);
+        assert_eq!(absent.tool_choice, None);
+        assert_eq!(absent.stop_sequences, 0);
+        assert!(!absent.thinking);
+
+        // A present `null` is absent to the validators, so it must not shadow
+        // the alias the served budget reads.
+        let null_then_alias = serde_json::json!({
+            "max_tokens": null,
+            "max_completion_tokens": 100,
+        });
+        let shape = super::RequestShape::from_body("openai-chat", &null_then_alias, None);
+        assert_eq!(shape.max_tokens, Some(100));
+        let null_only = super::RequestShape::from_body(
+            "openai-chat",
+            &serde_json::json!({"max_tokens": null}),
+            None,
+        );
+        assert_eq!(null_only.max_tokens, None);
+
+        // `off` is the legacy alias that disables thinking, like `none`.
+        let off = super::RequestShape::from_body(
+            "openai-chat",
+            &serde_json::json!({"reasoning_effort": "off"}),
+            None,
+        );
+        assert!(!off.thinking, "reasoning_effort off disables thinking");
+        let none = super::RequestShape::from_body(
+            "openai-chat",
+            &serde_json::json!({"reasoning_effort": "none"}),
+            None,
+        );
+        assert!(!none.thinking, "reasoning_effort none disables thinking");
+        let high = super::RequestShape::from_body(
+            "openai-chat",
+            &serde_json::json!({"reasoning_effort": "high"}),
+            None,
+        );
+        assert!(high.thinking, "reasoning_effort high enables thinking");
+
+        // A zero-budget route omits `max_tokens` from its canonical body; the
+        // caller passes the requested value so the record keeps the 0.
+        let zero = super::RequestShape::from_body(
+            "completions",
+            &serde_json::json!({"stream": false}),
+            Some(0),
+        );
+        assert_eq!(zero.max_tokens, Some(0));
+    }
+
+    /// CPU cost of the shape read. Not part of the default suite: run
+    /// `cargo test --release -p ember-cli --bin ember request_shape_cost --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "CPU cost measurement; run with --release --ignored --nocapture"]
+    fn request_shape_cost() {
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 500,
+            "stream": false,
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "tools": [{"type": "function", "function": {"name": "bash"}}],
+            "tool_choice": "auto",
+            "stop": ["END"],
+            "thinking": {"type": "enabled"},
+        });
+        let rounds = 1_000_000u32;
+        let start = std::time::Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..rounds {
+            let shape = super::RequestShape::from_body("openai-chat", &body, None);
+            acc = acc.wrapping_add(shape.max_tokens.unwrap_or(0) + u64::from(shape.tools_declared));
+        }
+        let ns = start.elapsed().as_nanos() as f64 / f64::from(rounds);
+        println!("request_shape_cost {ns:.1} ns/request (acc {acc})");
+    }
+
+    #[test]
+    fn api_name_names_every_generation_route() {
+        assert_eq!(super::api_name("/v1/chat/completions"), "openai-chat");
+        assert_eq!(super::api_name("/chat/completions?x=1"), "openai-chat");
+        assert_eq!(super::api_name("/v1/messages"), "anthropic-messages");
+        assert_eq!(
+            super::api_name("/anthropic/v1/messages"),
+            "anthropic-messages"
+        );
+        assert_eq!(super::api_name("/v1/completions"), "completions");
+        assert_eq!(super::api_name("/v1/responses"), "openai-responses");
+        assert_eq!(super::api_name("/api/chat"), "ollama");
+        assert_eq!(super::api_name("/api/generate"), "ollama");
     }
 }

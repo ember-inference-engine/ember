@@ -83,21 +83,9 @@ pub(crate) fn spec_wave_sequence(submission: i64, lanes: &[crate::mtp_serve::Ser
 /// alone: the world front gathers an initial cohort only while the next head
 /// lands inside its 700 µs quiet gap, so the first request of a burst admits at
 /// cohort one, takes the arm, and every later joiner (priced at
-/// `lives.len() + 1` runs dense. The arm is therefore a property of the
+/// `lives.len() + 1`) runs dense. The arm is therefore a property of the
 /// **step**, not of the lane: a sidecar lane speculates only while it is the
 /// step's only lane, and a wave with any dense lane runs the whole wave dense.
-///
-/// The receipt for the rule is the gpu-609 post-merge A/B
-/// . That cell's first request
-/// admitted alone at cohort one and kept its sidecar, so `decode16` launched
-/// with **15** lanes — slot 0 absent — and 194 one-lane spec rounds
-/// (`[ batch ] spec round … lanes 1`, 776 rank lines) ran inside the round. The
-/// 15-lane dense step cost **22.12 ms** against **17.34 ms** in the 16-lane
-/// round (rank-0 step median), its prefetch share fell from 482/517 to 294/516
-/// because [`DenseLookaheadFacts::mtp_lane`] refuses the successor for a wave
-/// that holds a sidecar, and the cell lost **−19.84 %**. The same wave cost
-/// 17.29 ms in round 1 and +1.16 % in the reverse run, where no lane
-/// speculated.
 ///
 /// Two pure shapes keep their arm: a lone speculative lane (the C1 cell, where
 /// the one-lane price the policy compared holds) and a dense-only wave.
@@ -113,7 +101,7 @@ where
 /// A dense lane advances `steps` once per token, so it is the position. A
 /// speculative lane advances `steps` once per **round**; its sidecar's
 /// `consumed` is the absolute position those rounds committed, so the position
-/// past the prompt is `consumed - ids.len()` the same base the dense stager
+/// past the prompt is `consumed - ids.len()` (the same base the dense stager
 /// adds). Decisions that must not read the round count use this helper:
 /// [`demote_dense_wave`] rebases `steps` from it and
 /// [`dense_lane_survives_next`] prices the prefetch's budget from it.
@@ -131,17 +119,6 @@ pub(crate) fn lane_committed_tokens(lane: &Live) -> usize {
 /// cohort mask, only a wave holding a lane without a sidecar or with no
 /// width-one graph, [`Serving::cohort_step`]); this settles that lane on the
 /// dense arm permanently:
-///
-/// - the sidecar is dropped. A dense step advances only `steps`, `generated`,
-///   `pending` and `out`, never the sidecar, so keeping it would leave the
-///   speculative state behind the committed prefix. Re-promoting the lane when
-///   its joiners finish would then resume its rounds from a position the dense
-///   steps already moved — the earlier check's second BLOCKER.
-/// - `steps` is rebased from **rounds** to the tokens those rounds committed
-///   past the prompt. The dense launch stages `ids.len() + steps + extra` as
-///   the absolute consumed position; on a speculative lane `steps` counted
-///   rounds (`apply_mtp_outcome`), so leaving it alone would stage the first
-///   dense step at the wrong position — the earlier check's first BLOCKER.
 ///
 /// The lane keeps [`Live::state_arm`]: its cache row was written by the
 /// speculative prefill, so it is still restorable on the same boot even though
@@ -188,15 +165,6 @@ pub(crate) fn mtp_lane_eligible_for(
 
 /// The arm a lane's prefill staged: the speculative publisher ladder or the
 /// dense ladder.
-///
-/// The store and the finalizer stamp the entry a request leaves with this arm,
-/// because the row they advertise is the one this arm's snapshot wrote
-/// . The fact is
-/// recorded when the prefill is staged ([`Live::state_arm`]), not read off the
-/// current sidecar: a lane that demotes to the dense decode arm for the rest
-/// of its request drops the sidecar but keeps the speculative-staged row its
-/// prefill wrote. A lane whose refused hit re-staged a dense ladder stamps
-/// `Dense` — the row is what the dense ladder wrote.
 pub(crate) fn lane_state_arm(lane: &Live) -> StateArm {
     lane.state_arm
 }
@@ -211,4 +179,12 @@ pub(crate) fn mtp_end_is_stop(end: Option<ember_core::mtp::End>) -> bool {
         end,
         Some(ember_core::mtp::End::Stop | ember_core::mtp::End::Device)
     )
+}
+
+/// Whether a speculative lane's committed tokens finish it: the round sampled
+/// an end, or the answer or the generated count reached the budget. Every
+/// rank commits the same tokens, so every rank reaches the same answer; a
+/// client hang-up is not part of it.
+pub(crate) fn mtp_lane_done(live: &Live, end: Option<ember_core::mtp::End>) -> bool {
+    end.is_some() || live.out.len() as u32 >= live.budget || live.generated as u32 >= live.budget
 }

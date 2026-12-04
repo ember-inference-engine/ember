@@ -318,6 +318,8 @@ struct LocalRefWorld {
 pub struct LocalRef {
     rank: RankId,
     shared: Arc<LocalRefWorld>,
+    #[cfg(test)]
+    before_wait: Option<Sender<()>>,
 }
 
 impl LocalRef {
@@ -338,6 +340,8 @@ impl LocalRef {
             .map(|rank| Self {
                 rank,
                 shared: Arc::clone(&shared),
+                #[cfg(test)]
+                before_wait: None,
             })
             .collect())
     }
@@ -389,6 +393,10 @@ impl Link for LocalRef {
                 return Err(CollectiveError::Timeout(timeout));
             }
             let remaining = timeout - elapsed;
+            #[cfg(test)]
+            if let Some(before_wait) = self.before_wait.take() {
+                before_wait.send(()).expect("wait observer must be alive");
+            }
             let (next, _timed_out) = mailbox
                 .ready
                 .wait_timeout(queue, remaining)
@@ -1036,7 +1044,6 @@ mod tests {
 
     #[test]
     fn collective_all_reduce_sum_dtype_mismatch_is_typed_on_every_rank() {
-        let started = Instant::now();
         let results = run_world(RingLink::new_world(2).expect("ring world"), |rank, link| {
             let local = if rank == 0 {
                 Tensor::f32(vec![2], vec![1.0, 2.0]).expect("f32 tensor")
@@ -1064,15 +1071,10 @@ mod tests {
                 "rank {rank}"
             );
         }
-        assert!(
-            started.elapsed() < TIMEOUT,
-            "dtype refusal must not wait for the recv timeout"
-        );
     }
 
     #[test]
     fn collective_all_reduce_sum_shape_mismatch_is_typed_on_every_rank() {
-        let started = Instant::now();
         let results = run_world(RingLink::new_world(2).expect("ring world"), |rank, link| {
             let local = if rank == 0 {
                 Tensor::f32(vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]).expect("rank zero tensor")
@@ -1100,10 +1102,6 @@ mod tests {
                 "rank {rank}"
             );
         }
-        assert!(
-            started.elapsed() < TIMEOUT,
-            "shape refusal must not wait for the recv timeout"
-        );
     }
 
     #[test]
@@ -1118,30 +1116,15 @@ mod tests {
         let mut rank_zero = links.remove(0);
         drop(links);
 
-        let started = Instant::now();
         let sent = rank_zero.send(1, f32_input(0));
         assert_eq!(sent, Err(CollectiveError::Closed));
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "closed send must not block"
-        );
 
-        let started = Instant::now();
-        let received = rank_zero.recv(1, TIMEOUT);
+        let received = rank_zero.recv(1, Duration::ZERO);
         assert_eq!(received, Err(CollectiveError::Closed));
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "closed recv must report Closed instead of waiting for the timeout"
-        );
 
-        let started = Instant::now();
         let local = f32_input(0);
-        let reduced = all_reduce_sum(&mut rank_zero, &local, TIMEOUT);
+        let reduced = all_reduce_sum(&mut rank_zero, &local, Duration::ZERO);
         assert_eq!(reduced, Err(CollectiveError::Closed));
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "closed collective must not block"
-        );
     }
 
     #[test]
@@ -1151,13 +1134,8 @@ mod tests {
         let _rank_one = links.remove(0);
 
         let timeout = Duration::from_millis(25);
-        let started = Instant::now();
         let received = rank_zero.recv(1, timeout);
         assert_eq!(received, Err(CollectiveError::Timeout(timeout)));
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "recv timeout must be bounded"
-        );
     }
 
     #[test]
@@ -1173,13 +1151,8 @@ mod tests {
         );
 
         let timeout = Duration::from_millis(25);
-        let started = Instant::now();
         let received = rank_zero.recv(1, timeout);
         assert_eq!(received, Err(CollectiveError::Timeout(timeout)));
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "LocalRef recv timeout must be bounded"
-        );
     }
 
     #[test]
@@ -1192,23 +1165,21 @@ mod tests {
         drop(rank_one);
 
         assert_eq!(
-            rank_zero.recv(1, TIMEOUT),
+            rank_zero.recv(1, Duration::ZERO),
             Ok(queued),
             "a tensor queued before the drop must still be delivered"
         );
 
-        let started = Instant::now();
-        assert_eq!(rank_zero.recv(1, TIMEOUT), Err(CollectiveError::Closed));
+        assert_eq!(
+            rank_zero.recv(1, Duration::ZERO),
+            Err(CollectiveError::Closed)
+        );
         assert_eq!(
             rank_zero.send(1, f32_input(0)),
             Err(CollectiveError::Closed)
         );
-        let reduced = all_reduce_sum(&mut rank_zero, &f32_input(0), TIMEOUT);
+        let reduced = all_reduce_sum(&mut rank_zero, &f32_input(0), Duration::ZERO);
         assert_eq!(reduced, Err(CollectiveError::Closed));
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "closed LocalRef operations must not block"
-        );
     }
 
     #[test]
@@ -1217,19 +1188,30 @@ mod tests {
         let mut rank_zero = links.remove(0);
         let rank_one = links.remove(0);
 
-        let handle = std::thread::spawn(move || rank_zero.recv(1, TIMEOUT));
-        std::thread::sleep(Duration::from_millis(25));
+        const WATCHDOG: Duration = Duration::from_secs(30);
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        rank_zero.before_wait = Some(waiting_tx);
+        let handle = std::thread::spawn(move || {
+            // The operation's own timeout must not be what wakes it.
+            let result = rank_zero.recv(1, Duration::from_secs(3600));
+            result_tx.send(result).expect("receiver result observed");
+        });
 
-        let started = Instant::now();
+        // The signal is sent with the mailbox locked, after the active check.
+        // Drop takes that lock before notifying, so the wakeup cannot precede
+        // the atomic unlock-and-wait.
+        waiting_rx
+            .recv_timeout(WATCHDOG)
+            .expect("receiver never reached the mailbox wait");
         drop(rank_one);
         assert_eq!(
-            handle.join().expect("receiver thread must not panic"),
+            result_rx
+                .recv_timeout(WATCHDOG)
+                .expect("dropping the peer did not wake the receiver"),
             Err(CollectiveError::Closed)
         );
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "drop must wake a waiting recv instead of waiting out its timeout"
-        );
+        handle.join().expect("receiver thread must not panic");
     }
 
     #[test]
@@ -1387,7 +1369,6 @@ mod tests {
         // because a peer finished and dropped its endpoint first.
         let world = 4;
         let barrier = Arc::new(std::sync::Barrier::new(world));
-        let started = Instant::now();
         let handles = LocalRef::new_world(world)
             .expect("local world")
             .into_iter()
@@ -1426,10 +1407,6 @@ mod tests {
                 "rank {rank}"
             );
         }
-        assert!(
-            started.elapsed() < TIMEOUT,
-            "dtype refusal must not wait out the recv timeout"
-        );
     }
 
     #[test]

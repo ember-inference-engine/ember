@@ -4,6 +4,88 @@ use crate::rank_group::RankWorld;
 use std::sync::Arc;
 
 #[test]
+fn the_next_wave_prices_from_the_leaders_pre_idle_observations() {
+    use crate::mtp_serve::{RoundCosts, ROUND_COST_TTL};
+    use std::time::Instant;
+
+    let graph = "packed-speculative1x8-drafts7-tokens8";
+    let now = Instant::now();
+    let mut leader = wide_replay();
+    leader.world = true;
+    leader.measured_round_costs = RoundCosts::new();
+    for _ in 0..3 {
+        leader.measured_round_costs.observe_committed_at(
+            now,
+            graph,
+            7500,
+            5,
+            7,
+            4,
+            RoundKind::Steady,
+            1,
+        );
+    }
+    let warm = leader.measured_round_costs.clone();
+    let mut follower = wide_replay();
+    follower.world = true;
+    follower.rank = 1;
+    let empty = Default::default();
+    let report = |s: &mut Serving, lives: &[Live]| s.plan_report(lives, &[], 0, false, &empty);
+    let idle =
+        crate::launch_plan::plan_step(&[report(&mut leader, &[]), report(&mut follower, &[])]);
+    assert!(idle.world_idle);
+    leader.begin_wave(2);
+    follower.begin_wave(2);
+    let lives = [mtp_advanced_live(41, 7, 32, &[]).0];
+    let plan = crate::launch_plan::plan_step(&[
+        report(&mut leader, &lives),
+        report(&mut follower, &lives),
+    ]);
+    let prices = plan.round_costs.unwrap();
+    assert_eq!(prices, warm);
+    assert_eq!(prices.width_estimate().cost_samples(8), 3);
+    assert_eq!(
+        prices
+            .fresh_window_at(now + ROUND_COST_TTL, graph)
+            .unwrap()
+            .tokens,
+        15
+    );
+    assert!(prices
+        .fresh_window_at(now + ROUND_COST_TTL + Duration::from_nanos(1), graph)
+        .is_none());
+
+    // A standalone --rank with no board is reports[0] even if its device
+    // rank is nonzero. It must not lose its own table on an idle boundary.
+    follower.world = false;
+    follower.measured_round_costs = warm.clone();
+    let local = crate::launch_plan::plan_step(&[report(&mut follower, &[])]);
+    assert_eq!(local.round_costs.as_ref(), Some(&warm));
+}
+
+#[test]
+fn installed_prices_and_new_observations_are_independent() {
+    use crate::mtp_serve::{RoundCosts, RoundKind, ROUND_COST_TTL};
+    use std::time::Instant;
+
+    let now = Instant::now();
+    let later = now + ROUND_COST_TTL + Duration::from_nanos(1);
+    let mut measured = RoundCosts::new();
+    measured.observe_at(now, "incumbent", 40, 3, RoundKind::Steady);
+    let issued = measured.clone();
+    let mut installed = issued.clone();
+    measured.observe_at(later, "incumbent", 10, 1, RoundKind::Steady);
+    installed.observe_at(now, "challenger", 25, 2, RoundKind::Steady);
+
+    assert_eq!(measured.median_at(later, "incumbent"), Some(10));
+    assert_eq!(issued.median_at(now, "incumbent"), Some(40));
+    assert_eq!(installed.median_at(later, "incumbent"), None);
+    assert_eq!(installed.median_at(now, "challenger"), Some(25));
+    assert_eq!(issued.median_at(now, "challenger"), None);
+    assert_eq!(measured.median_at(now, "challenger"), None);
+}
+
+#[test]
 fn mixed_cohorts_agree_across_a_join_and_a_finish_at_16_and_32() {
     // One past `MAX_COHORT_LANES` also exercises the unpriced width-one
     // cover, then crosses back into the priced planner when a lane finishes.
@@ -26,11 +108,13 @@ fn replay(rank: usize, world: Arc<RankWorld>, n: usize) {
     s.generation = 11;
     s.world = true;
     s.test_world = Some(Arc::clone(&world));
-    s.mtp_catalog
-        .as_mut()
-        .unwrap()
-        .graphs
-        .retain(|g| g.name == B8_P64 || g.graph.width == 1);
+    let catalog = s.mtp_catalog.as_mut().unwrap();
+    catalog.graphs = catalog
+        .graphs()
+        .iter()
+        .filter(|g| g.name == B8_P64 || g.graph.width == 1)
+        .cloned()
+        .collect();
     // Followers would prefer x1 if they priced a packed group locally.
     let (pack, x1) = if rank == 0 {
         (100, 10_000)

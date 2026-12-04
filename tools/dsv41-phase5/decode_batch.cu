@@ -1,12 +1,8 @@
 // Ember-authored DSV4.1 phase 5: multi-row decode kernels.
 //
-// The DSV41 package's decode graph is device code we cannot inspect: its
-// attention split/combine nodes bake the per-row argument order into the
-// signed graph, and a multi-row launch whose rows address each other's pages
-// fails with one lane's tokens flipping while the staged bytes are identical
-// (the phase-5 ticket). This file is the Ember-owned replacement step: a
-// split/combine attention pair whose row axis is explicit, followed by the
-// checkpoint's activation quantizer and FP8 GEMV.
+// The captured attention nodes bake the per-row argument order into the signed
+// graph. The split/combine kernels below make the row axis explicit so that
+// one lane cannot read another lane's attention pages.
 //
 // The step is `rows` independent rows in one launch:
 //
@@ -21,12 +17,8 @@
 // `attn_combine_kernel` layouts, so a package graph can be patched without
 // changing its edges, page table, window or sampling semantics.
 //
-// The FP8 path is the phase-4 translation unit included below: the
-// checkpoint's `dsv41_act_quant_kernel` writes the A/a_s plane and the
-// phase-3 `dsv41_fp8_gemv_batched_kernel` computes `rows` logit rows against
-// one weight plane. The phase-2 batch-1 `dsv41_fp8_gemv_kernel` is included
-// unchanged as the control arm. All three kernels are from the phase-2/3/4
-// receipts; this file adds only the attention pair.
+// The included FP8 path quantizes the A/a_s plane, then computes `rows`
+// logit rows against one weight plane. This file adds the attention pair.
 //
 // Guards (checked by the host planner before any launch):
 //   kv_heads == 1, 1 <= heads, head_dim % 8 == 0, 8 <= head_dim <= 512,

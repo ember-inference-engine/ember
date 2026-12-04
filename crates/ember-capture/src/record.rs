@@ -207,6 +207,7 @@ impl Record {
         std::fs::create_dir(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
         let result = (|| -> Result<()> {
             std::fs::create_dir(tmp.join("bytes"))?;
+            let mut total_bytes = 0usize;
             for (index, allocation) in self.allocations.iter().enumerate() {
                 let before_bytes = &before[index];
                 let after_bytes = &after[index];
@@ -224,8 +225,59 @@ impl Record {
                         allocation.captured
                     );
                 }
-                std::fs::write(tmp.join(&allocation.before), before_bytes)?;
-                std::fs::write(tmp.join(&allocation.after), after_bytes)?;
+                total_bytes = total_bytes
+                    .saturating_add(before_bytes.len())
+                    .saturating_add(after_bytes.len());
+            }
+            let write_jobs: Vec<(PathBuf, &[u8])> = self
+                .allocations
+                .iter()
+                .enumerate()
+                .flat_map(|(index, allocation)| {
+                    [
+                        (tmp.join(&allocation.before), before[index].as_slice()),
+                        (tmp.join(&allocation.after), after[index].as_slice()),
+                    ]
+                })
+                .collect();
+            let workers = if write_jobs.len() >= 2 && total_bytes >= 64 * 1024 {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(write_jobs.len())
+            } else {
+                1
+            };
+            if workers <= 1 {
+                for (path, bytes) in write_jobs {
+                    std::fs::write(path, bytes)?;
+                }
+            } else {
+                let per_worker = write_jobs.len().div_ceil(workers);
+                let first_err: Option<std::io::Error> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for chunk in write_jobs.chunks(per_worker) {
+                        handles.push(scope.spawn(move || {
+                            for (path, bytes) in chunk {
+                                if let Err(err) = std::fs::write(path, bytes) {
+                                    return Some(err);
+                                }
+                            }
+                            None
+                        }));
+                    }
+                    let mut first = None;
+                    for h in handles {
+                        let res = h.join().expect("record save sidecar worker panicked");
+                        if first.is_none() {
+                            first = res;
+                        }
+                    }
+                    first
+                });
+                if let Some(err) = first_err {
+                    return Err(err.into());
+                }
             }
             let json = serde_json::to_vec_pretty(self)?;
             std::fs::write(tmp.join("record.json"), json)?;
@@ -258,48 +310,88 @@ impl Record {
                 record.format
             );
         }
-        let mut before = Vec::with_capacity(record.allocations.len());
-        let mut after = Vec::with_capacity(record.allocations.len());
-        for (position, allocation) in record.allocations.iter().enumerate() {
-            if allocation.index != position {
-                bail!(
-                    "record.json: allocation index {} is not dense (position {position})",
-                    allocation.index
-                );
-            }
-            if allocation.captured == 0 {
-                bail!("record.json: allocation {position} captures 0 bytes");
-            }
-            check_ranges(
-                position,
-                "ranges",
-                &allocation.ranges,
-                Some(allocation.captured),
-            )?;
-            check_ranges(position, "unmapped", &allocation.unmapped, None)?;
-            let last = allocation.ranges.last().map(RangeRecord::end).unwrap_or(0);
-            if last != allocation.captured {
-                bail!(
-                    "record.json: allocation {position} declares captured {} but its last range \
-                     ends at {last}",
-                    allocation.captured
-                );
-            }
-            if allocation.size < allocation.captured {
-                bail!(
-                    "record.json: allocation {position} is {} B but captured {}",
-                    allocation.size,
-                    allocation.captured
-                );
-            }
-            if !allocation.size_known && allocation.size != allocation.captured {
-                bail!(
-                    "record.json: allocation {position} has an unknown size of {} but captured {}",
-                    allocation.size,
-                    allocation.captured
-                );
-            }
-            let read = |name: &str| -> Result<Vec<u8>> {
+        let alloc_count = record.allocations.len();
+        let meta_results: Vec<Result<()>> = record
+            .allocations
+            .iter()
+            .enumerate()
+            .map(|(position, allocation)| {
+                if allocation.index != position {
+                    bail!(
+                        "record.json: allocation index {} is not dense (position {position})",
+                        allocation.index
+                    );
+                }
+                if allocation.captured == 0 {
+                    bail!("record.json: allocation {position} captures 0 bytes");
+                }
+                check_ranges(
+                    position,
+                    "ranges",
+                    &allocation.ranges,
+                    Some(allocation.captured),
+                )?;
+                check_ranges(position, "unmapped", &allocation.unmapped, None)?;
+                let last = allocation.ranges.last().map(RangeRecord::end).unwrap_or(0);
+                if last != allocation.captured {
+                    bail!(
+                        "record.json: allocation {position} declares captured {} but its last \
+                         range ends at {last}",
+                        allocation.captured
+                    );
+                }
+                if allocation.size < allocation.captured {
+                    bail!(
+                        "record.json: allocation {position} is {} B but captured {}",
+                        allocation.size,
+                        allocation.captured
+                    );
+                }
+                if !allocation.size_known && allocation.size != allocation.captured {
+                    bail!(
+                        "record.json: allocation {position} has an unknown size of {} but \
+                         captured {}",
+                        allocation.size,
+                        allocation.captured
+                    );
+                }
+                Ok(())
+            })
+            .collect();
+
+        // Build sidecar read+hash tasks only up to the first metadata failure
+        // (matching sequential short-circuit semantics while preserving exact
+        // read-before-hash and allocation-index error precedence).
+        let valid_prefix = meta_results
+            .iter()
+            .position(Result::is_err)
+            .unwrap_or(alloc_count);
+        let sidecar_count = valid_prefix * 2;
+        let total_captured: u64 = record.allocations[..valid_prefix]
+            .iter()
+            .map(|a| a.captured.saturating_mul(2))
+            .sum();
+        let workers = if sidecar_count >= 2 && total_captured >= 64 * 1024 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(sidecar_count)
+        } else {
+            1
+        };
+
+        type SidecarReadResult = (Result<Vec<u8>>, Option<Result<()>>);
+
+        let read_and_check = |task_idx: usize| -> SidecarReadResult {
+            let position = task_idx / 2;
+            let is_before = task_idx.is_multiple_of(2);
+            let allocation = &record.allocations[position];
+            let (name, want, which) = if is_before {
+                (&allocation.before, &allocation.before_sha256, "before")
+            } else {
+                (&allocation.after, &allocation.after_sha256, "after")
+            };
+            let read_res = (|| -> Result<Vec<u8>> {
                 let path = sidecar(dir, name)?;
                 let bytes =
                     std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -312,20 +404,67 @@ impl Record {
                     );
                 }
                 Ok(bytes)
-            };
-            let before_bytes = read(&allocation.before)?;
-            let after_bytes = read(&allocation.after)?;
-            let check = |bytes: &[u8], want: &str, which: &str| -> Result<()> {
-                let got = sha256_hex(bytes);
-                if got != want {
-                    bail!(
-                        "allocation {position} {which}-image sha256 is {got}, manifest says {want}"
-                    );
+            })();
+            match read_res {
+                Ok(bytes) => {
+                    let got = sha256_hex(&bytes);
+                    let sha_res = if got != *want {
+                        Err(anyhow::anyhow!(
+                            "allocation {position} {which}-image sha256 is {got}, manifest says \
+                             {want}"
+                        ))
+                    } else {
+                        Ok(())
+                    };
+                    (Ok(bytes), Some(sha_res))
                 }
-                Ok(())
-            };
-            check(&before_bytes, &allocation.before_sha256, "before")?;
-            check(&after_bytes, &allocation.after_sha256, "after")?;
+                Err(err) => (Err(err), None),
+            }
+        };
+
+        let mut sidecar_results: Vec<SidecarReadResult> = if workers <= 1 {
+            (0..sidecar_count).map(read_and_check).collect()
+        } else {
+            let per_worker = sidecar_count.div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for worker in 0..workers {
+                    let lo = worker * per_worker;
+                    if lo >= sidecar_count {
+                        break;
+                    }
+                    let hi = (lo + per_worker).min(sidecar_count);
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(hi - lo);
+                        for task_idx in lo..hi {
+                            out.push(read_and_check(task_idx));
+                        }
+                        out
+                    }));
+                }
+                let mut all = Vec::with_capacity(sidecar_count);
+                for h in handles {
+                    all.extend(h.join().expect("record load sidecar worker panicked"));
+                }
+                all
+            })
+        };
+
+        let mut before = Vec::with_capacity(alloc_count);
+        let mut after = Vec::with_capacity(alloc_count);
+        let mut sidecar_iter = sidecar_results.drain(..);
+        for meta in meta_results {
+            meta?;
+            let (before_read, before_sha) = sidecar_iter.next().expect("before sidecar");
+            let (after_read, after_sha) = sidecar_iter.next().expect("after sidecar");
+            let before_bytes = before_read?;
+            let after_bytes = after_read?;
+            if let Some(res) = before_sha {
+                res?;
+            }
+            if let Some(res) = after_sha {
+                res?;
+            }
             before.push(before_bytes);
             after.push(after_bytes);
         }
@@ -630,16 +769,6 @@ fn sidecar(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir.join(relative))
 }
 
-pub(crate) fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
-    a.iter().zip(b).position(|(x, y)| x != y).or({
-        if a.len() != b.len() {
-            Some(a.len().min(b.len()))
-        } else {
-            None
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,6 +1042,72 @@ mod tests {
         std::fs::write(dir.join("digest.json"), json).unwrap();
         let error = DigestRecord::load(&dir).expect_err("short hash");
         assert!(error.to_string().contains("not 32"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parallel_save_and_load_preserve_bytes_and_lowest_index_error_precedence() {
+        let (mut base_rec, _, _) = sample();
+        let alloc_sz = 32 * 1024usize;
+        let mut allocs = Vec::new();
+        let mut befores = Vec::new();
+        let mut afters = Vec::new();
+        for i in 0..4usize {
+            let b: Vec<u8> = (0..alloc_sz)
+                .map(|j| ((j.wrapping_mul(23) ^ (i * 19)) & 0xff) as u8)
+                .collect();
+            let a: Vec<u8> = (0..alloc_sz)
+                .map(|j| ((j.wrapping_mul(41) ^ (i * 7)) & 0xff) as u8)
+                .collect();
+            allocs.push(AllocationRecord {
+                index: i,
+                device: 0,
+                base: 0x1000 + (i as u64) * 0x10_000,
+                size: alloc_sz as u64,
+                size_known: true,
+                name: format!("buf{i}"),
+                memory: "device".into(),
+                captured: alloc_sz as u64,
+                ranges: vec![RangeRecord {
+                    offset: 0,
+                    length: alloc_sz as u64,
+                }],
+                unmapped: Vec::new(),
+                before: format!("bytes/alloc{i:03}.before.bin"),
+                before_sha256: sha256_hex(&b),
+                after: format!("bytes/alloc{i:03}.after.bin"),
+                after_sha256: sha256_hex(&a),
+            });
+            befores.push(b);
+            afters.push(a);
+        }
+        base_rec.allocations = allocs;
+        base_rec.args.clear();
+        let dir = temp("parallel-roundtrip");
+        base_rec.save(&befores, &afters, &dir).unwrap();
+        let loaded = Record::load(&dir).unwrap();
+        assert_eq!(loaded.before, befores);
+        assert_eq!(loaded.after, afters);
+
+        // Corrupt both allocation 1 after-image and allocation 2 before-image:
+        // lowest index (allocation 1 after) must be reported first.
+        let mut bad1 = afters[1].clone();
+        bad1[77] ^= 0xff;
+        std::fs::write(dir.join("bytes/alloc001.after.bin"), &bad1).unwrap();
+        let mut bad2 = befores[2].clone();
+        bad2[13] ^= 0xff;
+        std::fs::write(dir.join("bytes/alloc002.before.bin"), &bad2).unwrap();
+        let err = Record::load(&dir).unwrap_err().to_string();
+        assert!(err.contains("allocation 1 after-image sha256"), "{err}");
+
+        // Missing after-image on allocation 0 must surface before before-image
+        // sha256 mismatch on allocation 0 (matching sequential read-before-hash).
+        let mut bad0 = befores[0].clone();
+        bad0[0] ^= 0x01;
+        std::fs::write(dir.join("bytes/alloc000.before.bin"), &bad0).unwrap();
+        std::fs::remove_file(dir.join("bytes/alloc000.after.bin")).unwrap();
+        let err = Record::load(&dir).unwrap_err().to_string();
+        assert!(err.contains("reading "), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

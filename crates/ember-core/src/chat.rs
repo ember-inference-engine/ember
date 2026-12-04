@@ -224,16 +224,16 @@ consistency, and clarity in the final answer.";
 const LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving \
 directly to the conclusion without unnecessary elaboration.";
 
-fn reasoning_instructions(opts: &RenderOptions) -> Result<String> {
+fn reasoning_instructions(opts: &RenderOptions) -> Result<&'static str> {
     if !opts.style.reasoning_preamble || opts.enable_thinking == Some(false) {
-        return Ok(String::new());
+        return Ok("");
     }
     let effort = opts.reasoning_effort.as_deref().unwrap_or("xhigh");
     match effort {
-        "xhigh" => Ok(XHIGH.to_string()),
-        "low" => Ok(LOW.to_string()),
+        "xhigh" => Ok(XHIGH),
+        "low" => Ok(LOW),
         // The template validates the set but only assigns text for xhigh/low.
-        "medium" => Ok(String::new()),
+        "medium" => Ok(""),
         other => Err(Error::Container(format!(
             "Unexpected reasoning effort {other}. Supported types are xhigh (default), medium, and low."
         ))),
@@ -268,7 +268,13 @@ pub fn render(messages: &[Message], opts: &RenderOptions) -> Result<String> {
         ChatFormat::ImStart => {}
     }
     let reasoning = reasoning_instructions(opts)?;
-    let mut out = String::new();
+    let cap: usize = reasoning.len()
+        + messages
+            .iter()
+            .map(|m| m.content.len() + m.reasoning.as_ref().map_or(0, String::len) + 64)
+            .sum::<usize>()
+        + 64;
+    let mut out = String::with_capacity(cap);
 
     // 1. The system block, before the message loop.
     let first_is_system = messages[0].role == "system";
@@ -277,19 +283,19 @@ pub fn render(messages: &[Message], opts: &RenderOptions) -> Result<String> {
         if !content.is_empty() {
             out.push_str("<|im_start|>system\n");
             if !reasoning.is_empty() {
-                out.push_str(&reasoning);
+                out.push_str(reasoning);
                 out.push_str("\n\n");
             }
             out.push_str(content);
             out.push_str("<|im_end|>\n");
         } else if !reasoning.is_empty() {
             out.push_str("<|im_start|>system\n");
-            out.push_str(&reasoning);
+            out.push_str(reasoning);
             out.push_str("<|im_end|>\n");
         }
     } else if !reasoning.is_empty() {
         out.push_str("<|im_start|>system\n");
-        out.push_str(&reasoning);
+        out.push_str(reasoning);
         out.push_str("<|im_end|>\n");
     }
 
@@ -298,9 +304,11 @@ pub fn render(messages: &[Message], opts: &RenderOptions) -> Result<String> {
         .iter()
         .enumerate()
         .filter(|(_, m)| {
-            m.role == "user"
-                && !(m.content.trim().starts_with("<tool_response>")
-                    && m.content.trim().ends_with("</tool_response>"))
+            if m.role != "user" {
+                return false;
+            }
+            let trimmed = m.content.trim();
+            !(trimmed.starts_with("<tool_response>") && trimmed.ends_with("</tool_response>"))
         })
         .map(|(i, _)| i)
         .next_back()
@@ -381,14 +389,13 @@ pub fn render(messages: &[Message], opts: &RenderOptions) -> Result<String> {
 /// own turn, `assistant` is spelled `model`, and content is trimmed - all three
 /// are what the template's Jinja says, not a convention of ours.
 fn render_gemma(messages: &[Message], opts: &RenderOptions) -> Result<String> {
-    let mut out = String::from("<bos>");
+    let cap: usize = 32 + messages.iter().map(|m| m.content.len() + 40).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push_str("<bos>");
     let (prefix, rest) = if messages[0].role == "system" {
-        (
-            format!("{}\n\n", messages[0].content.trim()),
-            &messages[1..],
-        )
+        (Some(messages[0].content.trim()), &messages[1..])
     } else {
-        (String::new(), messages)
+        (None, messages)
     };
     for (index, m) in rest.iter().enumerate() {
         let role = if m.role == "assistant" {
@@ -400,7 +407,10 @@ fn render_gemma(messages: &[Message], opts: &RenderOptions) -> Result<String> {
         out.push_str(role);
         out.push('\n');
         if index == 0 {
-            out.push_str(&prefix);
+            if let Some(sys) = prefix {
+                out.push_str(sys);
+                out.push_str("\n\n");
+            }
         }
         out.push_str(m.content.trim());
         out.push_str("<end_of_turn>\n");
@@ -419,7 +429,9 @@ fn render_gemma(messages: &[Message], opts: &RenderOptions) -> Result<String> {
 /// none; that text lives inside the Jinja source, so it is the one part of the
 /// template this renderer does not reproduce.
 fn render_mistral(messages: &[Message], opts: &RenderOptions) -> Result<String> {
-    let mut out = String::from("<s>");
+    let cap: usize = 8 + messages.iter().map(|m| m.content.len() + 36).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push_str("<s>");
     for m in messages {
         match m.role.as_str() {
             "system" | "developer" => {
@@ -455,7 +467,13 @@ fn render_gemma4(messages: &[Message], opts: &RenderOptions) -> Result<String> {
     let thinking = opts
         .enable_thinking
         .unwrap_or(opts.style.thinking_by_default);
-    let mut out = String::from("<bos>");
+    let cap: usize = 64
+        + messages
+            .iter()
+            .map(|m| m.content.len() + m.reasoning.as_ref().map_or(0, String::len) + 48)
+            .sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push_str("<bos>");
     let mut rest = messages;
     let mut system: Option<&str> = None;
     if messages[0].role == "system" || messages[0].role == "developer" {
@@ -509,6 +527,21 @@ fn render_gemma4(messages: &[Message], opts: &RenderOptions) -> Result<String> {
 /// not as a tokenizer lookup (VISION 400).
 pub const DEEPSEEK_IMAGE_TOKEN: &str = "<｜image｜>";
 
+fn build_repeated_block(prefix: &str, token: &str, count: usize, suffix: &str) -> String {
+    let mut out = String::with_capacity(
+        prefix
+            .len()
+            .saturating_add(token.len().saturating_mul(count))
+            .saturating_add(suffix.len()),
+    );
+    out.push_str(prefix);
+    for _ in 0..count {
+        out.push_str(token);
+    }
+    out.push_str(suffix);
+    out
+}
+
 /// Returns the block and the marker it must be inserted before. Both the CLI and
 /// the server call this, so a prompt rendered over HTTP is the prompt the CLI
 /// renders.
@@ -517,7 +550,7 @@ pub fn image_block(format: ChatFormat, image_tokens: u32) -> (String, &'static s
     let n = image_tokens as usize;
     match format {
         ChatFormat::Gemma => (
-            format!("<start_of_image>{}", "<image_soft_token>".repeat(n)),
+            build_repeated_block("<start_of_image>", "<image_soft_token>", n, ""),
             "<end_of_turn>",
         ),
         // Gemma 4's template marks an image with one `<|image|>` token, and the
@@ -531,15 +564,12 @@ pub fn image_block(format: ChatFormat, image_tokens: u32) -> (String, &'static s
         // (measured 49 text tokens + 258 image tokens: reference 307, ember
         // 308) and shifted every following position by one.
         ChatFormat::Gemma4 => (
-            format!("<|image>{}<image|>", "<|image|>".repeat(n)),
+            build_repeated_block("<|image>", "<|image|>", n, "<image|>"),
             "<turn|>",
         ),
         ChatFormat::Mistral => ("[IMG]".to_string(), "[/INST]"),
         ChatFormat::ImStart => (
-            format!(
-                "<|vision_start|>{}<|vision_end|>",
-                "<|image_pad|>".repeat(n)
-            ),
+            build_repeated_block("<|vision_start|>", "<|image_pad|>", n, "<|vision_end|>"),
             "<|im_end|>",
         ),
         // DeepSeek V4.1's prompt carries ONE `<｜image｜>` placeholder
@@ -549,7 +579,10 @@ pub fn image_block(format: ChatFormat, image_tokens: u32) -> (String, &'static s
         // atomic marker token with the declared row-major span after
         // tokenization (`stage::expand_image_spans`, image layout 7), so the
         // block is the marker itself and `image_tokens` is deliberately unused.
-        ChatFormat::DeepSeek => (format!("\n\n{DEEPSEEK_IMAGE_TOKEN}\n\n"), "<｜Assistant｜>"),
+        ChatFormat::DeepSeek => (
+            build_repeated_block("\n\n", DEEPSEEK_IMAGE_TOKEN, 1, "\n\n"),
+            "<｜Assistant｜>",
+        ),
         ChatFormat::Unknown => (String::new(), ""),
     }
 }

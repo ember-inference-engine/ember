@@ -1,22 +1,130 @@
 //! `chat_reply`, request control errors, prompt ids, reasoning controls and `chat_input`; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
 
-/// A first turn keeps its shared system-head checkpoint only when the tail
-/// after that head is smaller than this many pages.
+/// The boundary a first turn should store, when it should store the harness
+/// preamble instead of its own end.
 ///
-/// The head is what every session of the same harness reproduces before its
-/// own task, so a later session can restore it instead of re-prefilling the
-/// whole preamble. The tail past the head is this session's task; a first turn
-/// whose task is a long document keeps the whole-prompt boundary so a retry is
-/// still one hit. Both boundaries are page-rounded (`session_prompt_span`), so
-/// the comparison is on the page-aligned gap, not the raw token tail: the
-/// agent traces' first-turn tail is 132–216 raw tokens, which is one 128-token
-/// page when the preamble ends on a page; a preamble that ends mid-page can
-/// round a 216-token tail to two pages, and that keeps the old header
-/// boundary. A one-system chat and a recorded client session's 256-token tail
-/// always keep it. The rule is scoped to a first turn that opens with at least
-/// two system messages, the agent harness's stable preamble.
-const SHARED_HEAD_TAIL_PAGES: usize = 2;
+/// A new conversation's own first checkpoint sits past its task text, so no
+/// other session can share it even when the harness preamble is identical.
+/// The head is the last whole page of the leading system messages (the
+/// harness's stable preamble); storing it lets every later session restore the
+/// preamble instead of prefilling it.
+///
+/// The tail past the head is this session's own task, and it is not free: a
+/// head-restored first turn stores nothing past the head
+/// (`mtp_store_boundary`), so the session's next turn restores the head and
+/// re-prefills the tail once. Keep the head only while it is **strictly
+/// larger** than that private tail: a later session then saves more than the
+/// one-time tail costs, and a first turn whose private work is at least the
+/// shared preamble keeps its own boundary so the retry trade stays one hit.
+/// Both boundaries are page-rounded (`session_prompt_span`), so the comparison
+/// is on the page-aligned span, not the raw token tail. The rule is scoped to
+/// a first turn that opens with at least two system messages, the agent
+/// harness's stable preamble.
+pub(crate) fn shared_head_choice(
+    shared: Option<usize>,
+    own: usize,
+    first_turn: bool,
+) -> Option<usize> {
+    let shared = shared.filter(|boundary| *boundary > 0 && *boundary <= own)?;
+    (first_turn && own.saturating_sub(shared) < shared).then_some(shared)
+}
+
+/// Chat normally excludes terminal IDs. An explicit EOS gate counts sampled
+/// IDs instead, including terminals that were suppressed and fed back.
+pub(super) fn chat_completion_tokens(eos: EosPolicy, published: usize, generated: usize) -> usize {
+    if eos == EosPolicy::default() {
+        published
+    } else {
+        generated
+    }
+}
+
+/// The buffered chat body plus the native tool-call mistake it passed through,
+/// if any. The anomaly is observation only: the body is the client's answer.
+pub(crate) struct ChatReply {
+    pub(crate) body: serde_json::Value,
+    pub(crate) anomaly: Option<ember_core::tool_parser::NativeAnomaly>,
+    pub(crate) stopped_by_string: bool,
+    /// True when `return_token_ids` was requested and the caller opted to
+    /// stream `prompt_token_ids` directly onto the wire via
+    /// [`serialize_chat_reply_body`] instead of materializing a
+    /// `Vec<serde_json::Value>` DOM.
+    pub(crate) deferred_prompt_token_ids: bool,
+}
+
+#[inline]
+fn push_u32_decimal(buf: &mut Vec<u8>, mut value: u32) {
+    if value == 0 {
+        buf.push(b'0');
+        return;
+    }
+    let mut digits = [0u8; 10];
+    let mut pos = digits.len();
+    while value > 0 {
+        pos -= 1;
+        digits[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    buf.extend_from_slice(&digits[pos..]);
+}
+
+/// Serialize a buffered chat reply body to compact JSON, optionally streaming
+/// `prompt_token_ids` straight from `&[u32]` without building a
+/// `serde_json::Value::Array` DOM. When `resp` already holds a placeholder
+/// `"prompt_token_ids"` key (inserted by `chat_reply_wire`), the field stays
+/// in its exact `preserve_order` position; otherwise it is appended at the end.
+pub(crate) fn serialize_chat_reply_body(
+    resp: &serde_json::Value,
+    prompt_token_ids: Option<&[u32]>,
+) -> String {
+    let Some(ids) = prompt_token_ids else {
+        return resp.to_string();
+    };
+    let Some(map) = resp.as_object() else {
+        return resp.to_string();
+    };
+    const FIELD: &str = "prompt_token_ids";
+    let mut out = Vec::with_capacity(ids.len().saturating_mul(7).saturating_add(1024));
+    out.push(b'{');
+    let mut first = true;
+    let mut emitted_ids = false;
+    let emit_ids = |out: &mut Vec<u8>, first: &mut bool| {
+        if !*first {
+            out.push(b',');
+        }
+        *first = false;
+        out.extend_from_slice(br#""prompt_token_ids":["#);
+        for (idx, &id) in ids.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            push_u32_decimal(out, id);
+        }
+        out.push(b']');
+    };
+    for (k, v) in map {
+        if k == FIELD {
+            if !emitted_ids {
+                emit_ids(&mut out, &mut first);
+                emitted_ids = true;
+            }
+            continue;
+        }
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        let _ = serde_json::to_writer(&mut out, k);
+        out.push(b':');
+        let _ = serde_json::to_writer(&mut out, v);
+    }
+    if !emitted_ids {
+        emit_ids(&mut out, &mut first);
+    }
+    out.push(b'}');
+    String::from_utf8(out).expect("JSON serialization is valid UTF-8")
+}
 
 /// The reply body both paths send: the answer text, the reasoning split and the
 /// finish reason a stop string or a stop id implies.
@@ -24,6 +132,7 @@ const SHARED_HEAD_TAIL_PAGES: usize = 2;
 /// `generated` is every token this request sampled. A default `EosPolicy`
 /// keeps the historical `out.len()` usage count; a gated request counts every
 /// generated token, including a suppressed terminal.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn chat_reply(
     serving: &Serving,
@@ -41,29 +150,169 @@ pub(crate) fn chat_reply(
     logprob_entries: &[TokenLogprob],
     elapsed: f64,
     media: &crate::modality::MediaSpans,
-) -> Result<serde_json::Value> {
-    // Stop strings are a client-side convenience the API promises:
-    // cut the answer at the first one and report the same finish reason
-    // as a stop id would.
-    let stops = stop_strings(req);
-    // Where the stop came from: a stop id in the record, a client's
-    // stop string, or the token budget running out.
-    let (mut reasoning, mut untruncated_answer) = split_answer(tokenizer, out)?;
-    let (mut answer, mut stopped_by_string) = match cut_at_stop(&stops, &untruncated_answer) {
-        Some(cut) => (cut.to_string(), true),
-        None => (untruncated_answer.clone(), false),
-    };
-    // A native tool turn must not split a literal `</think>` inside an argument
-    // or a `</think>` after the first tool marker. Use the same boundary rule as
-    // the SSE lane: split only when a close marker precedes the first native
-    // tool marker, and only when the rendered template actually opened thinking.
-    let native_requested = serving.chat.native_format().is_some()
-        && crate::grammar_serve::tool_plan(req)
+) -> Result<ChatReply> {
+    chat_reply_inner(
+        serving,
+        tokenizer,
+        req,
+        id,
+        stamp,
+        ids,
+        out,
+        resume,
+        stopped_by_id,
+        eos,
+        generated,
+        logprob_request,
+        logprob_entries,
+        elapsed,
+        media,
+        false,
+    )
+}
+
+/// Wire variant of [`chat_reply`] that leaves `prompt_token_ids` out of the
+/// `serde_json::Value` DOM so the HTTP serializer can stream `&[u32]` directly
+/// via [`serialize_chat_reply_body`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chat_reply_wire(
+    serving: &Serving,
+    tokenizer: &ember_core::Tokenizer,
+    req: &serde_json::Value,
+    id: &str,
+    stamp: &RequestStamp,
+    ids: &[u32],
+    out: &[u32],
+    resume: &crate::contract_stage::Resume,
+    stopped_by_id: bool,
+    eos: EosPolicy,
+    generated: usize,
+    logprob_request: Option<&ChatLogprobRequest>,
+    logprob_entries: &[TokenLogprob],
+    elapsed: f64,
+    media: &crate::modality::MediaSpans,
+) -> Result<ChatReply> {
+    chat_reply_inner(
+        serving,
+        tokenizer,
+        req,
+        id,
+        stamp,
+        ids,
+        out,
+        resume,
+        stopped_by_id,
+        eos,
+        generated,
+        logprob_request,
+        logprob_entries,
+        elapsed,
+        media,
+        true,
+    )
+}
+
+pub(super) fn native_parser_config_take_schemas(
+    plan: &mut crate::grammar_serve::ToolPlan,
+    format: ember_core::tool_parser::NativeToolFormat,
+    frame: ChoiceFrame,
+) -> ember_core::tool_parser::ParserConfig {
+    let dsml = matches!(
+        format,
+        ember_core::tool_parser::NativeToolFormat::Dsml { .. }
+    );
+    let mut config = ember_core::tool_parser::ParserConfig::new(format);
+    config.reject_duplicate_parameters = true;
+    config.declared_tools = Some(plan.tools.iter().map(|decl| decl.name.clone()).collect());
+    config.selected_tool = plan.selected_name().map(str::to_string);
+    config.require_call =
+        (plan.required && frame != ChoiceFrame::RequiredAsAuto) || plan.selected_name().is_some();
+    config.allow_parallel = plan.parallel.unwrap_or(true);
+    config.schemas = Some(
+        plan.tools
+            .iter_mut()
+            .map(|decl| (decl.name.clone(), std::mem::take(&mut decl.parameters)))
+            .collect(),
+    );
+    config.starts_in_tool_calls = frame == ChoiceFrame::CallBlock && dsml;
+    if dsml {
+        config.max_call_bytes = Some(ember_core::tool_parser::DSML_MAX_CALL_BYTES);
+    }
+    config
+}
+
+/// One assistant turn before its chat or Responses envelope is chosen.
+pub(super) struct ChatProjection {
+    pub(super) finish: String,
+    pub(super) message: serde_json::Value,
+    text: String,
+    response_logprobs: Option<serde_json::Value>,
+    pub(super) layout: ToolItemLayout,
+    pub(super) reasoning_tokens: u64,
+    pub(super) anomaly: Option<ember_core::tool_parser::NativeAnomaly>,
+    pub(super) stopped_by_string: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_chat_choice(
+    serving: &Serving,
+    tokenizer: &ember_core::Tokenizer,
+    req: &serde_json::Value,
+    id: &str,
+    stamp: &RequestStamp,
+    out: &[u32],
+    stopped_by_id: bool,
+    logprob_request: Option<&ChatLogprobRequest>,
+    logprob_entries: &[TokenLogprob],
+    admitted: bool,
+    stops: &[String],
+) -> Result<ChatProjection> {
+    // Decode once and reuse the visible text and close offsets across the
+    // answer split, native boundary check, logprob projection, and reasoning
+    // token accounting.
+    let visible = tokenizer.decode_visible(out)?;
+    let visible_len = visible.len();
+    let added_close = ember_core::reasoning::added_close_offsets(tokenizer, out);
+    let native_format = serving.chat.native_format();
+    let mut parsed_tool_plan = if admitted {
+        crate::grammar_serve::tool_plan_admitted(req, native_format.is_some())
             .ok()
             .flatten()
+    } else {
+        crate::grammar_serve::tool_plan(req).ok().flatten()
+    };
+    let native_requested = native_format.is_some()
+        && parsed_tool_plan
+            .as_ref()
             .is_some_and(|plan| plan.constraining());
-    if native_requested {
-        let visible = tokenizer.decode_visible(out)?;
+    let frame = match parsed_tool_plan.as_ref() {
+        Some(plan) => native_choice_frame(&serving.chat, &serving.render, plan, req)?,
+        None => ChoiceFrame::Open,
+    };
+    let mut native_config = None;
+    let (
+        base_close,
+        base_has_reasoning,
+        reasoning,
+        answer,
+        untruncated_answer_len,
+        stopped_by_string,
+    ) = if native_requested {
+        let (base_close, base_reasoning, base_answer) =
+            split_answer_close_from(tokenizer, out, &visible, added_close.as_deref())?;
+        let base_has_reasoning = base_reasoning.is_some();
+        // A native tool turn must not split a literal `</think>` inside an
+        // argument or a `</think>` after the first tool marker. Use the same
+        // boundary rule as the SSE lane: split only when a close marker
+        // precedes the first native tool marker, and only when the rendered
+        // template actually opened thinking.
+        let plan = parsed_tool_plan
+            .as_mut()
+            .expect("a constraining native plan");
+        let format = native_format.expect("a native format");
+        // The buffered parser consumes its config. Only a failed parse needs
+        // to reconstruct the published prefix, using the original request.
+        let mut config = native_parser_config_take_schemas(plan, format, ChoiceFrame::Open);
         // Native tool turns are rendered with thinking off (chat_input forces
         // the control); the split must use that fact, not the request's
         // silence plus a thinking-by-default style.
@@ -75,39 +324,91 @@ pub(crate) fn chat_reply(
             req,
             serving.render.enable_thinking,
         )?;
-        let split = opens_thinking && native_close_precedes_tool(&visible);
+        let split = opens_thinking
+            && base_close
+                .is_some_and(|close| native_close_is_boundary(&visible, close, Some(&config)));
+        let dsml = matches!(
+            config.format,
+            ember_core::tool_parser::NativeToolFormat::Dsml { .. }
+        );
+        config.require_call = (plan.required && frame != ChoiceFrame::RequiredAsAuto)
+            || plan.selected_name().is_some();
+        config.starts_in_tool_calls = frame == ChoiceFrame::CallBlock && dsml;
+        native_config = Some(config);
         if split {
-            let (split_reasoning, split_answer) = split_answer(tokenizer, out)?;
-            let (split_answer_cut, split_stopped) = match cut_at_stop(&stops, &split_answer) {
+            let (split_answer_cut, split_stopped) = match cut_at_stop(stops, &base_answer) {
                 Some(cut) => (cut.to_string(), true),
-                None => (split_answer, false),
+                None => (base_answer, false),
             };
-            reasoning = split_reasoning;
-            answer = split_answer_cut;
-            untruncated_answer = answer.clone();
-            stopped_by_string = split_stopped;
+            let untruncated_len = split_answer_cut.len();
+            (
+                base_close,
+                base_has_reasoning,
+                base_reasoning,
+                split_answer_cut,
+                untruncated_len,
+                split_stopped,
+            )
         } else {
-            let (cut, stopped) = match cut_at_stop(&stops, &visible) {
+            let (cut, stopped) = match cut_at_stop(stops, &visible) {
                 Some(cut) => (cut.to_string(), true),
                 None => (visible, false),
             };
-            reasoning = None;
-            answer = cut;
-            untruncated_answer = answer.clone();
-            stopped_by_string = stopped;
+            let (reasoning, answer) = if opens_thinking {
+                // No close marker before the first tool marker: the prompt's
+                // reasoning block is still open, so everything before that
+                // marker (all of it when there is none, e.g. a `max_tokens` cut
+                // mid-thought) is reasoning, exactly what the SSE lane
+                // publishes as `reasoning_content` (`native_view_full`). A
+                // whitespace-only preamble is no region, as in `split_reasoning`.
+                let tool = native_tool_marker(&cut).unwrap_or(cut.len());
+                (
+                    Some(cut[..tool].to_string()).filter(|text| !text.trim().is_empty()),
+                    cut[tool..].to_string(),
+                )
+            } else {
+                (None, cut)
+            };
+            let untruncated_len = answer.len();
+            (
+                base_close,
+                base_has_reasoning,
+                reasoning,
+                answer,
+                untruncated_len,
+                stopped,
+            )
         }
-    }
+    } else {
+        let (base_close, base_reasoning, base_answer) =
+            split_answer_close_owned(tokenizer, out, visible, added_close.as_deref())?;
+        let base_has_reasoning = base_reasoning.is_some();
+        // Where the stop came from: a stop id in the record, a client's
+        // stop string, or the token budget running out.
+        let base_answer_len = base_answer.len();
+        let (answer, stopped_by_string) = match cut_at_stop(stops, &base_answer) {
+            Some(cut) => (cut.to_string(), true),
+            None => (base_answer, false),
+        };
+        (
+            base_close,
+            base_has_reasoning,
+            base_reasoning,
+            answer,
+            base_answer_len,
+            stopped_by_string,
+        )
+    };
     let response_logprobs = match logprob_request {
         Some(request) => {
-            let full_visible = tokenizer.decode_visible(out)?;
-            let content_start = full_visible
-                .len()
-                .checked_sub(untruncated_answer.len())
-                .ok_or_else(|| {
-                    LogprobHttpError::invalid_output(
-                        "answer content is not a suffix of the decoded token stream",
-                    )
-                })?;
+            let content_start =
+                visible_len
+                    .checked_sub(untruncated_answer_len)
+                    .ok_or_else(|| {
+                        LogprobHttpError::invalid_output(
+                            "answer content is not a suffix of the decoded token stream",
+                        )
+                    })?;
             let projected = crate::logprobs_live::content_entries(
                 tokenizer,
                 out,
@@ -119,30 +420,36 @@ pub(crate) fn chat_reply(
         }
         None => None,
     };
-    let native = native_tool_reply(
-        &serving.chat,
-        req,
-        &answer,
-        reasoning.clone(),
-        stopped_by_id,
-        stopped_by_string,
-        id,
-    )?;
+    let native = match native_config {
+        Some(config) => native_tool_reply_with_config(
+            &serving.chat,
+            req,
+            config,
+            &answer,
+            reasoning.clone(),
+            stopped_by_id,
+            stopped_by_string,
+            id,
+            frame,
+        )?,
+        None => None,
+    };
+    let mut anomaly = None;
+    let mut layout = ToolItemLayout::default();
     let (finish, message, text) = match native {
-        Some(reply) => reply,
+        Some(reply) => {
+            anomaly = reply.anomaly;
+            layout = reply.layout;
+            (reply.finish, reply.message, reply.text)
+        }
         None => {
             let base_finish = if stopped_by_id || stopped_by_string {
                 "stop"
             } else {
                 "length"
             };
-            // Re-derive the plan `chat_input` validated: this keeps `chat_reply`
-            // a pure function of the request. A malformed request was already
-            // refused; `None` here is `tool_choice: "none"` or no tools.
-            let tool_plan = crate::grammar_serve::tool_plan(req)
-                .ok()
-                .flatten()
-                .filter(|plan| plan.constraining());
+            // Re-use the validated plan from above.
+            let tool_plan = parsed_tool_plan.filter(|plan| plan.constraining());
             let tool_call = tool_plan
                 .as_ref()
                 .and_then(|plan| crate::grammar_serve::parse_tool_call(plan, &answer));
@@ -155,11 +462,14 @@ pub(crate) fn chat_reply(
                 );
             }
             match tool_call {
-                Some(call) => (
-                    "tool_calls".into(),
-                    crate::grammar_serve::tool_call_message(&call, &stamp.id("call")),
-                    String::new(),
-                ),
+                Some(call) => {
+                    layout.completed_calls = 1;
+                    (
+                        "tool_calls".into(),
+                        crate::grammar_serve::tool_call_message(&call, &stamp.grammar_call_id()),
+                        String::new(),
+                    )
+                }
                 None => {
                     let mut message = serde_json::json!({"role": "assistant", "content": answer});
                     if let Some(r) = reasoning {
@@ -175,27 +485,73 @@ pub(crate) fn chat_reply(
     // even if the model emitted a marker before the call. The count is always
     // present on Chat, with zero for an ordinary answer, matching the reference
     // `completion_tokens_details` contract.
-    let reasoning_tokens = chat_reasoning_tokens_for_reply(
+    let reasoning_tokens = chat_reasoning_tokens_for_reply_from(
         tokenizer,
         out,
+        base_close,
+        base_has_reasoning,
         message
             .get("reasoning_content")
             .and_then(|value| value.as_str()),
     );
+    Ok(ChatProjection {
+        finish,
+        message,
+        text,
+        response_logprobs,
+        layout,
+        reasoning_tokens,
+        anomaly,
+        stopped_by_string,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_reply_inner(
+    serving: &Serving,
+    tokenizer: &ember_core::Tokenizer,
+    req: &serde_json::Value,
+    id: &str,
+    stamp: &RequestStamp,
+    ids: &[u32],
+    out: &[u32],
+    resume: &crate::contract_stage::Resume,
+    stopped_by_id: bool,
+    eos: EosPolicy,
+    generated: usize,
+    logprob_request: Option<&ChatLogprobRequest>,
+    logprob_entries: &[TokenLogprob],
+    elapsed: f64,
+    media: &crate::modality::MediaSpans,
+    defer_prompt_token_ids: bool,
+) -> Result<ChatReply> {
+    let ChatProjection {
+        finish,
+        message,
+        text,
+        response_logprobs,
+        reasoning_tokens,
+        anomaly,
+        stopped_by_string,
+        ..
+    } = project_chat_choice(
+        serving,
+        tokenizer,
+        req,
+        id,
+        stamp,
+        out,
+        stopped_by_id,
+        logprob_request,
+        logprob_entries,
+        defer_prompt_token_ids,
+        &stop_strings(req),
+    )?;
     // Per-modality counts are additive to the documented usage shape: a
     // text-only request keeps exactly the fields every earlier release emitted.
     // For media, `prompt_tokens_details` gains the OpenAI field names and the
     // `ember` block carries the span breakdown a receipt can verify.
-    // The chat surface historically counted published content only, which
-    // excludes every terminal id. The gate must count a suppressed terminal:
-    // it is a token the request generated and fed back, and a benchmark
-    // comparing the same workload against vLLM sees it in `output_ids`.
-    // Without the gate every existing byte stays the same.
-    let completion_tokens = if eos == EosPolicy::default() {
-        out.len()
-    } else {
-        generated
-    };
+    let completion_tokens = chat_completion_tokens(eos, out.len(), generated);
     let mut usage = protocols::chat_usage(
         ids.len() as u64,
         completion_tokens as u64,
@@ -268,37 +624,54 @@ pub(crate) fn chat_reply(
     // `prompt_token_ids`, `choices[0].token_ids` and `reused_prompt_tokens`).
     // The buffered chat body can carry the same three fields without changing
     // content bytes or sampling.
-    if req
+    let return_token_ids = req
         .get("return_token_ids")
         .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
-        resp["prompt_token_ids"] = serde_json::json!(ids);
+        == Some(true);
+    let mut deferred_prompt_token_ids = false;
+    if return_token_ids {
+        if defer_prompt_token_ids {
+            resp["prompt_token_ids"] = serde_json::Value::Null;
+            deferred_prompt_token_ids = true;
+        } else {
+            resp["prompt_token_ids"] = serde_json::json!(ids);
+        }
         resp["choices"][0]["token_ids"] = serde_json::json!(out);
         resp["reused_prompt_tokens"] = serde_json::json!(resume.prefix_len);
     }
-    Ok(resp)
+    Ok(ChatReply {
+        body: resp,
+        anomaly,
+        stopped_by_string,
+        deferred_prompt_token_ids,
+    })
 }
 
 /// The Responses fields the reply adapter needs after the prompt has been built.
+#[derive(Clone)]
 pub(crate) struct ResponsesPlan {
     pub(crate) id: String,
     pub(crate) created_at: u64,
     pub(crate) metadata: serde_json::Value,
     pub(crate) parallel_tool_calls: bool,
     pub(crate) tool_choice: ResponsesToolChoice,
+    pub(crate) tools: Option<std::sync::Arc<[serde_json::Value]>>,
 }
 
 impl ResponsesPlan {
     pub(crate) fn stream(&self, model: &str) -> ResponsesStream {
-        ResponsesStream::new(
+        let stream = ResponsesStream::new(
             self.id.clone(),
             self.created_at,
             model,
             self.metadata.clone(),
             self.parallel_tool_calls,
             self.tool_choice.clone(),
-        )
+        );
+        match &self.tools {
+            Some(tools) => stream.with_tools(tools.clone()),
+            None => stream,
+        }
     }
 }
 
@@ -332,6 +705,20 @@ pub(crate) struct ChatInput {
     /// has no whole page there. The ladder splits at it and the store/extend
     /// paths refuse anything past it.
     pub session_boundary: usize,
+    /// Whether this request may checkpoint its prompt's exact end under
+    /// `--exact-continue`: the boot flag is on and the renderer's
+    /// `continues_marker` evidence held (under these render options the
+    /// reply's assistant message re-renders with the marker the generation
+    /// tail ends with, and no forced tool-call prefix follows). `false` for a
+    /// literal prompt. The ladder, the store and the finalizer read it through
+    /// [`Serving::prefix_exact`].
+    pub exact_end_ok: bool,
+    /// Whether `session_boundary` is the harness preamble every new
+    /// conversation shares (a first turn whose private task tail is strictly
+    /// smaller than that preamble), not this conversation's own boundary.
+    /// Under `--exact-continue` such a turn stores the head rather than its
+    /// exact end until the head is resident ([`Serving::keeps_exact_end`]).
+    pub shared_head: bool,
     pub images: Vec<ember_core::VisionInputs>,
     pub audio: Option<ember_core::audio::AudioInputs>,
     /// The rendered prompt's per-modality spans, already validated against the
@@ -341,9 +728,44 @@ pub(crate) struct ChatInput {
     /// Whether the stream asked for a usage chunk before `[DONE]`
     /// (`stream_options: {include_usage: true}`).
     pub include_usage: bool,
+    /// Whether the client asked for cumulative counts during generation
+    /// (`continuous_usage_stats` together with `include_usage`).
+    pub continuous_usage_stats: bool,
     /// The request-level test switches this request asked for
     /// (`--allow-test-requests`); [`TestControls::default`] otherwise.
     pub test: TestControls,
+}
+
+impl ChatInput {
+    /// Clones this input when unconstrained (`grammar.is_none()`), returning `None`
+    /// for grammar-constrained requests whose state cannot be shared across ranks.
+    pub(crate) fn try_clone_without_grammar(&self) -> Option<Self> {
+        if self.grammar.is_some() {
+            return None;
+        }
+        Some(Self {
+            ids: self.ids.clone(),
+            budget: self.budget,
+            eos: self.eos,
+            token_stops: self.token_stops.clone(),
+            sampling: self.sampling.clone(),
+            logprobs: self.logprobs.clone(),
+            grammar: None,
+            tool: self.tool,
+            native: self.native.clone(),
+            reasoning_expected: self.reasoning_expected,
+            session_boundary: self.session_boundary,
+            exact_end_ok: self.exact_end_ok,
+            shared_head: self.shared_head,
+            images: self.images.clone(),
+            audio: self.audio.clone(),
+            media: self.media.clone(),
+            streaming: self.streaming,
+            include_usage: self.include_usage,
+            continuous_usage_stats: self.continuous_usage_stats,
+            test: self.test,
+        })
+    }
 }
 
 /// Whether this row owns an encoder tower and must take the single path instead of
@@ -356,42 +778,32 @@ pub(crate) fn batch_row_is_tower(input: &ChatInput) -> bool {
 
 /// Stage the accepted-token word a reference package validates but never names.
 ///
-/// The maintenance kernel decides whether a state command is valid from a raw slot and
-/// an accepted count: init and restore need `accepted == 1`, a snapshot needs `0`
-/// (`ignition/recipes/qwen38/contract.py`, and `_stage` in `maintenance.py`). A package
-/// built after the contract learned about them declares `state_accepted_tokens` as an
-/// input; one built before that has no such buffer and the kernel reads the word 512
-/// bytes past `state_num_ops`, where unwritten it is zero.
-///
 /// The word at +1024 is **not** part of the command block: on the Qwen3.5-0.8B package
 /// that address is the `frame_index` buffer, so writing a raw slot there relocated every
 /// completion record and made a refused init look accepted. Only +512 is written here.
-pub(crate) fn stage_state_words(s: &mut Session, graph: &str, slot: i64) -> Result<()> {
+pub(crate) fn state_word_override(s: &Session, graph: &str) -> Option<(u64, [u8; 4])> {
     let declared = ember_core::RequestFrame::address(&s.dir, "state_qsa_slots").is_some()
         || ember_core::RequestFrame::address(&s.dir, "state_accepted_tokens").is_some();
     if declared {
-        return Ok(());
+        return None;
     }
-    let Some((dev, off)) = ember_core::RequestFrame::address(&s.dir, "state_num_ops") else {
-        return Ok(());
-    };
-    let Some(base) = s
+    let (dev, off) = ember_core::RequestFrame::address(&s.dir, "state_num_ops")?;
+    let base = s
         .plan
         .allocations
         .iter()
         .find(|a| a.name == dev)
-        .map(|a| a.va)
-    else {
-        return Ok(());
-    };
-    if std::env::var("EMBER_NO_EXTRA_STATE").is_ok() {
-        return Ok(());
-    }
+        .map(|a| a.va)?;
     let snapshot = graph.starts_with("snapshot");
     let accepted: i32 = i32::from(!snapshot);
+    Some((base + off + 512, accepted.to_le_bytes()))
+}
+
+pub(crate) fn stage_state_words(s: &mut Session, graph: &str, slot: i64) -> Result<()> {
     let _ = slot;
-    s.cuda
-        .copy_htod(base + off + 512, &accepted.to_le_bytes())?;
+    if let Some((va, bytes)) = state_word_override(s, graph) {
+        s.cuda.copy_htod(va, &bytes)?;
+    }
     Ok(())
 }
 
@@ -402,7 +814,7 @@ pub(crate) fn type_errors(req: &serde_json::Value) -> Vec<String> {
     let entries: &[(&str, &str, fn(&serde_json::Value) -> bool)] = &[
         ("n", "an integer", |v| v.is_i64() || v.is_u64()),
         // The seed is typed by `sampling_value_errors`: `u64`, and `null` is
-        // *not* an absent control there the official `integer()` does not
+        // *not* an absent control there (the official `integer()` does not
         // filter null, `request.rs:553-565`).
         ("max_tokens", "an integer", |v| v.is_i64() || v.is_u64()),
         ("max_completion_tokens", "an integer", |v| {
@@ -431,7 +843,7 @@ pub(crate) fn type_errors(req: &serde_json::Value) -> Vec<String> {
         // non-object/non-boolean `thinking` from reaching the renderer.
         // A JSON number reaches the frontend's own range rule: the DSV41
         // recipe accepts an integer 1..=100 and refuses every other number
-        // with the official text (`helios/src/frontend/deepseek.rs:191-219`).
+        // with the official text.
         ("reasoning_effort", "a string or a number", |v| {
             v.is_string() || v.is_number()
         }),
@@ -479,10 +891,6 @@ pub(crate) fn type_errors(req: &serde_json::Value) -> Vec<String> {
         ("prompt_cache_key", "a string", serde_json::Value::is_string),
         ("service_tier", "a string", serde_json::Value::is_string),
         ("store", "a boolean", serde_json::Value::is_boolean),
-        //  controls: accepted, because the official decoder ignores the
-        // deprecated `functions`/`function_call` shape and reads
-        // `return_token_ids` as a flag. A wrong JSON type is still a client
-        // error, not a silently dropped value.
         (
             "return_token_ids",
             "a boolean",
@@ -521,7 +929,7 @@ pub(crate) fn type_errors(req: &serde_json::Value) -> Vec<String> {
 
 /// The one client-sampling control whose JSON type is not enough to prove it
 /// can be staged: the seed is a `u64` in the official runtime
-/// (`helios/src/server/request.rs:553-565`, commit `18b16e17`). Its `integer()`
+///. Its `integer()`
 /// does **not** filter `null` (unlike every float control), so `{"seed": null}`
 /// is a 400, not the package default. A negative integer is an integer for the
 /// wire type but not a seed.
@@ -594,9 +1002,6 @@ pub(crate) fn request_control_errors_for(
     // `seed`, `store`, `return_token_ids`, `functions`, `function_call`,
     // `web_search_options` and the token-stop controls are request-owned in the
     // official decoder, which rejects only `logit_bias` and `guided_json`
-    // (`helios/src/server/protocol/decode.rs:662-667`). They are accepted here;
-    // `seed` is carried in the sampling block for milestone CONFSAMPLING and
-    // the token stops are validated by `stop_control_errors`.
     for (name, why) in [
         (
             "logit_bias",
@@ -684,7 +1089,7 @@ pub(crate) fn stream_option_errors(req: &serde_json::Value) -> Vec<String> {
     for (key, value) in obj {
         match key.as_str() {
             // Both options are request-owned in the official decoder
-            // (`helios/src/server/observation.rs:31-49`). `continuous_usage_stats`
+            //. `continuous_usage_stats`
             // is meaningful only with `include_usage: true`; the pair is read by
             // `request_include_usage`/`request_continuous_usage`.
             "include_usage" | "continuous_usage_stats" => {
@@ -750,14 +1155,26 @@ pub(crate) fn request_include_usage(req: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the stream asked for cumulative usage on every chunk
+/// (`stream_options: {continuous_usage_stats: true}`). Like the reference
+/// reader, the option is effective only when `include_usage` is also true.
+pub(crate) fn request_continuous_usage(req: &serde_json::Value) -> bool {
+    request_include_usage(req)
+        && req
+            .get("stream_options")
+            .and_then(|o| o.get("continuous_usage_stats"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+}
+
 /// The effective output budget.
 ///
 /// An explicit control is used as sent (range and type errors are refused
-/// earlier) and lowered to the operator cap when `--max-new-tokens` is set.
+/// earlier) and lowered to the remaining declared window.
 /// An **omitted** control runs until stop, EOS or the remaining window this
 /// boot backs: `window - prompt_len`, where `window` is the declared context
-/// lowered to the mapped KV (`Serving::request_window_tokens`) and then to
-/// `--max-new-tokens`. That is the value the card advertises as
+/// lowered to the mapped KV (`Serving::request_window_tokens`). That is the
+/// value the card advertises as
 /// `default_max_tokens` and caps the reservation to. A
 /// prompt that fills the window has no room for any output and is refused as an
 /// invalid output limit.
@@ -815,13 +1232,13 @@ pub(crate) fn effective_budget(
 }
 
 /// Request-surface refusals decided before the logprob contract is parsed.
-/// Precedence is route, then template replay, then MTP; each is a pre-admission
+/// Precedence is route, then template replay; each is a pre-admission
 /// `invalid_request` even on a package that declares no logprob buffers.
+/// An MTP boot is not a refusal: the request is routed to the dense arm.
 pub(crate) fn logprob_surface_refusal(
     path: &str,
     req: &serde_json::Value,
     contract: bool,
-    mtp: bool,
 ) -> Option<&'static str> {
     if !has_logprob_control(req) {
         return None;
@@ -837,19 +1254,9 @@ pub(crate) fn logprob_surface_refusal(
             "generation logprobs require contract serving; restart ember serve with --contract",
         );
     }
-    if mtp {
-        return Some(
-            "generation logprobs are not supported with the speculative boot; restart ember \
-             serve with --no-mtp for this request",
-        );
-    }
     None
 }
 
-/// The two bindings packager PR the scored-prefill (prompt logprob)
-/// surface names. The output table is `int32[frames, capacity, 3 + 2*K]`:
-/// word 0 is the scored target id, word 1 its FP32 bits, word 2 its rank,
-/// then `K` `(id, bits)` pairs.
 pub(crate) const PROMPT_TARGET_BUFFER: &str = "prompt_target_tokens";
 pub(crate) const PROMPT_LOGPROBS_BUFFER: &str = "prompt_logprobs";
 /// `GraphOperation::ScoredPrefill` (`ember_core::contract::kind_name`).
@@ -862,22 +1269,12 @@ pub(crate) const MAX_PROMPT_TOP_LOGPROBS: usize = 20;
 pub(crate) const PROMPT_TARGET_SOURCE: u64 = 39;
 
 /// What a package declares for scored-prefill logprobs.
-///
-/// PR emits the bindings and graph slots but no node that writes
-/// `prompt_logprobs`. Detecting the declaration separately from the
-/// generation capability lets the request surface name exactly what is absent
-/// instead of answering the generic `logprobs_unavailable`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PromptLogprobSurface {
-    /// Neither binding nor a `logprob{capacity}` graph is declared. This is
-    /// every package ember served before PR and must keep its old answer.
     Absent,
     /// Both bindings and at least one scored-prefill graph are declared and
     /// shape-checked. Serving still requires a graph that writes the output.
     Declared(PromptLogprobGeometry),
-    /// Part or all of the declaration is present but does not form the
-    /// surface PR specifies. Ordinary requests still serve; logprob
-    /// requests name this defect.
     Malformed(String),
 }
 
@@ -897,12 +1294,6 @@ pub(crate) struct PromptLogprobGeometry {
 }
 
 impl PromptLogprobSurface {
-    /// Derive the declaration from the plan's scheduler buffers and the
-    /// package's signed graph contracts. This is the consumer mirror of
-    /// packager's `LogprobReport`: names, shapes, the derived word width and
-    /// the `prompt_target_tokens` input at `ValueSource` 39. It does not claim
-    /// that any node writes the output; that is the producer gap
-    /// records.
     pub(crate) fn from_parts(buffers: &[BufferBinding], graphs: &[GraphContract]) -> Self {
         let target = buffers.iter().find(|b| b.name == PROMPT_TARGET_BUFFER);
         let output = buffers.iter().find(|b| b.name == PROMPT_LOGPROBS_BUFFER);
@@ -1063,11 +1454,6 @@ pub(crate) fn has_logprob_control(req: &serde_json::Value) -> bool {
 
 /// Validate a logprob request against a declared or malformed scored-prefill
 /// surface. `None` is a request with no logprob control.
-///
-/// Protocol type/range failures win over the package's surface state, matching
-/// the generation parser; the surface state then wins over any response-
-/// shaping concern. Every branch is a named 400: the surface exists in the
-/// package but PR emits no node that writes it.
 pub(crate) fn prompt_logprob_refusal(
     req: &serde_json::Value,
     surface: &PromptLogprobSurface,
@@ -1213,27 +1599,25 @@ pub(crate) fn chat_input_logprobs_with_surface(
     path: &str,
     req: &serde_json::Value,
     contract: bool,
-    mtp: bool,
     geometry: Option<&LogprobGeometry>,
     prompt: &PromptLogprobSurface,
 ) -> Result<Option<ChatLogprobRequest>> {
-    chat_input_logprobs_with_claim(path, req, contract, mtp, geometry, None, prompt)
+    chat_input_logprobs_with_claim(path, req, contract, geometry, None, prompt)
 }
 
 /// [`chat_input_logprobs_with_surface`] plus the boot's signed-producer verdict.
-/// The verdict is consulted only after route/template/MTP and protocol parsing,
+/// The verdict is consulted only after route/template and protocol parsing,
 /// and only for a generation request; a declared-but-unproven table is a named
 /// 400, not a generic "not available" and not an empty distribution.
 pub(crate) fn chat_input_logprobs_with_claim(
     path: &str,
     req: &serde_json::Value,
     contract: bool,
-    mtp: bool,
     geometry: Option<&LogprobGeometry>,
     surface: Option<&crate::logprobs_claim::SurfaceError>,
     prompt: &PromptLogprobSurface,
 ) -> Result<Option<ChatLogprobRequest>> {
-    if let Some(message) = logprob_surface_refusal(path, req, contract, mtp) {
+    if let Some(message) = logprob_surface_refusal(path, req, contract) {
         anyhow::bail!(message);
     }
     if geometry.is_none() {
@@ -1256,7 +1640,7 @@ pub(crate) fn chat_input_logprobs_with_claim(
 pub(crate) fn grammar_request_refusal(
     contract: bool,
     has_grammar_engine: bool,
-    mtp: bool,
+    speculation: Speculation,
 ) -> Option<crate::grammar_serve::GrammarRefusal> {
     if !contract {
         return Some(crate::grammar_serve::GrammarRefusal::invalid(
@@ -1269,19 +1653,25 @@ pub(crate) fn grammar_request_refusal(
              be offered; unconstrained requests are still served",
         ));
     }
-    if mtp {
-        return Some(crate::grammar_serve::GrammarRefusal::invalid(
-            "structured output is not supported with the speculative boot; restart ember serve with --no-mtp",
-        ));
+    match speculation {
+        Speculation::Off => None,
+        Speculation::On => Some(crate::grammar_serve::GrammarRefusal::invalid(
+            "structured output is not supported with the speculative serving path; \
+             unconstrained requests are still served",
+        )),
+        Speculation::Only => Some(crate::grammar_serve::GrammarRefusal::invalid(
+            "structured output is not supported with the speculative boot, and this package \
+             has no dense decode graphs to serve it (it was exported for speculative decoding \
+             only); unconstrained requests are still served",
+        )),
     }
-    None
 }
 
 /// The pre-header boot refusals of the completion-group driver, in priority
 /// order, each naming its escape; pinned by test.
 pub(crate) fn completion_group_boot_refusal(
     multi_rank: bool,
-    speculative: bool,
+    speculation: Speculation,
     contract: bool,
 ) -> Option<CompletionGroupRefusal> {
     if multi_rank {
@@ -1293,13 +1683,26 @@ pub(crate) fn completion_group_boot_refusal(
             ),
         ));
     }
-    if speculative {
-        return Some(CompletionGroupRefusal::Protocol(
-            ProtocolError::bad_request(
-                "multiple prompts and n > 1 are not supported with the speculative boot; \
-                 restart ember serve with --no-mtp",
-            ),
-        ));
+    match speculation {
+        Speculation::Off => {}
+        Speculation::On => {
+            return Some(CompletionGroupRefusal::Protocol(
+                ProtocolError::bad_request(
+                    "multiple prompts and n > 1 are not supported with the speculative \
+                     serving path; send one prompt per request",
+                ),
+            ));
+        }
+        Speculation::Only => {
+            return Some(CompletionGroupRefusal::Protocol(
+                ProtocolError::bad_request(
+                    "multiple prompts and n > 1 are not supported with the speculative boot, \
+                     and this package has no dense decode graphs to serve them (it was \
+                     exported for speculative decoding only); send one prompt per request \
+                     with n = 1",
+                ),
+            ));
+        }
     }
     if !contract {
         return Some(CompletionGroupRefusal::Protocol(
@@ -1345,7 +1748,7 @@ pub(crate) fn raw_prompt_ids(req: &serde_json::Value, vocab: usize) -> Result<Op
     if items.is_empty() {
         anyhow::bail!("prompt must be text or a nonempty prompt/token array");
     }
-    // A batched `[[id,...]]` prompt names the same single completion this
+    // A batched `[[id, ...]]` prompt names the same single completion this
     // server answers; the first (and only supported) row is the prompt.
     let inner = match items.first() {
         Some(serde_json::Value::Array(_)) => {
@@ -1385,7 +1788,7 @@ pub(crate) fn packaged_bos(
     frontend: &ember_core::FrontendSettings,
 ) -> Option<u32> {
     // The official runtime resolves `bos_token_id` from the package's own
-    // `TokenizerSettings.bos_token` (`helios/src/frontend/mod.rs:458-462`);
+    // `TokenizerSettings.bos_token`;
     // the spellings below are the legacy fallback for packages that predate
     // that field. Gemma uses `<bos>`, Mistral/SentencePiece uses `<s>`,
     // Llama 3 uses `<|begin_of_text|>`, and DeepSeek V4.1 uses
@@ -1418,7 +1821,7 @@ pub(crate) fn empty_completion_prompt(
 
 /// A literal completion's prompt ids, exactly as the official runtime builds
 /// them: `frontend.encode(text, true)` for text, and the packaged BOS for an
-/// empty prompt (`helios/src/server/request.rs:221-237`). A declared DeepSeek
+/// empty prompt. A declared DeepSeek
 /// V4.1 encoder uses the checkpoint tokenizer's own post-processor, which adds
 /// no BOS; the legacy families keep the packaged-BOS prefix their tokenizer
 /// post-processor would add.
@@ -1493,7 +1896,7 @@ pub(crate) fn validate_prompt_ids(ids: &[u32], vocab: usize) -> Result<()> {
 /// Refuse a prompt that carries a token the package's frontend excludes.
 ///
 /// `FrontendContract.rejected_tokens` is the official runtime's input guard
-/// (`helios/src/model/prompt.rs:45-50`). A text-only DeepSeek V4.1 package
+///. A text-only DeepSeek V4.1 package
 /// names the image placeholder (129264): the package has no vision tower, so
 /// a prompt that still contains the placeholder must be refused instead of
 /// staged as text. The guard runs after image spans are expanded, so a
@@ -1548,10 +1951,10 @@ pub(crate) fn apply_native_parallel_policy(
 /// The `response_format` value a native prompt renders.
 ///
 /// A text, regex or absent format adds nothing. `json_object` renders its
-/// marker object (`helios/src/server/request.rs:166-168`). A `json_schema`
+/// marker object. A `json_schema`
 /// format is not a frontend option: the official runtime appends it to the
 /// leading system turn as an instruction before rendering
-/// (`helios/src/server/request.rs:155-176`), which
+///, which
 /// [`request_messages_for_dsml`] does.
 pub(crate) fn prompt_response_format(req: &serde_json::Value) -> Option<serde_json::Value> {
     let format = req.get("response_format")?;
@@ -1602,14 +2005,14 @@ pub(crate) struct ReasoningControls {
     pub(crate) enable_thinking: Option<bool>,
     /// `chat_template_kwargs.thinking_mode`: the native DeepSeek spelling.
     /// It wins over `enable_thinking` when both are explicit, as the official
-    /// encoder prefers `thinking_mode` (`helios/src/frontend/deepseek.rs:181-190`).
+    /// encoder prefers `thinking_mode`.
     pub(crate) thinking_mode: Option<bool>,
     /// The raw wire effort. The DSML recipe accepts aliases the legacy
     /// templates do not, so normalization is per frontend.
     pub(crate) effort: Option<String>,
     /// Whether the effort arrived as a JSON integer. The official DSML encoder
     /// accepts a numeric score only as a number; the string `"42"` is not a
-    /// label and is refused (`helios/src/frontend/deepseek.rs:191-219`).
+    /// label and is refused.
     pub(crate) effort_is_integer: bool,
     /// `thinking.keep` / `chat_template_kwargs.preserve_thinking`.
     pub(crate) preserve_thinking: Option<bool>,
@@ -1670,7 +2073,7 @@ pub(crate) fn merge_effort(
 /// Parse every supported spelling of the reasoning control into one value.
 ///
 /// The accepted surface is the union real clients use: OpenAI's
-/// `reasoning_effort`, DeepSeek's `thinking: {"type":...}` and vLLM/SGLang's
+/// `reasoning_effort`, DeepSeek's `thinking: {"type": ...}` and vLLM/SGLang's
 /// `chat_template_kwargs`. A spelling this build cannot honour is a named
 /// error, never a silent no-op.
 pub(crate) fn reasoning_controls(req: &serde_json::Value) -> Result<ReasoningControls, String> {
@@ -1685,7 +2088,7 @@ pub(crate) fn reasoning_controls(req: &serde_json::Value) -> Result<ReasoningCon
         for (key, value) in object {
             // The official DSV41 encoder merges the kwargs into the template
             // and filters a null value before using it
-            // (`helios/src/frontend/deepseek.rs:155-219`): a null *recognised*
+            //: a null *recognised*
             // control is absent, not an error. `thinking` and `preserve_thinking`
             // are not in that option list, so a null one is refused like any
             // other value (the DSML gate reports the official text).
@@ -1848,7 +2251,7 @@ pub(crate) const REASONING_EFFORT_NAMES: [&str; 9] = [
 /// The union both renderers accept at admission: the protocol aliases plus
 /// any numeric spelling. The range belongs to the frontend: the DSML recipe
 /// accepts an integer 1..=100 and refuses the rest with the official text
-/// (`helios/src/frontend/deepseek.rs:191-219`), while a legacy template maps
+///, while a legacy template maps
 /// named levels only. Keeping the range out of this gate is what lets each
 /// frontend refuse with its own message.
 pub(crate) fn valid_reasoning_effort(effort: &str) -> bool {
@@ -1857,7 +2260,7 @@ pub(crate) fn valid_reasoning_effort(effort: &str) -> bool {
 
 pub(crate) fn reasoning_control_errors(req: &serde_json::Value, dsml: bool) -> Vec<String> {
     // A DSV41 package refuses both non-official spellings even when the value
-    // is null (`helios/src/frontend/deepseek.rs:130-159`); the official encoder
+    // is null; the official encoder
     // filters null only for options it recognises. Report the official text
     // before the generic boolean check so the client sees the same refusal.
     if dsml {
@@ -1934,7 +2337,7 @@ pub(crate) fn apply_reasoning_controls(
         // The official DSV41 encoder's option list carries `thinking_mode`,
         // `enable_thinking`, `reasoning_effort`, `add_generation_prompt`,
         // `continue_final_message`, `drop_thinking`, tools/format controls and
-        // the token globals (`helios/src/frontend/deepseek.rs:130-159`). Every
+        // the token globals. Every
         // other key that reaches it is refused by name, including a null
         // value: its null filter applies only to the options it recognises, and
         // `thinking`/`preserve_thinking` are not among them.
@@ -1953,7 +2356,7 @@ pub(crate) fn apply_reasoning_controls(
     if let Some(effort) = &controls.effort {
         if dsml {
             // The official DSML encoder accepts exactly low/high/xhigh/max or
-            // an integer score 1..=100 (`helios/src/frontend/deepseek.rs:191-219`);
+            // an integer score 1..=100;
             // `medium`, `minimal`, `ultra`, `none` and a quoted integer are
             // refusals, not aliases.
             let valid = if controls.effort_is_integer {
@@ -1995,15 +2398,59 @@ pub(crate) fn apply_reasoning_controls(
     Ok(())
 }
 
+/// How the DSML prompt frames the request's tool choice ([`ChoiceFrame`]).
+///
+/// Thinking off: a required or named `tool_choice` ends the prompt inside an
+/// opened call block, so the model can only continue with an invoke. The
+/// official encoder does this for `required` (`helios/src/frontend/
+/// deepseek.rs:275-280`, `helios/src/model/prompt.rs:356-372`). A named choice
+/// gets the same block: its declarations are already filtered to the named
+/// tool. Thinking on: the model opens a reasoning block before any call, so
+/// nothing is forced. `required` is then `auto`, as in the official encoder,
+/// and a named choice is still enforced at completion, as official does.
+pub(crate) fn choice_frame(
+    dsml: bool,
+    plan: &crate::grammar_serve::ToolPlan,
+    opts: &ember_core::RenderOptions,
+) -> ChoiceFrame {
+    let thinking = opts
+        .enable_thinking
+        .unwrap_or(opts.style.thinking_by_default);
+    let named = plan.selected_name().is_some();
+    match (dsml, thinking) {
+        (true, false) if plan.required || named => ChoiceFrame::CallBlock,
+        (true, true) if plan.required && !named => ChoiceFrame::RequiredAsAuto,
+        _ => ChoiceFrame::Open,
+    }
+}
+
+/// [`choice_frame`] for a chat request rendered from `render`, the serving
+/// defaults: the same controls `chat_input` applies before
+/// [`prepare_native_render`]. A literal token prompt is not rendered, so its
+/// choice stays [`ChoiceFrame::Open`].
+pub(crate) fn native_choice_frame(
+    chat: &crate::chat_frontend::ChatFrontend,
+    render: &ember_core::RenderOptions,
+    plan: &crate::grammar_serve::ToolPlan,
+    req: &serde_json::Value,
+) -> Result<ChoiceFrame> {
+    if req.get("prompt").is_some_and(|prompt| prompt.is_array()) {
+        return Ok(ChoiceFrame::Open);
+    }
+    let mut opts = render.clone();
+    apply_reasoning_controls(&mut opts, req, chat.is_dsml())?;
+    Ok(choice_frame(chat.is_dsml(), plan, &opts))
+}
+
 /// The declarations and render inputs `render_native_prompt` derives from the
 /// request's tool and format controls.
 ///
-/// The admission render cache keys a reusable prefix on [`Self::key`]; the
-/// declarations must be the ones the render actually wrote, so both fields are
-/// produced here and never recomputed at a second call site.
-pub(crate) struct NativeRenderPlan {
-    pub(crate) declarations: Option<Vec<serde_json::Value>>,
-    pub(crate) key: crate::prompt_token_cache::RenderKey,
+/// The cache key owns the declarations. Rendering borrows the same tree
+/// that admission can later move into the prefix cache.
+struct NativeRenderPlan {
+    key: crate::prompt_token_cache::RenderKey,
+    /// How the render framed the tool choice; the parser plan consumes it.
+    frame: ChoiceFrame,
 }
 
 /// Apply the request's native tool and format controls to `opts` and return
@@ -2013,42 +2460,17 @@ pub(crate) struct NativeRenderPlan {
 /// by the production recipe. A named `tool_choice` filters declarations and
 /// `response_format` renders only there; the other native templates keep the
 /// whole tool list and their prior options.
-pub(crate) fn prepare_native_render(
+fn prepare_native_render(
     chat: &crate::chat_frontend::ChatFrontend,
     plan: Option<&crate::grammar_serve::ToolPlan>,
     req: &serde_json::Value,
     opts: &mut ember_core::RenderOptions,
 ) -> NativeRenderPlan {
     let dsml = chat.is_dsml();
-    let declarations = plan.map(|plan| {
-        let mut declarations = plan.declarations_json(dsml);
-        if dsml {
-            if let Some(name) = plan.selected_name() {
-                // A named choice keeps only the named tool, as the production
-                // converter does.
-                declarations.retain(|declaration| {
-                    declaration
-                        .get("function")
-                        .and_then(|function| function.get("name"))
-                        .and_then(|name| name.as_str())
-                        == Some(name)
-                });
-            }
-        }
-        declarations
-    });
-    if let Some(plan) = plan {
-        if dsml {
-            // `tool_choice: required` is downgraded to `auto` when thinking is
-            // on: the model opens a reasoning block before the call, and the
-            // official encoder starts the call block only in chat mode
-            // (`helios/src/frontend/deepseek.rs:275-280`). A named choice is
-            // `auto` with the declarations filtered, never a required call.
-            let thinking = opts
-                .enable_thinking
-                .unwrap_or(opts.style.thinking_by_default);
-            opts.tool_choice_required = plan.required && !thinking;
-        }
+    let declarations = plan.map_or_else(Vec::new, |plan| plan.declarations_json(dsml));
+    let frame = plan.map_or(ChoiceFrame::Open, |plan| choice_frame(dsml, plan, opts));
+    if plan.is_some() {
+        opts.tool_choice_required = frame == ChoiceFrame::CallBlock;
     }
     if dsml {
         opts.response_format = prompt_response_format(req);
@@ -2065,9 +2487,9 @@ pub(crate) fn prepare_native_render(
         effort: opts.reasoning_effort.clone(),
         tool_choice_required: opts.tool_choice_required,
         response_format: opts.response_format.clone(),
-        tools: declarations.clone().unwrap_or_default(),
+        tools: declarations,
     };
-    NativeRenderPlan { declarations, key }
+    NativeRenderPlan { key, frame }
 }
 
 /// Render one native frontend prompt with the request's tool and format
@@ -2085,7 +2507,7 @@ pub(crate) fn render_native_prompt(
     opts: &mut ember_core::RenderOptions,
 ) -> Result<ember_core::dsml::RenderedPrompt, crate::grammar_serve::GrammarRefusal> {
     let prepared = prepare_native_render(chat, plan, req, opts);
-    chat.render_prompt(messages, prepared.declarations.as_deref(), opts)
+    chat.render_prompt(messages, plan.map(|_| prepared.key.tools.as_slice()), opts)
 }
 
 /// A JSON integer as the `i128` the official `top_k` clamp uses. A JSON
@@ -2104,19 +2526,16 @@ pub(crate) fn chat_input(
     req: &serde_json::Value,
     path: &str,
 ) -> Result<ChatInput> {
-    // The handler may receive `/v1/chat/completions?trace=1`; the query is not
-    // part of any route decision. Normalize once so structured output,
-    // logprobs, tools and conversation checks all see the same path.
-    let path = path.split('?').next().unwrap_or(path);
-    // This is deliberately the first request-specific parse: protocol/capability
-    // failures retain their code and happen before tokenization,
-    // admission, GPU work or an SSE header. Route, template replay and MTP are
-    // surface decisions and precede the package capability check.
+    // The handler may receive `/v1/chat/completions?trace=1` or an alias
+    // spelling (`/chat/completions`); neither the query nor the spelling is
+    // part of any route decision. Normalize once here, not per caller, so
+    // structured output, logprobs, tools and conversation checks see the
+    // canonical path on the single path and on both batch seams alike.
+    let path = canonical_route(path.split('?').next().unwrap_or(path));
     let logprobs = chat_input_logprobs_with_claim(
         path,
         req,
         serving.contract,
-        serving.mtp,
         serving.logprob_geometry.as_ref(),
         serving.logprob_surface_error.as_ref(),
         &serving.prompt_logprob_surface,
@@ -2124,7 +2543,7 @@ pub(crate) fn chat_input(
     let grammar_schema =
         crate::grammar_serve::response_format_schema(req).map_err(anyhow::Error::new)?;
     // The official string-stop rules are validated before rendering or GPU
-    // work (`helios/src/server/request.rs:315-322`). Shape errors are already
+    // work. Shape errors are already
     // refused by `request_control_errors_with`; grammar-constrained answers
     // cannot be cut by a client stop.
     validate_stop_surface(req, grammar_schema.is_some())?;
@@ -2147,7 +2566,7 @@ pub(crate) fn chat_input(
             return Err(anyhow::Error::new(refusal));
         }
     }
-    // A package-provided native template owns its tool syntax. A legacy renderer keeps
+    // A shipped native template owns its tool syntax. A legacy renderer keeps
     // the JSON grammar (and its one-call/stop/history refusals). The two paths
     // never mix: a native request is not grammar-constrained to JSON and a
     // legacy request never claims a native parser.
@@ -2170,10 +2589,6 @@ pub(crate) fn chat_input(
     ) {
         return Err(anyhow::Error::new(refusal));
     }
-    // A constrained answer is only schema-valid if the grammar, not a client
-    // stop, ended it. Native tool lanes are not grammar-constrained and keep
-    // stop-string composition; the JSON grammar and response_format paths keep
-    // PR195's structural refusal.
     let constrained = grammar_schema.is_some() || legacy_tool.is_some();
     if let Some(reason) = structured_stop_refusal(constrained, &stop_strings(req)) {
         return Err(anyhow::Error::new(
@@ -2249,9 +2664,11 @@ pub(crate) fn chat_input(
     };
     let grammar = match schema {
         Some(schema) => {
-            if let Some(refusal) =
-                grammar_request_refusal(serving.contract, serving.grammar.is_some(), serving.mtp)
-            {
+            if let Some(refusal) = grammar_request_refusal(
+                serving.contract,
+                serving.grammar.is_some(),
+                serving.speculation(serving.mtp),
+            ) {
                 return Err(anyhow::Error::new(refusal));
             }
             let boot = serving.grammar.as_ref().expect("checked above");
@@ -2283,13 +2700,23 @@ pub(crate) fn chat_input(
     }
     // The control pass above already refused a malformed or gated object, so
     // this parse only resolves the switches the boot allows.
-    let test = TestControls::parse(req, serving.allow_test_requests).map_err(|message| {
-        anyhow::Error::new(crate::grammar_serve::GrammarRefusal::invalid(message))
-    })?;
+    let test = TestControls::parse(req, serving.allow_test_requests)
+        .map_err(|message| {
+            anyhow::Error::new(crate::grammar_serve::GrammarRefusal::invalid(message))
+        })?
+        // The boot self-test's requests are internal traffic. The gate admits
+        // nothing else during its window, so this makes every admitted
+        // request take the cacheless single path exactly as
+        // `ember_test {session_cache: false}` does.
+        .self_test_window(crate::serve::self_test::window_active(
+            serving.self_test.as_deref(),
+        ));
     // The cache bypass and the dense arm are single-path contract features.
     // A template-replay boot has a different ladder and its own legacy prefix
-    // cache, so accepting the fields there would silently ignore them.
-    if test.needs_single_path() && !serving.contract {
+    // cache, so accepting the fields there would silently ignore them. The
+    // self-test is not a client control: it runs on every boot and must not
+    // be refused by a template-replay package.
+    if test.needs_single_path() && !serving.contract && !test.is_self_test() {
         return Err(anyhow::Error::new(
             crate::grammar_serve::GrammarRefusal::invalid(
                 "ember_test.session_cache and ember_test.mtp require --contract serving: the \
@@ -2313,8 +2740,8 @@ pub(crate) fn chat_input(
             .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)),
     );
     require_completion_prompt(req, path)?;
-    // A raw-token prompt: `prompt: [id, id,...]`, or the batched
-    // `[[id,...]]` shape OpenAI clients send. This is the only way to ask for
+    // A raw-token prompt: `prompt: [id, id, ...]`, or the batched
+    // `[[id, ...]]` shape OpenAI clients send. This is the only way to ask for
     // the exact ids a capture staged - re-encoding text cannot reproduce them
     // (a template adds tokens, and a tokenizer may merge differently), which is
     // what a parity comparison against the publisher's own frame needs.
@@ -2325,7 +2752,7 @@ pub(crate) fn chat_input(
     // The official stop contract is checked before tokenization/admission:
     // four nonempty strings totaling 4096 bytes, sixteen nonempty token
     // sequences of 64 in-vocabulary ids, and no mixing
-    // (`helios/src/server/stops.rs:14-33,63-77`).
+    //
     let token_stops = request_token_stops(req).map_err(|message| {
         anyhow::Error::new(crate::grammar_serve::GrammarRefusal::invalid(message))
     })?;
@@ -2426,15 +2853,80 @@ pub(crate) fn chat_input(
             ),
         ));
     }
-    for (w, h, pixels) in request_images {
-        let v = crate::contract_stage::preprocess_image(
-            &serving.contracts,
-            &pixels,
-            w,
-            h,
-            serving.image_geometry,
-            serving.image_bounds,
-        )?;
+    let preprocessed = if request_images.len() >= 2 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(request_images.len());
+        if workers >= 2 {
+            let chunk_size = request_images.len().div_ceil(workers);
+            let contracts = &serving.contracts;
+            let image_geometry = serving.image_geometry;
+            let image_bounds = serving.image_bounds;
+            let chunks: Vec<Vec<Result<_>>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in request_images.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(w, h, pixels)| {
+                                let v = crate::contract_stage::preprocess_image(
+                                    contracts,
+                                    pixels,
+                                    *w,
+                                    *h,
+                                    image_geometry,
+                                    image_bounds,
+                                )?;
+                                Ok((*w, *h, v))
+                            })
+                            .collect()
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("vision preprocess worker panicked"))
+                    .collect()
+            });
+            let mut out = Vec::with_capacity(request_images.len());
+            for chunk in chunks {
+                for item in chunk {
+                    out.push(item?);
+                }
+            }
+            out
+        } else {
+            request_images
+                .iter()
+                .map(|(w, h, pixels)| {
+                    let v = crate::contract_stage::preprocess_image(
+                        &serving.contracts,
+                        pixels,
+                        *w,
+                        *h,
+                        serving.image_geometry,
+                        serving.image_bounds,
+                    )?;
+                    Ok((*w, *h, v))
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+    } else {
+        let mut out = Vec::with_capacity(request_images.len());
+        for (w, h, pixels) in &request_images {
+            let v = crate::contract_stage::preprocess_image(
+                &serving.contracts,
+                pixels,
+                *w,
+                *h,
+                serving.image_geometry,
+                serving.image_bounds,
+            )?;
+            out.push((*w, *h, v));
+        }
+        out
+    };
+    for (w, h, v) in preprocessed {
         serve_out!(
             "[    OK    ] Image.     {}x{} -> {}x{}  {} patches, {} image tokens",
             w,
@@ -2490,6 +2982,19 @@ pub(crate) fn chat_input(
             "audio input requires template-rendered chat; raw prompt ids and /v1/completions are refused"
         );
     }
+    // A request only the dense ladder could serve is refused here on a
+    // package that has none, before tokenization and any device work.
+    if serving.speculative_only() {
+        if let Some(message) = super::speculative_only::request_refusal(
+            audio.is_some(),
+            test.forces_dense(),
+            serving.mtp_sampling_supported(&sampling),
+        ) {
+            return Err(anyhow::Error::new(crate::serve::SamplingRefusal::new(
+                message,
+            )));
+        }
+    }
     // A completion endpoint takes the prompt literally; applying the
     // chat template there is how a server answers a prompt the model
     // was never asked. Ollama's `/api/generate` is the same literal surface
@@ -2501,6 +3006,12 @@ pub(crate) fn chat_input(
     let mut replay_tokens: Option<usize> = None;
     let mut leading_system_tokens: Option<usize> = None;
     let mut shared_first_turn = false;
+    // The render's `continues_marker` evidence for `--exact-continue`; a
+    // literal prompt renders nothing and keeps `false`.
+    let mut continues_marker = false;
+    // How the rendered prompt framed the tool choice; the native parser must
+    // agree with it. A literal prompt renders nothing.
+    let mut frame = ChoiceFrame::Open;
     let mut ids = if let Some(raw) = prompt_ids {
         raw
     } else if matches!(path, "/v1/completions" | "/api/generate") {
@@ -2522,6 +3033,13 @@ pub(crate) fn chat_input(
         } else {
             request_messages_with_audio(req, &prompt, audio.as_ref().map(|a| a.message), dsml)?
         };
+        // `--reply-continue`: a replayed tool-call reply renders as the model
+        // emitted it, so the decode-end reply row's tokens prefix this prompt
+        //. Applied before the render cache so
+        // every turn of a conversation renders the same history the same way.
+        if dsml && serving.reply_continue_allowed() {
+            crate::serve::reply_continue::normalise_replayed_replies(&mut messages);
+        }
         if !serving.chat.is_native() {
             merge_legacy_system_turns(&mut messages);
         }
@@ -2529,11 +3047,6 @@ pub(crate) fn chat_input(
             let preamble = crate::grammar_serve::tool_preamble(plan);
             crate::grammar_serve::apply_tool_preamble(&mut messages, &preamble);
         }
-        // The checkpoint template has no `parallel_tool_calls` variable, so the
-        // server states the policy in the first system turn (the reference does
-        // the same for `tool_choice: required`). Without it the model can emit
-        // two calls and the parser correctly refuses the second; the client
-        // asked for one, so the instruction is part of the request.
         if let Some((plan, _)) = &native_request {
             apply_native_parallel_policy(&mut messages, plan);
         }
@@ -2552,6 +3065,7 @@ pub(crate) fn chat_input(
                 .count()
                 >= 2;
         let prepared = prepare_native_render(&serving.chat, native_plan, req, &mut opts);
+        frame = prepared.frame;
         // Only the DSML identity path can continue a cached render: a media
         // request shifts the control ranges after the render, and a legacy
         // tool grammar rewrites the conversation with a preamble. A native
@@ -2566,7 +3080,8 @@ pub(crate) fn chat_input(
         let hit = if render_cache {
             serving
                 .prompt_tokens
-                .borrow()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .render_prefix(&messages, &prepared.key)
         } else {
             None
@@ -2589,16 +3104,17 @@ pub(crate) fn chat_input(
                 if let Some(hit) = &hit {
                     serving
                         .prompt_tokens
-                        .borrow_mut()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
                         .note_render_use(hit.prefix.text.len());
                 }
                 rendered
             }
-            None => {
-                serving
-                    .chat
-                    .render_prompt(&messages, prepared.declarations.as_deref(), &opts)?
-            }
+            None => serving.chat.render_prompt(
+                &messages,
+                native_plan.map(|_| prepared.key.tools.as_slice()),
+                &opts,
+            )?,
         };
         if render_cache {
             // The continuation index is the converted list's length plus the
@@ -2614,20 +3130,20 @@ pub(crate) fn chat_input(
                     .is_none_or(|message| message.role != "system");
             let start = messages.len() + usize::from(inserted);
             let last_role = messages.last().map(|message| message.role.clone());
-            serving.prompt_tokens.borrow_mut().store_render(
-                messages,
-                prepared.key,
-                start,
-                last_role,
-                &rendered_prompt,
-            );
+            serving
+                .prompt_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .store_render(messages, prepared.key, start, last_role, &rendered_prompt);
         }
         let ember_core::dsml::RenderedPrompt {
             text,
             special_ranges: ranges,
             replay_end,
             leading_system_end,
+            continues_marker: rendered_continues,
         } = rendered_prompt;
+        continues_marker = rendered_continues;
         let mut special_ranges = ranges;
         let mut rendered = text;
         // A frontend that publishes control-token byte ranges needs every
@@ -2718,8 +3234,11 @@ pub(crate) fn chat_input(
                     // encoded: the next turn of a conversation re-sends a
                     // byte-identical prefix, and a full BPE pass over it is
                     // 40-75 % of a quiet cache hit's TTFT.
-                    let (encoded, tokens, leading) =
-                        serving.prompt_tokens.borrow_mut().encode_with_leading(
+                    let (encoded, tokens, leading) = serving
+                        .prompt_tokens
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .encode_with_leading(
                             tokenizer,
                             rendered,
                             special_ranges,
@@ -2816,7 +3335,6 @@ pub(crate) fn chat_input(
     // publishes no control-token ranges) falls back to its whole length: every
     // prompt token is a token prefix, so a render that does not reproduce one
     // is a miss, never a wrong restore.
-    let page = serving.page_tokens.max(1);
     let session_boundary = session_prompt_span(
         ids.len(),
         serving.page_tokens,
@@ -2825,20 +3343,15 @@ pub(crate) fn chat_input(
     // A new conversation's own first checkpoint sits past its task text, so no
     // other session can share it even when the harness preamble is identical.
     // Store the preamble's last whole page instead when this is a first turn
-    // with that preamble and the non-shared tail is small enough that the retry
-    // trade is bounded.
+    // and that shared head is larger than the private tail it replaces.
     let shared_boundary = leading_system_tokens
         .map(|tokens| session_prompt_span(ids.len(), serving.page_tokens, tokens))
         .filter(|boundary| *boundary > 0);
-    let session_boundary = match shared_boundary {
-        Some(shared)
-            if shared_first_turn
-                && session_boundary.saturating_sub(shared) < SHARED_HEAD_TAIL_PAGES * page =>
-        {
-            shared
-        }
-        _ => session_boundary,
-    };
+    let (session_boundary, shared_head) =
+        match shared_head_choice(shared_boundary, session_boundary, shared_first_turn) {
+            Some(shared) => (shared, true),
+            None => (session_boundary, false),
+        };
     Ok(ChatInput {
         ids,
         budget,
@@ -2850,14 +3363,260 @@ pub(crate) fn chat_input(
         tool: tool_constrained,
         native: native_request
             .as_ref()
-            .map(|(plan, format)| native_parser_config(plan, format.clone())),
+            .map(|(plan, format)| native_parser_config(plan, format.clone(), frame)),
         reasoning_expected,
         session_boundary,
+        exact_end_ok: continues_marker && serving.continue_allowed(),
+        shared_head,
         images,
         audio: audio.map(|a| a.inputs),
         media,
         streaming: req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
         include_usage: request_include_usage(req),
+        continuous_usage_stats: request_continuous_usage(req),
         test,
     })
+}
+
+#[cfg(test)]
+mod wire_serialize_tests {
+    use super::serialize_chat_reply_body;
+
+    #[test]
+    fn serialize_chat_reply_body_is_byte_identical_to_dom() {
+        for base in [
+            serde_json::json!({}),
+            serde_json::json!({"a": 1, "object": "chat.completion"}),
+            serde_json::json!({"reused_prompt_tokens": 0, "usage": {"prompt_tokens": 3}}),
+            serde_json::json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1_700_000_000u64,
+                "model": "deepseek-v4.1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "prompt_token_ids": serde_json::Value::Null,
+                "reused_prompt_tokens": 128,
+                "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+                "ember": {"cached_tokens": 128, "ttft_ms": 12.5}
+            }),
+            serde_json::json!({"prompt_token_ids": [99], "z": true}),
+        ] {
+            for ids in [
+                Vec::new(),
+                vec![0u32],
+                vec![0, 1, 9, 10, 99_999, 129_279, u32::MAX],
+            ] {
+                let mut dom = base.clone();
+                dom["prompt_token_ids"] = serde_json::json!(&ids);
+                let expected = dom.to_string();
+                let actual = serialize_chat_reply_body(&base, Some(&ids));
+                assert_eq!(actual, expected, "base={base}, ids={ids:?}");
+            }
+            assert_eq!(serialize_chat_reply_body(&base, None), base.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_head_tests {
+    use super::shared_head_choice;
+
+    #[test]
+    fn a_head_larger_than_the_private_tail_is_stored() {
+        assert_eq!(shared_head_choice(Some(17_792), 18_048, true), Some(17_792));
+        assert_eq!(shared_head_choice(Some(17_792), 17_920, true), Some(17_792));
+        assert_eq!(shared_head_choice(Some(17_792), 17_792, true), Some(17_792));
+    }
+
+    /// The head is not free: the session's own next turn re-prefills the tail.
+    /// A private tail at least as large as the head keeps the conversation's
+    /// own boundary, so the retry trade stays one hit.
+    #[test]
+    fn a_head_no_larger_than_the_private_tail_keeps_the_own_boundary() {
+        assert_eq!(shared_head_choice(Some(6_400), 12_800, true), None);
+        assert_eq!(shared_head_choice(Some(6_400), 12_928, true), None);
+    }
+
+    /// Only a first turn stores a head, and only a head inside this prompt:
+    /// no arm may name a boundary the prompt's row does not hold.
+    #[test]
+    fn no_other_turn_or_boundary_stores_a_head() {
+        assert_eq!(shared_head_choice(Some(4_352), 6_144, false), None);
+        assert_eq!(shared_head_choice(None, 6_144, true), None);
+        assert_eq!(shared_head_choice(Some(0), 6_144, true), None);
+        assert_eq!(shared_head_choice(Some(6_272), 6_144, true), None);
+    }
+}
+
+#[cfg(test)]
+mod chat_reply_wire_parity_tests {
+    use super::*;
+    use crate::serve::tests::{char_tokenizer, native_qwen_frontend, replay_serving};
+
+    #[test]
+    fn chat_reply_wire_matches_chat_reply_across_tools_native_and_plain() {
+        let mut tools = Vec::new();
+        for i in 0..8usize {
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": format!("tool_{i}"),
+                    "description": format!("Description for tool {i}"),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "count": {"type": "integer"},
+                            "query": {"type": "string"}
+                        },
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }
+                }
+            }));
+        }
+        let tools_req = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools,
+            "tool_choice": "auto",
+            "max_tokens": 64
+        });
+        let plain_req = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["STOP"],
+            "max_tokens": 64
+        });
+
+        let legacy_call = r#"{"name":"tool_0","arguments":{"query":"hello","count":3}}"#;
+        let qwen_call = concat!(
+            "<tool_call>\n<function=tool_0>\n<parameter=query>\nhello\n</parameter>\n",
+            "<parameter=count>\n3\n</parameter>\n</function>\n</tool_call>"
+        );
+        let qwen_think_text = "thinking</think>\nfinal answer";
+        let plain_stop = "hello world STOP tail";
+        let plain_no_stop = "hello world plain";
+        let corpus =
+            format!("{legacy_call}{qwen_call}{qwen_think_text}{plain_stop}{plain_no_stop}");
+        let (tokenizer, ids) = char_tokenizer(&corpus);
+        let encode = |s: &str| -> Vec<u32> { s.chars().map(|c| ids[&c]).collect() };
+
+        let plain_serving = replay_serving(false, &[], true);
+        let mut native_serving = replay_serving(false, &[], true);
+        native_serving.chat = native_qwen_frontend();
+        native_serving.render.enable_thinking = Some(true);
+
+        let resume = crate::contract_stage::Resume {
+            prefix_len: 0,
+            prefix_slot: 0,
+            snapshot_slot: 0,
+            generation: 1,
+            page_base: 0,
+        };
+        let prompt = [0u32, 1, 2];
+        let media = crate::modality::MediaSpans::default();
+        let stamp = RequestStamp::from_headers("x-ember-request-stamp: 67000000.abcdef\r\n");
+
+        let cases: Vec<(&str, &Serving, &serde_json::Value, Vec<u32>, bool)> = vec![
+            (
+                "legacy_tool_call",
+                &plain_serving,
+                &tools_req,
+                encode(legacy_call),
+                true,
+            ),
+            (
+                "native_text_stop",
+                &native_serving,
+                &tools_req,
+                encode(plain_no_stop),
+                true,
+            ),
+            (
+                "native_text_len",
+                &native_serving,
+                &tools_req,
+                encode(plain_no_stop),
+                false,
+            ),
+            (
+                "native_call_stop",
+                &native_serving,
+                &tools_req,
+                encode(qwen_call),
+                true,
+            ),
+            (
+                "native_call_len",
+                &native_serving,
+                &tools_req,
+                encode(qwen_call),
+                false,
+            ),
+            (
+                "native_think",
+                &native_serving,
+                &tools_req,
+                encode(qwen_think_text),
+                true,
+            ),
+            (
+                "plain_stop",
+                &plain_serving,
+                &plain_req,
+                encode(plain_stop),
+                true,
+            ),
+            (
+                "plain_no_stop",
+                &plain_serving,
+                &plain_req,
+                encode(plain_no_stop),
+                true,
+            ),
+        ];
+
+        for (label, serving, req, out, stopped_by_id) in cases {
+            let full = chat_reply(
+                serving,
+                &tokenizer,
+                req,
+                "chatcmpl-parity",
+                &stamp,
+                &prompt,
+                &out,
+                &resume,
+                stopped_by_id,
+                EosPolicy::default(),
+                out.len(),
+                None,
+                &[],
+                0.0,
+                &media,
+            )
+            .unwrap_or_else(|e| panic!("{label} full: {e}"));
+            let wire = chat_reply_wire(
+                serving,
+                &tokenizer,
+                req,
+                "chatcmpl-parity",
+                &stamp,
+                &prompt,
+                &out,
+                &resume,
+                stopped_by_id,
+                EosPolicy::default(),
+                out.len(),
+                None,
+                &[],
+                0.0,
+                &media,
+            )
+            .unwrap_or_else(|e| panic!("{label} wire: {e}"));
+            assert_eq!(wire.body.to_string(), full.body.to_string(), "{label} body");
+            assert_eq!(
+                wire.stopped_by_string, full.stopped_by_string,
+                "{label} stop"
+            );
+            assert_eq!(wire.anomaly, full.anomaly, "{label} anomaly");
+        }
+    }
 }

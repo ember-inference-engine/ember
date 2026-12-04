@@ -1,42 +1,3 @@
-//! FUZZ THE WORLD: randomized four-rank schedules for the cohort-mask world.
-//!
-//! Each seed draws one of three schedule families. A **band** seed is the
-//! legacy wave: a live-lane count drawn from `{8, 12, 16, 24, 32}`, with lanes
-//! joining and finishing at random rounds. A **solo** seed runs one lane for
-//! 4-8 waves so the world carries the lone-lane `wide` facts and the leader's
-//! `spec_round`; the plan's graph name, lengths and width must then agree on
-//! every rank. A **cross** seed moves the live lane count across a planner cap
-//! in both directions (`3<->5`, `4<->8`, `15<->17`): `from` lanes at wave 1,
-//! `to` from wave 2 or 3 on, and (for growth) optionally back to `from` at a
-//! later wave. Joiners are adopted by the production fallback board and
-//! finishes are applied before the boundary.
-//!
-//! Every seed draws a per-lane acceptance curve (0 to 7 accepted drafts) and
-//! per-rank round-timing samples; one seed in four also delays sidecar arrival
-//! on some ranks, and on the ignored sweep a band seed additionally delays
-//! admission and a finish, exercising the typed refusals those boundaries must
-//! produce (the PR gate keeps membership world-identical). Cross and solo
-//! seeds keep membership world-identical (no admission/finish lag) so their
-//! lane sides stay exact; their sidecar, timing and acceptance inputs still
-//! diverge per rank. Every boundary runs the real report/plan path
-//! ([`Serving::plan_report`] plus [`crate::launch_plan::plan_step`]) and then
-//! proves that all four ranks would launch the same graph in the same lane
-//! order. The one recorded exception is a masked lone wave whose ranks
-//! disagree on sidecar presence: no carried round can reconcile a dense launch
-//! with a sidecar rank's local round.
-//!
-//! This is the decision half of the four-rank simulator: `plan_step` is the
-//! board's pure decision, and each rank's `matches`/`wave_fingerprint` is the
-//! admission `decode_step_ready` runs before a launch. The board's transport,
-//! launch gate and abort path are exercised by the four-rank tests in
-//! `serve/tests/cohort_step.rs` and by SIM4.
-//!
-//! The harness is a tests-only binary: [`mask_world_fuzz_smoke`] is the PR
-//! gate (a small seed band), and [`mask_world_fuzz_sweep`] is the ignored
-//! session sweep. The sweep reads `FUZZ_SEEDS` as `START:END` (inclusive); run
-//! one process per core with a disjoint band. A mismatch prints its seed, wave,
-//! the four choices and the four reports' differing inputs, then the seed is
-//! not retried.
 use super::*;
 use crate::launch_plan::{plan_step, StepPlan, StepReport};
 use crate::mtp_serve::{
@@ -93,9 +54,7 @@ impl Shape {
     }
 }
 
-/// A deterministic SplitMix64 stream. The harness must reproduce a seed on
-/// every host, so every schedule choice comes from this stream; the only
-/// wall-clock input is a sample's age against the 30 s round-cost TTL.
+/// Reproduce both the schedule and the per-rank sample ages from the seed.
 struct Rng {
     state: u64,
 }
@@ -253,8 +212,7 @@ impl World {
             // A rank's clock/sample age is the divergence input: the same
             // record is fresh on some ranks and past its TTL on another.
             let age_bias = rng.below(34);
-            let mut costs = RoundCosts::new();
-            let mut measured = RoundCosts::new();
+            let mut costs = RoundCosts::new().freeze_at(now);
             let take = graph_count.min(self.graphs.len() as u64) as usize;
             for (name, _width) in self.graphs.iter().take(take) {
                 let fresh = rng.chance(80);
@@ -269,23 +227,14 @@ impl World {
                         tokens,
                         RoundKind::Steady,
                     );
-                    measured.observe_at(
-                        now - Duration::from_secs(age),
-                        name,
-                        micros,
-                        tokens,
-                        RoundKind::Steady,
-                    );
                 }
             }
-            serving.mtp_round_costs = costs;
-            serving.measured_round_costs = measured;
+            serving.mtp_round_costs = costs.clone();
+            serving.measured_round_costs = costs;
             serving.spec_round = None;
             serving.wide_round = None;
             serving.legacy_round = None;
             serving.fallback_round = false;
-            serving.stretch_step = 0;
-            serving.stretch_steps = 1;
             serving.projected_wide = None;
             serving.current_plan = None;
             serving.prepared_step_plan = None;
@@ -683,8 +632,6 @@ struct Coverage {
     /// round (`StepPlan::spec_round`). A boot that does not price a lone round
     /// leaves this at zero; the choice comparison still runs.
     spec_rounds: u64,
-    /// Pre- lone-lane splits the PR gate suppressed the ignored sweep
-    /// reports them). Zero on a head with the lone-lane fail-closed check.
     known_lone_split: u64,
     /// Masked lone waves with no carried round whose four ranks agree on
     /// sidecar presence. On a head these are the waves that must agree
@@ -726,7 +673,7 @@ fn run_seed_traced(
     coverage: &mut Coverage,
     trace: bool,
     inject_split: bool,
-    pr_gate: bool,
+    control_gate: bool,
     skip_known_mixed: bool,
 ) -> Option<String> {
     let mut rng = Rng::new(seed);
@@ -844,7 +791,7 @@ fn run_seed_traced(
     // Membership lag stays on the band schedules: a crossing's two sides must
     // be exact on every rank, so only its sidecar/timing/acceptance inputs
     // diverge.
-    let membership_skew = skew && shape == Shape::Band && !pr_gate;
+    let membership_skew = skew && shape == Shape::Band && !control_gate;
     for lane in 0..live_lanes {
         // The rank indexes three parallel per-rank arrays; an iterator over
         // one would still need the other two's rank index.
@@ -1071,23 +1018,13 @@ fn run_seed_traced(
         }
         let first = choices[0].clone();
         if choices.iter().any(|choice| *choice != first) {
-            // A masked lone wave with no carried round cannot be reconciled
-            // by the plan: before each sidecar rank prices a round from
-            // its own table, and with the guard the sidecar ranks fail the
-            // step typed while the dense ranks still launch `decode1`. A
-            // mixed sidecar set is therefore the known rank-local split, not a
-            // plan disagreement; a uniform set is the shape must agree on
-            // (all refusals or all dense launches). The PR gate suppresses
-            // both known cases; the ignored sweep still reports the pre-
-            // split, mixed or uniform. The control skips the mixed case
-            // so it can assert the uniform guarantee.
             if lone_presence.is_some() {
-                let pre_855 = !head_fails_lone_without_round();
-                if pre_855 && pr_gate {
+                let allows_local_round = !head_fails_lone_without_round();
+                if allows_local_round && control_gate {
                     coverage.known_lone_split += 1;
                     continue;
                 }
-                if lone_mixed && (pr_gate || skip_known_mixed) {
+                if lone_mixed && (control_gate || skip_known_mixed) {
                     continue;
                 }
             }
@@ -1161,8 +1098,6 @@ fn run_seed_traced(
     None
 }
 
-/// The PR gate: a small, deterministic seed band. A mismatch prints its seed
-/// and the four choices; the test fails with the first one.
 #[test]
 fn mask_world_fuzz_smoke() {
     let _serial = fuzz_gate_serial();
@@ -1308,7 +1243,7 @@ fn mask_world_fuzz_reports_the_lone_round_split() {
             "the control must reach the known mixed-sidecar case: {coverage:?}"
         );
     } else {
-        let (seed, block) = found.expect("the pre-gate lone-round split was not reported");
+        let (seed, block) = found.expect("the unchecked lone-round split was not reported");
         assert!(block.starts_with("MISMATCH"), "seed {seed}: {block}");
         assert!(
             block.contains("lanes: 1,"),

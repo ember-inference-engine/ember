@@ -1,0 +1,2620 @@
+{
+  "one_rank": {
+    "verify": {
+      "ok": [
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    "assets": {
+      "ok": [
+        {
+          "name": "tokenizer",
+          "offset": 16384,
+          "size": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        }
+      ]
+    },
+    "facts": {
+      "ok": {
+        "namespace": "local-development",
+        "source": "local-development",
+        "hashes": [],
+        "info": {
+          "version": 4,
+          "blobs": [
+            {
+              "name": "tokenizer",
+              "offset": 16384,
+              "size": 20,
+              "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+            }
+          ],
+          "engram": null,
+          "sampling": null,
+          "tokens": null,
+          "base": {
+            "id": "test/tiny-model",
+            "commit": "identity",
+            "plan": {
+              "tp": 2,
+              "vocab": 0,
+              "geom": [],
+              "buffers": [],
+              "page_tokens": 0
+            },
+            "max_context": 0,
+            "prefill_chunk": 0,
+            "pages": 0,
+            "spec": "",
+            "arch": "",
+            "extra": []
+          }
+        },
+        "grammar": null
+      }
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 36
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 25
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 27,
+          "sha256": "dfd6e6920a83396abf0bca3b98a15d3fd347c1c33cddc0767ce1a8f5e6f0e92f"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected a02ebf4359e95507d97f67d9fc302aba190c875d8868f912a2076617b14b903c, got 99d90f3f838379eba1c8a3f6d691a8aa8bf15ac7572b0cfe623ac42a4a49ec76)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 16,
+          "sha256": "930086cbb65302cc8382c41f67322d7033e22f6564824081005196a107904d02"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 1b6463bedc6e2f360374f658ee4d8f72d1e594e93352174c4c0b2b6fc7416ad1, got 31b3da71efd4d64f48b1c33c08279e6c22dbad7f8cd5a2627b60c7f0c0f6caf3)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "compressed": false,
+          "len": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected 1ae62b3110141bf43af6a7a14875442afaea8460122b814e36466febf39ca654, got f76b525c8b32193e0fab83701736b91aa573bca13e9f93efa8ffb6fb663292f0)"
+    },
+    "verify_resources": {
+      "ok": [
+        [
+          8192,
+          27
+        ],
+        [
+          12288,
+          16
+        ],
+        [
+          16384,
+          20
+        ]
+      ]
+    }
+  },
+  "one_rank_bare": {
+    "verify": {
+      "ok": [
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    "assets": {
+      "ok": [
+        {
+          "name": "tokenizer",
+          "offset": 16384,
+          "size": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        }
+      ]
+    },
+    "facts": {
+      "ok": {
+        "namespace": "local-development",
+        "source": "local-development",
+        "hashes": [],
+        "info": {
+          "version": 4,
+          "blobs": [
+            {
+              "name": "tokenizer",
+              "offset": 16384,
+              "size": 20,
+              "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+            }
+          ],
+          "engram": null,
+          "sampling": null,
+          "tokens": null,
+          "base": {
+            "id": "test/tiny-model",
+            "commit": "identity",
+            "plan": {
+              "tp": 2,
+              "vocab": 0,
+              "geom": [],
+              "buffers": [],
+              "page_tokens": 0
+            },
+            "max_context": 0,
+            "prefill_chunk": 0,
+            "pages": 0,
+            "spec": "",
+            "arch": "",
+            "extra": []
+          }
+        },
+        "grammar": null
+      }
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 36
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 25
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 27,
+          "sha256": "dfd6e6920a83396abf0bca3b98a15d3fd347c1c33cddc0767ce1a8f5e6f0e92f"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected a02ebf4359e95507d97f67d9fc302aba190c875d8868f912a2076617b14b903c, got 99d90f3f838379eba1c8a3f6d691a8aa8bf15ac7572b0cfe623ac42a4a49ec76)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 16,
+          "sha256": "930086cbb65302cc8382c41f67322d7033e22f6564824081005196a107904d02"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 1b6463bedc6e2f360374f658ee4d8f72d1e594e93352174c4c0b2b6fc7416ad1, got 31b3da71efd4d64f48b1c33c08279e6c22dbad7f8cd5a2627b60c7f0c0f6caf3)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "compressed": false,
+          "len": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected 1ae62b3110141bf43af6a7a14875442afaea8460122b814e36466febf39ca654, got f76b525c8b32193e0fab83701736b91aa573bca13e9f93efa8ffb6fb663292f0)"
+    },
+    "verify_resources": {
+      "ok": [
+        [
+          8192,
+          27
+        ],
+        [
+          12288,
+          16
+        ],
+        [
+          16384,
+          20
+        ]
+      ]
+    }
+  },
+  "two_rank": {
+    "verify": {
+      "ok": [
+        1,
+        2,
+        3,
+        4,
+        4
+      ]
+    },
+    "assets": {
+      "ok": [
+        {
+          "name": "tokenizer",
+          "offset": 16384,
+          "size": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        }
+      ]
+    },
+    "facts": {
+      "ok": {
+        "namespace": "local-development",
+        "source": "local-development",
+        "hashes": [],
+        "info": {
+          "version": 4,
+          "blobs": [
+            {
+              "name": "tokenizer",
+              "offset": 16384,
+              "size": 20,
+              "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+            }
+          ],
+          "engram": null,
+          "sampling": null,
+          "tokens": null,
+          "base": {
+            "id": "test/two-rank-tiny-model",
+            "commit": "identity",
+            "plan": {
+              "tp": 2,
+              "vocab": 0,
+              "geom": [],
+              "buffers": [],
+              "page_tokens": 0
+            },
+            "max_context": 0,
+            "prefill_chunk": 0,
+            "pages": 0,
+            "spec": "",
+            "arch": "",
+            "extra": []
+          }
+        },
+        "grammar": null
+      }
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 41
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 32
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/two-rank-tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 32,
+          "sha256": "eec09692a1b53cc67877432d1d5e782445c08802856508726be4b51c37bd8fb2"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected 7cde012ee909807b891d43521f3d354ea7c026dcba632d377e1075815c5d5680, got 4263f663846976dc45e11359db3de23071e74cad540656d4d99aa572804fe413)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 23,
+          "sha256": "ade34f26bcb765f2f9ff6b33e7dffb16e4da8d20839f03f341a80c4171e04376"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 6aa2dda3d15d6e073c2c40feadd6f0a3d73b64dbe332795b53a0cd91f041cd3a, got 92b81ac7a15801252e2a7945a558c03f731273d33d4885301ec29cb028b3aee5)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "compressed": false,
+          "len": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      },
+      "20480": {
+        "intact": {
+          "compressed": true,
+          "len": 32,
+          "sha256": "5f333dd050da43e7f69b1531ab1c2e731e4bb16d0bfc611555db438aaf1ce7b9"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x5000: stored chunk 0 digest mismatch (expected 156b33efb78a2bfacabb2e8f7935aad931e470d731caf93a1d452a9b56a06e56, got d2e1bdf6d7dceaa8cf12f5d47b8d08cb6c5f1201b6cd7a81ca37e1f14f87fe52)"
+        }
+      },
+      "24576": {
+        "intact": {
+          "compressed": true,
+          "len": 23,
+          "sha256": "1db8aafdeb9b3b666797ba78262bdbb8ad72d3c11eb32bf36b34b2153cf49275"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x6000: stored chunk 0 digest mismatch (expected 30a940cad3ea8d509890496509407c4804ca52e9b62bc11556da6cbe74f9861f, got d02742fb1f3ad519e17c6e11f2089449d7dbb45e7a474307a1ae8f4e8114866b)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected f302957da5220938a7e3e51a8718c79b9e00dc13ab2119e8cfc978f041720382, got c4118c372164f8a518b0cca958704289ed6e9e02ab6ade854ad7e44b97e6865c)"
+    },
+    "verify_resources": {
+      "ok": [
+        [
+          8192,
+          32
+        ],
+        [
+          12288,
+          23
+        ],
+        [
+          16384,
+          20
+        ],
+        [
+          20480,
+          32
+        ],
+        [
+          24576,
+          23
+        ]
+      ]
+    }
+  },
+  "two_rank_bare": {
+    "verify": {
+      "ok": [
+        1,
+        2,
+        3,
+        4,
+        4
+      ]
+    },
+    "assets": {
+      "ok": [
+        {
+          "name": "tokenizer",
+          "offset": 16384,
+          "size": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        }
+      ]
+    },
+    "facts": {
+      "ok": {
+        "namespace": "local-development",
+        "source": "local-development",
+        "hashes": [],
+        "info": {
+          "version": 4,
+          "blobs": [
+            {
+              "name": "tokenizer",
+              "offset": 16384,
+              "size": 20,
+              "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+            }
+          ],
+          "engram": null,
+          "sampling": null,
+          "tokens": null,
+          "base": {
+            "id": "test/two-rank-tiny-model",
+            "commit": "identity",
+            "plan": {
+              "tp": 2,
+              "vocab": 0,
+              "geom": [],
+              "buffers": [],
+              "page_tokens": 0
+            },
+            "max_context": 0,
+            "prefill_chunk": 0,
+            "pages": 0,
+            "spec": "",
+            "arch": "",
+            "extra": []
+          }
+        },
+        "grammar": null
+      }
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 41
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 32
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/two-rank-tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 32,
+          "sha256": "eec09692a1b53cc67877432d1d5e782445c08802856508726be4b51c37bd8fb2"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected 7cde012ee909807b891d43521f3d354ea7c026dcba632d377e1075815c5d5680, got 4263f663846976dc45e11359db3de23071e74cad540656d4d99aa572804fe413)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 23,
+          "sha256": "ade34f26bcb765f2f9ff6b33e7dffb16e4da8d20839f03f341a80c4171e04376"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 6aa2dda3d15d6e073c2c40feadd6f0a3d73b64dbe332795b53a0cd91f041cd3a, got 92b81ac7a15801252e2a7945a558c03f731273d33d4885301ec29cb028b3aee5)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "compressed": false,
+          "len": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      },
+      "20480": {
+        "intact": {
+          "compressed": true,
+          "len": 32,
+          "sha256": "5f333dd050da43e7f69b1531ab1c2e731e4bb16d0bfc611555db438aaf1ce7b9"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x5000: stored chunk 0 digest mismatch (expected 156b33efb78a2bfacabb2e8f7935aad931e470d731caf93a1d452a9b56a06e56, got d2e1bdf6d7dceaa8cf12f5d47b8d08cb6c5f1201b6cd7a81ca37e1f14f87fe52)"
+        }
+      },
+      "24576": {
+        "intact": {
+          "compressed": true,
+          "len": 23,
+          "sha256": "1db8aafdeb9b3b666797ba78262bdbb8ad72d3c11eb32bf36b34b2153cf49275"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x6000: stored chunk 0 digest mismatch (expected 30a940cad3ea8d509890496509407c4804ca52e9b62bc11556da6cbe74f9861f, got d02742fb1f3ad519e17c6e11f2089449d7dbb45e7a474307a1ae8f4e8114866b)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected f302957da5220938a7e3e51a8718c79b9e00dc13ab2119e8cfc978f041720382, got c4118c372164f8a518b0cca958704289ed6e9e02ab6ade854ad7e44b97e6865c)"
+    },
+    "verify_resources": {
+      "ok": [
+        [
+          8192,
+          32
+        ],
+        [
+          12288,
+          23
+        ],
+        [
+          16384,
+          20
+        ],
+        [
+          20480,
+          32
+        ],
+        [
+          24576,
+          23
+        ]
+      ]
+    }
+  },
+  "two_rank_parts": {
+    "verify": {
+      "ok": [
+        1,
+        2,
+        3,
+        4,
+        4
+      ]
+    },
+    "assets": {
+      "ok": [
+        {
+          "name": "tokenizer",
+          "offset": 16384,
+          "size": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        }
+      ]
+    },
+    "facts": {
+      "ok": {
+        "namespace": "local-development",
+        "source": "local-development",
+        "hashes": [],
+        "info": {
+          "version": 4,
+          "blobs": [
+            {
+              "name": "tokenizer",
+              "offset": 16384,
+              "size": 20,
+              "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+            }
+          ],
+          "engram": null,
+          "sampling": null,
+          "tokens": null,
+          "base": {
+            "id": "test/two-rank-tiny-model",
+            "commit": "identity",
+            "plan": {
+              "tp": 2,
+              "vocab": 0,
+              "geom": [],
+              "buffers": [],
+              "page_tokens": 0
+            },
+            "max_context": 0,
+            "prefill_chunk": 0,
+            "pages": 0,
+            "spec": "",
+            "arch": "",
+            "extra": []
+          }
+        },
+        "grammar": null
+      }
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 41
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 32
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/two-rank-tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 32,
+          "sha256": "eec09692a1b53cc67877432d1d5e782445c08802856508726be4b51c37bd8fb2"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected 7cde012ee909807b891d43521f3d354ea7c026dcba632d377e1075815c5d5680, got 4263f663846976dc45e11359db3de23071e74cad540656d4d99aa572804fe413)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 23,
+          "sha256": "ade34f26bcb765f2f9ff6b33e7dffb16e4da8d20839f03f341a80c4171e04376"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 6aa2dda3d15d6e073c2c40feadd6f0a3d73b64dbe332795b53a0cd91f041cd3a, got 92b81ac7a15801252e2a7945a558c03f731273d33d4885301ec29cb028b3aee5)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "compressed": false,
+          "len": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      },
+      "20480": {
+        "intact": {
+          "compressed": true,
+          "len": 32,
+          "sha256": "5f333dd050da43e7f69b1531ab1c2e731e4bb16d0bfc611555db438aaf1ce7b9"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x5000: stored chunk 0 digest mismatch (expected 156b33efb78a2bfacabb2e8f7935aad931e470d731caf93a1d452a9b56a06e56, got d2e1bdf6d7dceaa8cf12f5d47b8d08cb6c5f1201b6cd7a81ca37e1f14f87fe52)"
+        }
+      },
+      "24576": {
+        "intact": {
+          "compressed": true,
+          "len": 23,
+          "sha256": "1db8aafdeb9b3b666797ba78262bdbb8ad72d3c11eb32bf36b34b2153cf49275"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x6000: stored chunk 0 digest mismatch (expected 30a940cad3ea8d509890496509407c4804ca52e9b62bc11556da6cbe74f9861f, got d02742fb1f3ad519e17c6e11f2089449d7dbb45e7a474307a1ae8f4e8114866b)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected f302957da5220938a7e3e51a8718c79b9e00dc13ab2119e8cfc978f041720382, got c4118c372164f8a518b0cca958704289ed6e9e02ab6ade854ad7e44b97e6865c)"
+    },
+    "verify_resources": {
+      "ok": [
+        [
+          8192,
+          32
+        ],
+        [
+          12288,
+          23
+        ],
+        [
+          16384,
+          20
+        ],
+        [
+          20480,
+          32
+        ],
+        [
+          24576,
+          23
+        ]
+      ]
+    }
+  },
+  "two_rank_multipart": {
+    "verify": {
+      "ok": [
+        1,
+        2,
+        3,
+        4,
+        4
+      ]
+    },
+    "assets": {
+      "ok": [
+        {
+          "name": "tokenizer",
+          "offset": 16384,
+          "size": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        }
+      ]
+    },
+    "facts": {
+      "ok": {
+        "namespace": "local-development",
+        "source": "local-development",
+        "hashes": [],
+        "info": {
+          "version": 4,
+          "blobs": [
+            {
+              "name": "tokenizer",
+              "offset": 16384,
+              "size": 20,
+              "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+            }
+          ],
+          "engram": null,
+          "sampling": null,
+          "tokens": null,
+          "base": {
+            "id": "test/two-rank-tiny-model",
+            "commit": "identity",
+            "plan": {
+              "tp": 2,
+              "vocab": 0,
+              "geom": [],
+              "buffers": [],
+              "page_tokens": 0
+            },
+            "max_context": 0,
+            "prefill_chunk": 0,
+            "pages": 0,
+            "spec": "",
+            "arch": "",
+            "extra": []
+          }
+        },
+        "grammar": null
+      }
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 41
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 32
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/two-rank-tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 32,
+          "sha256": "eec09692a1b53cc67877432d1d5e782445c08802856508726be4b51c37bd8fb2"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected 7cde012ee909807b891d43521f3d354ea7c026dcba632d377e1075815c5d5680, got 4263f663846976dc45e11359db3de23071e74cad540656d4d99aa572804fe413)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 23,
+          "sha256": "ade34f26bcb765f2f9ff6b33e7dffb16e4da8d20839f03f341a80c4171e04376"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 6aa2dda3d15d6e073c2c40feadd6f0a3d73b64dbe332795b53a0cd91f041cd3a, got 92b81ac7a15801252e2a7945a558c03f731273d33d4885301ec29cb028b3aee5)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "compressed": false,
+          "len": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      },
+      "20480": {
+        "intact": {
+          "compressed": true,
+          "len": 32,
+          "sha256": "5f333dd050da43e7f69b1531ab1c2e731e4bb16d0bfc611555db438aaf1ce7b9"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x5000: stored chunk 0 digest mismatch (expected 156b33efb78a2bfacabb2e8f7935aad931e470d731caf93a1d452a9b56a06e56, got d2e1bdf6d7dceaa8cf12f5d47b8d08cb6c5f1201b6cd7a81ca37e1f14f87fe52)"
+        }
+      },
+      "24576": {
+        "intact": {
+          "compressed": true,
+          "len": 23,
+          "sha256": "1db8aafdeb9b3b666797ba78262bdbb8ad72d3c11eb32bf36b34b2153cf49275"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x6000: stored chunk 0 digest mismatch (expected 30a940cad3ea8d509890496509407c4804ca52e9b62bc11556da6cbe74f9861f, got d02742fb1f3ad519e17c6e11f2089449d7dbb45e7a474307a1ae8f4e8114866b)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected f302957da5220938a7e3e51a8718c79b9e00dc13ab2119e8cfc978f041720382, got c4118c372164f8a518b0cca958704289ed6e9e02ab6ade854ad7e44b97e6865c)"
+    },
+    "verify_resources": {
+      "ok": [
+        [
+          8192,
+          32
+        ],
+        [
+          12288,
+          23
+        ],
+        [
+          16384,
+          20
+        ],
+        [
+          20480,
+          32
+        ],
+        [
+          24576,
+          23
+        ]
+      ]
+    }
+  },
+  "stray_file": {
+    "verify": {
+      "err": "manifest: rank 0 names 3 file(s) but classifies 2; unclassified: [\"stray.bin\"]"
+    },
+    "assets": {
+      "ok": [
+        {
+          "name": "tokenizer",
+          "offset": 16384,
+          "size": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        }
+      ]
+    },
+    "facts": {
+      "ok": {
+        "namespace": "local-development",
+        "source": "local-development",
+        "hashes": [],
+        "info": {
+          "version": 4,
+          "blobs": [
+            {
+              "name": "tokenizer",
+              "offset": 16384,
+              "size": 20,
+              "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+            }
+          ],
+          "engram": null,
+          "sampling": null,
+          "tokens": null,
+          "base": {
+            "id": "test/tiny-model",
+            "commit": "identity",
+            "plan": {
+              "tp": 2,
+              "vocab": 0,
+              "geom": [],
+              "buffers": [],
+              "page_tokens": 0
+            },
+            "max_context": 0,
+            "prefill_chunk": 0,
+            "pages": 0,
+            "spec": "",
+            "arch": "",
+            "extra": []
+          }
+        },
+        "grammar": null
+      }
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 36
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 25
+          },
+          {
+            "name": "stray.bin",
+            "offset": 20480,
+            "size": 18
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 27,
+          "sha256": "dfd6e6920a83396abf0bca3b98a15d3fd347c1c33cddc0767ce1a8f5e6f0e92f"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected a02ebf4359e95507d97f67d9fc302aba190c875d8868f912a2076617b14b903c, got 99d90f3f838379eba1c8a3f6d691a8aa8bf15ac7572b0cfe623ac42a4a49ec76)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 16,
+          "sha256": "930086cbb65302cc8382c41f67322d7033e22f6564824081005196a107904d02"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 1b6463bedc6e2f360374f658ee4d8f72d1e594e93352174c4c0b2b6fc7416ad1, got 31b3da71efd4d64f48b1c33c08279e6c22dbad7f8cd5a2627b60c7f0c0f6caf3)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "compressed": false,
+          "len": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected 1ae62b3110141bf43af6a7a14875442afaea8460122b814e36466febf39ca654, got f76b525c8b32193e0fab83701736b91aa573bca13e9f93efa8ffb6fb663292f0)"
+    },
+    "verify_resources": {
+      "ok": [
+        [
+          8192,
+          27
+        ],
+        [
+          12288,
+          16
+        ],
+        [
+          16384,
+          20
+        ]
+      ]
+    }
+  },
+  "wrong_asset_digest": {
+    "verify": {
+      "err": "manifest: asset tokenizer digest differs from the publisher catalog"
+    },
+    "assets": {
+      "ok": [
+        {
+          "name": "tokenizer",
+          "offset": 16384,
+          "size": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        }
+      ]
+    },
+    "facts": {
+      "ok": {
+        "namespace": "local-development",
+        "source": "local-development",
+        "hashes": [],
+        "info": {
+          "version": 4,
+          "blobs": [
+            {
+              "name": "tokenizer",
+              "offset": 16384,
+              "size": 20,
+              "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+            }
+          ],
+          "engram": null,
+          "sampling": null,
+          "tokens": null,
+          "base": {
+            "id": "test/tiny-model",
+            "commit": "identity",
+            "plan": {
+              "tp": 2,
+              "vocab": 0,
+              "geom": [],
+              "buffers": [],
+              "page_tokens": 0
+            },
+            "max_context": 0,
+            "prefill_chunk": 0,
+            "pages": 0,
+            "spec": "",
+            "arch": "",
+            "extra": []
+          }
+        },
+        "grammar": null
+      }
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 36
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 25
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 27,
+          "sha256": "dfd6e6920a83396abf0bca3b98a15d3fd347c1c33cddc0767ce1a8f5e6f0e92f"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected a02ebf4359e95507d97f67d9fc302aba190c875d8868f912a2076617b14b903c, got 99d90f3f838379eba1c8a3f6d691a8aa8bf15ac7572b0cfe623ac42a4a49ec76)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 16,
+          "sha256": "930086cbb65302cc8382c41f67322d7033e22f6564824081005196a107904d02"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 1b6463bedc6e2f360374f658ee4d8f72d1e594e93352174c4c0b2b6fc7416ad1, got 31b3da71efd4d64f48b1c33c08279e6c22dbad7f8cd5a2627b60c7f0c0f6caf3)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected e109f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3)"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected e109f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected 1ae62b3110141bf43af6a7a14875442afaea8460122b814e36466febf39ca654, got f76b525c8b32193e0fab83701736b91aa573bca13e9f93efa8ffb6fb663292f0)"
+    },
+    "verify_resources": {
+      "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected e109f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3)"
+    }
+  },
+  "unknown_asset": {
+    "verify": {
+      "err": "manifest: unsupported runtime frontend asset \"vision\"; only tokenizer, chat_template, deepseek_encoder are supported"
+    },
+    "assets": {
+      "err": "manifest: unsupported runtime frontend asset \"vision\"; only tokenizer, chat_template, deepseek_encoder are supported"
+    },
+    "facts": {
+      "err": "manifest: unsupported runtime frontend asset \"vision\"; only tokenizer, chat_template, deepseek_encoder are supported"
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 36
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 25
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 27,
+          "sha256": "dfd6e6920a83396abf0bca3b98a15d3fd347c1c33cddc0767ce1a8f5e6f0e92f"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected a02ebf4359e95507d97f67d9fc302aba190c875d8868f912a2076617b14b903c, got 99d90f3f838379eba1c8a3f6d691a8aa8bf15ac7572b0cfe623ac42a4a49ec76)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 16,
+          "sha256": "930086cbb65302cc8382c41f67322d7033e22f6564824081005196a107904d02"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 1b6463bedc6e2f360374f658ee4d8f72d1e594e93352174c4c0b2b6fc7416ad1, got 31b3da71efd4d64f48b1c33c08279e6c22dbad7f8cd5a2627b60c7f0c0f6caf3)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "compressed": false,
+          "len": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected 1ae62b3110141bf43af6a7a14875442afaea8460122b814e36466febf39ca654, got f76b525c8b32193e0fab83701736b91aa573bca13e9f93efa8ffb6fb663292f0)"
+    },
+    "verify_resources": {
+      "ok": [
+        [
+          8192,
+          27
+        ],
+        [
+          12288,
+          16
+        ],
+        [
+          16384,
+          20
+        ]
+      ]
+    }
+  },
+  "duplicate_asset": {
+    "verify": {
+      "err": "manifest: duplicate asset name tokenizer"
+    },
+    "assets": {
+      "err": "manifest: duplicate asset name tokenizer"
+    },
+    "facts": {
+      "ok": {
+        "namespace": "local-development",
+        "source": "local-development",
+        "hashes": [],
+        "info": {
+          "version": 4,
+          "blobs": [
+            {
+              "name": "tokenizer",
+              "offset": 16384,
+              "size": 20,
+              "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+            },
+            {
+              "name": "tokenizer",
+              "offset": 0,
+              "size": 8,
+              "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+            }
+          ],
+          "engram": null,
+          "sampling": null,
+          "tokens": null,
+          "base": {
+            "id": "test/tiny-model",
+            "commit": "identity",
+            "plan": {
+              "tp": 2,
+              "vocab": 0,
+              "geom": [],
+              "buffers": [],
+              "page_tokens": 0
+            },
+            "max_context": 0,
+            "prefill_chunk": 0,
+            "pages": 0,
+            "spec": "",
+            "arch": "",
+            "extra": []
+          }
+        },
+        "grammar": null
+      }
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 36
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 25
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 27,
+          "sha256": "dfd6e6920a83396abf0bca3b98a15d3fd347c1c33cddc0767ce1a8f5e6f0e92f"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected a02ebf4359e95507d97f67d9fc302aba190c875d8868f912a2076617b14b903c, got 99d90f3f838379eba1c8a3f6d691a8aa8bf15ac7572b0cfe623ac42a4a49ec76)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 16,
+          "sha256": "930086cbb65302cc8382c41f67322d7033e22f6564824081005196a107904d02"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 1b6463bedc6e2f360374f658ee4d8f72d1e594e93352174c4c0b2b6fc7416ad1, got 31b3da71efd4d64f48b1c33c08279e6c22dbad7f8cd5a2627b60c7f0c0f6caf3)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "compressed": false,
+          "len": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected 1ae62b3110141bf43af6a7a14875442afaea8460122b814e36466febf39ca654, got f76b525c8b32193e0fab83701736b91aa573bca13e9f93efa8ffb6fb663292f0)"
+    },
+    "verify_resources": {
+      "ok": [
+        [
+          8192,
+          27
+        ],
+        [
+          12288,
+          16
+        ],
+        [
+          16384,
+          20
+        ]
+      ]
+    }
+  },
+  "named_asset": {
+    "verify": {
+      "err": "manifest: asset tokenizer: payload file \"companion.safetensors\" is not supported by this manifest version"
+    },
+    "assets": {
+      "err": "manifest: asset tokenizer: payload file \"companion.safetensors\" is not supported by this manifest version"
+    },
+    "facts": {
+      "err": "manifest: asset tokenizer: payload file \"companion.safetensors\" is not supported by this manifest version"
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 36
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 25
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 27,
+          "sha256": "dfd6e6920a83396abf0bca3b98a15d3fd347c1c33cddc0767ce1a8f5e6f0e92f"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected a02ebf4359e95507d97f67d9fc302aba190c875d8868f912a2076617b14b903c, got 99d90f3f838379eba1c8a3f6d691a8aa8bf15ac7572b0cfe623ac42a4a49ec76)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 16,
+          "sha256": "930086cbb65302cc8382c41f67322d7033e22f6564824081005196a107904d02"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 1b6463bedc6e2f360374f658ee4d8f72d1e594e93352174c4c0b2b6fc7416ad1, got 31b3da71efd4d64f48b1c33c08279e6c22dbad7f8cd5a2627b60c7f0c0f6caf3)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "compressed": false,
+          "len": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected 1ae62b3110141bf43af6a7a14875442afaea8460122b814e36466febf39ca654, got f76b525c8b32193e0fab83701736b91aa573bca13e9f93efa8ffb6fb663292f0)"
+    },
+    "verify_resources": {
+      "ok": [
+        [
+          8192,
+          27
+        ],
+        [
+          12288,
+          16
+        ],
+        [
+          16384,
+          20
+        ]
+      ]
+    }
+  },
+  "omitted_asset": {
+    "verify": {
+      "err": "manifest: 1 catalog row(s) are referenced by no bundle or asset (offsets [16384])"
+    },
+    "assets": {
+      "ok": []
+    },
+    "facts": {
+      "ok": {
+        "namespace": "local-development",
+        "source": "local-development",
+        "hashes": [],
+        "info": {
+          "version": 4,
+          "blobs": [],
+          "engram": null,
+          "sampling": null,
+          "tokens": null,
+          "base": {
+            "id": "test/tiny-model",
+            "commit": "identity",
+            "plan": {
+              "tp": 2,
+              "vocab": 0,
+              "geom": [],
+              "buffers": [],
+              "page_tokens": 0
+            },
+            "max_context": 0,
+            "prefill_chunk": 0,
+            "pages": 0,
+            "spec": "",
+            "arch": "",
+            "extra": []
+          }
+        },
+        "grammar": null
+      }
+    },
+    "directory": {
+      "ok": {
+        "magic": [
+          12,
+          0
+        ],
+        "reservations": [],
+        "scheduler": {
+          "abi_version": 4,
+          "concurrency": 0,
+          "state_pool_bytes": 0,
+          "buffers": [],
+          "graphs": [],
+          "tuning_graphs": []
+        },
+        "context": {
+          "flags": 0,
+          "cache": 0,
+          "limits": []
+        },
+        "devices": [],
+        "modules": [
+          {
+            "name": "module-0",
+            "cubin": "module.cubin",
+            "globals": []
+          }
+        ],
+        "catalog": [],
+        "graphs": [
+          {
+            "name": "decode1",
+            "kind": 0,
+            "file": "graph.bin",
+            "non_edge_records": 0,
+            "edge_records": 0,
+            "kernel_ids": []
+          }
+        ],
+        "files": [
+          {
+            "name": "graph.bin",
+            "offset": 8192,
+            "size": 36
+          },
+          {
+            "name": "module.cubin",
+            "offset": 12288,
+            "size": 25
+          }
+        ],
+        "table3": [],
+        "table4": [],
+        "footer": {
+          "total": 0,
+          "hash": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "external": 0
+        },
+        "reservations_sha": ""
+      }
+    },
+    "serving_contract": {
+      "ok": {
+        "model_id": "test/tiny-model",
+        "identity": "identity",
+        "max_sequence_tokens": 0,
+        "prefill_chunk_size": 0,
+        "pages": 0,
+        "state_rows": 0,
+        "page_tokens": 0,
+        "speculative_widths": []
+      }
+    },
+    "model_contract": {
+      "err": "manifest: the signed model contract carries no graph contracts"
+    },
+    "resources": {
+      "8192": {
+        "intact": {
+          "compressed": true,
+          "len": 27,
+          "sha256": "dfd6e6920a83396abf0bca3b98a15d3fd347c1c33cddc0767ce1a8f5e6f0e92f"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x2000: stored chunk 0 digest mismatch (expected a02ebf4359e95507d97f67d9fc302aba190c875d8868f912a2076617b14b903c, got 99d90f3f838379eba1c8a3f6d691a8aa8bf15ac7572b0cfe623ac42a4a49ec76)"
+        }
+      },
+      "12288": {
+        "intact": {
+          "compressed": true,
+          "len": 16,
+          "sha256": "930086cbb65302cc8382c41f67322d7033e22f6564824081005196a107904d02"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x3000: stored chunk 0 digest mismatch (expected 1b6463bedc6e2f360374f658ee4d8f72d1e594e93352174c4c0b2b6fc7416ad1, got 31b3da71efd4d64f48b1c33c08279e6c22dbad7f8cd5a2627b60c7f0c0f6caf3)"
+        }
+      },
+      "16384": {
+        "intact": {
+          "compressed": false,
+          "len": 20,
+          "sha256": "1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3"
+        },
+        "flipped": {
+          "err": "crypto: resource at +0x4000: plaintext digest mismatch (expected 1e09f9eae16bc80f2409da57d47a222418c335db78d697e4978bdf92563935d3, got f13a7005cb5d23ff779dfe9352867a1a57e71b1b76f81654558ff023c0f18516)"
+        }
+      }
+    },
+    "stored_data": "ok",
+    "stored_data_flipped": {
+      "err": "crypto: rank stored-data digest mismatch (expected 1ae62b3110141bf43af6a7a14875442afaea8460122b814e36466febf39ca654, got f76b525c8b32193e0fab83701736b91aa573bca13e9f93efa8ffb6fb663292f0)"
+    },
+    "verify_resources": {
+      "ok": [
+        [
+          8192,
+          27
+        ],
+        [
+          12288,
+          16
+        ],
+        [
+          16384,
+          20
+        ]
+      ]
+    }
+  },
+  "truncated": {
+    "parse_err": "manifest: shared support resource at +16384 (+20 B) exceeds the 16403 B payload"
+  }
+}

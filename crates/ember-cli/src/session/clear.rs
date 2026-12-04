@@ -36,7 +36,7 @@ impl BootClear {
         }
     }
 
-    /// Zero `[va, va + len` and account for it.
+    /// Zero `[va, va + len)` and account for it.
     pub(crate) fn clear(
         &mut self,
         cuda: &ember_cuda::Cuda,
@@ -105,18 +105,6 @@ pub(crate) fn zero_arenas_for(hygiene: KvHygiene, no_zero_arenas: bool) -> bool 
     hygiene.zeroes_at_boot() || !no_zero_arenas
 }
 
-/// Whether the reference layout's cache planes and snapshot pool are zeroed.
-///
-/// The reference replay only ever cleared under the `EMBER_ZERO_CACHE`
-/// diagnostic at base; `boot`/`strict` promote that to the boot pass.
-pub(crate) fn zero_reference_cache(hygiene: KvHygiene) -> bool {
-    zero_reference_cache_for(hygiene, std::env::var("EMBER_ZERO_CACHE").is_ok())
-}
-
-pub(crate) fn zero_reference_cache_for(hygiene: KvHygiene, zero_cache: bool) -> bool {
-    hygiene.zeroes_at_boot() || zero_cache
-}
-
 /// Whether an allocation is an arena the boot pass owns.
 ///
 /// Package payload is the model, host-backed blocks are not ours to write, and a
@@ -175,22 +163,11 @@ pub(crate) fn check_module_image(name: &str, image: &[u8]) -> Result<()> {
     .into())
 }
 
-/// The allocations the boot's unbacked-byte clear covers.
-///
-/// The pass itself is unconditional - the official loader zeroes every
-/// allocation with `stored_bytes < nbytes` before the payload
-/// (`helios/src/runtime_package/mod.rs:616-628`). `EMBER_ZERO_SCRATCH` and
-/// `EMBER_ZERO_ONLY` are a diagnostic narrowing, and a stray `EMBER_ZERO_ONLY`
-/// must not shrink the default pass: it filters only when the switch is on.
-pub(crate) fn zero_scope(forced: bool, only: Option<String>) -> Option<String> {
-    if forced {
-        only
-    } else {
-        None
-    }
-}
-
 /// Clear the bytes of every allocation the payload does not completely cover.
+///
+/// The pass is unconditional: the official loader zeroes every allocation with
+/// `stored_bytes < nbytes` before the payload
+/// (`helios/src/runtime_package/mod.rs:616-628`).
 ///
 /// `clear_in_full` is the placement decision, and only the caller can make it:
 ///
@@ -200,7 +177,7 @@ pub(crate) fn zero_scope(forced: bool, only: Option<String>) -> Option<String> {
 ///   same for every allocation with `stored_bytes < nbytes`
 ///   (`helios/src/runtime_package/mod.rs:616-630`).
 /// * `false`: the physical pages may already hold payload (a VMM trace boot maps
-///   the publisher's allocations, possibly aliased or no upload will run
+///   the publisher's allocations, possibly aliased) or no upload will run
 ///   (`--skip-upload`). Only the complement of the signed extents is cleared;
 ///   that set is package-free by construction and never overlaps a stored byte.
 ///
@@ -212,7 +189,6 @@ pub(crate) fn clear_scratch<D: ScratchClearDevice + ?Sized>(
     dev: &D,
     allocations: &[ember_core::plan::Allocation],
     extents_by_name: &std::collections::HashMap<&str, &[ember_core::manifest::Extent]>,
-    only: Option<&str>,
     clear_in_full: bool,
 ) -> Result<(u64, usize)> {
     let mut bytes = 0u64;
@@ -225,11 +201,6 @@ pub(crate) fn clear_scratch<D: ScratchClearDevice + ?Sized>(
         // cleared, when the mode asks) by the cache mapper.
         if a.size == 0 || !scratch_clearable(a) {
             continue;
-        }
-        if let Some(name) = only {
-            if a.name != name {
-                continue;
-            }
         }
         let extents = extents_by_name.get(a.name.as_str()).copied().unwrap_or(&[]);
         let free = ember_core::plan::package_free_ranges(a.size, extents);
@@ -286,7 +257,6 @@ pub(crate) fn clear_scratch<D: ScratchClearDevice + ?Sized>(
 /// A request addresses pages through `page_tables`, whose row shape (`shape.last()`)
 /// bounds how many it can name; mapping that many pages' worth per plane is the
 /// request's real need and keeps the twelve planes inside one card.
-/// `EMBER_PLANE_CAP` overrides the ceiling.
 pub(crate) fn map_declared_planes(
     cuda: &ember_cuda::Cuda,
     plan: &ember_core::LoadPlan,
@@ -295,10 +265,7 @@ pub(crate) fn map_declared_planes(
     hygiene: KvHygiene,
     boot: &mut BootClear,
 ) -> Result<Declared> {
-    let cap_default: u64 = std::env::var("EMBER_PLANE_CAP")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(2 << 30);
+    let cap_default: u64 = 2 << 30;
     let free = if budget == 0 {
         cuda.mem_info().ok().map(|(free, _total)| free)
     } else {
@@ -528,14 +495,23 @@ pub(crate) fn map_declared_planes(
 
 /// Entries in one `page_tables` row: `shape.last()` when declared, else the
 /// whole byte capacity as int32. `[4, 1024]` must yield 1024, not 4096.
-pub(crate) fn page_table_entries(buffer: &ember_core::plan::BufferBinding) -> usize {
-    buffer.shape.last().copied().filter(|n| *n > 0).map_or(
-        usize::try_from(buffer.capacity / 4).unwrap_or(usize::MAX),
-        |n| usize::try_from(n).unwrap_or(usize::MAX),
-    )
+#[inline]
+fn page_table_entries_for(shape: &[u64], capacity: u64) -> usize {
+    shape
+        .last()
+        .copied()
+        .filter(|n| *n > 0)
+        .map_or(usize::try_from(capacity / 4).unwrap_or(usize::MAX), |n| {
+            usize::try_from(n).unwrap_or(usize::MAX)
+        })
 }
 
-/// The two device operations a strict reuse clear needs.
+#[cfg(test)]
+pub(crate) fn page_table_entries(buffer: &ember_core::plan::BufferBinding) -> usize {
+    page_table_entries_for(&buffer.shape, buffer.capacity)
+}
+
+/// The device operations a strict reuse clear needs.
 ///
 /// `clear_kv_page_ids`/`clear_kv_page_span` used to name `ember_cuda::Cuda`
 /// directly, so no CPU test could observe the bytes a clear writes. This narrow
@@ -544,6 +520,24 @@ pub(crate) fn page_table_entries(buffer: &ember_core::plan::BufferBinding) -> us
 pub(crate) trait KvClearDevice {
     fn clear_bytes(&self, va: u64, len: usize) -> Result<()>;
     fn fence_stream(&self, stream: u64) -> Result<()>;
+
+    /// Whether this device supports stream-ordered asynchronous clears via
+    /// [`Self::clear_bytes_on`] (`cuMemsetD8Async`).
+    ///
+    /// When `true`, clears queued on the serving stream are strictly FIFO
+    /// ordered after prior launches and before subsequent launches on that
+    /// stream, eliminating pre-clear drains and legacy default-stream (`0`)
+    /// fences.
+    fn supports_async_clear(&self) -> bool {
+        false
+    }
+
+    /// Enqueue an asynchronous byte zero on `stream`. Implementations that do
+    /// not override [`Self::supports_async_clear`] fall back to
+    /// [`Self::clear_bytes`].
+    fn clear_bytes_on(&self, _stream: u64, va: u64, len: usize) -> Result<()> {
+        self.clear_bytes(va, len)
+    }
 }
 
 impl KvClearDevice for ember_cuda::Cuda {
@@ -553,6 +547,14 @@ impl KvClearDevice for ember_cuda::Cuda {
 
     fn fence_stream(&self, stream: u64) -> Result<()> {
         self.stream_sync(stream)
+    }
+
+    fn supports_async_clear(&self) -> bool {
+        true
+    }
+
+    fn clear_bytes_on(&self, stream: u64, va: u64, len: usize) -> Result<()> {
+        self.memset_d8_async(stream, va, 0, len)
     }
 }
 
@@ -567,9 +569,18 @@ impl KvClearDevice for std::rc::Rc<ember_cuda::Cuda> {
     fn fence_stream(&self, stream: u64) -> Result<()> {
         (**self).fence_stream(stream)
     }
+
+    fn supports_async_clear(&self) -> bool {
+        (**self).supports_async_clear()
+    }
+
+    fn clear_bytes_on(&self, stream: u64, va: u64, len: usize) -> Result<()> {
+        (**self).clear_bytes_on(stream, va, len)
+    }
 }
 
-/// Clear the KV bytes behind a set of physical page ids.
+/// Clear the KV bytes behind a set of physical page ids over any device that
+/// can zero a byte range.
 ///
 /// Called only under `--kv-hygiene strict`, and only for pages a new owner is
 /// about to write. `planes` is the mapped geometry (`Declared::kv_planes`), so a
@@ -578,50 +589,192 @@ impl KvClearDevice for std::rc::Rc<ember_cuda::Cuda> {
 ///
 /// A page id past a plane's backing is an error, not a skip: staging must not
 /// change owner on bytes the mapping does not have.
-pub(crate) fn clear_kv_page_ids(
-    cuda: &ember_cuda::Cuda,
+pub(crate) fn clear_kv_page_ids_with<D: KvClearDevice + ?Sized>(
+    device: &D,
     planes: &[KvPlane],
     ids: &[i32],
 ) -> Result<u64> {
-    clear_kv_page_ids_with(cuda, planes, ids)
+    clear_kv_page_ids_impl(device, None, planes, ids)
 }
 
-/// `clear_kv_page_ids` over any device that can zero a byte range.
-pub(crate) fn clear_kv_page_ids_with<D: KvClearDevice + ?Sized>(
+/// Stream-ordered async variant of [`clear_kv_page_ids_with`].
+pub(crate) fn clear_kv_page_ids_on_with<D: KvClearDevice + ?Sized>(
     device: &D,
+    stream: u64,
+    planes: &[KvPlane],
+    ids: &[i32],
+) -> Result<u64> {
+    clear_kv_page_ids_impl(device, Some(stream), planes, ids)
+}
+
+#[inline]
+fn dispatch_clear<D: KvClearDevice + ?Sized>(
+    device: &D,
+    stream: Option<u64>,
+    va: u64,
+    len: usize,
+) -> Result<()> {
+    match stream {
+        Some(s) => device.clear_bytes_on(s, va, len),
+        None => device.clear_bytes(va, len),
+    }
+}
+
+fn emit_plane_runs<D: KvClearDevice + ?Sized>(
+    device: &D,
+    stream: Option<u64>,
+    planes: &[KvPlane],
+    runs: &[(u64, u64)],
+) -> Result<()> {
+    for plane in planes {
+        let page_bytes = usize::try_from(plane.page_bytes)
+            .with_context(|| format!("page width {} does not fit usize", plane.page_bytes))?;
+        let max_pages_per_call = if page_bytes == 0 {
+            u64::MAX
+        } else {
+            (usize::MAX / page_bytes).max(1) as u64
+        };
+        for &(start, count) in runs {
+            let mut offset = 0u64;
+            while offset < count {
+                let chunk = (count - offset).min(max_pages_per_call);
+                let chunk_start = start + offset;
+                let at = plane
+                    .va
+                    .checked_add(chunk_start.saturating_mul(plane.page_bytes))
+                    .ok_or_else(|| anyhow::anyhow!("strict KV clear address overflows"))?;
+                let len = (chunk as usize) * page_bytes;
+                dispatch_clear(device, stream, at, len).with_context(|| {
+                    if chunk == 1 {
+                        format!(
+                            "clearing KV page {chunk_start} in the plane at {:#x}",
+                            plane.va
+                        )
+                    } else {
+                        format!(
+                            "clearing KV pages {chunk_start}..{} in the plane at {:#x}",
+                            chunk_start + chunk,
+                            plane.va
+                        )
+                    }
+                })?;
+                offset += chunk;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clear_kv_page_ids_impl<D: KvClearDevice + ?Sized>(
+    device: &D,
+    stream: Option<u64>,
     planes: &[KvPlane],
     ids: &[i32],
 ) -> Result<u64> {
     if ids.is_empty() || planes.is_empty() {
         return Ok(0);
     }
-    let mut unique = std::collections::BTreeSet::new();
-    for &id in ids {
-        let id = u64::try_from(id)
-            .with_context(|| format!("a strict KV clear names negative page {id}"))?;
-        unique.insert(id);
+    let first = u64::try_from(ids[0])
+        .with_context(|| format!("a strict KV clear names negative page {}", ids[0]))?;
+    let mut prev = first;
+    let mut sorted_strict = true;
+    for &raw in &ids[1..] {
+        let id = u64::try_from(raw)
+            .with_context(|| format!("a strict KV clear names negative page {raw}"))?;
+        if id <= prev {
+            sorted_strict = false;
+        }
+        prev = id;
     }
-    for plane in planes {
-        for &id in &unique {
-            if id >= plane.pages {
+    // Zero-allocation fast path when `ids` is already strictly ascending and
+    // forms a single contiguous run `[first, first + len)`.
+    let count = ids.len() as u64;
+    if sorted_strict && prev - first + 1 == count {
+        for plane in planes {
+            if prev >= plane.pages {
+                let first_bad = plane.pages.max(first);
                 anyhow::bail!(
-                    "strict KV clear names page {id}, but the plane at {:#x} backs {} page(s)",
+                    "strict KV clear names page {first_bad}, but the plane at {:#x} backs {} page(s)",
                     plane.va,
                     plane.pages
                 );
             }
-            let at = plane
-                .va
-                .checked_add(id.saturating_mul(plane.page_bytes))
-                .ok_or_else(|| anyhow::anyhow!("strict KV clear address overflows"))?;
-            let len = usize::try_from(plane.page_bytes)
+            let _ = usize::try_from(plane.page_bytes)
                 .with_context(|| format!("page width {} does not fit usize", plane.page_bytes))?;
-            device.clear_bytes(at, len).with_context(|| {
-                format!("clearing KV page {id} in the plane at {:#x}", plane.va)
-            })?;
+            plane
+                .va
+                .checked_add(prev.saturating_mul(plane.page_bytes))
+                .ok_or_else(|| anyhow::anyhow!("strict KV clear address overflows"))?;
+        }
+        emit_plane_runs(device, stream, planes, &[(first, count)])?;
+        return Ok(count);
+    }
+
+    let mut unique = Vec::with_capacity(ids.len());
+    for &id in ids {
+        unique.push(id as u64);
+    }
+    if !sorted_strict {
+        unique.sort_unstable();
+        unique.dedup();
+    }
+    let total_unique = unique.len() as u64;
+    let max_id = *unique.last().expect("non-empty unique page ids");
+    // Validate every plane before issuing any device memset so an out-of-bounds
+    // id or address overflow can never leave a half-cleared plane.
+    for plane in planes {
+        if max_id >= plane.pages {
+            let first_bad = unique[unique.partition_point(|&id| id < plane.pages)];
+            anyhow::bail!(
+                "strict KV clear names page {first_bad}, but the plane at {:#x} backs {} page(s)",
+                plane.va,
+                plane.pages
+            );
+        }
+        let _ = usize::try_from(plane.page_bytes)
+            .with_context(|| format!("page width {} does not fit usize", plane.page_bytes))?;
+        plane
+            .va
+            .checked_add(max_id.saturating_mul(plane.page_bytes))
+            .ok_or_else(|| anyhow::anyhow!("strict KV clear address overflows"))?;
+    }
+    // Coalesce sorted unique page ids into maximal contiguous runs `[start, start + count)`
+    // once across all planes, reducing P * N per-page driver memsets to P * runs.
+    const STACK_RUNS: usize = 32;
+    let mut stack_runs = [(0u64, 0u64); STACK_RUNS];
+    let mut stack_len = 0usize;
+    let mut heap_runs: Vec<(u64, u64)> = Vec::new();
+    let mut push_run = |run: (u64, u64)| {
+        if heap_runs.is_empty() && stack_len < STACK_RUNS {
+            stack_runs[stack_len] = run;
+            stack_len += 1;
+        } else {
+            if heap_runs.is_empty() {
+                heap_runs.reserve(STACK_RUNS * 2);
+                heap_runs.extend_from_slice(&stack_runs[..stack_len]);
+            }
+            heap_runs.push(run);
+        }
+    };
+    let mut run_start = unique[0];
+    let mut run_len = 1u64;
+    for &id in &unique[1..] {
+        if id == run_start + run_len {
+            run_len += 1;
+        } else {
+            push_run((run_start, run_len));
+            run_start = id;
+            run_len = 1;
         }
     }
-    Ok(unique.len() as u64)
+    push_run((run_start, run_len));
+    let runs: &[(u64, u64)] = if heap_runs.is_empty() {
+        &stack_runs[..stack_len]
+    } else {
+        &heap_runs
+    };
+    emit_plane_runs(device, stream, planes, runs)?;
+    Ok(total_unique)
 }
 
 /// Clear a contiguous span of physical page ids on any device that can zero a
@@ -636,12 +789,35 @@ pub(crate) fn clear_kv_page_span_with<D: KvClearDevice + ?Sized>(
     first: u64,
     pages: u64,
 ) -> Result<u64> {
+    clear_kv_page_span_impl(device, None, planes, first, pages)
+}
+
+/// Stream-ordered async variant of [`clear_kv_page_span_with`].
+pub(crate) fn clear_kv_page_span_on_with<D: KvClearDevice + ?Sized>(
+    device: &D,
+    stream: u64,
+    planes: &[KvPlane],
+    first: u64,
+    pages: u64,
+) -> Result<u64> {
+    clear_kv_page_span_impl(device, Some(stream), planes, first, pages)
+}
+
+fn clear_kv_page_span_impl<D: KvClearDevice + ?Sized>(
+    device: &D,
+    stream: Option<u64>,
+    planes: &[KvPlane],
+    first: u64,
+    pages: u64,
+) -> Result<u64> {
     if pages == 0 || planes.is_empty() {
         return Ok(0);
     }
     let end = first
         .checked_add(pages)
         .ok_or_else(|| anyhow::anyhow!("strict KV clear span overflows"))?;
+    // Validate every plane before issuing any device memset so an out-of-bounds
+    // or overflowing later plane can never leave an earlier plane half-cleared.
     for plane in planes {
         if end > plane.pages {
             anyhow::bail!(
@@ -650,15 +826,23 @@ pub(crate) fn clear_kv_page_span_with<D: KvClearDevice + ?Sized>(
                 plane.pages
             );
         }
-        let at = plane
+        plane
             .va
-            .checked_add(first.saturating_mul(plane.page_bytes))
+            .checked_add(
+                first
+                    .checked_mul(plane.page_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("strict KV clear address overflows"))?,
+            )
             .ok_or_else(|| anyhow::anyhow!("strict KV clear address overflows"))?;
-        let len = pages
+        pages
             .checked_mul(plane.page_bytes)
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| anyhow::anyhow!("strict KV clear length overflows usize"))?;
-        device.clear_bytes(at, len).with_context(|| {
+    }
+    for plane in planes {
+        let at = plane.va + first * plane.page_bytes;
+        let len = (pages * plane.page_bytes) as usize;
+        dispatch_clear(device, stream, at, len).with_context(|| {
             format!(
                 "clearing KV pages {first}..{end} in the plane at {:#x}",
                 plane.va
@@ -668,6 +852,20 @@ pub(crate) fn clear_kv_page_span_with<D: KvClearDevice + ?Sized>(
     Ok(pages)
 }
 
+/// Reinterpret a slice of `i32` as its exact little-endian byte image on
+/// little-endian hosts without allocation or element-by-element copying.
+#[cfg(target_endian = "little")]
+#[inline]
+fn i32_slice_as_le_bytes(values: &[i32]) -> &[u8] {
+    // SAFETY: `i32` has no padding bytes and `u8` has alignment 1; on a
+    // little-endian target `values` already holds its exact little-endian byte
+    // representation, and `std::mem::size_of_val(values) <= isize::MAX` because
+    // `values` is a valid Rust slice.
+    unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+    }
+}
+
 /// Stage a request's whole page table: `pages` from page 0, `-1` past its end.
 ///
 /// The publisher's own runtime fills the row for the entire request, because the KV
@@ -675,13 +873,16 @@ pub(crate) fn clear_kv_page_span_with<D: KvClearDevice + ?Sized>(
 /// decode step. A row that carries only one launch's pages aliases every later page onto
 /// page 0 - which is silent corruption for a prompt longer than one chunk.
 pub(crate) fn write_page_table(s: &mut Session, pages: &[i32]) -> Result<()> {
+    if !s.staging.scheduler_buffers.contains_key("page_tables") {
+        return Ok(());
+    }
     let Some((dev, off)) = ember_core::RequestFrame::address(&s.dir, "page_tables") else {
         return Ok(());
     };
-    let Some(alloc) = s.plan.allocations.iter().find(|a| a.name == dev) else {
+    let Some(&(alloc_va, alloc_size)) = s.staging.allocs.get(&dev) else {
         anyhow::bail!("unknown allocation {dev} for page_tables");
     };
-    let Some(buffer) = s.plan.buffers.iter().find(|b| b.name == "page_tables") else {
+    let Some(buffer) = s.staging.plan_buffers.get("page_tables") else {
         return Ok(());
     };
     // `capacity` is bytes and a package may declare several rows (one per
@@ -690,7 +891,7 @@ pub(crate) fn write_page_table(s: &mut Session, pages: &[i32]) -> Result<()> {
     // every lane's row, so a batched decode read lane 0's cache for all four
     // requests. The row width is `shape.last()`; capacity is the fallback for a
     // package whose shape is absent. This writes row 0 only.
-    let entries = page_table_entries(buffer);
+    let entries = page_table_entries_for(&buffer.shape, buffer.capacity);
     let nbytes = entries
         .checked_mul(4)
         .ok_or_else(|| anyhow::anyhow!("page_tables row of {entries} entries overflows usize"))?;
@@ -704,22 +905,27 @@ pub(crate) fn write_page_table(s: &mut Session, pages: &[i32]) -> Result<()> {
     let end = off
         .checked_add(nbytes as u64)
         .ok_or_else(|| anyhow::anyhow!("page_tables staging offset overflows u64"))?;
-    if end > alloc.size {
+    if end > alloc_size {
         anyhow::bail!(
-            "page_tables row at {off:#x} (+{nbytes} B) exceeds allocation {} ({} B)",
-            alloc.name,
-            alloc.size
+            "page_tables row at {off:#x} (+{nbytes} B) exceeds allocation {dev} ({alloc_size} B)"
         );
     }
-    let row = page_table_row(pages, entries);
-    let mut bytes = Vec::with_capacity(nbytes);
-    for v in &row {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    let dst = alloc
-        .va
+    let dst = alloc_va
         .checked_add(off)
         .ok_or_else(|| anyhow::anyhow!("page_tables destination overflows u64"))?;
+    #[cfg(target_endian = "little")]
+    if pages.len() >= entries {
+        s.cuda
+            .copy_htod(dst, i32_slice_as_le_bytes(&pages[..entries]))
+            .with_context(|| {
+                format!(
+                    "staging page_tables ({} pages of {entries})",
+                    pages.len().min(entries)
+                )
+            })?;
+        return Ok(());
+    }
+    let bytes = page_table_row_bytes(pages, entries);
     s.cuda.copy_htod(dst, &bytes).with_context(|| {
         format!(
             "staging page_tables ({} pages of {entries})",
@@ -739,13 +945,14 @@ pub(crate) fn write_page_table_row(s: &mut Session, slot: usize, pages: &[i32]) 
     if pages.is_empty() {
         return Ok(());
     }
-    let Some((dev, off)) = ember_core::RequestFrame::address(&s.dir, "page_tables") else {
+    let Some(sched) = s.staging.scheduler_buffers.get("page_tables") else {
         return Ok(());
     };
-    let Some(alloc) = s.plan.allocations.iter().find(|a| a.name == dev) else {
-        anyhow::bail!("unknown allocation {dev} for page_tables");
+    let base_va = match &sched.base_va {
+        Ok(va) => *va,
+        Err(dev) => anyhow::bail!("unknown allocation {dev} for page_tables"),
     };
-    let Some(buffer) = s.plan.buffers.iter().find(|b| b.name == "page_tables") else {
+    let Some(buffer) = s.staging.plan_buffers.get("page_tables") else {
         return Ok(());
     };
     let entries = buffer
@@ -761,15 +968,43 @@ pub(crate) fn write_page_table_row(s: &mut Session, slot: usize, pages: &[i32]) 
             buffer.capacity
         );
     }
-    let row = page_table_row(pages, entries);
-    let mut bytes = Vec::with_capacity(bytes_len);
-    for value in &row {
-        bytes.extend_from_slice(&value.to_le_bytes());
+    let dst = base_va + at as u64;
+    #[cfg(target_endian = "little")]
+    if pages.len() >= entries {
+        s.cuda
+            .copy_htod(dst, i32_slice_as_le_bytes(&pages[..entries]))
+            .with_context(|| format!("staging page_tables row {slot}"))?;
+        return Ok(());
     }
+    let bytes = page_table_row_bytes(pages, entries);
     s.cuda
-        .copy_htod(alloc.va + off + at as u64, &bytes)
+        .copy_htod(dst, &bytes)
         .with_context(|| format!("staging page_tables row {slot}"))?;
     Ok(())
+}
+
+/// Little-endian byte image of one page-table row: `pages` from entry 0 and
+/// `-1i32` (`0xFF` bytes) past its end, built in one allocation without an
+/// intermediate `Vec<i32>` or double-writing the prefix bytes.
+#[must_use]
+pub(crate) fn page_table_row_bytes(pages: &[i32], entries: usize) -> Vec<u8> {
+    let total = entries * 4;
+    let take = pages.len().min(entries);
+    let mut bytes = Vec::with_capacity(total);
+    #[cfg(target_endian = "little")]
+    {
+        if take > 0 {
+            bytes.extend_from_slice(i32_slice_as_le_bytes(&pages[..take]));
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &value in &pages[..take] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes.resize(total, 0xFF);
+    bytes
 }
 
 /// The row a request's page table carries: its pages from 0, `-1` past the end.
@@ -778,6 +1013,7 @@ pub(crate) fn write_page_table_row(s: &mut Session, slot: usize, pages: &[i32]) 
 /// unowned rather than as page 0. Truncating to the row is deliberate: a prompt longer
 /// than the row cannot be served from one request, and silently dropping the tail would
 /// alias those tokens onto whatever the neighbouring entries held.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn page_table_row(pages: &[i32], entries: usize) -> Vec<i32> {
     let mut row = vec![-1i32; entries];
@@ -789,19 +1025,19 @@ pub(crate) fn page_table_row(pages: &[i32], entries: usize) -> Vec<i32> {
 /// Write an int32 buffer the graphs never bind (`row_slot_ids` is one: the schedule
 /// table the maintenance kernel reads to learn which request row names which slot).
 pub(crate) fn write_buffer_i32s(s: &mut Session, name: &str, values: &[i32]) -> Result<()> {
-    let (dev, off) = ember_core::RequestFrame::address(&s.dir, name)
-        .ok_or_else(|| anyhow::anyhow!("{name} has no device backing"))?;
-    let alloc = s
-        .plan
-        .allocations
-        .iter()
-        .find(|a| a.name == dev)
-        .ok_or_else(|| anyhow::anyhow!("unknown allocation {dev}"))?;
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for v in values {
-        bytes.extend_from_slice(&v.to_le_bytes());
+    let va = s.staging.scheduler_va(name)?;
+    #[cfg(target_endian = "little")]
+    {
+        s.cuda.copy_htod(va, i32_slice_as_le_bytes(values))?;
     }
-    s.cuda.copy_htod(alloc.va + off, &bytes)?;
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        s.cuda.copy_htod(va, &bytes)?;
+    }
     Ok(())
 }
 
@@ -810,7 +1046,11 @@ pub(crate) fn write_buffer_i32s(s: &mut Session, name: &str, values: &[i32]) -> 
 /// comma-separated `buffer+offset=value` triples, e.g.
 /// `state_num_ops+512=1,memory_capacity+1024=1`.
 pub(crate) fn apply_state_writes(s: &mut Session) -> Result<()> {
-    let Ok(spec) = std::env::var("EMBER_STATE_WRITE") else {
+    static SPEC: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(spec) = SPEC
+        .get_or_init(|| std::env::var("EMBER_STATE_WRITE").ok())
+        .as_deref()
+    else {
         return Ok(());
     };
     for part in spec.split(',').filter(|p| !p.trim().is_empty()) {
@@ -831,25 +1071,15 @@ pub(crate) fn apply_state_writes(s: &mut Session) -> Result<()> {
         let value: i32 = value.trim().parse()?;
         // A buffer name resolves through the manifest; a name like `device-186` addresses
         // the allocation itself, which is how a package's own runtime blob is reached.
-        let (dev, base) = match ember_core::RequestFrame::address(&s.dir, buffer) {
-            Some(hit) => hit,
-            None if buffer.starts_with("device-") => (buffer.to_string(), 0u64),
-            None => anyhow::bail!("EMBER_STATE_WRITE: {buffer} has no device backing"),
+        let base_va = match s.staging.scheduler_va(buffer) {
+            Ok(va) => va,
+            Err(_) if buffer.starts_with("device-") => s
+                .staging
+                .allocation_va(buffer)
+                .ok_or_else(|| anyhow::anyhow!("EMBER_STATE_WRITE: unknown allocation {buffer}"))?,
+            Err(err) => anyhow::bail!("EMBER_STATE_WRITE: {err}"),
         };
-        let alloc = s
-            .plan
-            .allocations
-            .iter()
-            .find(|a| a.name == dev)
-            .ok_or_else(|| anyhow::anyhow!("EMBER_STATE_WRITE: unknown allocation {dev}"))?;
-        s.cuda
-            .copy_htod(alloc.va + base + offset, &value.to_le_bytes())?;
-        if std::env::var("EMBER_TRACE_STATE_WRITE").is_ok() {
-            serve_out!(
-                "[    OK    ] State.  wrote {value} at {buffer}+{offset} ({:#x})",
-                alloc.va + base + offset
-            );
-        }
+        s.cuda.copy_htod(base_va + offset, &value.to_le_bytes())?;
     }
     Ok(())
 }
@@ -857,18 +1087,11 @@ pub(crate) fn apply_state_writes(s: &mut Session) -> Result<()> {
 /// Write an int64 buffer the graphs never bind: the runtime's own words about the
 /// package, which a staged request never touches (`memory_capacity` is one).
 pub(crate) fn write_buffer_i64s(s: &mut Session, name: &str, values: &[i64]) -> Result<()> {
-    let (dev, off) = ember_core::RequestFrame::address(&s.dir, name)
-        .ok_or_else(|| anyhow::anyhow!("{name} has no device backing"))?;
-    let alloc = s
-        .plan
-        .allocations
-        .iter()
-        .find(|a| a.name == dev)
-        .ok_or_else(|| anyhow::anyhow!("unknown allocation {dev}"))?;
+    let va = s.staging.scheduler_va(name)?;
     let mut bytes = Vec::with_capacity(values.len() * 8);
     for v in values {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
-    s.cuda.copy_htod(alloc.va + off, &bytes)?;
+    s.cuda.copy_htod(va, &bytes)?;
     Ok(())
 }

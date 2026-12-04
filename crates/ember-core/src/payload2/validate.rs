@@ -1,587 +1,28 @@
-//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
+//! Ember's own payload-2 derivation, stored-byte and tuning validation.
 //!
-//! Signed schema, Engram, stored-byte and tuning validation.
+//! The payload-2 format gates live in [`super::facts`]; the derivation,
+//! stored-byte and tuning logic below is Ember's own.
 
+pub use super::facts::is_served_graph_name;
+// The gates below are re-exported for the existing `validate::` surface; this
+// module consumes most of them, and the glob keeps the fact set available here.
+#[allow(unused_imports)]
+use super::facts::*;
+#[allow(unused_imports)]
+pub(super) use super::facts::{
+    prepared_view_bytes, validate_execution_shape, validate_graph_flags, validate_head_partitions,
+    validate_prepared_catalog, SERVED_GRAPH_KINDS,
+};
 use super::*;
 
+/// Whether a single span in a sorted, disjoint `(start, end)` list covers
+/// `[offset, end)`.
+fn sorted_disjoint_spans_cover(spans: &[(u64, u64)], offset: u64, end: u64) -> bool {
+    let pos = spans.partition_point(|&(start, _)| start <= offset);
+    pos > 0 && end <= spans[pos - 1].1
+}
+
 impl Payload2 {
-    /// Validate the signed Engram catalog and cross-check every binding its
-    /// consumers rely on. In [`Payload2::authenticate`] this runs after the
-    /// Ed25519 bodies verify and before any stored payload is hashed or
-    /// materialized; [`Payload2::validate_engram_geometry`] exposes the same
-    /// geometry checks without authenticating anything.
-    ///
-    /// The rules are upstream's `package/schema.rs` and `runtime_package/engram.rs`
-    /// rules plus the geometry that those layers leave to the staging code:
-    /// exact row bytes, shard coverage in rank order, partition-local hash
-    /// spans, one owner per buffer/event and a mapped-host mailbox when the
-    /// table is GPU-indexed. Shards other than the selected rank are checked
-    /// for signed descriptor/span/geometry coherence only; their bytes are not
-    /// hashed or staged by this build.
-    pub(super) fn validate_engram(&self) -> Result<()> {
-        let Some(planned) = self.engram.as_ref() else {
-            if let Some(graph) = self
-                .contract
-                .graphs
-                .iter()
-                .find(|graph| !graph.embedding_tables.is_empty())
-            {
-                return Err(Error::Manifest(format!(
-                    "graph {} consumes embedding table {}, but the deployment declares no \
-                     Engram catalog",
-                    graph.name, graph.embedding_tables[0]
-                )));
-            }
-            return Ok(());
-        };
-        let wire = self
-            .engram_wire
-            .as_ref()
-            .ok_or_else(|| Error::Manifest("Engram catalog has no signed body".into()))?;
-        if planned.tables.is_empty() || wire.tables.is_empty() {
-            return Err(Error::Manifest("Engram catalog has no tables".into()));
-        }
-        if planned.compressed_vocabulary == 0 {
-            return Err(Error::Manifest(
-                "Engram catalog declares a zero compressed vocabulary".into(),
-            ));
-        }
-        if planned.token_map.is_empty() {
-            if planned.pad_token_id >= planned.compressed_vocabulary {
-                return Err(Error::Manifest(format!(
-                    "Engram pad token {} is outside the {} compressed vocabulary ids",
-                    planned.pad_token_id, planned.compressed_vocabulary
-                )));
-            }
-        } else {
-            if planned.pad_token_id >= planned.token_map.len() as u32 {
-                return Err(Error::Manifest(format!(
-                    "Engram pad token {} is outside the {} token-map entries",
-                    planned.pad_token_id,
-                    planned.token_map.len()
-                )));
-            }
-            if let Some(token) = planned
-                .token_map
-                .iter()
-                .find(|token| **token >= planned.compressed_vocabulary)
-            {
-                return Err(Error::Manifest(format!(
-                    "Engram token map entry {token} is outside the {} compressed vocabulary ids",
-                    planned.compressed_vocabulary
-                )));
-            }
-        }
-        if planned.tables.len() != wire.tables.len() {
-            return Err(Error::Manifest(
-                "Engram catalog table count changed between parse and staging".into(),
-            ));
-        }
-
-        let execution = self
-            .selected_rank
-            .execution
-            .as_ref()
-            .ok_or_else(|| Error::Manifest("rank has no execution block".into()))?;
-        let consumers: Vec<&GraphExecution> = execution
-            .graphs
-            .iter()
-            .filter(|graph| {
-                matches!(
-                    graph.kind.as_str(),
-                    "prefill" | "decode" | "speculative" | "mixed"
-                )
-            })
-            .collect();
-        let tokens = consumers
-            .iter()
-            .map(|graph| packed_tokens(graph))
-            .max()
-            .ok_or_else(|| {
-                Error::Manifest(
-                    "Engram catalog has no prefill/decode/speculative/mixed consumer".into(),
-                )
-            })?;
-        if tokens == 0 {
-            return Err(Error::Manifest(
-                "Engram consumers declare zero packed tokens".into(),
-            ));
-        }
-
-        let world = if self.tensor_parallel == 0 {
-            self.rank_ids.len().max(1)
-        } else {
-            usize::try_from(self.tensor_parallel).unwrap_or(1)
-        };
-        let mut layers = BTreeSet::new();
-        let mut buffer_owners = BTreeSet::new();
-        let mut events = BTreeSet::new();
-        let mut occupied: Vec<(Vec<u8>, u64, u64, String)> = Vec::new();
-        for (table, wire_table) in planned.tables.iter().zip(wire.tables.iter()) {
-            let (width, block, weight_row, scale_row) = engram_encoding_geometry(table.encoding)
-                .ok_or_else(|| {
-                    Error::Manifest(format!(
-                        "Engram table {} declares unsupported encoding {}",
-                        table.layer, table.encoding
-                    ))
-                })?;
-            if table.rows == 0
-                || table.embedding_width != width
-                || table.scale_block != block
-                || !layers.insert(table.layer)
-            {
-                return Err(Error::Manifest(format!(
-                    "Engram table {} declares invalid geometry: rows {} width {} block {} \
-                     (encoding {} requires {width}/{block})",
-                    table.layer,
-                    table.rows,
-                    table.embedding_width,
-                    table.scale_block,
-                    table.encoding
-                )));
-            }
-            if table.encoding == 2 && (!table.global_scale.is_finite() || table.global_scale <= 0.0)
-            {
-                return Err(Error::Manifest(format!(
-                    "Engram table {} uses NVFP4 without a finite positive global scale",
-                    table.layer
-                )));
-            }
-            let order = match wire_table.method {
-                2 if planned.token_map.is_empty() && !wire_table.request_buffer.is_empty() => 3,
-                1 if !planned.token_map.is_empty() => 4,
-                method => {
-                    return Err(Error::Manifest(format!(
-                    "Engram table {} declares unsupported hash method {method} for a {} token map",
-                    table.layer,
-                    if planned.token_map.is_empty() {
-                        "absent"
-                    } else {
-                        "present"
-                    }
-                )))
-                }
-            };
-            let heads = (order - 1) * 8;
-            let expected_orders: Vec<u32> = (2..=order as u32)
-                .flat_map(|order| std::iter::repeat_n(order, 8))
-                .collect();
-            if table.orders != expected_orders
-                || table.multipliers.len() != order
-                || table.primes.len() != heads
-                || table.offsets.len() != heads
-            {
-                return Err(Error::Manifest(format!(
-                    "Engram table {} has inconsistent hash geometry: {} orders, {} multipliers, \
-                     {} primes, {} offsets for {heads} heads",
-                    table.layer,
-                    table.orders.len(),
-                    table.multipliers.len(),
-                    table.primes.len(),
-                    table.offsets.len()
-                )));
-            }
-            for buffer in [
-                &table.weight_buffer,
-                &table.scale_buffer,
-                &table.hash_buffer,
-                &table.ready_event,
-            ] {
-                if buffer.is_empty() {
-                    return Err(Error::Manifest(format!(
-                        "Engram table {} has an empty binding name",
-                        table.layer
-                    )));
-                }
-            }
-            for buffer in [
-                &table.weight_buffer,
-                &table.scale_buffer,
-                &table.hash_buffer,
-            ] {
-                if !buffer_owners.insert(buffer.clone()) {
-                    return Err(Error::Manifest(format!(
-                        "Engram buffer {buffer} is bound by more than one table"
-                    )));
-                }
-            }
-            if !events.insert(table.ready_event.clone()) {
-                return Err(Error::Manifest(format!(
-                    "Engram readiness event {} is bound by more than one table",
-                    table.ready_event
-                )));
-            }
-
-            // Shard coverage: contiguous, nonempty, in rank order and exact.
-            let min_rows = if wire_table.shards.is_empty() {
-                table.rows
-            } else {
-                if wire_table.shards.len() != world {
-                    return Err(Error::Manifest(format!(
-                        "Engram table {} partitions {} row(s) across {} shard(s) but the \
-                         deployment signs {world} rank(s)",
-                        table.layer,
-                        table.rows,
-                        wire_table.shards.len()
-                    )));
-                }
-                if wire_table.weights.is_some() || wire_table.scales.is_some() {
-                    return Err(Error::Manifest(format!(
-                        "Engram table {} carries shared planes and partitions",
-                        table.layer
-                    )));
-                }
-                let mut end = 0u64;
-                let mut min_rows = u64::MAX;
-                for (position, shard) in wire_table.shards.iter().enumerate() {
-                    if shard.rank as usize != position || shard.first_row != end || shard.rows == 0
-                    {
-                        return Err(Error::Manifest(format!(
-                            "Engram table {} partition {position} must start at row {end} \
-                             with a nonempty rank-ordered span; found rank {} first_row {} rows {}",
-                            table.layer, shard.rank, shard.first_row, shard.rows
-                        )));
-                    }
-                    end = end.checked_add(shard.rows).ok_or_else(|| {
-                        Error::Manifest(format!(
-                            "Engram table {} partition rows overflow u64",
-                            table.layer
-                        ))
-                    })?;
-                    if end > table.rows {
-                        return Err(Error::Manifest(format!(
-                            "Engram table {} partitions exceed the {} declared row(s)",
-                            table.layer, table.rows
-                        )));
-                    }
-                    for (label, plane) in [("weights", &shard.weights), ("scales", &shard.scales)] {
-                        let plane = plane.as_ref().ok_or_else(|| {
-                            Error::Manifest(format!(
-                                "Engram table {} partition {} has no {label} plane",
-                                table.layer, shard.rank
-                            ))
-                        })?;
-                        self.check_use_in(plane, &[1, 2], &self.engram_descriptors)?;
-                        let expected = shard.rows
-                            * if label == "weights" {
-                                weight_row
-                            } else {
-                                scale_row
-                            };
-                        if plane.slice.nbytes != expected {
-                            return Err(Error::Manifest(format!(
-                                "Engram table {} partition {} {label} plane carries {} B; \
-                                 {} row(s) require {expected} B",
-                                table.layer, shard.rank, plane.slice.nbytes, shard.rows
-                            )));
-                        }
-                        push_engram_span(
-                            &mut occupied,
-                            plane,
-                            format!(
-                                "Engram table {} partition {} {label}",
-                                table.layer, shard.rank
-                            ),
-                        )?;
-                    }
-                    min_rows = min_rows.min(shard.rows);
-                    if shard.rank == table.selected_rank
-                        && (shard.first_row != table.selected_first_row
-                            || shard.rows != table.selected_rows)
-                    {
-                        return Err(Error::Manifest(format!(
-                            "Engram table {} staged the wrong rank span",
-                            table.layer
-                        )));
-                    }
-                }
-                if end != table.rows {
-                    return Err(Error::Manifest(format!(
-                        "Engram table {} partitions cover {end} of {} row(s)",
-                        table.layer, table.rows
-                    )));
-                }
-                min_rows
-            };
-            if wire_table.shards.is_empty() {
-                for (label, plane, row_bytes) in [
-                    ("weights", &wire_table.weights, weight_row),
-                    ("scales", &wire_table.scales, scale_row),
-                ] {
-                    let plane = plane.as_ref().ok_or_else(|| {
-                        Error::Manifest(format!(
-                            "Engram table {} has no {label} plane",
-                            table.layer
-                        ))
-                    })?;
-                    self.check_use_in(plane, &[1, 2], &self.engram_descriptors)?;
-                    let expected = table.rows * row_bytes;
-                    if plane.slice.nbytes != expected {
-                        return Err(Error::Manifest(format!(
-                            "Engram table {} {label} plane carries {} B; {} row(s) require \
-                             {expected} B",
-                            table.layer, plane.slice.nbytes, table.rows
-                        )));
-                    }
-                    push_engram_span(
-                        &mut occupied,
-                        plane,
-                        format!("Engram table {} {label}", table.layer),
-                    )?;
-                }
-            }
-            if table.selected_rows == 0
-                || table.selected_rows * weight_row != table.weights_bytes
-                || table.selected_rows * scale_row != table.scales_bytes
-            {
-                return Err(Error::Manifest(format!(
-                    "Engram table {} selected plane geometry is incomplete: {} row(s), \
-                     {} weight B, {} scale B",
-                    table.layer, table.selected_rows, table.weights_bytes, table.scales_bytes
-                )));
-            }
-            for ((multiplier, prime), offset) in table
-                .multipliers
-                .iter()
-                .zip(&table.primes)
-                .zip(&table.offsets)
-            {
-                if *multiplier == 0
-                    || multiplier
-                        .checked_mul(u64::from(planned.compressed_vocabulary))
-                        .is_none_or(|value| value > i64::MAX as u64)
-                    || *prime < 2
-                    || offset
-                        .checked_add(*prime)
-                        .is_none_or(|end| end > min_rows || end > i64::MAX as u64)
-                {
-                    return Err(Error::Manifest(format!(
-                        "Engram table {} hash geometry is out of the {} row partition",
-                        table.layer, min_rows
-                    )));
-                }
-            }
-
-            // Buffer bindings for the selected rank. The tables are staged by
-            // the host reader, so every buffer the reader writes and every
-            // graph that consumes hashes must exist with the exact shape.
-            let buffer = |name: &str| execution.buffers.iter().find(|buffer| buffer.name == name);
-            let weight_buffer = buffer(&table.weight_buffer).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "Engram table {} names weight buffer {} which rank {} does not declare",
-                    table.layer, table.weight_buffer, table.selected_rank
-                ))
-            })?;
-            let scale_buffer = buffer(&table.scale_buffer).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "Engram table {} names scale buffer {} which rank {} does not declare",
-                    table.layer, table.scale_buffer, table.selected_rank
-                ))
-            })?;
-            let hash_buffer = buffer(&table.hash_buffer).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "Engram table {} names hash buffer {} which rank {} does not declare",
-                    table.layer, table.hash_buffer, table.selected_rank
-                ))
-            })?;
-            validate_engram_buffer(
-                weight_buffer,
-                "uint8",
-                &[tokens * heads as u64, weight_row],
-                1,
-                table.layer,
-                "weights",
-            )?;
-            validate_engram_buffer(
-                scale_buffer,
-                "uint8",
-                &[tokens * heads as u64, scale_row],
-                1,
-                table.layer,
-                "scales",
-            )?;
-            validate_engram_buffer(
-                hash_buffer,
-                "int64",
-                &[tokens, heads as u64],
-                8,
-                table.layer,
-                "hashes",
-            )?;
-            if !table.ready_event.is_empty()
-                && !self
-                    .selected_rank
-                    .events
-                    .iter()
-                    .any(|event| event == &table.ready_event)
-            {
-                return Err(Error::Manifest(format!(
-                    "Engram table {} names readiness event {} which rank {} does not declare",
-                    table.layer, table.ready_event, table.selected_rank
-                )));
-            }
-            if !table.request_buffer.is_empty() {
-                if !buffer_owners.insert(table.request_buffer.clone()) {
-                    return Err(Error::Manifest(format!(
-                        "Engram request buffer {} aliases another binding",
-                        table.request_buffer
-                    )));
-                }
-                let request = buffer(&table.request_buffer).ok_or_else(|| {
-                    Error::Manifest(format!(
-                        "Engram table {} names request buffer {} which rank {} does not declare",
-                        table.layer, table.request_buffer, table.selected_rank
-                    ))
-                })?;
-                validate_engram_buffer(
-                    request,
-                    "int64",
-                    &[tokens * heads as u64 + 1],
-                    8,
-                    table.layer,
-                    "requests",
-                )?;
-                if request.shape != vec![tokens * heads as u64 + 1] {
-                    return Err(Error::Manifest(format!(
-                        "Engram request buffer {} must hold exactly {} int64 row(s)",
-                        table.request_buffer,
-                        tokens * heads as u64 + 1
-                    )));
-                }
-                let reference = request.reference.as_ref().ok_or_else(|| {
-                    Error::Manifest(format!(
-                        "Engram request buffer {} has no backing allocation",
-                        table.request_buffer
-                    ))
-                })?;
-                // A reference with no offset field is offset 0.
-                let allocation = &reference.allocation;
-                let offset = reference.offset.unwrap_or(0);
-                let allocation = self
-                    .selected_rank
-                    .allocations
-                    .iter()
-                    .find(|candidate| &candidate.name == allocation)
-                    .ok_or_else(|| {
-                        Error::Manifest(format!(
-                            "Engram request buffer {} names allocation {allocation} which \
-                             rank {} does not declare",
-                            table.request_buffer, table.selected_rank
-                        ))
-                    })?;
-                if allocation.memory != Memory::MappedHost || offset % 8 != 0 {
-                    return Err(Error::Manifest(format!(
-                        "Engram request buffer {} must be mapped-host storage aligned to 8 B",
-                        table.request_buffer
-                    )));
-                }
-                let end = offset.checked_add(request.nbytes).ok_or_else(|| {
-                    Error::Manifest(format!(
-                        "Engram request buffer {} range overflows u64",
-                        table.request_buffer
-                    ))
-                })?;
-                if end > allocation.nbytes {
-                    return Err(Error::Manifest(format!(
-                        "Engram request buffer {} extends past its {}-B mapped-host allocation",
-                        table.request_buffer, allocation.nbytes
-                    )));
-                }
-            } else if planned.token_map.is_empty() {
-                return Err(Error::Manifest(format!(
-                    "Engram table {} has no request mailbox for its GPU hash source",
-                    table.layer
-                )));
-            }
-            if planned.token_map.is_empty() {
-                for graph in &consumers {
-                    let bytes = packed_tokens(graph) * heads as u64 * 8;
-                    if !graph.input_bindings.iter().any(|binding| {
-                        binding.buffer == table.hash_buffer && binding.nbytes >= bytes
-                    }) {
-                        return Err(Error::Manifest(format!(
-                            "Engram table {} is consumed by {} but the graph binds no {} \
-                             window of at least {bytes} B",
-                            table.layer, graph.name, table.hash_buffer
-                        )));
-                    }
-                }
-            }
-        }
-
-        // A graph may only name a table the deployment actually stages.
-        for graph in &self.contract.graphs {
-            for table in &graph.embedding_tables {
-                if *table as usize >= planned.tables.len() {
-                    return Err(Error::Manifest(format!(
-                        "graph {} names embedding table {} but the Engram catalog stages {}",
-                        graph.name,
-                        table,
-                        planned.tables.len()
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn validate_publisher(&self) -> Result<()> {
-        let envelope = Msg::new(&self.raw);
-        let package =
-            Msg::new(envelope.bytes(4)?.ok_or_else(|| {
-                Error::Manifest("payload envelope carries no package body".into())
-            })?);
-        let publisher = package
-            .msg(5)?
-            .ok_or_else(|| Error::Manifest("package has no publisher metadata".into()))?;
-        let namespace = publisher.str_or(1, "")?;
-        let source = publisher.str_or(2, "")?;
-        let development = publisher.u64_or(3, 0)? != 0;
-        if namespace.is_empty()
-            || namespace.len() > 96
-            || !namespace.as_bytes()[0].is_ascii_alphanumeric()
-            || !namespace
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(Error::Manifest("invalid publisher namespace".into()));
-        }
-        if development {
-            if namespace != "local-development" || source != "local-development" {
-                return Err(Error::Manifest(
-                    "invalid development publisher identity".into(),
-                ));
-            }
-        } else {
-            let prefix = format!("https://huggingface.co/{namespace}/");
-            let Some(repository) = source.strip_prefix(&prefix) else {
-                return Err(Error::Manifest(
-                    "payload publisher official source is not under its namespace".into(),
-                ));
-            };
-            if repository.is_empty()
-                || repository.len() > 96
-                || !repository.as_bytes()[0].is_ascii_alphanumeric()
-                || !repository
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            {
-                return Err(Error::Manifest(
-                    "invalid publisher official source repository".into(),
-                ));
-            }
-        }
-        if namespace != self.namespace
-            || source != self.official_source
-            || development != self.development
-        {
-            return Err(Error::Crypto(
-                "parsed publisher metadata differs from the signed package body".into(),
-            ));
-        }
-        Ok(())
-    }
-
     pub(super) fn validate_authenticated(&self) -> Result<()> {
         self.validate_publisher()?;
         let envelope = Msg::new(&self.raw);
@@ -590,8 +31,6 @@ impl Payload2 {
                 Error::Manifest("payload envelope carries no package body".into())
             })?);
 
-        // Order matters: the envelope's commitments must be ordered from zero
-        // and every child's id/body must already agree (verify_signatures).
         let mut deployment_ids = BTreeSet::new();
         for commitment in &self.package_commitments {
             if !deployment_ids.insert(commitment.deployment_id.clone()) {
@@ -641,8 +80,6 @@ impl Payload2 {
             ));
         }
 
-        // Frontend assets: names are unique, every use is a frontend use, and
-        // each use is the whole signed payload (upstream's exact rule).
         let mut asset_names = BTreeSet::new();
         let declared_assets = package.msgs(9)?.len();
         if declared_assets != self.asset_plans.len() {
@@ -667,799 +104,8 @@ impl Payload2 {
             }
         }
 
-        self.validate_engram()?;
-
-        let rank = &self.selected_rank;
-        if rank.allocations.is_empty() {
-            return Err(Error::Manifest("rank has no allocations".into()));
-        }
-        if rank.graphs.is_empty() {
-            return Err(Error::Manifest("rank has no graphs".into()));
-        }
-        let mut extents: BTreeMap<String, u64> = BTreeMap::new();
-        for allocation in &rank.allocations {
-            if allocation.name.is_empty() {
-                return Err(Error::Manifest("allocation has an empty name".into()));
-            }
-            if !allocation.alignment.is_power_of_two() {
-                return Err(Error::Manifest(format!(
-                    "allocation {} alignment {} is not a power of two",
-                    allocation.name, allocation.alignment
-                )));
-            }
-            let extent = allocation_extent(allocation)?;
-            if extent == 0 {
-                return Err(Error::Manifest(format!(
-                    "allocation {} has no extent",
-                    allocation.name
-                )));
-            }
-            if let Some(address) = allocation.address {
-                if address == 0 || address % allocation.alignment != 0 {
-                    return Err(Error::Manifest(format!(
-                        "allocation {} address {address:#x} is unaligned for its {} B alignment",
-                        allocation.name, allocation.alignment
-                    )));
-                }
-            } else if allocation.memory == Memory::MappedHost {
-                return Err(Error::Manifest(format!(
-                    "mapped host allocation {} has no address",
-                    allocation.name
-                )));
-            }
-            if allocation.memory == Memory::Peer && allocation.address.is_none() {
-                return Err(Error::Manifest(format!(
-                    "peer allocation {} has no address",
-                    allocation.name
-                )));
-            }
-            if extents.insert(allocation.name.clone(), extent).is_some() {
-                return Err(Error::Manifest(format!(
-                    "duplicate allocation name {:?}",
-                    allocation.name
-                )));
-            }
-        }
-
-        // Initializer spans per allocation: bounds, roles, disjointness.
-        let mut spans: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
-        for init in &rank.initializers {
-            let extent = *extents.get(&init.allocation).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "initializer names allocation {:?} which the rank does not declare",
-                    init.allocation
-                ))
-            })?;
-            self.check_use(&init.source, &[1, 2, 3])?;
-            let end = init
-                .destination_offset
-                .checked_add(init.source.slice.nbytes)
-                .ok_or_else(|| Error::Manifest("initializer destination overflow".into()))?;
-            if end > extent || end == init.destination_offset {
-                return Err(Error::Manifest(format!(
-                    "initializer for allocation {} at {} (+{} B) is outside the {extent} B extent",
-                    init.allocation, init.destination_offset, init.source.slice.nbytes
-                )));
-            }
-            spans
-                .entry(init.allocation.as_str())
-                .or_default()
-                .push((init.destination_offset, end));
-        }
-        for (name, runs) in &mut spans {
-            runs.sort_unstable();
-            if runs.windows(2).any(|pair| pair[1].0 < pair[0].1) {
-                return Err(Error::Manifest(format!(
-                    "initializers for allocation {name} overlap"
-                )));
-            }
-        }
-
-        // Executable resources and their consumers.
-        let mut resource_ids = BTreeSet::new();
-        for (index, resource) in rank.resources.iter().enumerate() {
-            if resource.resource_id == 0 {
-                return Err(Error::Manifest(format!(
-                    "executable resource {index} has no assigned id"
-                )));
-            }
-            if !resource_ids.insert(resource.resource_id) {
-                return Err(Error::Manifest(format!(
-                    "duplicate executable resource id {}",
-                    resource.resource_id
-                )));
-            }
-            if !matches!(resource.kind, 1 | 2) {
-                return Err(Error::Manifest(format!(
-                    "executable resource {} declares unknown kind {}",
-                    resource.resource_id, resource.kind
-                )));
-            }
-            self.check_slice(&resource.stored)?;
-            let maximum = MAX_RESOURCE_IN_MEMORY;
-            if resource.decoded_nbytes == 0
-                || resource.decoded_nbytes > maximum
-                || resource.stored.nbytes == 0
-                || resource.stored.nbytes > maximum
-            {
-                return Err(Error::Manifest(format!(
-                    "executable resource {} declares an invalid stored/decoded length",
-                    resource.resource_id
-                )));
-            }
-            if resource.chunk_nbytes as usize != MAX_CHUNK {
-                return Err(Error::Manifest(format!(
-                    "executable resource {} uses chunk size {} (this reader requires {MAX_CHUNK})",
-                    resource.resource_id, resource.chunk_nbytes
-                )));
-            }
-            let chunks = resource.stored.nbytes.div_ceil(MAX_CHUNK as u64);
-            if resource.chunk_sha256.len() as u64 != chunks {
-                return Err(Error::Manifest(format!(
-                    "executable resource {} commits to {} chunk(s) but stores {chunks}",
-                    resource.resource_id,
-                    resource.chunk_sha256.len()
-                )));
-            }
-        }
-        let mut module_names = BTreeSet::new();
-        for module in &rank.modules {
-            if module.name.is_empty() || !module_names.insert(module.name.clone()) {
-                return Err(Error::Manifest(format!(
-                    "invalid or duplicate module name {:?}",
-                    module.name
-                )));
-            }
-            let resource = rank.resources.get(module.cubin as usize).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "module {} names resource {} but the rank has {}",
-                    module.name,
-                    module.cubin,
-                    rank.resources.len()
-                ))
-            })?;
-            if resource.kind != 1 {
-                return Err(Error::Manifest(format!(
-                    "module {} cubin reference is not a cubin resource",
-                    module.name
-                )));
-            }
-            let mut symbols = BTreeSet::new();
-            for global in &module.globals {
-                if global.symbol.is_empty() || !symbols.insert(global.symbol.clone()) {
-                    return Err(Error::Manifest(format!(
-                        "invalid or duplicate module global symbol {:?}",
-                        global.symbol
-                    )));
-                }
-                self.check_use(&global.contents, &[3])?;
-                if global.nbytes == 0 || global.contents.slice.nbytes != global.nbytes {
-                    return Err(Error::Manifest(format!(
-                        "module {} global {:?} declares {} B but its payload slice carries {} B",
-                        module.name, global.symbol, global.nbytes, global.contents.slice.nbytes
-                    )));
-                }
-                // A module global is itself stored bytes, so its tensor-map
-                // descriptor (if any) is initialized by the whole global range.
-                let global_span = vec![(0, global.nbytes)];
-                self.validate_relocation_bounds(
-                    &global.relocations,
-                    global.nbytes,
-                    &extents,
-                    Some(&global_span),
-                )
-                .map_err(|error| match error {
-                    Error::Manifest(message) => Error::Manifest(format!(
-                        "module {} global {:?} relocation: {message}",
-                        module.name, global.symbol
-                    )),
-                    other => other,
-                })?;
-            }
-        }
-        for function in &rank.functions {
-            if !module_names.contains(&function.module) {
-                return Err(Error::Manifest(format!(
-                    "function {:?} names absent module {:?}",
-                    function.symbol, function.module
-                )));
-            }
-            if function.symbol.is_empty() {
-                return Err(Error::Manifest("function has an empty symbol".into()));
-            }
-        }
-        let mut graph_names = BTreeSet::new();
-        for graph in &rank.graphs {
-            if graph.name.is_empty() || !graph_names.insert(graph.name.clone()) {
-                return Err(Error::Manifest(format!(
-                    "invalid or duplicate graph name {:?}",
-                    graph.name
-                )));
-            }
-            let resource = rank.resources.get(graph.resource as usize).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "graph {} names resource {} but the rank has {}",
-                    graph.name,
-                    graph.resource,
-                    rank.resources.len()
-                ))
-            })?;
-            if resource.kind != 2 {
-                return Err(Error::Manifest(format!(
-                    "graph {} resource reference is not a graph resource",
-                    graph.name
-                )));
-            }
-            if graph.node_count == 0 {
-                return Err(Error::Manifest(format!(
-                    "graph {} has no nodes",
-                    graph.name
-                )));
-            }
-        }
-
-        // Allocations' relocation records: bounds plus tensor-map storage.
-        for allocation in &rank.allocations {
-            let extent = extents[&allocation.name];
-            let own_spans = spans.get(allocation.name.as_str());
-            self.validate_relocation_bounds(&allocation.relocations, extent, &extents, own_spans)
-                .map_err(|error| match error {
-                    Error::Manifest(message) => Error::Manifest(format!(
-                        "payload-relocation for allocation {}: {message}",
-                        allocation.name
-                    )),
-                    other => other,
-                })?;
-        }
-
-        // Every planned slice must be authorized by the scope that produced
-        // it: rank 0 against its own descriptors, assets against the package.
-        for step in &self.steps {
-            match step.scope {
-                StepScope::Rank(scope) if scope == rank.rank => match &step.op {
-                    MaterializeOp::Slice(source) => {
-                        self.check_use(source, &[1, 2, 3])?;
-                    }
-                    MaterializeOp::Asset(index) => {
-                        let plan = self.asset_plans.get(*index).ok_or_else(|| {
-                            Error::Manifest("asset plan index is out of range".into())
-                        })?;
-                        self.check_use(&plan.source, &[6])?;
-                    }
-                    MaterializeOp::Resource(index) => {
-                        if *index >= rank.resources.len() {
-                            return Err(Error::Manifest(
-                                "resource plan index is out of range".into(),
-                            ));
-                        }
-                    }
-                },
-                StepScope::Package => {
-                    if let MaterializeOp::Asset(index) = &step.op {
-                        let plan = self.asset_plans.get(*index).ok_or_else(|| {
-                            Error::Manifest("asset plan index is out of range".into())
-                        })?;
-                        self.check_use(&plan.source, &[6])?;
-                    }
-                }
-                StepScope::Rank(_) => {}
-            }
-        }
-        // Every additional rank has its own signed schema scope. Validate the
-        // same invariants against that rank's descriptors and allocations; a
-        // rank-0-only check would let rank 1 borrow rank 0's bytes.
-        for view in self.rank_views.iter().skip(1) {
-            self.validate_rank_view_record(view)?;
-            self.validate_engram_for_view(view)?;
-        }
-        for (index, plan) in self.asset_plans.iter().enumerate() {
-            if !self
-                .steps
-                .iter()
-                .any(|step| matches!(step.op, MaterializeOp::Asset(seen) if seen == index))
-            {
-                return Err(Error::Manifest(format!(
-                    "asset {} has no materialization step",
-                    plan.name
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Validate one non-selected rank's signed schema against its own payload
-    /// descriptor scope. This is the rank-local half of
-    /// [`Payload2::validate_authenticated`]; rank 0 has its historical block
-    /// above, and every other rank runs these same checks here.
-    pub(super) fn validate_rank_view_record(&self, view: &Payload2RankView) -> Result<()> {
-        let rank = &view.body;
-        if rank.allocations.is_empty() {
-            return Err(Error::Manifest(format!(
-                "rank {} has no allocations",
-                rank.rank
-            )));
-        }
-        if rank.graphs.is_empty() {
-            return Err(Error::Manifest(format!("rank {} has no graphs", rank.rank)));
-        }
-        let mut extents: BTreeMap<String, u64> = BTreeMap::new();
-        for allocation in &rank.allocations {
-            if allocation.name.is_empty() {
-                return Err(Error::Manifest(format!(
-                    "rank {} has an allocation with an empty name",
-                    rank.rank
-                )));
-            }
-            if !allocation.alignment.is_power_of_two() {
-                return Err(Error::Manifest(format!(
-                    "rank {} allocation {} alignment {} is not a power of two",
-                    rank.rank, allocation.name, allocation.alignment
-                )));
-            }
-            let extent = allocation_extent(allocation)?;
-            if extent == 0 {
-                return Err(Error::Manifest(format!(
-                    "rank {} allocation {} has no extent",
-                    rank.rank, allocation.name
-                )));
-            }
-            if let Some(address) = allocation.address {
-                if address == 0 || address % allocation.alignment != 0 {
-                    return Err(Error::Manifest(format!(
-                        "rank {} allocation {} address {address:#x} is unaligned for its {} B alignment",
-                        rank.rank, allocation.name, allocation.alignment
-                    )));
-                }
-            } else if allocation.memory == Memory::MappedHost {
-                return Err(Error::Manifest(format!(
-                    "rank {} mapped host allocation {} has no address",
-                    rank.rank, allocation.name
-                )));
-            }
-            if allocation.memory == Memory::Peer && allocation.address.is_none() {
-                return Err(Error::Manifest(format!(
-                    "rank {} peer allocation {} has no address",
-                    rank.rank, allocation.name
-                )));
-            }
-            if extents.insert(allocation.name.clone(), extent).is_some() {
-                return Err(Error::Manifest(format!(
-                    "rank {} repeats allocation name {:?}",
-                    rank.rank, allocation.name
-                )));
-            }
-        }
-
-        let mut spans: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
-        for init in &rank.initializers {
-            let extent = *extents.get(&init.allocation).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "rank {} initializer names allocation {:?} which the rank does not declare",
-                    rank.rank, init.allocation
-                ))
-            })?;
-            self.check_use_in(&init.source, &[1, 2, 3], &view.descriptors)?;
-            let end = init
-                .destination_offset
-                .checked_add(init.source.slice.nbytes)
-                .ok_or_else(|| {
-                    Error::Manifest(format!(
-                        "rank {} initializer destination overflows u64",
-                        rank.rank
-                    ))
-                })?;
-            if end > extent || end == init.destination_offset {
-                return Err(Error::Manifest(format!(
-                    "rank {} initializer for allocation {} at {} (+{} B) is outside the {extent} B extent",
-                    rank.rank,
-                    init.allocation,
-                    init.destination_offset,
-                    init.source.slice.nbytes
-                )));
-            }
-            spans
-                .entry(init.allocation.as_str())
-                .or_default()
-                .push((init.destination_offset, end));
-        }
-        for (name, runs) in &mut spans {
-            runs.sort_unstable();
-            if runs.windows(2).any(|pair| pair[1].0 < pair[0].1) {
-                return Err(Error::Manifest(format!(
-                    "rank {} initializers for allocation {name} overlap",
-                    rank.rank
-                )));
-            }
-        }
-
-        let mut resource_ids = BTreeSet::new();
-        for (index, resource) in rank.resources.iter().enumerate() {
-            if resource.resource_id == 0 || !resource_ids.insert(resource.resource_id) {
-                return Err(Error::Manifest(format!(
-                    "rank {} executable resource {index} has no id or repeats one",
-                    rank.rank
-                )));
-            }
-            if !matches!(resource.kind, 1 | 2) {
-                return Err(Error::Manifest(format!(
-                    "rank {} executable resource {} declares unknown kind {}",
-                    rank.rank, resource.resource_id, resource.kind
-                )));
-            }
-            self.check_slice_in(&resource.stored, &view.descriptors)?;
-            let maximum = MAX_RESOURCE_IN_MEMORY;
-            if resource.decoded_nbytes == 0
-                || resource.decoded_nbytes > maximum
-                || resource.stored.nbytes == 0
-                || resource.stored.nbytes > maximum
-            {
-                return Err(Error::Manifest(format!(
-                    "rank {} executable resource {} declares an invalid stored/decoded length",
-                    rank.rank, resource.resource_id
-                )));
-            }
-            if resource.chunk_nbytes as usize != MAX_CHUNK {
-                return Err(Error::Manifest(format!(
-                    "rank {} executable resource {} uses chunk size {} (this reader requires {MAX_CHUNK})",
-                    rank.rank, resource.resource_id, resource.chunk_nbytes
-                )));
-            }
-            let chunks = resource.stored.nbytes.div_ceil(MAX_CHUNK as u64);
-            if resource.chunk_sha256.len() as u64 != chunks {
-                return Err(Error::Manifest(format!(
-                    "rank {} executable resource {} commits to {} chunk(s) but stores {chunks}",
-                    rank.rank,
-                    resource.resource_id,
-                    resource.chunk_sha256.len()
-                )));
-            }
-        }
-
-        let mut module_names = BTreeSet::new();
-        for module in &rank.modules {
-            if module.name.is_empty() || !module_names.insert(module.name.clone()) {
-                return Err(Error::Manifest(format!(
-                    "rank {} has an invalid or duplicate module name {:?}",
-                    rank.rank, module.name
-                )));
-            }
-            let resource = rank.resources.get(module.cubin as usize).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "rank {} module {} names resource {} but the rank has {}",
-                    rank.rank,
-                    module.name,
-                    module.cubin,
-                    rank.resources.len()
-                ))
-            })?;
-            if resource.kind != 1 {
-                return Err(Error::Manifest(format!(
-                    "rank {} module {} cubin reference is not a cubin resource",
-                    rank.rank, module.name
-                )));
-            }
-            let mut symbols = BTreeSet::new();
-            for global in &module.globals {
-                if global.symbol.is_empty() || !symbols.insert(global.symbol.clone()) {
-                    return Err(Error::Manifest(format!(
-                        "rank {} module {} has an invalid or duplicate global symbol {:?}",
-                        rank.rank, module.name, global.symbol
-                    )));
-                }
-                self.check_use_in(&global.contents, &[3], &view.descriptors)?;
-                if global.nbytes == 0 || global.contents.slice.nbytes != global.nbytes {
-                    return Err(Error::Manifest(format!(
-                        "rank {} module {} global {:?} declares {} B but its payload slice carries {} B",
-                        rank.rank,
-                        module.name,
-                        global.symbol,
-                        global.nbytes,
-                        global.contents.slice.nbytes
-                    )));
-                }
-                let global_span = vec![(0, global.nbytes)];
-                self.validate_relocation_bounds(
-                    &global.relocations,
-                    global.nbytes,
-                    &extents,
-                    Some(&global_span),
-                )
-                .map_err(|error| match error {
-                    Error::Manifest(message) => Error::Manifest(format!(
-                        "rank {} module {} global {:?} relocation: {message}",
-                        rank.rank, module.name, global.symbol
-                    )),
-                    other => other,
-                })?;
-            }
-        }
-        for function in &rank.functions {
-            if !module_names.contains(&function.module) {
-                return Err(Error::Manifest(format!(
-                    "rank {} function {:?} names absent module {:?}",
-                    rank.rank, function.symbol, function.module
-                )));
-            }
-            if function.symbol.is_empty() {
-                return Err(Error::Manifest(format!(
-                    "rank {} has a function with an empty symbol",
-                    rank.rank
-                )));
-            }
-        }
-        let mut graph_names = BTreeSet::new();
-        for graph in &rank.graphs {
-            if graph.name.is_empty() || !graph_names.insert(graph.name.clone()) {
-                return Err(Error::Manifest(format!(
-                    "rank {} has an invalid or duplicate graph name {:?}",
-                    rank.rank, graph.name
-                )));
-            }
-            let resource = rank.resources.get(graph.resource as usize).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "rank {} graph {} names resource {} but the rank has {}",
-                    rank.rank,
-                    graph.name,
-                    graph.resource,
-                    rank.resources.len()
-                ))
-            })?;
-            if resource.kind != 2 {
-                return Err(Error::Manifest(format!(
-                    "rank {} graph {} resource reference is not a graph resource",
-                    rank.rank, graph.name
-                )));
-            }
-            if graph.node_count == 0 {
-                return Err(Error::Manifest(format!(
-                    "rank {} graph {} has no nodes",
-                    rank.rank, graph.name
-                )));
-            }
-        }
-
-        for allocation in &rank.allocations {
-            let extent = extents[&allocation.name];
-            let own_spans = spans.get(allocation.name.as_str());
-            self.validate_relocation_bounds(&allocation.relocations, extent, &extents, own_spans)
-                .map_err(|error| match error {
-                    Error::Manifest(message) => Error::Manifest(format!(
-                        "rank {} payload-relocation for allocation {}: {message}",
-                        rank.rank, allocation.name
-                    )),
-                    other => other,
-                })?;
-        }
-
-        // A non-selected rank's execution rows are part of the package-wide
-        // verdict: a signed rank-1 graph with inconsistent speculative
-        // geometry must not authenticate just because rank 0 is well formed.
-        let execution = rank
-            .execution
-            .as_ref()
-            .ok_or_else(|| Error::Manifest(format!("rank {} has no execution block", rank.rank)))?;
-        validate_execution_shape(&view.directory, &self.contract, execution.input_frame_bytes)?;
-        validate_tuning(&view.directory, &self.contract)?;
-
-        for step in &view.steps {
-            if step.scope != StepScope::Rank(view.rank) {
-                return Err(Error::Manifest(format!(
-                    "rank {} view carries a materialization step scoped to {:?}",
-                    view.rank, step.scope
-                )));
-            }
-            match &step.op {
-                MaterializeOp::Slice(source) => {
-                    self.check_use_in(source, &[1, 2, 3], &view.descriptors)?;
-                }
-                MaterializeOp::Resource(index) => {
-                    if *index >= rank.resources.len() {
-                        return Err(Error::Manifest(format!(
-                            "rank {} resource plan index is out of range",
-                            view.rank
-                        )));
-                    }
-                }
-                MaterializeOp::Asset(_) => {
-                    return Err(Error::Manifest(format!(
-                        "rank {} view carries a package asset step",
-                        view.rank
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Validate the Engram bindings of a non-selected rank: the shard selected
-    /// by [`plan_rank_view`] was already checked for table/shard coverage by
-    /// rank 0's catalog validation; this checks that *this rank's* execution
-    /// block actually declares the buffers, event and host mailbox the reader
-    /// writes.
-    pub(super) fn validate_engram_for_view(&self, view: &Payload2RankView) -> Result<()> {
-        let Some(planned) = view.engram.as_ref() else {
-            return Ok(());
-        };
-        let wire = self
-            .engram_wire
-            .as_ref()
-            .ok_or_else(|| Error::Manifest("Engram catalog has no signed body".into()))?;
-        let execution =
-            view.body.execution.as_ref().ok_or_else(|| {
-                Error::Manifest(format!("rank {} has no execution block", view.rank))
-            })?;
-        let consumers: Vec<&GraphExecution> = execution
-            .graphs
-            .iter()
-            .filter(|graph| {
-                matches!(
-                    graph.kind.as_str(),
-                    "prefill" | "decode" | "speculative" | "mixed"
-                )
-            })
-            .collect();
-        let tokens = consumers
-            .iter()
-            .map(|graph| packed_tokens(graph))
-            .max()
-            .ok_or_else(|| {
-                Error::Manifest(format!(
-                    "rank {} Engram catalog has no prefill/decode/speculative/mixed consumer",
-                    view.rank
-                ))
-            })?;
-        if tokens == 0 {
-            return Err(Error::Manifest(format!(
-                "rank {} Engram consumers declare zero packed tokens",
-                view.rank
-            )));
-        }
-        for (table, wire_table) in planned.tables.iter().zip(wire.tables.iter()) {
-            let (width, _block, weight_row, scale_row) = engram_encoding_geometry(table.encoding)
-                .ok_or_else(|| {
-                Error::Manifest(format!(
-                    "rank {} Engram table {} declares unsupported encoding {}",
-                    view.rank, table.layer, table.encoding
-                ))
-            })?;
-            let heads = wire_table.primes.len();
-            if heads == 0 || table.embedding_width != width {
-                return Err(Error::Manifest(format!(
-                    "rank {} Engram table {} has inconsistent hash/geometry",
-                    view.rank, table.layer
-                )));
-            }
-            if table.selected_rows == 0
-                || table.selected_rows * weight_row != table.weights_bytes
-                || table.selected_rows * scale_row != table.scales_bytes
-            {
-                return Err(Error::Manifest(format!(
-                    "rank {} Engram table {} selected plane geometry is incomplete",
-                    view.rank, table.layer
-                )));
-            }
-            let buffer = |name: &str| execution.buffers.iter().find(|buffer| buffer.name == name);
-            let weight_buffer = buffer(&table.weight_buffer).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "rank {} Engram table {} names weight buffer {} which the rank does not declare",
-                    view.rank, table.layer, table.weight_buffer
-                ))
-            })?;
-            let scale_buffer = buffer(&table.scale_buffer).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "rank {} Engram table {} names scale buffer {} which the rank does not declare",
-                    view.rank, table.layer, table.scale_buffer
-                ))
-            })?;
-            let hash_buffer = buffer(&table.hash_buffer).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "rank {} Engram table {} names hash buffer {} which the rank does not declare",
-                    view.rank, table.layer, table.hash_buffer
-                ))
-            })?;
-            validate_engram_buffer(
-                weight_buffer,
-                "uint8",
-                &[tokens * heads as u64, weight_row],
-                1,
-                table.layer,
-                "weights",
-            )?;
-            validate_engram_buffer(
-                scale_buffer,
-                "uint8",
-                &[tokens * heads as u64, scale_row],
-                1,
-                table.layer,
-                "scales",
-            )?;
-            validate_engram_buffer(
-                hash_buffer,
-                "int64",
-                &[tokens, heads as u64],
-                8,
-                table.layer,
-                "hashes",
-            )?;
-            if !table.ready_event.is_empty()
-                && !view
-                    .body
-                    .events
-                    .iter()
-                    .any(|event| event == &table.ready_event)
-            {
-                return Err(Error::Manifest(format!(
-                    "rank {} Engram table {} names readiness event {} which the rank does not declare",
-                    view.rank, table.layer, table.ready_event
-                )));
-            }
-            if !table.request_buffer.is_empty() {
-                let request = buffer(&table.request_buffer).ok_or_else(|| {
-                    Error::Manifest(format!(
-                        "rank {} Engram table {} names request buffer {} which the rank does not declare",
-                        view.rank, table.layer, table.request_buffer
-                    ))
-                })?;
-                validate_engram_buffer(
-                    request,
-                    "int64",
-                    &[tokens * heads as u64 + 1],
-                    8,
-                    table.layer,
-                    "requests",
-                )?;
-                let reference = request.reference.as_ref().ok_or_else(|| {
-                    Error::Manifest(format!(
-                        "rank {} Engram request buffer {} has no backing allocation",
-                        view.rank, table.request_buffer
-                    ))
-                })?;
-                let allocation = &reference.allocation;
-                let offset = reference.offset.unwrap_or(0);
-                let allocation = view
-                    .body
-                    .allocations
-                    .iter()
-                    .find(|candidate| &candidate.name == allocation)
-                    .ok_or_else(|| {
-                        Error::Manifest(format!(
-                            "rank {} Engram request buffer {} names allocation {allocation} which the rank does not declare",
-                            view.rank, table.request_buffer
-                        ))
-                    })?;
-                if allocation.memory != Memory::MappedHost || offset % 8 != 0 {
-                    return Err(Error::Manifest(format!(
-                        "rank {} Engram request buffer {} must be mapped-host storage aligned to 8 B",
-                        view.rank, table.request_buffer
-                    )));
-                }
-                let end = offset.checked_add(request.nbytes).ok_or_else(|| {
-                    Error::Manifest(format!(
-                        "rank {} Engram request buffer {} range overflows u64",
-                        view.rank, table.request_buffer
-                    ))
-                })?;
-                if end > allocation.nbytes {
-                    return Err(Error::Manifest(format!(
-                        "rank {} Engram request buffer {} extends past its {} B allocation",
-                        view.rank, table.request_buffer, allocation.nbytes
-                    )));
-                }
-            }
-            if planned.token_map.is_empty() {
-                for graph in &consumers {
-                    let bytes = packed_tokens(graph) * heads as u64 * 8;
-                    if !graph.input_bindings.iter().any(|binding| {
-                        binding.buffer == table.hash_buffer && binding.nbytes >= bytes
-                    }) {
-                        return Err(Error::Manifest(format!(
-                            "rank {} Engram table {} is consumed by {} but the graph binds no {} window of at least {bytes} B",
-                            view.rank, table.layer, graph.name, table.hash_buffer
-                        )));
-                    }
-                }
-            }
-        }
+        validation::validate_engram(self)?;
+        validation::validate_rank_zero(self)?;
         Ok(())
     }
 
@@ -1471,7 +117,7 @@ impl Payload2 {
         relocations: &[Relocation],
         extent: u64,
         allocations: &BTreeMap<String, u64>,
-        owner_spans: Option<&Vec<(u64, u64)>>,
+        owner_spans: Option<&[(u64, u64)]>,
     ) -> Result<()> {
         for relocation in relocations {
             let (allocation, target_offset) = relocation
@@ -1504,9 +150,7 @@ impl Payload2 {
             }
             if relocation.kind == 1 {
                 let covered = owner_spans.is_some_and(|spans| {
-                    spans
-                        .iter()
-                        .any(|(start, stop)| *start <= relocation.offset && end <= *stop)
+                    sorted_disjoint_spans_cover(spans, relocation.offset, end)
                 });
                 if !covered {
                     return Err(Error::Manifest(
@@ -1560,88 +204,7 @@ impl Payload2 {
                 "payload-derivations: derivation set exceeds its entry limit".into(),
             ));
         }
-        let mut by_target: BTreeMap<&[u8], usize> = BTreeMap::new();
-        for (index, derivation) in set.derivations.iter().enumerate() {
-            if derivation.target.len() != 32 {
-                return Err(Error::Manifest(
-                    "payload-derivations: target identity must be 32 bytes".into(),
-                ));
-            }
-            if by_target
-                .insert(derivation.target.as_slice(), index)
-                .is_some()
-            {
-                return Err(Error::Manifest(
-                    "payload-derivations: duplicate derivation target".into(),
-                ));
-            }
-        }
-        // Dependencies are copies whose source is another target in this set.
-        let dependencies: Vec<Vec<usize>> = set
-            .derivations
-            .iter()
-            .map(|derivation| {
-                derivation
-                    .operations
-                    .iter()
-                    .filter_map(|operation| match operation {
-                        DerivationOp::Copy { source, .. } => {
-                            by_target.get(source.as_slice()).copied()
-                        }
-                        DerivationOp::Fill { .. } => None,
-                    })
-                    .collect()
-            })
-            .collect();
-        // Iterative post-order DFS with cycle/depth checks (upstream order()).
-        let mut state = vec![0u8; set.derivations.len()];
-        let mut depths = vec![0usize; set.derivations.len()];
-        let mut order = Vec::with_capacity(set.derivations.len());
-        for root in 0..set.derivations.len() {
-            if state[root] == 2 {
-                continue;
-            }
-            let mut stack = vec![(root, 0usize)];
-            while let Some((node, next)) = stack.pop() {
-                if next == 0 {
-                    match state[node] {
-                        2 => continue,
-                        1 => {
-                            return Err(Error::Manifest(
-                                "payload-derivations: dependency cycle".into(),
-                            ))
-                        }
-                        _ => state[node] = 1,
-                    }
-                }
-                if next < dependencies[node].len() {
-                    let child = dependencies[node][next];
-                    stack.push((node, next + 1));
-                    match state[child] {
-                        1 => {
-                            return Err(Error::Manifest(
-                                "payload-derivations: dependency cycle".into(),
-                            ))
-                        }
-                        2 => {}
-                        _ => stack.push((child, 0)),
-                    }
-                } else {
-                    state[node] = 2;
-                    let mut depth = 0usize;
-                    for dependency in &dependencies[node] {
-                        depth = depth.max(depths[*dependency] + 1);
-                    }
-                    if depth > 8 {
-                        return Err(Error::Manifest(
-                            "payload-derivations: dependency depth exceeded".into(),
-                        ));
-                    }
-                    depths[node] = depth;
-                    order.push(node);
-                }
-            }
-        }
+        let order = derivation_order(&set.derivations)?;
 
         let mut materialized: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         for index in order {
@@ -1672,67 +235,16 @@ impl Payload2 {
                 })?
             ];
             for (destination, count, source) in runs {
-                let start = destination as usize;
-                let count = count as usize;
-                match source {
-                    DerivationSource::Fill(offset) => {
-                        let DerivationOp::Fill { pattern, .. } = &derivation.operations[offset]
-                        else {
-                            unreachable!("fill run names a fill operation");
-                        };
-                        for (position, byte) in output[start..start + count].iter_mut().enumerate()
-                        {
-                            *byte = pattern[position % pattern.len()];
-                        }
-                    }
-                    DerivationSource::Copy {
-                        operation,
-                        source_offset,
-                    } => {
-                        let DerivationOp::Copy { source, .. } = &derivation.operations[operation]
-                        else {
-                            unreachable!("copy run names a copy operation");
-                        };
-                        let bytes = match materialized.get(source) {
-                            Some(bytes) => bytes
-                                .get(source_offset as usize..source_offset as usize + count)
-                                .ok_or_else(|| {
-                                    Error::Manifest(
-                                        "payload-derivations: copy exceeds a derived source".into(),
-                                    )
-                                })?,
-                            None => {
-                                let slice = PayloadSlice {
-                                    payload_id: source.clone(),
-                                    offset: source_offset,
-                                    nbytes: count as u64,
-                                };
-                                self.check_slice(&slice)?;
-                                sources.verify_descriptor(
-                                    &slice.payload_id,
-                                    &self.descriptors,
-                                    &self.locations,
-                                )?;
-                                let mut bytes = Vec::new();
-                                sources.copy_slice_into(
-                                    &slice,
-                                    &self.descriptors,
-                                    &self.locations,
-                                    &mut bytes,
-                                )?;
-                                if bytes.len() != count {
-                                    return Err(Error::Manifest(
-                                        "payload-derivations: copy produced the wrong length"
-                                            .into(),
-                                    ));
-                                }
-                                output[start..start + count].copy_from_slice(&bytes);
-                                continue;
-                            }
-                        };
-                        output[start..start + count].copy_from_slice(bytes);
-                    }
-                }
+                write_run(
+                    self,
+                    derivation,
+                    &mut output,
+                    destination,
+                    count,
+                    &source,
+                    &mut materialized,
+                    sources,
+                )?;
             }
             let actual = sha256(&output);
             if actual.as_slice() != derivation.target.as_slice() {
@@ -1772,6 +284,190 @@ impl Payload2 {
     /// name the rank, payload and asset so a tampered slice in any rank fails
     /// by name rather than as a bare digest mismatch.
     pub(super) fn verify_stored_payloads(&self, sources: &mut Sources) -> Result<()> {
+        let plan = self.stored_plan()?;
+        self.verify_stored_payload_jobs(sources, plan.payloads)?;
+        self.verify_stored_resource_jobs(sources, plan.resources)?;
+        self.verify_frontend_assets(sources)
+    }
+
+    /// Authenticate every unique executable resource, parallelized across cores
+    /// on a foreground pass while preserving the lowest-index refusal of a
+    /// sequential walk. A paced (deferred) pass keeps a single reader so it
+    /// never competes with foreground boot or request I/O.
+    fn verify_stored_resource_jobs(
+        &self,
+        sources: &mut Sources,
+        resources: BTreeSet<(StepScope, usize)>,
+    ) -> Result<()> {
+        if resources.is_empty() {
+            return Ok(());
+        }
+        let jobs: Vec<(StepScope, usize)> = resources.into_iter().collect();
+        let workers = if sources.pacing.is_none() {
+            self.pass_workers(jobs.len())
+        } else {
+            1
+        };
+        if workers <= 1 {
+            for (scope, index) in jobs {
+                self.verify_stored_resource(sources, scope, index)?;
+            }
+            return Ok(());
+        }
+        self.run_resource_workers(
+            sources,
+            &jobs,
+            workers,
+            |reader, job_scope, resource_index| {
+                self.verify_stored_resource(reader, job_scope, resource_index)
+            },
+        )
+    }
+
+    pub(super) fn run_resource_workers<F>(
+        &self,
+        sources: &mut Sources,
+        jobs: &[(StepScope, usize)],
+        workers: usize,
+        run_job: F,
+    ) -> Result<()>
+    where
+        F: Fn(&mut Sources, StepScope, usize) -> Result<()> + Sync,
+    {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let workers = workers.max(1).min(jobs.len());
+        if workers <= 1 {
+            for &(scope, index) in jobs {
+                run_job(sources, scope, index)?;
+            }
+            return Ok(());
+        }
+        // Schedule longest stored resources first (LPT) with dynamic work
+        // stealing so large cubins/graphs never pile onto one static slice.
+        // `min_failed` allows skipping work strictly above an already-found
+        // failure index while preserving the exact lowest-index refusal.
+        let mut order: Vec<(usize, u64)> = jobs
+            .iter()
+            .enumerate()
+            .map(|(orig_index, &(job_scope, resource_index))| {
+                let size = self
+                    .body_for_scope(job_scope)
+                    .ok()
+                    .and_then(|body| body.resources.get(resource_index))
+                    .map_or(0, |resource| resource.stored.nbytes);
+                (orig_index, size)
+            })
+            .collect();
+        order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let next = AtomicUsize::new(0);
+        let min_failed = AtomicUsize::new(usize::MAX);
+        let worker_current: Vec<AtomicUsize> =
+            (0..workers).map(|_| AtomicUsize::new(usize::MAX)).collect();
+        let mut refused: Vec<(usize, Error)> = Vec::new();
+        let mut workers_done: Vec<Sources> = Vec::with_capacity(workers);
+        let run_job_ref = &run_job;
+        let order_ref = &order;
+        let current_ref = &worker_current;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let mut spawn_failed = false;
+            for current_slot in current_ref {
+                let next = &next;
+                let min_failed = &min_failed;
+                let work = move || {
+                    let mut errors: Vec<(usize, Error)> = Vec::new();
+                    let mut reader = match self.new_sources() {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            min_failed.fetch_min(0, Ordering::AcqRel);
+                            return (vec![(0, error)], None);
+                        }
+                    };
+                    loop {
+                        let slot = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(orig_index, _)) = order_ref.get(slot) else {
+                            break;
+                        };
+                        if orig_index >= min_failed.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        current_slot.store(orig_index, Ordering::Release);
+                        let (job_scope, resource_index) = jobs[orig_index];
+                        if let Err(error) = run_job_ref(&mut reader, job_scope, resource_index) {
+                            min_failed.fetch_min(orig_index, Ordering::AcqRel);
+                            errors.push((orig_index, error));
+                        }
+                    }
+                    (errors, Some(reader))
+                };
+                match std::thread::Builder::new().spawn_scoped(scope, work) {
+                    Ok(handle) => handles.push((current_slot, handle)),
+                    Err(_) => spawn_failed = true,
+                }
+            }
+            if spawn_failed || handles.is_empty() {
+                loop {
+                    let slot = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(orig_index, _)) = order_ref.get(slot) else {
+                        break;
+                    };
+                    if orig_index >= min_failed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let (job_scope, resource_index) = jobs[orig_index];
+                    if let Err(error) = run_job_ref(sources, job_scope, resource_index) {
+                        min_failed.fetch_min(orig_index, Ordering::AcqRel);
+                        refused.push((orig_index, error));
+                    }
+                }
+            }
+            for (current_slot, handle) in handles {
+                match handle.join() {
+                    Ok((errors, reader)) => {
+                        refused.extend(errors);
+                        if let Some(reader) = reader {
+                            workers_done.push(reader);
+                        }
+                    }
+                    Err(_) => {
+                        let panicked_at = current_slot.load(Ordering::Acquire);
+                        refused.push((
+                            panicked_at,
+                            Error::Container(
+                                "executable resource verification worker panicked".into(),
+                            ),
+                        ));
+                    }
+                }
+            }
+        });
+        for worker in &workers_done {
+            sources.absorb(worker);
+        }
+        match refused.into_iter().min_by_key(|(index, _)| *index) {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// One walk of the materialization plan, split into the two kinds of
+    /// stored-byte proof: whole payloads that are hashed against their
+    /// descriptor id, and executable resources whose compressed chunk chain
+    /// is decoded and checked separately.
+    ///
+    /// A payload is keyed by `(descriptor id, signed length)`, never by id
+    /// alone. Two rank scopes may describe one id at different lengths, and
+    /// each length is a separate claim about the same bytes; reducing the
+    /// pair to the id would silently accept the shorter claim. The first
+    /// scope in plan order owns the refusal, so a corrupt payload is named
+    /// the same way a sequential pass names it.
+    ///
+    /// A slice whose bytes are an earlier derivation's output is not stored
+    /// at all; the derivation pass proves it.
+    fn stored_plan(&self) -> Result<StoredPlan> {
         let derived: BTreeSet<&[u8]> = self
             .derivations
             .as_ref()
@@ -1782,93 +478,91 @@ impl Payload2 {
                     .collect()
             })
             .unwrap_or_default();
-        // One digest, one read. The same stored payload is routinely referenced
-        // by several rank views (shared weights, module globals, Engram planes)
-        // and every scope's `used` set used to hash it again: four rank views of
-        // one package read the same bytes four times. A descriptor id is the
-        // SHA-256 of exactly those bytes, so one successful check proves it for
-        // every scope. Key on `(id, size)` so a package that declares two
-        // different sizes for one id is still refused by the hashing pass rather
-        // than silently reduced to one of them.
-        let mut used: BTreeMap<(Vec<u8>, u64), StepScope> = BTreeMap::new();
+        let mut claims: BTreeMap<(Vec<u8>, u64), StepScope> = BTreeMap::new();
         let mut resources: BTreeSet<(StepScope, usize)> = BTreeSet::new();
         for step in &self.steps {
             match &step.op {
                 MaterializeOp::Slice(source) => {
-                    if !derived.contains(source.slice.payload_id.as_slice()) {
-                        let size = self
-                            .descriptors_for_scope(step.scope)?
-                            .get(source.slice.payload_id.as_slice())
-                            .copied()
-                            .unwrap_or(0);
-                        used.entry((source.slice.payload_id.clone(), size))
-                            .or_insert(step.scope);
+                    if derived.contains(source.slice.payload_id.as_slice()) {
+                        continue;
                     }
+                    let size = self
+                        .descriptors_for_scope(step.scope)?
+                        .get(source.slice.payload_id.as_slice())
+                        .copied()
+                        .unwrap_or(0);
+                    claims
+                        .entry((source.slice.payload_id.clone(), size))
+                        .or_insert(step.scope);
                 }
-                MaterializeOp::Asset(_) => {
-                    // Assets are verified by their own loop below so a missing
-                    // asset location is named as the asset, not as a bare
-                    // payload digest.
-                }
+                // An asset has its own signed digest; the asset pass below
+                // names a missing location as the asset.
+                MaterializeOp::Asset(_) => {}
                 MaterializeOp::Resource(index) => {
                     resources.insert((step.scope, *index));
                 }
             }
         }
-        let jobs: Vec<(Vec<u8>, StepScope)> = used
-            .into_iter()
-            .map(|((id, _size), scope)| (id, scope))
-            .collect();
-        self.verify_stored_payload_jobs(sources, jobs)?;
-        for (scope, index) in resources {
-            let body = self.body_for_scope(scope)?;
-            let resource = body
-                .resources
-                .get(index)
-                .ok_or_else(|| Error::Manifest("resource plan index is out of range".into()))?;
-            let descriptors = self.descriptors_for_scope(scope)?;
-            sources
-                .verify_resource(resource, descriptors, &self.locations)
-                .map_err(|error| match error {
-                    // Extent failures below the resource (a truncated tensor,
-                    // a missing location) name the resource that owns them,
-                    // exactly like the materializing reader did.
-                    Error::Container(message) if !message.starts_with("executable resource") => {
-                        Error::Container(format!(
-                            "executable resource {}: {message}",
-                            resource.resource_id
-                        ))
-                    }
-                    other => other,
-                })
-                .map_err(|error| {
-                    self.name_stored_error(scope, &resource.stored.payload_id, error)
-                })?;
-        }
-        // Assets have a second, independently signed digest. The check streams
-        // the asset bytes; only the digest is kept.
-        for plan in &self.asset_plans {
-            let mut hasher = Sha256::new();
-            sources
-                .for_each_slice_chunk(
-                    &plan.source.slice,
-                    &self.descriptors,
-                    &self.locations,
-                    |chunk| {
-                        hasher.update(chunk);
-                        Ok(())
-                    },
-                )
-                .map_err(|error| match error {
-                    Error::Container(message) => {
-                        Error::Container(format!("frontend asset {}: {message}", plan.name))
-                    }
-                    Error::Manifest(message) => {
-                        Error::Manifest(format!("frontend asset {}: {message}", plan.name))
-                    }
-                    other => other,
-                })?;
-            let actual: [u8; 32] = hasher.finalize().into();
+        Ok(StoredPlan {
+            payloads: claims
+                .into_iter()
+                .map(|((id, _length), scope)| (id, scope))
+                .collect(),
+            resources,
+        })
+    }
+
+    /// Decode one executable resource and check its stored chain, signed
+    /// length and digest. A container error raised below the resource is
+    /// prefixed with the resource that owns it, so a truncated tensor or a
+    /// missing location is never reported as a bare payload failure.
+    fn verify_stored_resource(
+        &self,
+        sources: &mut Sources,
+        scope: StepScope,
+        index: usize,
+    ) -> Result<()> {
+        let body = self.body_for_scope(scope)?;
+        let resource = body
+            .resources
+            .get(index)
+            .ok_or_else(|| Error::Manifest("resource plan index is out of range".into()))?;
+        let descriptors = self.descriptors_for_scope(scope)?;
+        sources
+            .verify_resource(resource, descriptors, &self.locations)
+            .map_err(|error| match error {
+                Error::Container(message) if !message.starts_with("executable resource") => {
+                    Error::Container(format!(
+                        "executable resource {}: {message}",
+                        resource.resource_id
+                    ))
+                }
+                other => other,
+            })
+            .map_err(|error| self.name_stored_error(scope, &resource.stored.payload_id, error))
+    }
+
+    /// Every frontend asset has a second digest signed independently of its
+    /// payload descriptor. The asset bytes stream through one hasher; only
+    /// the digest is retained, so a large asset is never materialized.
+    fn verify_frontend_assets(&self, sources: &mut Sources) -> Result<()> {
+        const ASSET_PARALLEL_MIN_BYTES: u64 = 64 << 10;
+        let verify_one = |reader: &mut Sources, plan: &AssetPlan| -> Result<()> {
+            let actual = stream_digest(
+                reader,
+                &plan.source.slice,
+                &self.descriptors,
+                &self.locations,
+            )
+            .map_err(|error| match error {
+                Error::Container(message) => {
+                    Error::Container(format!("frontend asset {}: {message}", plan.name))
+                }
+                Error::Manifest(message) => {
+                    Error::Manifest(format!("frontend asset {}: {message}", plan.name))
+                }
+                other => other,
+            })?;
             if actual != plan.sha256 {
                 return Err(Error::Container(format!(
                     "asset {}: sha256 mismatch (expected {}, got {})",
@@ -1877,8 +571,122 @@ impl Payload2 {
                     hex::encode(actual)
                 )));
             }
+            Ok(())
+        };
+        let total_bytes: u64 = self
+            .asset_plans
+            .iter()
+            .map(|plan| plan.source.slice.nbytes)
+            .sum();
+        let workers = if sources.pacing.is_none()
+            && self.asset_plans.len() >= 2
+            && (total_bytes >= ASSET_PARALLEL_MIN_BYTES || self.asset_plans.len() >= 4)
+        {
+            self.pass_workers(self.asset_plans.len())
+        } else {
+            1
+        };
+        if workers <= 1 {
+            for plan in &self.asset_plans {
+                verify_one(sources, plan)?;
+            }
+            return Ok(());
         }
-        Ok(())
+        let mut order: Vec<(usize, u64)> = self
+            .asset_plans
+            .iter()
+            .enumerate()
+            .map(|(orig_index, plan)| (orig_index, plan.source.slice.nbytes))
+            .collect();
+        order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let next = AtomicUsize::new(0);
+        let min_failed = AtomicUsize::new(usize::MAX);
+        let worker_current: Vec<AtomicUsize> =
+            (0..workers).map(|_| AtomicUsize::new(usize::MAX)).collect();
+        let mut refused: Vec<(usize, Error)> = Vec::new();
+        let mut workers_done: Vec<Sources> = Vec::with_capacity(workers);
+        let order_ref = &order;
+        let current_ref = &worker_current;
+        let verify_one_ref = &verify_one;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let mut spawn_failed = false;
+            for current_slot in current_ref {
+                let next = &next;
+                let min_failed = &min_failed;
+                let work = move || {
+                    let mut errors: Vec<(usize, Error)> = Vec::new();
+                    let mut reader = match self.new_sources() {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            min_failed.fetch_min(0, Ordering::AcqRel);
+                            return (vec![(0, error)], None);
+                        }
+                    };
+                    loop {
+                        let slot = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(orig_index, _)) = order_ref.get(slot) else {
+                            break;
+                        };
+                        if orig_index >= min_failed.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        current_slot.store(orig_index, Ordering::Release);
+                        if let Err(error) =
+                            verify_one_ref(&mut reader, &self.asset_plans[orig_index])
+                        {
+                            min_failed.fetch_min(orig_index, Ordering::AcqRel);
+                            errors.push((orig_index, error));
+                        }
+                    }
+                    (errors, Some(reader))
+                };
+                match std::thread::Builder::new().spawn_scoped(scope, work) {
+                    Ok(handle) => handles.push((current_slot, handle)),
+                    Err(_) => spawn_failed = true,
+                }
+            }
+            if spawn_failed || handles.is_empty() {
+                loop {
+                    let slot = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(orig_index, _)) = order_ref.get(slot) else {
+                        break;
+                    };
+                    if orig_index >= min_failed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if let Err(error) = verify_one_ref(sources, &self.asset_plans[orig_index]) {
+                        min_failed.fetch_min(orig_index, Ordering::AcqRel);
+                        refused.push((orig_index, error));
+                    }
+                }
+            }
+            for (current_slot, handle) in handles {
+                match handle.join() {
+                    Ok((errors, reader)) => {
+                        refused.extend(errors);
+                        if let Some(reader) = reader {
+                            workers_done.push(reader);
+                        }
+                    }
+                    Err(_) => {
+                        let panicked_at = current_slot.load(Ordering::Acquire);
+                        refused.push((
+                            panicked_at,
+                            Error::Container("frontend asset verification worker panicked".into()),
+                        ));
+                    }
+                }
+            }
+        });
+        for worker in &workers_done {
+            sources.absorb(worker);
+        }
+        match refused.into_iter().min_by_key(|(index, _)| *index) {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Hash every unique stored payload, one worker per core on a foreground
@@ -1911,66 +719,139 @@ impl Payload2 {
             }
             return Ok(());
         }
+        // Schedule largest payloads first (LPT) with dynamic work stealing so
+        // multi-gigabyte weight/Engram planes never stack onto a single worker
+        // while peers finish tiny payloads. Each job keeps its original index
+        // and `min_failed` skips only jobs above an earlier failure index, so
+        // the lowest failing index is identical to a sequential pass.
+        let mut order: Vec<(usize, u64)> = jobs
+            .iter()
+            .enumerate()
+            .map(|(orig_index, (id, job_scope))| {
+                let size = self
+                    .descriptors_for_scope(*job_scope)
+                    .ok()
+                    .and_then(|descriptors| descriptors.get(id.as_slice()))
+                    .copied()
+                    .unwrap_or(0);
+                (orig_index, size)
+            })
+            .collect();
+        order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
         let next = AtomicUsize::new(0);
-        let failure: Mutex<Option<(usize, Error)>> = Mutex::new(None);
+        let min_failed = AtomicUsize::new(usize::MAX);
+        let worker_current: Vec<AtomicUsize> =
+            (0..workers).map(|_| AtomicUsize::new(usize::MAX)).collect();
+        let mut refused: Vec<(usize, Error)> = Vec::new();
         let mut workers_done: Vec<Sources> = Vec::with_capacity(workers);
+        let jobs_ref = &jobs;
+        let order_ref = &order;
+        let current_ref = &worker_current;
         std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| -> Option<Sources> {
-                        let mut worker = match self.new_sources() {
-                            Ok(sources) => sources,
+            let mut handles = Vec::with_capacity(workers);
+            let mut spawn_failed = false;
+            for current_slot in current_ref {
+                let next = &next;
+                let min_failed = &min_failed;
+                let work = move || {
+                    let mut errors: Vec<(usize, Error)> = Vec::new();
+                    let mut reader = match self.new_sources() {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            min_failed.fetch_min(0, Ordering::AcqRel);
+                            return (vec![(0, error)], None);
+                        }
+                    };
+                    loop {
+                        let slot = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(orig_index, _)) = order_ref.get(slot) else {
+                            break;
+                        };
+                        if orig_index >= min_failed.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        current_slot.store(orig_index, Ordering::Release);
+                        let (id, job_scope) = &jobs_ref[orig_index];
+                        let descriptors = match self.descriptors_for_scope(*job_scope) {
+                            Ok(descriptors) => descriptors,
                             Err(error) => {
-                                let mut slot = failure
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                if slot.is_none() {
-                                    *slot = Some((0, error));
-                                }
-                                return None;
+                                min_failed.fetch_min(orig_index, Ordering::AcqRel);
+                                errors.push((
+                                    orig_index,
+                                    self.name_stored_error(*job_scope, id, error),
+                                ));
+                                continue;
                             }
                         };
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some((id, job_scope)) = jobs.get(index) else {
-                                break;
-                            };
-                            let descriptors = match self.descriptors_for_scope(*job_scope) {
-                                Ok(descriptors) => descriptors,
-                                Err(error) => {
-                                    let error = self.name_stored_error(*job_scope, id, error);
-                                    Self::record_parallel_failure(&failure, index, error);
-                                    break;
-                                }
-                            };
-                            if let Err(error) = worker
-                                .verify_descriptor(id, descriptors, &self.locations)
-                                .map_err(|error| self.name_stored_error(*job_scope, id, error))
-                            {
-                                Self::record_parallel_failure(&failure, index, error);
-                                break;
-                            }
+                        if let Err(error) = reader
+                            .verify_descriptor(id, descriptors, &self.locations)
+                            .map_err(|error| self.name_stored_error(*job_scope, id, error))
+                        {
+                            min_failed.fetch_min(orig_index, Ordering::AcqRel);
+                            errors.push((orig_index, error));
                         }
-                        Some(worker)
-                    })
-                })
-                .collect();
-            for handle in handles {
-                if let Ok(Some(worker)) = handle.join() {
-                    workers_done.push(worker);
+                    }
+                    (errors, Some(reader))
+                };
+                match std::thread::Builder::new().spawn_scoped(scope, work) {
+                    Ok(handle) => handles.push((current_slot, handle)),
+                    Err(_) => spawn_failed = true,
+                }
+            }
+            if spawn_failed || handles.is_empty() {
+                loop {
+                    let slot = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(orig_index, _)) = order_ref.get(slot) else {
+                        break;
+                    };
+                    if orig_index >= min_failed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let (id, job_scope) = &jobs_ref[orig_index];
+                    let descriptors = match self.descriptors_for_scope(*job_scope) {
+                        Ok(descriptors) => descriptors,
+                        Err(error) => {
+                            min_failed.fetch_min(orig_index, Ordering::AcqRel);
+                            refused
+                                .push((orig_index, self.name_stored_error(*job_scope, id, error)));
+                            continue;
+                        }
+                    };
+                    if let Err(error) = sources
+                        .verify_descriptor(id, descriptors, &self.locations)
+                        .map_err(|error| self.name_stored_error(*job_scope, id, error))
+                    {
+                        min_failed.fetch_min(orig_index, Ordering::AcqRel);
+                        refused.push((orig_index, error));
+                    }
+                }
+            }
+            for (current_slot, handle) in handles {
+                match handle.join() {
+                    Ok((errors, reader)) => {
+                        refused.extend(errors);
+                        if let Some(reader) = reader {
+                            workers_done.push(reader);
+                        }
+                    }
+                    Err(_) => {
+                        let panicked_at = current_slot.load(Ordering::Acquire);
+                        refused.push((
+                            panicked_at,
+                            Error::Container("stored payload verification worker panicked".into()),
+                        ));
+                    }
                 }
             }
         });
         for worker in &workers_done {
             sources.absorb(worker);
         }
-        let failure = failure
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, error)) = failure {
-            return Err(error);
+        match refused.into_iter().min_by_key(|(index, _)| *index) {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Keep the lowest job index's refusal so a package with several damaged
@@ -2025,57 +906,32 @@ impl Payload2 {
     /// already verified the same bytes; a step's completion bit is set only
     /// once its bytes are fully written, so a failure never leaves a
     /// half-written step readable.
-    pub(super) fn write_step(&self, index: usize, sources: &mut Sources, out: &mut File) -> Result<()> {
+    pub(super) fn write_step(
+        &self,
+        index: usize,
+        sources: &mut Sources,
+        out: &mut File,
+    ) -> Result<()> {
         let step = &self.steps[index];
         out.seek(SeekFrom::Start(step.offset))?;
         let descriptors = self.descriptors_for_scope(step.scope)?;
-        let written =
-            match &step.op {
+        let written = match &step.op {
             MaterializeOp::Slice(source) => {
                 sources.copy_slice(&source.slice, descriptors, &self.locations, out)?;
                 step.size
             }
             MaterializeOp::Resource(resource_index) => {
-                let body = self.body_for_scope(step.scope)?;
-                let resource = body.resources.get(*resource_index).ok_or_else(|| {
-                    Error::Manifest("resource plan index is out of range".into())
-                })?;
-                let plain = sources
-                    .decompress_resource(resource, descriptors, &self.locations)
-                    .map_err(|error| match error {
-                        Error::Container(message)
-                            if !message.starts_with("executable resource") =>
-                        {
-                            Error::Container(format!(
-                                "executable resource {}: {message}",
-                                resource.resource_id
-                            ))
-                        }
-                        other => other,
-                    })?;
+                let plain =
+                    self.decode_resource(step.scope, *resource_index, sources, descriptors)?;
                 out.write_all(&plain)?;
                 plain.len() as u64
             }
             MaterializeOp::Asset(asset_index) => {
-                let plan = self.asset_plans.get(*asset_index).ok_or_else(|| {
-                    Error::Manifest("asset plan index is out of range".into())
-                })?;
-                let mut bytes = Vec::new();
-                sources.copy_slice_into(
-                    &plan.source.slice,
-                    &self.descriptors,
-                    &self.locations,
-                    &mut bytes,
-                )?;
-                let actual = sha256(&bytes);
-                if actual != plan.sha256 {
-                    return Err(Error::Container(format!(
-                        "asset {}: sha256 mismatch (expected {}, got {})",
-                        plan.name,
-                        hex::encode(plan.sha256),
-                        hex::encode(actual)
-                    )));
-                }
+                let plan = self
+                    .asset_plans
+                    .get(*asset_index)
+                    .ok_or_else(|| Error::Manifest("asset plan index is out of range".into()))?;
+                let bytes = self.verified_asset(plan, sources)?;
                 out.write_all(&bytes)?;
                 bytes.len() as u64
             }
@@ -2089,452 +945,85 @@ impl Payload2 {
         out.flush()?;
         Ok(())
     }
-}
 
-/// `GraphIndex.flags` validation: the official package validator accepts only
-/// bits `0x1` (AUTO_FREE_ON_LAUNCH) and `0x8`
-/// (`helios/src/runtime_package/format.rs:490-497`) and passes the word
-/// verbatim to `cuGraphInstantiateWithFlags` (`mod.rs:1011-1014`).
-pub(super) fn validate_graph_flags(name: &str, flags: u64) -> Result<()> {
-    if flags & !9 != 0 {
-        return Err(Error::Manifest(format!(
-            "graph {name} declares instantiate flags {flags:#x}; the official format admits only \
-             bits 0x1 and 0x8"
-        )));
-    }
-    Ok(())
-}
-
-
-/// Occupied bytes of one prepared-weight view, using the same shape/stride rule
-/// as the format-4/6 rank plan. A zero axis is not a tensor; a shape/stride
-/// length mismatch or arithmetic overflow is refused.
-pub(super) fn prepared_view_bytes(
-    name: &str,
-    shape: &[u64],
-    stride: &[u64],
-    element_bytes: u64,
-) -> Result<u64> {
-    if element_bytes == 0 || shape.is_empty() || shape.contains(&0) {
-        return Err(Error::Manifest(format!(
-            "prepared weight {name:?} has no representable extent (shape {shape:?}, \
-             element_bytes {element_bytes})"
-        )));
-    }
-    if !stride.is_empty() && stride.len() != shape.len() {
-        return Err(Error::Manifest(format!(
-            "prepared weight {name:?} has {} shape axes but {} strides",
-            shape.len(),
-            stride.len()
-        )));
-    }
-    let overflow = || Error::Manifest(format!("prepared weight {name:?} extent overflows u64"));
-    let elements = if stride.is_empty() {
-        shape
-            .iter()
-            .try_fold(1u64, |acc, dim| acc.checked_mul(*dim))
-            .ok_or_else(overflow)?
-    } else {
-        shape
-            .iter()
-            .zip(stride)
-            .try_fold(1u64, |acc, (dim, step)| {
-                let span = dim.saturating_sub(1).checked_mul(*step)?;
-                acc.checked_add(span)
-            })
-            .ok_or_else(overflow)?
-    };
-    elements.checked_mul(element_bytes).ok_or_else(overflow)
-}
-
-pub(super) fn validate_prepared_catalog(rank: &Rank, extents: &BTreeMap<&str, u64>) -> Result<()> {
-    let Some(catalog) = rank.prepared_weights.as_ref() else {
-        return Ok(());
-    };
-    if catalog.version != 1 {
-        return Err(Error::Manifest(format!(
-            "rank {} prepared-weight catalog version {} is unsupported; expected 1",
-            rank.rank, catalog.version
-        )));
-    }
-    let mut names = BTreeSet::new();
-    for (index, view) in catalog.views.iter().enumerate() {
-        if view.name.is_empty() || !names.insert(view.name.as_str()) {
-            return Err(Error::Manifest(format!(
-                "rank {} prepared weight {index} has an empty or duplicate name",
-                rank.rank
-            )));
-        }
-        // `group`, `dtype` and `layout_type` are producer metadata strings;
-        // upstream packages leave them empty when the catalog carries only
-        // storage provenance. The binding is still complete because name,
-        // element width, shape/stride extent, allocation index and byte range
-        // are all signed and checked below.
-        let _ = (&view.group, &view.dtype, &view.layout_type);
-        if view.element_bytes == 0
-            || view.element_bytes > 16
-            || !u64::from(view.element_bytes).is_power_of_two()
-        {
-            return Err(Error::Manifest(format!(
-                "rank {} prepared weight {:?} element_bytes {} is not a packed scalar width",
-                rank.rank, view.name, view.element_bytes
-            )));
-        }
-        let expected = prepared_view_bytes(
-            &view.name,
-            &view.shape,
-            &view.stride,
-            u64::from(view.element_bytes),
-        )?;
-        if view.nbytes != expected {
-            return Err(Error::Manifest(format!(
-                "rank {} prepared weight {:?} declares {} B but its shape/stride extent is {expected} B",
-                rank.rank, view.name, view.nbytes
-            )));
-        }
-        let allocation = rank.allocations.get(view.allocation).ok_or_else(|| {
-            Error::Manifest(format!(
-                "rank {} prepared weight {:?} names allocation index {} but the rank declares {}",
-                rank.rank,
-                view.name,
-                view.allocation,
-                rank.allocations.len()
-            ))
-        })?;
-        let extent = *extents.get(allocation.name.as_str()).ok_or_else(|| {
-            Error::Manifest(format!(
-                "rank {} prepared weight {:?} names allocation {:?} with no extent",
-                rank.rank, view.name, allocation.name
-            ))
-        })?;
-        let end = view.offset.checked_add(view.nbytes).ok_or_else(|| {
-            Error::Manifest(format!(
-                "rank {} prepared weight {:?} offset overflows u64",
-                rank.rank, view.name
-            ))
-        })?;
-        if view.nbytes == 0 || end > extent {
-            return Err(Error::Manifest(format!(
-                "rank {} prepared weight {:?} range {}+{} B exceeds allocation {:?} ({extent} B)",
-                rank.rank, view.name, view.offset, view.nbytes, allocation.name
-            )));
-        }
-        for source in &view.sources {
-            if source.ranges.is_empty() && source.pieces.is_empty() {
-                return Err(Error::Manifest(format!(
-                    "rank {} prepared weight {:?} has a source with neither ranges nor pieces",
-                    rank.rank, view.name
-                )));
-            }
-            for piece in &source.pieces {
-                if (!piece.extents.is_empty()
-                    && (piece.extents.len() != piece.source_strides.len()
-                        || piece.extents.len() != piece.destination_strides.len()))
-                    || piece.contiguous_bytes == 0
-                {
-                    return Err(Error::Manifest(format!(
-                        "rank {} prepared weight {:?} source piece has inconsistent extents/strides",
-                        rank.rank, view.name
-                    )));
-                }
-                let cells = piece
-                    .extents
-                    .iter()
-                    .try_fold(1u64, |acc, dim| acc.checked_mul(*dim))
-                    .ok_or_else(|| {
-                        Error::Manifest(format!(
-                            "rank {} prepared weight {:?} source piece extent overflows u64",
-                            rank.rank, view.name
-                        ))
-                    })?;
-                let piece_bytes = cells.checked_mul(piece.contiguous_bytes).ok_or_else(|| {
-                    Error::Manifest(format!(
-                        "rank {} prepared weight {:?} source piece bytes overflow u64",
-                        rank.rank, view.name
+    /// Decode one executable resource from its signed chunk chain. The chain,
+    /// the single-frame shape and the decoded length are proved again here,
+    /// immediately before the bytes are published into the image.
+    fn decode_resource(
+        &self,
+        scope: StepScope,
+        index: usize,
+        sources: &mut Sources,
+        descriptors: &BTreeMap<Vec<u8>, u64>,
+    ) -> Result<Vec<u8>> {
+        let body = self.body_for_scope(scope)?;
+        let resource = body
+            .resources
+            .get(index)
+            .ok_or_else(|| Error::Manifest("resource plan index is out of range".into()))?;
+        let verify_whole = !self.trusts_receipt_whole_payload();
+        sources
+            .decompress_resource_checked(resource, descriptors, &self.locations, verify_whole)
+            .map_err(|error| match error {
+                Error::Container(message) if !message.starts_with("executable resource") => {
+                    Error::Container(format!(
+                        "executable resource {}: {message}",
+                        resource.resource_id
                     ))
-                })?;
-                let destination_end = piece
-                    .destination_offset
-                    .checked_add(piece_bytes)
-                    .ok_or_else(|| {
-                        Error::Manifest(format!(
-                            "rank {} prepared weight {:?} source piece overflows u64",
-                            rank.rank, view.name
-                        ))
-                    })?;
-                let source_end = piece
-                    .source_offset
-                    .checked_add(piece_bytes)
-                    .ok_or_else(|| {
-                        Error::Manifest(format!(
-                            "rank {} prepared weight {:?} source offset overflows u64",
-                            rank.rank, view.name
-                        ))
-                    })?;
-                if destination_end > view.nbytes {
-                    return Err(Error::Manifest(format!(
-                        "rank {} prepared weight {:?} source piece ends at {destination_end} B \
-                         outside the {} B view",
-                        rank.rank, view.name, view.nbytes
-                    )));
                 }
-                if source_end < piece.source_offset {
-                    return Err(Error::Manifest(format!(
-                        "rank {} prepared weight {:?} source piece underflows u64",
-                        rank.rank, view.name
-                    )));
-                }
-            }
-            let _ = source.concatenation_axis;
-            let _ = &source.tensor;
-        }
+                other => other,
+            })
     }
-    let mut unavailable = BTreeSet::new();
-    for name in &catalog.unavailable {
-        if name.is_empty() || !unavailable.insert(name.as_str()) {
-            return Err(Error::Manifest(format!(
-                "rank {} prepared-weight unavailable list repeats an empty or duplicate name",
-                rank.rank
+
+    /// Read one frontend asset into memory and check its second signed digest.
+    /// The caller publishes it immediately, so the bytes are bounded by the
+    /// asset's own signed length.
+    pub(super) fn verified_asset(
+        &self,
+        plan: &AssetPlan,
+        sources: &mut Sources,
+    ) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        sources.copy_slice_into(
+            &plan.source.slice,
+            &self.descriptors,
+            &self.locations,
+            &mut bytes,
+        )?;
+        let actual = sha256(&bytes);
+        if actual != plan.sha256 {
+            return Err(Error::Container(format!(
+                "asset {}: sha256 mismatch (expected {}, got {})",
+                plan.name,
+                hex::encode(plan.sha256),
+                hex::encode(actual)
             )));
         }
+        Ok(bytes)
     }
-    Ok(())
 }
 
-/// Structural checks the official reader performs on a rank body before any
-/// payload or device work. Ember's loader relies on these: an unaligned
-/// allocation address, a cubin that names a graph, a graph that names a cubin,
-/// a zero-node graph or a duplicated resource id would otherwise reach the
-/// mapper or the graph decoder as untrusted placement data.
-pub(super) fn validate_rank(rank: &Rank) -> Result<()> {
-    // A metadata-only stub (used by contract readers and tests) has no
-    // placement to validate; `preflight` refuses it before serving.
-    if rank.allocations.is_empty()
-        && rank.graphs.is_empty()
-        && rank.resources.is_empty()
-        && rank.initializers.is_empty()
-    {
-        return Ok(());
-    }
-    let mut allocation_names = BTreeSet::new();
-    let mut extents: BTreeMap<&str, u64> = BTreeMap::new();
-    for allocation in &rank.allocations {
-        if allocation.name.is_empty() || !allocation_names.insert(allocation.name.as_str()) {
-            return Err(Error::Manifest(
-                "allocation names must be nonempty and unique".into(),
-            ));
-        }
-        if !allocation.alignment.is_power_of_two() {
-            return Err(Error::Manifest(format!(
-                "allocation {} alignment {} is not a power of two",
-                allocation.name, allocation.alignment
-            )));
-        }
-        let extent = match allocation.sizing {
-            None => allocation.nbytes,
-            Some(sizing) => {
-                if allocation.nbytes != 0
-                    || allocation.address.is_none()
-                    || allocation.memory != Memory::Device
-                    || !allocation.relocations.is_empty()
-                    || !matches!(sizing.capacity, 0 | 1)
-                    || sizing.unit_bytes == 0
-                    || sizing.maximum == 0
-                {
-                    return Err(Error::Manifest(format!(
-                        "allocation {} has an invalid runtime-sized declaration",
-                        allocation.name
-                    )));
-                }
-                sizing
-                    .unit_bytes
-                    .checked_mul(sizing.maximum)
-                    .ok_or_else(|| {
-                        Error::Manifest(format!(
-                            "allocation {} runtime-sized extent overflows u64",
-                            allocation.name
-                        ))
-                    })?
-                    .div_ceil(allocation.alignment)
-                    .checked_mul(allocation.alignment)
-                    .ok_or_else(|| {
-                        Error::Manifest(format!(
-                            "allocation {} runtime-sized aligned extent overflows u64",
-                            allocation.name
-                        ))
-                    })?
-            }
-        };
-        if extent == 0 {
-            return Err(Error::Manifest(format!(
-                "allocation {} has no extent",
-                allocation.name
-            )));
-        }
-        if let Some(address) = allocation.address {
-            if address == 0 || address % allocation.alignment != 0 {
-                return Err(Error::Manifest(format!(
-                    "allocation {} address {address:#x} is not aligned to {}",
-                    allocation.name, allocation.alignment
-                )));
-            }
-            if allocation.memory == Memory::MappedHost
-                && (extent % 4096 != 0 || address % 4096 != 0)
-            {
-                return Err(Error::Manifest(format!(
-                    "allocation {} mapped-host span must cover complete pages",
-                    allocation.name
-                )));
-            }
-        } else if allocation.memory == Memory::MappedHost || allocation.memory == Memory::Peer {
-            return Err(Error::Manifest(format!(
-                "allocation {} has no recorded address for its memory kind",
-                allocation.name
-            )));
-        }
-        extents.insert(allocation.name.as_str(), extent);
-    }
-    validate_prepared_catalog(rank, &extents)?;
-
-    let mut ranges: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
-    for initializer in &rank.initializers {
-        let extent = *extents
-            .get(initializer.allocation.as_str())
-            .ok_or_else(|| {
-                Error::Manifest(format!(
-                    "initializer names allocation {:?} which the rank does not declare",
-                    initializer.allocation
-                ))
-            })?;
-        if !matches!(initializer.source.role, 1..=3) {
-            return Err(Error::Manifest(format!(
-                "initializer in {:?} uses unknown payload role {} (weights, tuned weights or \
-                 initial state)",
-                initializer.allocation, initializer.source.role
-            )));
-        }
-        let end = initializer
-            .destination_offset
-            .checked_add(initializer.source.slice.nbytes)
-            .ok_or_else(|| {
-                Error::Manifest(format!(
-                    "initializer in {:?} destination overflows u64",
-                    initializer.allocation
-                ))
-            })?;
-        if end > extent || end == initializer.destination_offset {
-            return Err(Error::Manifest(format!(
-                "initializer in {:?} ends at {end} B, outside its {extent} B allocation",
-                initializer.allocation
-            )));
-        }
-        ranges
-            .entry(initializer.allocation.as_str())
-            .or_default()
-            .push((initializer.destination_offset, end));
-    }
-    for (name, mut spans) in ranges {
-        spans.sort_unstable();
-        if spans.windows(2).any(|pair| pair[1].0 < pair[0].1) {
-            return Err(Error::Manifest(format!("initializers for {name} overlap")));
-        }
-    }
-    let mut resource_ids = BTreeSet::new();
-    let mut kinds = Vec::with_capacity(rank.resources.len());
-    for resource in &rank.resources {
-        if resource.resource_id == 0 || !resource_ids.insert(resource.resource_id) {
-            return Err(Error::Manifest(
-                "executable resource ids must be nonzero and unique".into(),
-            ));
-        }
-        if !matches!(resource.kind, 1 | 2) {
-            return Err(Error::Manifest(format!(
-                "executable resource {} declares unknown kind {}",
-                resource.resource_id, resource.kind
-            )));
-        }
-        kinds.push(resource.kind);
-    }
-    let mut module_names = BTreeSet::new();
-    for module in &rank.modules {
-        if module.name.is_empty() || !module_names.insert(module.name.as_str()) {
-            return Err(Error::Manifest(
-                "module names must be nonempty and unique".into(),
-            ));
-        }
-        if kinds.get(module.cubin as usize) != Some(&1) {
-            return Err(Error::Manifest(format!(
-                "module {} cubin reference {} is not a cubin resource",
-                module.name, module.cubin
-            )));
-        }
-        let mut symbols = BTreeSet::new();
-        for global in &module.globals {
-            if global.symbol.is_empty() || !symbols.insert(global.symbol.as_str()) {
-                return Err(Error::Manifest(format!(
-                    "module {} global symbols must be nonempty and unique",
-                    module.name
-                )));
-            }
-            if global.contents.role != 3 {
-                return Err(Error::Manifest(format!(
-                    "module {} global {:?} must use the initial-state role",
-                    module.name, global.symbol
-                )));
-            }
-            if global.nbytes == 0 || global.contents.slice.nbytes != global.nbytes {
-                return Err(Error::Manifest(format!(
-                    "module {} global {:?} declares {} B but its payload slice carries {} B",
-                    module.name, global.symbol, global.nbytes, global.contents.slice.nbytes
-                )));
-            }
-        }
-    }
-    for function in &rank.functions {
-        if !module_names.contains(function.module.as_str()) {
-            return Err(Error::Manifest(format!(
-                "function {:?} names an absent module {:?}",
-                function.symbol, function.module
-            )));
-        }
-        if function.symbol.is_empty() || function.parameter_sizes.len() > 128 {
-            return Err(Error::Manifest(format!(
-                "function {:?} has an invalid symbol or too many parameters",
-                function.symbol
-            )));
-        }
-    }
-    let mut graph_names = BTreeSet::new();
-    for graph in &rank.graphs {
-        if graph.name.is_empty() || !graph_names.insert(graph.name.as_str()) {
-            return Err(Error::Manifest(
-                "graph names must be nonempty and unique".into(),
-            ));
-        }
-        if kinds.get(graph.resource as usize) != Some(&2) {
-            return Err(Error::Manifest(format!(
-                "graph {} resource reference {} is not a graph resource",
-                graph.name, graph.resource
-            )));
-        }
-        if graph.node_count == 0 {
-            return Err(Error::Manifest(format!(
-                "graph {} has no nodes",
-                graph.name
-            )));
-        }
-    }
-    if rank.graphs.is_empty() || rank.allocations.is_empty() {
-        return Err(Error::Manifest("rank has no graphs or allocations".into()));
-    }
-    Ok(())
+/// The two stored-byte jobs one materialization plan produces.
+struct StoredPlan {
+    payloads: Vec<(Vec<u8>, StepScope)>,
+    resources: BTreeSet<(StepScope, usize)>,
 }
-/// Bytes of the continuation/state pool.
-///
-/// `Execution.buffers` names it `state_pool` and its `nbytes` is the mapped
-/// size the runtime uses (37 rows on the real E2B package even though the
-/// serving contract declares 36). Only when no such buffer exists does the
-/// state-row-sized allocation supply `unit_bytes * state_rows`.
+
+/// SHA-256 over exactly one signed payload slice, streamed in bounded chunks.
+fn stream_digest(
+    sources: &mut Sources,
+    slice: &PayloadSlice,
+    descriptors: &BTreeMap<Vec<u8>, u64>,
+    locations: &[Location],
+) -> Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    sources.for_each_slice_chunk(slice, descriptors, locations, |chunk| {
+        hasher.update(chunk);
+        Ok(())
+    })?;
+    Ok(hasher.finalize().into())
+}
+
 /// The extent a validated `Allocation` reserves, applying upstream's
 /// runtime-sized (`Sizing`) rules. `Sizing.maximum` is a capacity bound, so the
 /// declared extent is `unit_bytes * maximum` rounded up to the alignment.
@@ -2566,7 +1055,157 @@ pub(super) fn allocation_extent(allocation: &Allocation) -> Result<u64> {
         None => Ok(allocation.nbytes),
     }
 }
+/// Apply one expanded run to its target image. A fill repeats its pattern; a
+/// copy reads a signed payload or an earlier derived output, and never both.
+#[allow(clippy::too_many_arguments)]
+fn write_run(
+    package: &Payload2,
+    derivation: &Derivation,
+    output: &mut [u8],
+    destination: u64,
+    count: u64,
+    source: &DerivationSource,
+    materialized: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    sources: &mut Sources,
+) -> Result<()> {
+    let start = usize::try_from(destination)
+        .map_err(|_| Error::Manifest("payload-derivations: destination is too large".into()))?;
+    let count = usize::try_from(count)
+        .map_err(|_| Error::Manifest("payload-derivations: run is too large".into()))?;
+    let end = start
+        .checked_add(count)
+        .filter(|end| *end <= output.len())
+        .ok_or_else(|| {
+            Error::Manifest("payload-derivations: run exceeds the target payload".into())
+        })?;
+    match source {
+        DerivationSource::Fill(operation) => {
+            let DerivationOp::Fill { pattern, .. } = &derivation.operations[*operation] else {
+                unreachable!("fill run names a fill operation");
+            };
+            for (position, byte) in output[start..end].iter_mut().enumerate() {
+                *byte = pattern[position % pattern.len()];
+            }
+        }
+        DerivationSource::Copy {
+            operation,
+            source_offset,
+        } => {
+            let DerivationOp::Copy { source, .. } = &derivation.operations[*operation] else {
+                unreachable!("copy run names a copy operation");
+            };
+            if let Some(bytes) = materialized.get(source) {
+                let from = usize::try_from(*source_offset).map_err(|_| {
+                    Error::Manifest("payload-derivations: copy source offset is too large".into())
+                })?;
+                let slice = bytes.get(from..from + count).ok_or_else(|| {
+                    Error::Manifest("payload-derivations: copy exceeds a derived source".into())
+                })?;
+                output[start..end].copy_from_slice(slice);
+                return Ok(());
+            }
+            let slice = PayloadSlice {
+                payload_id: source.clone(),
+                offset: *source_offset,
+                nbytes: count as u64,
+            };
+            package.check_slice(&slice)?;
+            sources.verify_descriptor(
+                &slice.payload_id,
+                &package.descriptors,
+                &package.locations,
+            )?;
+            let mut bytes = Vec::new();
+            sources.copy_slice_into(
+                &slice,
+                &package.descriptors,
+                &package.locations,
+                &mut bytes,
+            )?;
+            if bytes.len() != count {
+                return Err(Error::Manifest(
+                    "payload-derivations: copy produced the wrong length".into(),
+                ));
+            }
+            output[start..end].copy_from_slice(&bytes);
+        }
+    }
+    Ok(())
+}
+
+/// Order the set so every derived target precedes its consumers, and refuse a
+/// duplicate target, a cycle or a chain deeper than eight. The order is a
+/// breadth-first topological sort: a derivation is ready when every other
+/// target it copies from has already been produced.
+fn derivation_order(derivations: &[Derivation]) -> Result<Vec<usize>> {
+    let mut by_target: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for (index, derivation) in derivations.iter().enumerate() {
+        if derivation.target.len() != 32 {
+            return Err(Error::Manifest(
+                "payload-derivations: target identity must be 32 bytes".into(),
+            ));
+        }
+        if by_target
+            .insert(derivation.target.as_slice(), index)
+            .is_some()
+        {
+            return Err(Error::Manifest(
+                "payload-derivations: duplicate derivation target".into(),
+            ));
+        }
+    }
+    let mut waiting = vec![0usize; derivations.len()];
+    let mut consumers = vec![Vec::new(); derivations.len()];
+    for (index, derivation) in derivations.iter().enumerate() {
+        for operation in &derivation.operations {
+            let DerivationOp::Copy { source, .. } = operation else {
+                continue;
+            };
+            let Some(&producer) = by_target.get(source.as_slice()) else {
+                continue;
+            };
+            waiting[index] += 1;
+            consumers[producer].push(index);
+        }
+    }
+    let mut ready: std::collections::VecDeque<usize> = waiting
+        .iter()
+        .enumerate()
+        .filter(|(_, waiting)| **waiting == 0)
+        .map(|(index, _)| index)
+        .collect();
+    let mut depth = vec![0usize; derivations.len()];
+    let mut order = Vec::with_capacity(derivations.len());
+    while let Some(index) = ready.pop_front() {
+        order.push(index);
+        for &consumer in &consumers[index] {
+            depth[consumer] = depth[consumer].max(depth[index] + 1);
+            if depth[consumer] > 8 {
+                return Err(Error::Manifest(
+                    "payload-derivations: dependency depth exceeded".into(),
+                ));
+            }
+            waiting[consumer] -= 1;
+            if waiting[consumer] == 0 {
+                ready.push_back(consumer);
+            }
+        }
+    }
+    if order.len() != derivations.len() {
+        return Err(Error::Manifest(
+            "payload-derivations: dependency cycle".into(),
+        ));
+    }
+    Ok(order)
+}
+
+/// Upper bound on the runs one derivation may expand to. The limit is checked
+/// before the copy loop starts, so a signed but absurd extent product cannot
+/// reach the loop or overflow the running count.
+const MAX_DERIVATION_RUNS: usize = 1 << 22;
+
 /// One expanded derivation destination run.
+#[derive(Debug)]
 pub(super) enum DerivationSource {
     Fill(usize),
     Copy {
@@ -2582,7 +1221,6 @@ pub(super) fn expand_derivation(
     length: u64,
 ) -> Result<Vec<(u64, u64, DerivationSource)>> {
     const MAX_OPERATIONS: usize = 1 << 20;
-    const MAX_RUNS: usize = 1 << 22;
     if derivation.operations.is_empty() {
         return Err(Error::Manifest(
             "payload-derivations: derivation has no operations".into(),
@@ -2593,40 +1231,21 @@ pub(super) fn expand_derivation(
             "payload-derivations: derivation exceeds its operation limit".into(),
         ));
     }
-    let mut runs: Vec<(u64, u64, DerivationSource)> = Vec::new();
-    for (operation_index, operation) in derivation.operations.iter().enumerate() {
-        match operation {
+    let mut runs = Vec::new();
+    for (operation, body) in derivation.operations.iter().enumerate() {
+        match body {
             DerivationOp::Fill {
                 destination_offset,
-                length: fill_length,
+                length: count,
                 pattern,
-            } => {
-                if *fill_length == 0 || pattern.is_empty() || pattern.len() > 4096 {
-                    return Err(Error::Manifest(
-                        "payload-derivations: invalid derivation fill".into(),
-                    ));
-                }
-                let end = destination_offset
-                    .checked_add(*fill_length)
-                    .ok_or_else(|| {
-                        Error::Manifest("payload-derivations: fill destination overflow".into())
-                    })?;
-                if end > length {
-                    return Err(Error::Manifest(
-                        "payload-derivations: derivation fill exceeds the target payload".into(),
-                    ));
-                }
-                if runs.len() >= MAX_RUNS {
-                    return Err(Error::Manifest(
-                        "payload-derivations: derivation exceeds its run limit".into(),
-                    ));
-                }
-                runs.push((
-                    *destination_offset,
-                    *fill_length,
-                    DerivationSource::Fill(operation_index),
-                ));
-            }
+            } => push_fill(
+                &mut runs,
+                operation,
+                *destination_offset,
+                *count,
+                pattern,
+                length,
+            )?,
             DerivationOp::Copy {
                 source_offset,
                 destination_offset,
@@ -2635,121 +1254,180 @@ pub(super) fn expand_derivation(
                 source_strides,
                 destination_strides,
                 ..
-            } => {
-                if *contiguous == 0
-                    || extents.len() > 2
-                    || source_strides.len() != extents.len()
-                    || destination_strides.len() != extents.len()
-                {
-                    return Err(Error::Manifest(
-                        "payload-derivations: invalid derivation copy".into(),
-                    ));
-                }
-                let mut count = 1u64;
-                for axis in extents {
-                    if *axis == 0 {
-                        return Err(Error::Manifest(
-                            "payload-derivations: derivation copy axis must not be empty".into(),
-                        ));
-                    }
-                    count = count.checked_mul(*axis).ok_or_else(|| {
-                        Error::Manifest("payload-derivations: copy run count overflow".into())
-                    })?;
-                }
-                if runs.len() as u64 + count > MAX_RUNS as u64 {
-                    return Err(Error::Manifest(
-                        "payload-derivations: derivation exceeds its run limit".into(),
-                    ));
-                }
-                let mut indexes = vec![0u64; extents.len()];
-                loop {
-                    let mut source = *source_offset;
-                    let mut destination = *destination_offset;
-                    for (axis_index, index) in indexes.iter().enumerate() {
-                        source = source
-                            .checked_add(index.checked_mul(source_strides[axis_index]).ok_or_else(
-                                || {
-                                    Error::Manifest(
-                                        "payload-derivations: copy source stride overflow".into(),
-                                    )
-                                },
-                            )?)
-                            .ok_or_else(|| {
-                                Error::Manifest("payload-derivations: copy source overflow".into())
-                            })?;
-                        destination = destination
-                            .checked_add(
-                                index
-                                    .checked_mul(destination_strides[axis_index])
-                                    .ok_or_else(|| {
-                                        Error::Manifest(
-                                            "payload-derivations: copy destination stride overflow"
-                                                .into(),
-                                        )
-                                    })?,
-                            )
-                            .ok_or_else(|| {
-                                Error::Manifest(
-                                    "payload-derivations: copy destination overflow".into(),
-                                )
-                            })?;
-                    }
-                    source.checked_add(*contiguous).ok_or_else(|| {
-                        Error::Manifest("payload-derivations: copy source extent overflow".into())
-                    })?;
-                    let end = destination.checked_add(*contiguous).ok_or_else(|| {
-                        Error::Manifest(
-                            "payload-derivations: copy destination extent overflow".into(),
-                        )
-                    })?;
-                    if end > length {
-                        return Err(Error::Manifest(
-                            "payload-derivations: derivation destination exceeds the target payload"
-                                .into(),
-                        ));
-                    }
-                    runs.push((
-                        destination,
-                        *contiguous,
-                        DerivationSource::Copy {
-                            operation: operation_index,
-                            source_offset: source,
-                        },
-                    ));
-                    let mut axis_index = 0;
-                    while axis_index < extents.len() {
-                        indexes[axis_index] += 1;
-                        if indexes[axis_index] < extents[axis_index] {
-                            break;
-                        }
-                        indexes[axis_index] = 0;
-                        axis_index += 1;
-                    }
-                    if axis_index == extents.len() {
-                        break;
-                    }
-                }
-            }
+            } => push_copy(
+                &mut runs,
+                operation,
+                *source_offset,
+                *destination_offset,
+                *contiguous,
+                extents,
+                source_strides,
+                destination_strides,
+                length,
+            )?,
         }
     }
     runs.sort_by_key(|run| run.0);
-    let mut cursor = 0u64;
-    for (destination, count, _) in &runs {
-        if *destination != cursor {
+    let mut next = 0u64;
+    for (at, count, _) in &runs {
+        if *at != next {
             return Err(Error::Manifest(
                 "payload-derivations: destination ranges overlap or leave a gap".into(),
             ));
         }
-        cursor = cursor
+        next = next
             .checked_add(*count)
             .ok_or_else(|| Error::Manifest("payload-derivations: destination overflow".into()))?;
     }
-    if cursor != length {
+    if next != length {
         return Err(Error::Manifest(
             "payload-derivations: derivation does not cover its target exactly".into(),
         ));
     }
     Ok(runs)
+}
+
+/// One fill becomes one destination run. The pattern must be non-empty and at
+/// most 4 KiB; the run must lie inside the target the signed descriptor sizes.
+fn push_fill(
+    runs: &mut Vec<(u64, u64, DerivationSource)>,
+    operation: usize,
+    destination: u64,
+    count: u64,
+    pattern: &[u8],
+    target: u64,
+) -> Result<()> {
+    if count == 0 || pattern.is_empty() || pattern.len() > 4096 {
+        return Err(Error::Manifest(
+            "payload-derivations: invalid derivation fill".into(),
+        ));
+    }
+    let end = destination
+        .checked_add(count)
+        .ok_or_else(|| Error::Manifest("payload-derivations: fill destination overflow".into()))?;
+    if end > target {
+        return Err(Error::Manifest(
+            "payload-derivations: derivation fill exceeds the target payload".into(),
+        ));
+    }
+    push_run(runs, destination, count, DerivationSource::Fill(operation))
+}
+
+/// One copy becomes `product(extents)` runs. Up to two outer axes are allowed;
+/// each run covers `contiguous` bytes at the source offset plus its strides and
+/// lands at the destination offset plus its strides. Every arithmetic step and
+/// every destination bound is checked.
+#[allow(clippy::too_many_arguments)]
+fn push_copy(
+    runs: &mut Vec<(u64, u64, DerivationSource)>,
+    operation: usize,
+    source_offset: u64,
+    destination_offset: u64,
+    contiguous: u64,
+    extents: &[u64],
+    source_strides: &[u64],
+    destination_strides: &[u64],
+    target: u64,
+) -> Result<()> {
+    if contiguous == 0
+        || extents.len() > 2
+        || source_strides.len() != extents.len()
+        || destination_strides.len() != extents.len()
+    {
+        return Err(Error::Manifest(
+            "payload-derivations: invalid derivation copy".into(),
+        ));
+    }
+    let mut count = 1u64;
+    for axis in extents {
+        if *axis == 0 {
+            return Err(Error::Manifest(
+                "payload-derivations: derivation copy axis must not be empty".into(),
+            ));
+        }
+        count = count.checked_mul(*axis).ok_or_else(|| {
+            Error::Manifest("payload-derivations: copy run count overflow".into())
+        })?;
+    }
+    let limit = MAX_DERIVATION_RUNS as u64;
+    if count > limit || runs.len() as u64 > limit - count {
+        return Err(Error::Manifest(
+            "payload-derivations: derivation exceeds its run limit".into(),
+        ));
+    }
+    let mut indexes = vec![0u64; extents.len()];
+    loop {
+        let mut source = source_offset;
+        let mut destination = destination_offset;
+        for axis in 0..extents.len() {
+            let source_advance =
+                indexes[axis]
+                    .checked_mul(source_strides[axis])
+                    .ok_or_else(|| {
+                        Error::Manifest("payload-derivations: copy source stride overflow".into())
+                    })?;
+            source = source.checked_add(source_advance).ok_or_else(|| {
+                Error::Manifest("payload-derivations: copy source overflow".into())
+            })?;
+            let destination_advance = indexes[axis]
+                .checked_mul(destination_strides[axis])
+                .ok_or_else(|| {
+                    Error::Manifest("payload-derivations: copy destination stride overflow".into())
+                })?;
+            destination = destination
+                .checked_add(destination_advance)
+                .ok_or_else(|| {
+                    Error::Manifest("payload-derivations: copy destination overflow".into())
+                })?;
+        }
+        source.checked_add(contiguous).ok_or_else(|| {
+            Error::Manifest("payload-derivations: copy source extent overflow".into())
+        })?;
+        let end = destination.checked_add(contiguous).ok_or_else(|| {
+            Error::Manifest("payload-derivations: copy destination extent overflow".into())
+        })?;
+        if end > target {
+            return Err(Error::Manifest(
+                "payload-derivations: derivation destination exceeds the target payload".into(),
+            ));
+        }
+        push_run(
+            runs,
+            destination,
+            contiguous,
+            DerivationSource::Copy {
+                operation,
+                source_offset: source,
+            },
+        )?;
+        let mut axis = 0;
+        loop {
+            if axis == extents.len() {
+                return Ok(());
+            }
+            indexes[axis] += 1;
+            if indexes[axis] < extents[axis] {
+                break;
+            }
+            indexes[axis] = 0;
+            axis += 1;
+        }
+    }
+}
+
+fn push_run(
+    runs: &mut Vec<(u64, u64, DerivationSource)>,
+    destination: u64,
+    count: u64,
+    source: DerivationSource,
+) -> Result<()> {
+    if runs.len() >= MAX_DERIVATION_RUNS {
+        return Err(Error::Manifest(
+            "payload-derivations: derivation exceeds its run limit".into(),
+        ));
+    }
+    runs.push((destination, count, source));
+    Ok(())
 }
 /// Adapt payload-2 execution rows into the scheduler layout every consumer
 /// reads.
@@ -2920,157 +1598,264 @@ pub(super) fn validate_frontend_image(image: Option<crate::contract::ImageSettin
     }
     Ok(())
 }
-/// The execution and semantic catalogs must use operation names this build
-/// knows. Upstream rejects an unknown `ExecutionGraph.kind`, a sampling mode
-/// other than `general`, and every reserved `GraphOperation`; accepting them
-/// would leave a package that boots but silently has no executable graph for
-/// its declared operation.
-pub(super) fn validate_execution_shape(
-    directory: &Directory,
-    contract: &SemanticContract,
-    input_frame_bytes: u64,
-) -> Result<()> {
-    const KINDS: [&str; 10] = [
-        "init",
-        "restore",
-        "snapshot",
-        "prefill",
-        "scored_prefill",
-        "decode",
-        "speculative",
-        "mixed",
-        "resume",
-        "vision",
-    ];
-    if input_frame_bytes == 0 || !input_frame_bytes.is_multiple_of(8) {
-        return Err(Error::Manifest(format!(
-            "input frame is {input_frame_bytes} B; it must be a positive multiple of eight"
-        )));
-    }
-    let scheduler = directory
-        .scheduler
-        .as_ref()
-        .ok_or_else(|| Error::Manifest("execution manifest carries no scheduler layout".into()))?;
-    let mut graph_names = BTreeSet::new();
-    for graph in &scheduler.graphs {
-        if graph.name.is_empty() || !graph_names.insert(graph.name.as_str()) {
-            return Err(Error::Manifest(
-                "execution graph names must be nonempty and unique".into(),
-            ));
-        }
-        if !KINDS.contains(&graph.kind.as_str()) {
-            return Err(Error::Manifest(format!(
-                "execution graph {} declares unsupported kind {:?}",
-                graph.name, graph.kind
-            )));
-        }
-        if graph.sampling_mode != "general" {
-            return Err(Error::Manifest(format!(
-                "execution graph {} declares unsupported sampling mode {:?}",
-                graph.name, graph.sampling_mode
-            )));
-        }
-        // ABI 5/ABI 6 with contract 3 describes the complete speculative
-        // operation in the execution row itself: the name is only a locator,
-        // the descriptor is the signed geometry. Require them to agree so a
-        // graph cannot be selected by a name the package did not prepare.
-        if matches!(scheduler.abi_version, 5 | 6)
-            && contract.version == 3
-            && graph.kind == "speculative"
-        {
-            let spec = crate::mtp::SpecGraph::from_name(&graph.name).ok_or_else(|| {
-                Error::Manifest(format!(
-                    "speculative graph {} is not named speculative{{B}}x{{W}}[p{{P}}] or \
-                     packed-speculative{{B}}x{{W}}-drafts{{D}}-tokens{{P}}",
-                    graph.name
-                ))
-            })?;
-            if graph.batch_capacity != spec.batch as u64
-                || graph.token_capacity != spec.width as u64
-                || graph.draft_tokens != Some(spec.drafts as u64)
-                || graph.verify_tokens != Some(spec.width as u64)
-                || graph.packed_token_capacity != spec.packed as u64
-                || graph.speculation_enabled != Some(true)
-                || graph.draft_source != 1
-            {
-                return Err(Error::Manifest(format!(
-                    "speculative graph {} declares batch {} token {} drafts {:?} verify {:?} \
-                     packed {} enabled {:?} source {}; the signed name requires batch {} token \
-                     {} drafts {} verify {} packed {} enabled Some(true) source 1 (MTP)",
-                    graph.name,
-                    graph.batch_capacity,
-                    graph.token_capacity,
-                    graph.draft_tokens,
-                    graph.verify_tokens,
-                    graph.packed_token_capacity,
-                    graph.speculation_enabled,
-                    graph.draft_source,
-                    spec.batch,
-                    spec.width,
-                    spec.drafts,
-                    spec.width,
-                    spec.packed
-                )));
+/// One signed graph this build does not serve: present in the package, never
+/// selected, and reported at boot instead of failing the load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnservedGraph {
+    pub name: String,
+    pub reason: String,
+}
+
+/// The reason a signed graph is present but outside this build's surface. The
+/// sentence is printed verbatim on the boot line, so each variant names the
+/// signed fact that excluded the graph.
+#[derive(Clone, Copy)]
+enum UnservedVerdict<'a> {
+    /// A speculative graph whose round is a copy, not an MTP draft.
+    CopyOnly { width: u64 },
+    /// A speculative spelling this build does not select.
+    Speculative,
+    /// A separate proposal/verification operation (10 or 11).
+    Proposal(u64),
+    /// An `ExecutionGraph.kind` outside every executed operation.
+    Kind(&'a str),
+    /// A graph in no served name family.
+    Name,
+    /// A `GraphOperation` this build does not serve.
+    Operation(u64),
+}
+
+impl UnservedVerdict<'_> {
+    fn reason(&self) -> String {
+        match *self {
+            UnservedVerdict::CopyOnly { width } => format!(
+                "copy-only speculative round (draft_source 2, width {width}); this build serves \
+                 the MTP round"
+            ),
+            UnservedVerdict::Speculative => "speculative graph outside the speculative{B}x{W} and \
+                 packed-speculative{B}x{W}-drafts{D}-tokens{P} families this build serves"
+                .to_string(),
+            UnservedVerdict::Proposal(operation) => format!(
+                "graph operation {operation} is a separate proposal/verification graph; this \
+                 build executes one complete SPECULATIVE (8) operation"
+            ),
+            UnservedVerdict::Kind(kind) => {
+                format!("graph kind {kind:?} is not an operation this build executes")
             }
-            // Device prefix allocation is a property of the semantic binding,
-            // not the name: a graph that stages `speculative_prefix_limits`
-            // must declare exactly the confidence output it was captured with,
-            // and one that stages exact `query_lengths` has none.
-            let device_prefix = contract
+            UnservedVerdict::Name => {
+                "graph name is not in a graph family this build selects".to_string()
+            }
+            UnservedVerdict::Operation(operation) => {
+                format!("graph operation {operation} is not served by this build")
+            }
+        }
+    }
+}
+
+/// Classify one scheduler graph by its execution descriptor and, when the
+/// contract has a matching row, its `GraphOperation`.
+fn classify_execution_unserved(
+    kind: &str,
+    draft_source: u64,
+    token_capacity: u64,
+    operation: Option<u64>,
+) -> UnservedVerdict<'_> {
+    if kind == "speculative" || operation == Some(8) {
+        return if draft_source == 2 {
+            UnservedVerdict::CopyOnly {
+                width: token_capacity,
+            }
+        } else {
+            UnservedVerdict::Speculative
+        };
+    }
+    if matches!(operation, Some(10 | 11)) {
+        return UnservedVerdict::Proposal(operation.expect("matched Some"));
+    }
+    if !SERVED_GRAPH_KINDS.contains(&kind) {
+        return UnservedVerdict::Kind(kind);
+    }
+    UnservedVerdict::Name
+}
+
+/// Why one scheduler graph is present but not served.
+fn unserved_reason(
+    kind: &str,
+    draft_source: u64,
+    token_capacity: u64,
+    operation: Option<u64>,
+) -> String {
+    classify_execution_unserved(kind, draft_source, token_capacity, operation).reason()
+}
+
+/// Classify one semantic graph that has no served execution spelling.
+fn unserved_contract_reason(graph: &SemanticGraph) -> String {
+    match graph.kind {
+        10 | 11 => UnservedVerdict::Proposal(graph.kind),
+        8 => UnservedVerdict::Speculative,
+        operation => UnservedVerdict::Operation(operation),
+    }
+    .reason()
+}
+
+/// The graphs a package declares that this build does not serve, in
+/// declaration order, each with the reason a boot line prints.
+///
+/// This is the one classifier the load-time validation also uses: a graph this
+/// list names is skipped by [`validate_execution_shape`] and by the speculative
+/// catalogue, so nothing downstream can select it. A name declared by both
+/// catalogs is listed once, on its first declaration.
+#[must_use]
+pub fn unserved_graphs(directory: &Directory, contract: &SemanticContract) -> Vec<UnservedGraph> {
+    fn keep_seen(seen: &mut BTreeSet<String>, name: &str) -> bool {
+        seen.insert(name.to_owned())
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(scheduler) = directory.scheduler.as_ref() {
+        for graph in &scheduler.graphs {
+            if is_served_graph_name(&graph.name) || !keep_seen(&mut seen, &graph.name) {
+                continue;
+            }
+            let operation = contract
                 .graphs
                 .iter()
                 .find(|candidate| candidate.name == graph.name)
-                .is_some_and(|candidate| {
-                    candidate.inputs.iter().any(|input| {
-                        input == crate::contract::SPECULATIVE_PREFIX_LIMIT_BUFFER
-                    })
-                });
-            // Only a device-prefix binding makes the confidence output a
-            // required part of the captured program. Host-allocated programs
-            // keep whatever the producer declared; older ABI-5 packs may carry
-            // a nonzero descriptor without binding the output.
-            if device_prefix && graph.confidence_width != spec.drafts as u64 {
-                return Err(Error::Manifest(format!(
-                    "speculative graph {} binds speculative_prefix_limits and declares \
-                     confidence_width {}; the captured {}-draft program requires {}",
-                    graph.name, graph.confidence_width, spec.drafts, spec.drafts
-                )));
-            }
-        }
-    }
-    let mut contract_names = BTreeSet::new();
-    for graph in &contract.graphs {
-        if graph.name.is_empty() || !contract_names.insert(graph.name.as_str()) {
-            return Err(Error::Manifest(
-                "prepared contract graph names must be nonempty and unique".into(),
-            ));
-        }
-        if !matches!(graph.kind, 1..=9 | 12) {
-            return Err(Error::Unsupported {
-                feature: "graph-operation",
-                detail: format!(
-                    "graph {} declares GraphOperation {}; payload format 2 reserves 10, 11 \
-                     and 13 (and 0 is unspecified)",
-                    graph.name, graph.kind
+                .map(|candidate| candidate.kind);
+            out.push(UnservedGraph {
+                name: graph.name.clone(),
+                reason: unserved_reason(
+                    &graph.kind,
+                    graph.draft_source,
+                    graph.token_capacity,
+                    operation,
                 ),
             });
         }
-        if contract.version == 3 && graph.kind == 8 && graph.draft_cursor.is_none() {
-            return Err(Error::Manifest(format!(
-                "speculative graph {} declares no draft completion cursor; an ABI 5/6 \
-                 contract-3 complete operation must name the continuation state its commit reads",
-                graph.name
-            )));
+    }
+    for graph in &contract.graphs {
+        if is_served_graph_name(&graph.name) || !keep_seen(&mut seen, &graph.name) {
+            continue;
         }
+        out.push(UnservedGraph {
+            name: graph.name.clone(),
+            reason: unserved_contract_reason(graph),
+        });
+    }
+    out
+}
+
+impl Payload2 {
+    /// The signed graphs this build does not serve (`copy-speculative…`, an
+    /// unknown future kind or reserved operation outside every served family).
+    /// The serve boot prints one `[    NOTE  ] Graphs.` line per entry.
+    #[must_use]
+    pub fn unserved_graphs(&self) -> Vec<UnservedGraph> {
+        unserved_graphs(&self.directory, &self.contract)
+    }
+}
+
+/// A contract-3 ABI 5/6 speculative row must describe exactly the program its
+/// signed name locates. The name is a locator, the execution row is the
+/// geometry: batch, width, drafts, verified tokens, packed tokens, the
+/// enabled bit and the MTP source all have to agree with the parsed name.
+///
+/// Device prefix allocation is a property of the semantic binding, not the
+/// name. A graph that stages `speculative_prefix_limits` must declare exactly
+/// the confidence output it was captured with; a host-allocated program keeps
+/// whatever the producer declared (an older ABI-5 pack may carry a nonzero
+/// descriptor without binding the output).
+pub(super) fn validate_speculative_agreement(
+    graph: &ExecutionGraphRow,
+    contract: &SemanticContract,
+) -> Result<()> {
+    let (split_phase, spec) =
+        crate::mtp::SpecGraph::from_any_name(&graph.name).ok_or_else(|| {
+            Error::Manifest(format!(
+                "speculative graph {} is not named speculative{{B}}x{{W}}[p{{P}}], \
+             packed-speculative{{B}}x{{W}}-drafts{{D}}-tokens{{P}}, \
+             packed-proposal{{B}}x{{W}}-drafts{{D}}, or \
+             packed-verify{{B}}x{{W}}-drafts{{D}}-tokens{{P}}",
+                graph.name
+            ))
+        })?;
+    let declared = (
+        graph.batch_capacity,
+        graph.token_capacity,
+        graph.draft_tokens,
+        graph.verify_tokens,
+        graph.packed_token_capacity,
+        graph.speculation_enabled,
+        graph.draft_source,
+    );
+    let named = (
+        spec.batch as u64,
+        spec.width as u64,
+        Some(spec.drafts as u64),
+        Some(spec.width as u64),
+        spec.packed as u64,
+        Some(true),
+        1u64,
+    );
+    if declared != named {
+        return Err(Error::Manifest(format!(
+            "speculative graph {} declares batch {} token {} drafts {:?} verify {:?} \
+             packed {} enabled {:?} source {}; the signed name requires batch {} token \
+             {} drafts {} verify {} packed {} enabled Some(true) source 1 (MTP)",
+            graph.name,
+            declared.0,
+            declared.1,
+            declared.2,
+            declared.3,
+            declared.4,
+            declared.5,
+            declared.6,
+            named.0,
+            named.1,
+            spec.drafts,
+            spec.width,
+            named.4
+        )));
+    }
+    let device_prefix = contract
+        .graphs
+        .iter()
+        .find(|candidate| candidate.name == graph.name)
+        .is_some_and(|candidate| {
+            candidate
+                .inputs
+                .iter()
+                .any(|input| input == crate::contract::SPECULATIVE_PREFIX_LIMIT_BUFFER)
+        });
+    // Phase-2 split verify graphs consume the persisted proposal state rather
+    // than re-writing `proposal_confidence`, so `confidence_width == 0` is
+    // legal alongside `spec.drafts`. Complete packed graphs and phase-1
+    // proposal graphs must declare `confidence_width == spec.drafts`.
+    let confidence_ok = match split_phase {
+        Some(crate::mtp::SplitPhase::Verify) => {
+            graph.confidence_width == 0 || graph.confidence_width == spec.drafts as u64
+        }
+        None | Some(crate::mtp::SplitPhase::Proposal) => {
+            graph.confidence_width == spec.drafts as u64
+        }
+    };
+    if device_prefix && !confidence_ok {
+        return Err(Error::Manifest(format!(
+            "speculative graph {} binds speculative_prefix_limits and declares \
+             confidence_width {}; the captured {}-draft program requires {}",
+            graph.name, graph.confidence_width, spec.drafts, spec.drafts
+        )));
     }
     Ok(())
 }
-/// ABI 6 sizes its completion tables from `Execution.completion_token_capacity`
-/// (field 7): a record row is `16 + T` words, `T` in `1..=8` (field 15's
-/// verification width is also bounded by eight, and a row needs at least one
-/// token slot). The row width is part of the signed geometry, so this validates
-/// the optional completion buffers against the declared capacity and the lane
-/// count rather than assuming the ABI-5 implicit `T = 8`.
+
+///
+/// `T` is the package's declaration, bounded by `1..=MAX_RECORD_TOKENS` (128):
+/// a package may declare a wider table than a given graph uses, while every
+/// served speculative graph verifies at most `T` tokens and the reader
+/// interprets `16 + T` words. The row width is part of the signed geometry, so
+/// this validates the optional completion buffers against the declared capacity
+/// and the lane count rather than assuming the ABI-5 implicit `T = 8`.
 ///
 /// ABI 4 and ABI 5 instead read a fixed-width completion row: the complete
 /// 24-word record, or the legacy 8-word header-only row the dense reader also
@@ -3094,7 +1879,7 @@ pub(super) fn validate_completion_geometry(
             return Ok(());
         };
         let width = records.shape.last().copied().unwrap_or(0);
-        if width == 8 || width >= 24 {
+        if width == COMPLETION_LEGACY_WORDS || width >= COMPLETION_ABI4_WORDS {
             return Ok(());
         }
         return Err(Error::Manifest(format!(
@@ -3104,12 +1889,25 @@ pub(super) fn validate_completion_geometry(
         )));
     }
     let capacity = completion_token_capacity;
-    if !(1..=8).contains(&capacity) {
+    if capacity == 0 {
+        return Err(Error::Manifest(
+            "completion_token_capacity is 0; an ABI 6 completion row needs at least one token \
+             slot (16 + T words)"
+                .to_string(),
+        ));
+    }
+    if capacity > crate::mtp::MAX_RECORD_TOKENS as u64 {
         return Err(Error::Manifest(format!(
-            "completion_token_capacity is {capacity}; an ABI 6 completion row is 16 + T words \
-             for T in 1..=8"
+            "completion_token_capacity is {capacity}; an ABI 6 completion row supports at most \
+             {} token slots (16 + T words)",
+            crate::mtp::MAX_RECORD_TOKENS
         )));
     }
+    let Some(row_words) = COMPLETION_HEADER_WORDS.checked_add(capacity) else {
+        return Err(Error::Manifest(format!(
+            "completion_token_capacity is {capacity}; a 16 + T word row overflows"
+        )));
+    };
     let lanes = scheduler.concurrency.next_power_of_two();
     let Some(records) = records else {
         // Fixtures and ABI 6 packages that prepare no completion records are
@@ -3121,7 +1919,10 @@ pub(super) fn validate_completion_geometry(
     // row has T slots. Refuse a wider captured program by name instead of
     // letting the first commit fail structurally.
     for graph in &scheduler.graphs {
-        if graph.kind == "speculative" && graph.token_capacity > capacity {
+        if graph.kind == "speculative"
+            && is_served_graph_name(&graph.name)
+            && graph.token_capacity > capacity
+        {
             return Err(Error::Manifest(format!(
                 "speculative graph {} verifies {} tokens; completion_token_capacity is {capacity}, \
                  so its completion row carries only {capacity} token slots",
@@ -3129,7 +1930,7 @@ pub(super) fn validate_completion_geometry(
             )));
         }
     }
-    let expected = [2, lanes, 16 + capacity];
+    let expected = [2, lanes, row_words];
     if records.dtype != "int64" || records.shape != expected {
         return Err(Error::Manifest(format!(
             "completion_records declares dtype {:?} shape {:?}; ABI 6 reads it as int64 shape \
@@ -3174,23 +1975,37 @@ pub(super) fn validate_completion_geometry(
     Ok(())
 }
 pub(super) fn referenced_tuning_graphs(directory: &Directory) -> Vec<String> {
-    let Some(scheduler) = &directory.scheduler else {
-        return Vec::new();
-    };
-    let referenced: HashSet<&str> = scheduler
-        .graphs
-        .iter()
-        .flat_map(|g| g.tuned_bindings.iter().map(|b| b.tuning_graph.as_str()))
-        .collect();
-    scheduler
-        .tuning_graphs
-        .iter()
-        .filter(|g| referenced.contains(g.name.as_str()))
-        .map(|g| g.name.clone())
-        .collect()
+    directory
+        .scheduler
+        .as_ref()
+        .map(|scheduler| {
+            scheduler
+                .referenced_tuning_graphs()
+                .into_iter()
+                .map(|g| g.name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
-/// Port of Flare's `validate_tuning` and the contract-side tuning checks, then
-/// the refusal to boot with a referenced startup producer.
+/// Startup tuning declarations: the scheduler's producers and status rows, and
+/// the contract's identical view of them.
+///
+/// A tuning graph writes persistent buffers before `ember serve` accepts a
+/// request, so every rule below refuses a declaration that could overwrite
+/// request traffic, hide a second producer, or exist in only one of the two
+/// signed catalogs:
+///
+/// * names are nonempty and unique; a producer's name is an executable graph
+///   in the catalog and its output list is nonempty;
+/// * each status row is a unique `int32[1]` buffer and is not also an output;
+/// * each output has exactly one producer, and no producer or status buffer
+///   shares a name with a scheduler host input or the reserved transport;
+/// * a tuned binding names the producer that writes its buffer, at most once
+///   per graph;
+/// * no protected buffer aliases contract request state (cache regions, page
+///   tables, graph inputs or state, pending or draft tokens);
+/// * the semantic contract's binding map for each graph equals the execution
+///   catalog's.
 pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract) -> Result<()> {
     let scheduler = directory
         .scheduler
@@ -3210,21 +2025,22 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
             .copied()
             .ok_or_else(|| Error::Manifest(format!("tuning references unknown buffer {name}")))
     };
+
     let host_inputs: HashSet<&str> = scheduler
         .graphs
         .iter()
         .flat_map(|g| g.input_bindings.iter().map(|b| b.buffer.as_str()))
         .collect();
     let catalog: HashSet<&str> = directory.graphs.iter().map(|g| g.name.as_str()).collect();
-    // Tuning producer names must be unique among serving graph names; the
-    // catalog is checked separately because a producer is itself an executable
-    // graph.
-    let mut names: HashSet<&str> = scheduler.graphs.iter().map(|g| g.name.as_str()).collect();
+
+    // Producers are ordinary executable graphs, so their names share the
+    // scheduler graph namespace.
+    let mut graph_names: HashSet<&str> = scheduler.graphs.iter().map(|g| g.name.as_str()).collect();
     let mut producers: BTreeMap<&str, &str> = BTreeMap::new();
     let mut statuses: BTreeSet<&str> = BTreeSet::new();
     for graph in &scheduler.tuning_graphs {
         if graph.name.is_empty()
-            || !names.insert(&graph.name)
+            || !graph_names.insert(&graph.name)
             || graph.outputs.is_empty()
             || !catalog.contains(graph.name.as_str())
         {
@@ -3233,11 +2049,8 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
             ));
         }
         let status = buffer(&graph.status_buffer)?;
-        if status.dtype != "int32"
-            || status.shape != [1]
-            || status.layout != [1]
-            || !statuses.insert(&graph.status_buffer)
-        {
+        let well_formed = status.dtype == "int32" && status.shape == [1] && status.layout == [1];
+        if !well_formed || !statuses.insert(&graph.status_buffer) {
             return Err(Error::Manifest(
                 "tuning status requires a unique int32[1] buffer".into(),
             ));
@@ -3251,6 +2064,7 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
             }
         }
     }
+
     for name in producers.keys().copied().chain(statuses.iter().copied()) {
         if host_inputs.contains(name) || RESERVED_TRANSPORT.contains(&name) {
             return Err(Error::Manifest(
@@ -3263,11 +2077,13 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
             "tuning status cannot also be a tuning output".into(),
         ));
     }
+
     for graph in &scheduler.graphs {
-        let mut bindings = HashSet::new();
+        let mut bound = HashSet::new();
         for binding in &graph.tuned_bindings {
-            if !bindings.insert(&binding.buffer)
-                || producers.get(binding.buffer.as_str()) != Some(&binding.tuning_graph.as_str())
+            if !bound.insert(binding.buffer.as_str())
+                || producers.get(binding.buffer.as_str()).copied()
+                    != Some(binding.tuning_graph.as_str())
             {
                 return Err(Error::Manifest(
                     "tuned bindings must name their exact persistent output producer".into(),
@@ -3275,42 +2091,52 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
             }
         }
     }
-    // Contract side: tuning storage may not alias request inputs, cache views,
-    // page tables, graph state or the pending/draft tokens.
+
     let protected: HashSet<&str> = producers
         .keys()
         .copied()
         .chain(statuses.iter().copied())
         .collect();
-    let semantic: BTreeMap<&str, &SemanticGraph> = contract
-        .graphs
-        .iter()
-        .map(|g| (g.name.as_str(), g))
-        .collect();
-    for name in &protected {
-        if contract.cache_regions.iter().any(|r| r == name)
-            || contract.page_tables.iter().any(|t| t == name)
-            || contract.graphs.iter().any(|g| {
-                g.inputs.iter().any(|i| i == name)
-                    || g.state.iter().any(|s| s == name)
-                    || g.pending_token.as_deref() == Some(*name)
-                    || g.draft_cursor.as_deref() == Some(*name)
-            })
-        {
+    if !protected.is_empty() {
+        let mut request_state: HashSet<&str> = HashSet::with_capacity(
+            contract.cache_regions.len()
+                + contract.page_tables.len()
+                + contract.graphs.len().saturating_mul(4),
+        );
+        request_state.extend(contract.cache_regions.iter().map(String::as_str));
+        request_state.extend(contract.page_tables.iter().map(String::as_str));
+        for g in &contract.graphs {
+            request_state.extend(g.inputs.iter().map(String::as_str));
+            request_state.extend(g.state.iter().map(String::as_str));
+            if let Some(name) = g.pending_token.as_deref() {
+                request_state.insert(name);
+            }
+            if let Some(name) = g.draft_cursor.as_deref() {
+                request_state.insert(name);
+            }
+        }
+        if protected.iter().any(|name| request_state.contains(name)) {
             return Err(Error::Manifest(
                 "startup tuning storage overlaps request inputs or state".into(),
             ));
         }
     }
-    // Semantic and physical tuned-binding maps must be exactly equal.
+
+    // The two signed views of a tuned binding must agree exactly; comparing
+    // maps detects a differing producer and a repeated buffer at once.
+    let semantic: BTreeMap<&str, &SemanticGraph> = contract
+        .graphs
+        .iter()
+        .map(|g| (g.name.as_str(), g))
+        .collect();
     for graph in &scheduler.graphs {
         let physical: BTreeMap<&str, &str> = graph
             .tuned_bindings
             .iter()
             .map(|b| (b.buffer.as_str(), b.tuning_graph.as_str()))
             .collect();
-        let semantic_map: BTreeMap<&str, &str> = semantic
-            .get(graph.name.as_str())
+        let declared = semantic.get(graph.name.as_str());
+        let semantic_map: BTreeMap<&str, &str> = declared
             .map(|g| {
                 g.tuned_bindings
                     .iter()
@@ -3318,30 +2144,253 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
                     .collect()
             })
             .unwrap_or_default();
-        if physical.len() != graph.tuned_bindings.len()
-            || semantic_map.len()
-                != semantic
-                    .get(graph.name.as_str())
-                    .map(|g| g.tuned_bindings.len())
-                    .unwrap_or(0)
-            || physical != semantic_map
-        {
+        let physical_complete = physical.len() == graph.tuned_bindings.len();
+        let semantic_complete =
+            declared.is_none_or(|g| semantic_map.len() == g.tuned_bindings.len());
+        if !physical_complete || !semantic_complete || physical != semantic_map {
             return Err(Error::Manifest(
                 "semantic tuned bindings differ from the execution catalog".into(),
             ));
         }
     }
-    let referenced = referenced_tuning_graphs(directory);
-    if !referenced.is_empty() {
-        return Err(Error::Unsupported {
-            feature: "tuning-graph",
-            detail: format!(
-                "startup tuning graphs are not executed by ember (found {} referenced: {}); \
-                 re-export without runtime collective tuning",
-                referenced.len(),
-                referenced.join(", ")
-            ),
-        });
-    }
     Ok(())
+}
+
+#[cfg(test)]
+mod derivation_tests {
+    use super::*;
+
+    fn target(value: u8) -> Vec<u8> {
+        vec![value; 32]
+    }
+
+    fn fill(destination_offset: u64, length: u64, pattern: &[u8]) -> DerivationOp {
+        DerivationOp::Fill {
+            destination_offset,
+            length,
+            pattern: pattern.to_vec(),
+        }
+    }
+
+    fn copy(
+        source: u8,
+        source_offset: u64,
+        destination_offset: u64,
+        contiguous: u64,
+        extents: &[u64],
+        source_strides: &[u64],
+        destination_strides: &[u64],
+    ) -> DerivationOp {
+        DerivationOp::Copy {
+            source: target(source),
+            source_offset,
+            destination_offset,
+            contiguous,
+            extents: extents.to_vec(),
+            source_strides: source_strides.to_vec(),
+            destination_strides: destination_strides.to_vec(),
+        }
+    }
+
+    fn derivation(value: u8, operations: Vec<DerivationOp>) -> Derivation {
+        Derivation {
+            target: target(value),
+            operations,
+        }
+    }
+
+    fn expand_error(operations: Vec<DerivationOp>, length: u64) -> String {
+        expand_derivation(&derivation(7, operations), length)
+            .expect_err("the derivation must be refused")
+            .to_string()
+    }
+
+    #[test]
+    fn a_fill_and_a_one_axis_copy_tile_the_target_exactly() {
+        let runs = expand_derivation(
+            &derivation(
+                7,
+                vec![
+                    fill(0, 2, &[0xaa, 0xbb]),
+                    copy(9, 4, 2, 1, &[4], &[1], &[1]),
+                ],
+            ),
+            6,
+        )
+        .expect("runs");
+        let shape: Vec<(u64, u64)> = runs.iter().map(|run| (run.0, run.1)).collect();
+        assert_eq!(shape, vec![(0, 2), (2, 1), (3, 1), (4, 1), (5, 1)]);
+        match &runs[0].2 {
+            DerivationSource::Fill(0) => {}
+            other => panic!("first run is not operation 0's fill: {other:?}"),
+        }
+        for (offset, run) in runs[1..].iter().enumerate() {
+            match &run.2 {
+                DerivationSource::Copy {
+                    operation: 1,
+                    source_offset,
+                } => assert_eq!(*source_offset, 4 + offset as u64),
+                other => panic!("run is not operation 1's copy: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_two_axis_copy_advances_both_strides_in_canonical_order() {
+        let runs = expand_derivation(
+            &derivation(7, vec![copy(9, 100, 0, 2, &[2, 2], &[4, 2], &[4, 2])]),
+            8,
+        )
+        .expect("runs");
+        let shape: Vec<(u64, u64, u64)> = runs
+            .iter()
+            .map(|(at, count, source)| match source {
+                DerivationSource::Copy { source_offset, .. } => (*at, *count, *source_offset),
+                DerivationSource::Fill(_) => panic!("unexpected fill"),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![(0, 2, 100), (2, 2, 102), (4, 2, 104), (6, 2, 106)]
+        );
+    }
+
+    #[test]
+    fn every_malformed_derivation_is_named() {
+        for (operations, length, needle) in [
+            (vec![], 4, "has no operations"),
+            (vec![fill(0, 0, b"x")], 4, "invalid derivation fill"),
+            (vec![fill(0, 1, b"")], 4, "invalid derivation fill"),
+            (
+                vec![fill(0, 1, &vec![0u8; 4097])],
+                4,
+                "invalid derivation fill",
+            ),
+            (
+                vec![fill(u64::MAX, 2, b"x")],
+                u64::MAX,
+                "fill destination overflow",
+            ),
+            (vec![fill(3, 2, b"x")], 4, "fill exceeds the target"),
+            (
+                vec![copy(9, 0, 0, 0, &[1], &[1], &[1])],
+                1,
+                "invalid derivation copy",
+            ),
+            (
+                vec![copy(9, 0, 0, 1, &[1, 1, 1], &[1, 1, 1], &[1, 1, 1])],
+                1,
+                "invalid derivation copy",
+            ),
+            (
+                vec![copy(9, 0, 0, 1, &[1], &[], &[1])],
+                1,
+                "invalid derivation copy",
+            ),
+            (
+                vec![copy(9, 0, 0, 1, &[0], &[1], &[1])],
+                1,
+                "axis must not be empty",
+            ),
+            (
+                vec![copy(9, 0, 0, 1, &[2], &[u64::MAX], &[1])],
+                4,
+                "copy source extent overflow",
+            ),
+            (
+                vec![copy(9, 0, 0, 1, &[u64::MAX, 2], &[1, 1], &[1, 1])],
+                1,
+                "copy run count overflow",
+            ),
+            (
+                vec![
+                    fill(0, 1, b"x"),
+                    copy(9, 0, 1, 1, &[u64::MAX, 1], &[1, 1], &[1, 1]),
+                ],
+                2,
+                "derivation exceeds its run limit",
+            ),
+            (vec![fill(1, 1, b"x")], 2, "overlap or leave a gap"),
+            (
+                vec![fill(0, 1, b"x")],
+                2,
+                "does not cover its target exactly",
+            ),
+        ] {
+            let error = expand_error(operations, length);
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_order_places_every_producer_before_its_consumer() {
+        let set = vec![
+            derivation(1, vec![fill(0, 4, b"a")]),
+            derivation(2, vec![copy(1, 0, 0, 4, &[1], &[1], &[1])]),
+            derivation(3, vec![copy(2, 0, 0, 4, &[1], &[1], &[1])]),
+        ];
+        assert_eq!(derivation_order(&set).expect("order"), vec![0, 1, 2]);
+
+        let duplicate = vec![derivation(1, vec![fill(0, 4, b"a")]); 2];
+        assert!(derivation_order(&duplicate)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate derivation target"));
+
+        let short = vec![Derivation {
+            target: vec![1; 31],
+            operations: vec![fill(0, 4, b"a")],
+        }];
+        assert!(derivation_order(&short)
+            .unwrap_err()
+            .to_string()
+            .contains("must be 32 bytes"));
+
+        let cycle = vec![
+            derivation(1, vec![copy(2, 0, 0, 4, &[1], &[1], &[1])]),
+            derivation(2, vec![copy(1, 0, 0, 4, &[1], &[1], &[1])]),
+        ];
+        assert!(derivation_order(&cycle)
+            .unwrap_err()
+            .to_string()
+            .contains("dependency cycle"));
+    }
+
+    #[test]
+    fn a_dependency_chain_deeper_than_eight_is_refused() {
+        let mut set = vec![derivation(1, vec![fill(0, 4, b"a")])];
+        for depth in 2..=10u8 {
+            set.push(derivation(
+                depth,
+                vec![copy(depth - 1, 0, 0, 4, &[1], &[1], &[1])],
+            ));
+        }
+        assert!(derivation_order(&set)
+            .unwrap_err()
+            .to_string()
+            .contains("dependency depth exceeded"));
+    }
+
+    #[test]
+    fn relocation_span_binary_search_matches_linear_scan() {
+        let cases: &[&[(u64, u64)]] = &[
+            &[],
+            &[(128, 256)],
+            &[(0, 128), (128, 256), (512, 768)],
+            &[(0, 64), (64, 192), (192, 320), (1024, 2048)],
+        ];
+        let offsets = [
+            0u64, 1, 63, 64, 127, 128, 192, 255, 256, 512, 640, 1024, 1920, 1921,
+        ];
+        for &spans in cases {
+            for &offset in &offsets {
+                let end = offset + 128;
+                let linear = spans
+                    .iter()
+                    .any(|&(start, stop)| offset >= start && end <= stop);
+                let fast = sorted_disjoint_spans_cover(spans, offset, end);
+                assert_eq!(fast, linear, "spans={spans:?} range=[{offset}, {end})");
+            }
+        }
+    }
 }

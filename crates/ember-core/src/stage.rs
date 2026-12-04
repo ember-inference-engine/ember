@@ -284,7 +284,31 @@ pub fn token_layout(
     if images.iter().any(|image| image.row_major().is_some()) {
         return row_major_token_layout(tokens, images, image_token, positions_start);
     }
-    let mut out = TokenLayout::default();
+    let n = tokens.len();
+    if images.is_empty() {
+        let start = positions_start as i64;
+        let mut positions = Vec::with_capacity(n.saturating_mul(3));
+        for k in 0..n {
+            let p = start + k as i64;
+            positions.push(p);
+            positions.push(p);
+            positions.push(p);
+        }
+        return TokenLayout {
+            positions,
+            features: vec![-1; n],
+            left: vec![0; n],
+            right: vec![0; n],
+            next_position: start + n as i64,
+        };
+    }
+    let mut out = TokenLayout {
+        positions: Vec::with_capacity(n.saturating_mul(3)),
+        features: Vec::with_capacity(n),
+        left: Vec::with_capacity(n),
+        right: Vec::with_capacity(n),
+        next_position: 0,
+    };
     let mut runs = 0usize;
     // A linear-position front end (Gemma) gives every image token its own position
     // instead of an mRoPE (t, t+y, t+x) triple over a patch grid.
@@ -358,6 +382,214 @@ pub fn token_layout(
     out
 }
 
+/// Compute only the `[win_start, win_end)` slice of [`token_layout`]`(prompt, images, image_token, 0)`
+/// without allocating full-prompt position/feature/context vectors.
+///
+/// Once every image in `images` has been passed before `win_start`, the
+/// remaining prefix before `win_start` is pure text and advances in O(1),
+/// avoiding O(N^2 / chunk) layout work across long multimodal prefill ladders.
+#[must_use]
+pub fn token_layout_window(
+    prompt: &[u32],
+    images: &[crate::vision::VisionInputs],
+    image_token: u32,
+    win_start: usize,
+    win_end: usize,
+) -> TokenLayout {
+    let start = win_start.min(prompt.len());
+    let end = win_end.min(prompt.len());
+    if start == 0 && end == prompt.len() {
+        return token_layout(prompt, images, image_token, 0);
+    }
+    let win_len = end.saturating_sub(start);
+    if images.iter().any(|image| image.row_major().is_some()) {
+        return row_major_token_layout_window(prompt, images, image_token, start, end);
+    }
+    if images.is_empty() || win_len == 0 {
+        let s = start as i64;
+        let mut positions = Vec::with_capacity(win_len.saturating_mul(3));
+        for k in 0..win_len {
+            let p = s + k as i64;
+            positions.extend_from_slice(&[p, p, p]);
+        }
+        return TokenLayout {
+            positions,
+            features: vec![-1; win_len],
+            left: vec![0; win_len],
+            right: vec![0; win_len],
+            next_position: end as i64,
+        };
+    }
+    let mut out = TokenLayout {
+        positions: Vec::with_capacity(win_len.saturating_mul(3)),
+        features: Vec::with_capacity(win_len),
+        left: Vec::with_capacity(win_len),
+        right: Vec::with_capacity(win_len),
+        next_position: end as i64,
+    };
+    let linear = images
+        .first()
+        .is_some_and(|img| img.positions == crate::vision::ImagePositions::Linear);
+    let mut runs = 0usize;
+    let mut cursor = 0i64;
+    let mut feature_base = 0i32;
+    let mut i = 0usize;
+    while i < end {
+        if runs >= images.len() {
+            // Every image has been consumed: all remaining tokens are plain text.
+            if i < start {
+                cursor += (start - i) as i64;
+                i = start;
+            }
+            let rem = end - i;
+            for k in 0..rem {
+                let p = cursor + k as i64;
+                out.positions.extend_from_slice(&[p, p, p]);
+            }
+            out.features.resize(out.features.len() + rem, -1);
+            out.left.resize(out.left.len() + rem, 0);
+            out.right.resize(out.right.len() + rem, 0);
+            break;
+        }
+        if prompt[i] == image_token {
+            let run_start = i;
+            while i < prompt.len() && prompt[i] == image_token {
+                i += 1;
+            }
+            let run_end = i;
+            let len = run_end - run_start;
+            let img = &images[runs];
+            let (grid_w, grid_h) = ((img.width / 32) as i64, (img.height / 32) as i64);
+            let t = cursor;
+            if run_end > start {
+                let published = img.published_features;
+                let k_lo = start.saturating_sub(run_start);
+                let k_hi = end.min(run_end) - run_start;
+                let grid_w_pos = grid_w.max(1);
+                for k in k_lo..k_hi {
+                    if linear {
+                        let p = t + k as i64;
+                        out.positions.extend_from_slice(&[p, p, p]);
+                    } else {
+                        let (y, x) = (k as i64 / grid_w_pos, k as i64 % grid_w_pos);
+                        out.positions.extend_from_slice(&[t, t + y, t + x]);
+                    }
+                    out.features.push(if (k as u32) < published {
+                        feature_base + k as i32
+                    } else {
+                        -1
+                    });
+                    out.left.push(k as i64);
+                    out.right.push((len - 1 - k) as i64);
+                }
+            }
+            cursor += if linear {
+                len as i64
+            } else {
+                grid_w.max(grid_h)
+            };
+            feature_base += len as i32;
+            runs += 1;
+        } else {
+            if i >= start {
+                out.positions.extend_from_slice(&[cursor, cursor, cursor]);
+                out.features.push(-1);
+                out.left.push(0);
+                out.right.push(0);
+            }
+            cursor += 1;
+            i += 1;
+        }
+    }
+    out
+}
+
+fn row_major_token_layout_window(
+    tokens: &[u32],
+    images: &[crate::vision::VisionInputs],
+    image_token: u32,
+    start: usize,
+    end: usize,
+) -> TokenLayout {
+    let win_len = end.saturating_sub(start);
+    let mut out = TokenLayout {
+        positions: Vec::with_capacity(win_len.saturating_mul(3)),
+        features: Vec::with_capacity(win_len),
+        left: Vec::with_capacity(win_len),
+        right: Vec::with_capacity(win_len),
+        next_position: end as i64,
+    };
+    let Ok(spans) = image_spans(tokens, images, image_token) else {
+        for pos in start..end {
+            let p = pos as i64;
+            out.positions.extend_from_slice(&[p, p, p]);
+        }
+        out.features.resize(win_len, -1);
+        out.left.resize(win_len, 0);
+        out.right.resize(win_len, 0);
+        return out;
+    };
+    let mut feature_base = 0i32;
+    let mut at = 0usize;
+    for (index, span) in spans.iter().enumerate() {
+        if at >= end {
+            break;
+        }
+        let text_lo = at.max(start);
+        let text_hi = span.start.min(end);
+        if text_hi > text_lo {
+            let count = text_hi - text_lo;
+            for pos in text_lo..text_hi {
+                let p = pos as i64;
+                out.positions.extend_from_slice(&[p, p, p]);
+            }
+            out.features.resize(out.features.len() + count, -1);
+            out.left.resize(out.left.len() + count, 0);
+            out.right.resize(out.right.len() + count, 0);
+        }
+        let image = &images[index];
+        let len = span.end - span.start;
+        if span.end > start && span.start < end {
+            let published = image.published_features.min(image.image_tokens);
+            let k_lo = start.saturating_sub(span.start);
+            let k_hi = end.min(span.end) - span.start;
+            let mut feature = 0u32;
+            for &tok in &tokens[span.start..span.start + k_lo] {
+                if tok == image_token && feature < published {
+                    feature += 1;
+                }
+            }
+            for k in k_lo..k_hi {
+                let p = (span.start + k) as i64;
+                out.positions.extend_from_slice(&[p, p, p]);
+                let ordinal = if tokens[span.start + k] == image_token && feature < published {
+                    feature += 1;
+                    feature_base + (feature as i32 - 1)
+                } else {
+                    -1
+                };
+                out.features.push(ordinal);
+                out.left.push(k as i64);
+                out.right.push((len - 1 - k) as i64);
+            }
+        }
+        feature_base += image.image_tokens as i32;
+        at = span.end;
+    }
+    if at < end {
+        let text_lo = at.max(start);
+        let count = end - text_lo;
+        for pos in text_lo..end {
+            let p = pos as i64;
+            out.positions.extend_from_slice(&[p, p, p]);
+        }
+        out.features.resize(out.features.len() + count, -1);
+        out.left.resize(out.left.len() + count, 0);
+        out.right.resize(out.right.len() + count, 0);
+    }
+    out
+}
+
 /// The layout for a DeepSeek V4.1 prompt. A row-major span is not a run: its
 /// feature tokens are separated by newline delimiters, and the feature ordinal
 /// advances only on feature tokens. The delimiters keep their own embeddings
@@ -368,7 +600,14 @@ fn row_major_token_layout(
     image_token: u32,
     positions_start: usize,
 ) -> TokenLayout {
-    let mut out = TokenLayout::default();
+    let n = tokens.len();
+    let mut out = TokenLayout {
+        positions: Vec::with_capacity(n.saturating_mul(3)),
+        features: Vec::with_capacity(n),
+        left: Vec::with_capacity(n),
+        right: Vec::with_capacity(n),
+        next_position: 0,
+    };
     let mut cursor = positions_start as i64;
     let Ok(spans) = image_spans(tokens, images, image_token) else {
         // The request seam validates this before staging. If a synthetic
@@ -601,13 +840,22 @@ impl Default for RequestFrame {
 }
 
 fn i32s(v: &[i32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    v.iter()
+        .map(|x| x.to_le_bytes())
+        .collect::<Vec<[u8; 4]>>()
+        .into_flattened()
 }
 fn i64s(v: &[i64]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    v.iter()
+        .map(|x| x.to_le_bytes())
+        .collect::<Vec<[u8; 8]>>()
+        .into_flattened()
 }
 fn f32s(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    v.iter()
+        .map(|x| x.to_le_bytes())
+        .collect::<Vec<[u8; 4]>>()
+        .into_flattened()
 }
 
 impl RequestFrame {
@@ -620,14 +868,19 @@ impl RequestFrame {
             .map(|b| (b.capacity, b.dtype.clone()))
     }
 
-    /// Host address of a scheduler buffer (None for KV-plane selectors).
-    pub fn address(dir: &Directory, name: &str) -> Option<(String, u64)> {
+    /// Borrowed host address of a scheduler buffer (None for KV-plane selectors).
+    pub fn address_ref<'a>(dir: &'a Directory, name: &str) -> Option<(&'a str, u64)> {
         let s = dir.scheduler.as_ref()?;
         let b = s.buffers.iter().find(|b| b.name == name)?;
         match &b.backing {
-            Backing::Device { device, offset } => Some((device.clone(), *offset)),
+            Backing::Device { device, offset } => Some((device.as_str(), *offset)),
             _ => None,
         }
+    }
+
+    /// Host address of a scheduler buffer (None for KV-plane selectors).
+    pub fn address(dir: &Directory, name: &str) -> Option<(String, u64)> {
+        Self::address_ref(dir, name).map(|(device, offset)| (device.to_string(), offset))
     }
 
     /// The writes for this chunk, in the order the capture showed.
@@ -732,6 +985,34 @@ impl RequestFrame {
     }
 }
 
+#[cfg(test)]
+#[rustfmt::skip]
+mod tests;
+
+#[cfg(test)]
+mod fast_layout_tests {
+    use super::*;
+
+    #[test]
+    fn text_only_token_layout_matches_per_token_invariants() {
+        let tokens = [10u32, IMAGE_TOKEN, 20, IMAGE_TOKEN, 30];
+        let layout = token_layout(&tokens, &[], IMAGE_TOKEN, 17);
+        assert_eq!(
+            layout.positions,
+            vec![17, 17, 17, 18, 18, 18, 19, 19, 19, 20, 20, 20, 21, 21, 21]
+        );
+        assert_eq!(layout.features, vec![-1; 5]);
+        assert_eq!(layout.left, vec![0; 5]);
+        assert_eq!(layout.right, vec![0; 5]);
+        assert_eq!(layout.next_position, 22);
+
+        let empty = token_layout(&[], &[], IMAGE_TOKEN, 9);
+        assert!(empty.positions.is_empty());
+        assert!(empty.features.is_empty());
+        assert_eq!(empty.next_position, 9);
+    }
+}
+
 // ---------------------------------------------------------------- synthesis
 
 /// One request, as the frame builder needs it.
@@ -786,14 +1067,6 @@ pub struct ResumeSpec {
 }
 
 /// Build a request frame for *any* prompt from the protocol template.
-///
-/// The template is a captured frame with one request in it; everything that
-/// depends on that request (the admission parameters, the prompt, the chunk
-/// lengths, the per-block counters) is replaced here. The template therefore
-/// behaves as a protocol constant rather than a capture of the request being
-/// served: `ember infer --prompt... --synth` needs no capture of its own.
-/// Tokens one KV page holds when the package cannot say.
-///
 /// A package that declares a cache states this twice - `ModelContract.cache.page_tokens`
 /// and the second dimension of its cache planes, `[pages, page_tokens, kv_heads,
 /// head_dim]` - and both must be read before falling back here. The reference package
@@ -1063,17 +1336,17 @@ pub fn synthesize(
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         push(1, "vision_pixel_values", 0, bytes);
-        let mut idx = Vec::new();
+        let mut idx = Vec::with_capacity(img.interpolation_indices.len().saturating_mul(8));
         for v in &img.interpolation_indices {
             idx.extend_from_slice(&v.to_le_bytes());
         }
         push(1, "vision_interpolation_indices", 0, idx);
-        let mut wts = Vec::new();
+        let mut wts = Vec::with_capacity(img.interpolation_weights.len().saturating_mul(4));
         for v in &img.interpolation_weights {
             wts.extend_from_slice(&v.to_le_bytes());
         }
         push(1, "vision_interpolation_weights", 0, wts);
-        let mut pos = Vec::new();
+        let mut pos = Vec::with_capacity(img.position_ids.len().saturating_mul(8));
         for v in &img.position_ids {
             pos.extend_from_slice(&v.to_le_bytes());
         }
@@ -1451,498 +1724,13 @@ pub fn synthesize(
 }
 
 #[cfg(test)]
-mod synth_tests {
-    use super::*;
-
-    /// The page table is the request's pages, one entry per 32 tokens.
-    #[test]
-    fn the_cache_advances_on_every_request() {
-        // The first request is the one that puts a row in the pool.
-        let first = CacheState::after_request(None, false, 4, 3, 44);
-        assert_eq!(
-            first,
-            CacheState {
-                slot: 4,
-                consumed: 44,
-                dest: 4,
-                generation: 2
-            }
-        );
-        // A resume keeps the slot and the prefix, and advances both counters.
-        let resumed = CacheState::after_request(Some(first), true, 9, 9, 0);
-        assert_eq!(resumed.slot, 4);
-        assert_eq!(resumed.consumed, 44);
-        assert_eq!((resumed.dest, resumed.generation), (5, 3));
-        // A refused hit must still advance the destination - re-using the previous
-        // snapshot's slot is rejected as a destination conflict - and records the
-        // prefix it established rather than the one it could not reuse.
-        let refused = CacheState::after_request(Some(resumed), false, 1, 7, 44);
-        assert_eq!(refused.slot, 1);
-        assert_eq!(refused.consumed, 44);
-        assert_eq!((refused.dest, refused.generation), (6, 4));
-        assert_ne!(refused.dest, resumed.dest, "destinations never repeat");
-    }
-
-    #[test]
-    fn a_hit_is_reused_only_where_it_is_whole() {
-        // Page-aligned and leaving a token to prefill: reusable.
-        assert!(hit_is_whole(32, 53, 32, false));
-        assert!(hit_is_whole(0, 53, 32, false), "an empty cache is whole");
-        // Mid-page: the checkpoint owns no storage for that page.
-        assert!(!hit_is_whole(44, 53, 32, false));
-        // The whole prompt consumed: nothing left to prefill.
-        assert!(!hit_is_whole(32, 32, 32, false));
-        // A package that carries the partial page may reuse any endpoint.
-        assert!(hit_is_whole(44, 53, 32, true));
-        assert!(hit_is_whole(32, 32, 32, true));
-        // A zero page size is not a licence to reuse everything.
-        assert!(!hit_is_whole(8, 53, 0, false));
-    }
-}
+#[rustfmt::skip]
+mod synth_tests;
 
 #[cfg(test)]
-mod linear_positions {
-    use super::*;
-    use crate::vision::{ImagePositions, VisionInputs};
-
-    fn image(positions: ImagePositions, tokens: u32) -> VisionInputs {
-        VisionInputs {
-            width: 896,
-            height: 896,
-            num_patches: tokens * 16,
-            positions,
-            image_tokens: tokens,
-            published_features: tokens,
-            cu_seqlens: [0, (tokens * 16) as i32],
-            pixel_values: vec![0.0; 8],
-            position_ids: vec![0; 8],
-            interpolation_indices: vec![0; 8],
-            interpolation_weights: vec![0.0; 8],
-            merge_indices: Vec::new(),
-        }
-    }
-
-    /// A SigLIP front end (Gemma) gives each image token one position and leaves
-    /// the span's right context as `span_end - position`, zero outside.
-    #[test]
-    fn linear_image_positions_are_one_per_token() {
-        let img = image(ImagePositions::Linear, 4);
-        let tokens = [7u32, 1000, 1000, 1000, 1000, 8];
-        let layout = token_layout(&tokens, std::slice::from_ref(&img), 1000, 0);
-        assert_eq!(
-            layout.positions,
-            vec![0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5]
-        );
-        assert_eq!(layout.right, vec![0, 3, 2, 1, 0, 0]);
-        assert_eq!(layout.features, vec![-1, 0, 1, 2, 3, -1]);
-        assert_eq!(layout.next_position, 6);
-    }
-
-    /// The mRoPE front end (Qwen) is unchanged by that: positions fan out over the
-    /// patch grid and the cursor advances by the merged grid's longer side.
-    #[test]
-    fn mrope_image_positions_fan_out_over_the_grid() {
-        let mut img = image(ImagePositions::MRoPE, 4);
-        img.width = 64;
-        img.height = 64;
-        let tokens = [7u32, 1000, 1000, 1000, 1000, 8];
-        let layout = token_layout(&tokens, std::slice::from_ref(&img), 1000, 0);
-        // grid_w = grid_h = 2: (t, t+y, t+x) with the cursor advancing by 2, and
-        // the trailing text token then advances it by one more.
-        assert_eq!(layout.positions[3..9], [1, 1, 1, 1, 1, 2]);
-        assert_eq!(layout.next_position, 4);
-    }
-
-    /// An image-marker run after the last declared image is text: the tower
-    /// never published a span for it, so those tokens must not borrow image 0's
-    /// rows or span distances. Before this, `runs` never advanced, so a marker
-    /// run past the last image silently became a phantom image 0.
-    #[test]
-    fn an_image_marker_run_after_the_last_image_is_text() {
-        // One 4-token linear image; the trailing two markers have no image.
-        let img = image(ImagePositions::Linear, 4);
-        let tokens = [7u32, 1000, 1000, 1000, 1000, 8, 1000, 1000, 9];
-        let layout = token_layout(&tokens, std::slice::from_ref(&img), 1000, 0);
-        assert_eq!(
-            layout.positions,
-            vec![
-                0, 0, 0, // text
-                1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, // image 0
-                5, 5, 5, // separator
-                6, 6, 6, 7, 7, 7, // phantom markers are ordinary text
-                8, 8, 8, // trailing text
-            ]
-        );
-        assert_eq!(layout.features, vec![-1, 0, 1, 2, 3, -1, -1, -1, -1]);
-        assert_eq!(layout.left, vec![0, 0, 1, 2, 3, 0, 0, 0, 0]);
-        assert_eq!(layout.right, vec![0, 3, 2, 1, 0, 0, 0, 0, 0]);
-        assert_eq!(layout.next_position, 9);
-    }
-
-    /// A span may be one token longer than the feature band the tower publishes:
-    /// Gemma 4 lays out `ceil(patches / pool^2)` tokens but `vision_publish_kernel`
-    /// writes only whole pooling windows, `patches / pool^2`. The extra tail token
-    /// must not be told to inject a row no launch wrote (a cold-boot zero arena
-    /// row); it keeps its own embedding and the span still carries its positions
-    /// and right context.
-    #[test]
-    fn a_span_longer_than_the_published_band_leaves_its_tail_uninjected() {
-        let mut img = image(ImagePositions::Linear, 114);
-        img.num_patches = 1024;
-        img.published_features = 113;
-        let mut tokens = vec![7u32];
-        tokens.extend(std::iter::repeat_n(1000, 114));
-        tokens.push(8);
-        let layout = token_layout(&tokens, std::slice::from_ref(&img), 1000, 0);
-        let expected: Vec<i32> = std::iter::once(-1)
-            .chain(0..113)
-            .chain(std::iter::once(-1))
-            .chain(std::iter::once(-1))
-            .collect();
-        assert_eq!(layout.features, expected);
-        // The run is still 114 tokens: positions, left and right are untouched.
-        assert_eq!(layout.right[1], 113);
-        assert_eq!(layout.right[114], 0);
-        assert_eq!(layout.next_position, 116);
-    }
-
-    /// The processor and the layout agree on a partial final pool window: a
-    /// 512x512 Gemma 4 image reports 114 span tokens and 113 published rows, and
-    /// the layout leaves exactly the 114th token uninjected.
-    #[test]
-    fn the_gemma4_processor_reports_the_tail_the_layout_skips() {
-        let img = crate::vision::preprocess_gemma4(
-            &vec![0u8; 512 * 512 * 3],
-            512,
-            512,
-            crate::vision::Gemma4::default(),
-            1026,
-        )
-        .unwrap();
-        assert_eq!((img.image_tokens, img.published_features), (114, 113));
-        let mut tokens = vec![7u32];
-        tokens.extend(std::iter::repeat_n(1000, 114));
-        tokens.push(8);
-        let layout = token_layout(&tokens, std::slice::from_ref(&img), 1000, 0);
-        assert_eq!(layout.features[1], 0);
-        assert_eq!(layout.features[113], 112);
-        assert_eq!(layout.features[114], -1);
-    }
-
-    /// The next image's rows start at the previous span's length, not at its
-    /// published row count: the slot keeps the gap the tower did not fill, so the
-    /// second image's ordinals match the offset its vision launch stages.
-    #[test]
-    fn a_later_image_starts_at_the_previous_span_length_not_its_published_rows() {
-        let mut first = image(ImagePositions::Linear, 114);
-        first.num_patches = 1024;
-        first.published_features = 113;
-        let second = image(ImagePositions::Linear, 2);
-        let images = [first, second];
-        let mut tokens = vec![7u32];
-        tokens.extend(std::iter::repeat_n(1000, 114));
-        tokens.push(8);
-        tokens.extend(std::iter::repeat_n(1000, 2));
-        tokens.push(9);
-        let layout = token_layout(&tokens, &images, 1000, 0);
-        assert_eq!(layout.features[114], -1);
-        assert_eq!(layout.features[115], -1);
-        assert_eq!(layout.features[116], 114);
-        assert_eq!(layout.features[117], 115);
-    }
-
-    /// The mRoPE path must switch grids between runs too: a 64px image is a 2x2
-    /// patch grid, a 128px image a 4x4 one. A single captured grid would place
-    /// the second image's four tokens on the first image's two-wide axes and
-    /// stop the cursor after two rows instead of four.
-    #[test]
-    fn a_second_mrope_image_uses_its_own_grid() {
-        let mut first = image(ImagePositions::MRoPE, 4);
-        first.width = 64;
-        first.height = 64;
-        let mut second = image(ImagePositions::MRoPE, 4);
-        second.width = 128;
-        second.height = 128;
-        let images = [first, second];
-        let tokens = [1000u32, 1000, 1000, 1000, 8, 1000, 1000, 1000, 1000];
-        let layout = token_layout(&tokens, &images, 1000, 0);
-        // Run 1 advances by max(2,2) = 2; the separator by one; run 2's tokens
-        // fan out on the 4-wide grid from 3 and advance it by 4.
-        assert_eq!(
-            layout.positions,
-            vec![
-                0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, // run 1 (2x2)
-                2, 2, 2, // separator
-                3, 3, 3, 3, 3, 4, 3, 3, 5, 3, 3, 6, // run 2 (4x4)
-            ]
-        );
-        assert_eq!(layout.next_position, 7);
-    }
-
-    /// Two linear-position images keep request order: each run gets its own
-    /// length, positions continue across the concatenation, and the second run's
-    /// feature rows start where the first stopped.
-    ///
-    /// The linear branch is length-only, so this pins cumulative feature rows;
-    /// the run-index grid choice is mRoPE-only.
-    #[test]
-    fn a_second_linear_image_accumulates_its_own_feature_rows() {
-        let first = image(ImagePositions::Linear, 4);
-        let mut second = image(ImagePositions::Linear, 2);
-        second.width = 512;
-        second.height = 512;
-        let images = [first, second];
-        let tokens = [7u32, 1000, 1000, 1000, 1000, 8, 1000, 1000, 9];
-        let layout = token_layout(&tokens, &images, 1000, 0);
-        assert_eq!(
-            layout.positions,
-            vec![
-                0, 0, 0, // text
-                1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, // image 0
-                5, 5, 5, // separator
-                6, 6, 6, 7, 7, 7, // image 1, positions continue
-                8, 8, 8, // trailing text
-            ]
-        );
-        assert_eq!(layout.features, vec![-1, 0, 1, 2, 3, -1, 4, 5, -1]);
-        assert_eq!(layout.left, vec![0, 0, 1, 2, 3, 0, 0, 1, 0]);
-        assert_eq!(layout.right, vec![0, 3, 2, 1, 0, 0, 1, 0, 0]);
-        assert_eq!(layout.next_position, 9);
-    }
-
-    /// The mRoPE path switches grids between runs: a 128x64 image is 4x2, a
-    /// 64x128 image is 2x4. A single captured grid would place the second image's
-    /// rows on the first image's axes.
-    #[test]
-    fn a_second_mrope_image_uses_its_own_non_square_grid() {
-        let mut first = image(ImagePositions::MRoPE, 4);
-        first.width = 128;
-        first.height = 64; // 4x2
-        let mut second = image(ImagePositions::MRoPE, 3);
-        second.width = 64;
-        second.height = 128; // 2x4
-        let images = [first, second];
-        let tokens = [1000u32, 1000, 1000, 1000, 8, 1000, 1000, 1000];
-        let layout = token_layout(&tokens, &images, 1000, 0);
-        // The third second-run token [5, 6, 5] discriminates the 2x4 grid: a
-        // fixed 4x2 grid would emit [5, 5, 7].
-        assert_eq!(
-            layout.positions,
-            vec![
-                0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 3, // run 1 (4x2)
-                4, 4, 4, // separator
-                5, 5, 5, 5, 5, 6, 5, 6, 5, // run 2 (2x4)
-            ]
-        );
-        assert_eq!(layout.features, vec![0, 1, 2, 3, -1, 4, 5, 6]);
-        assert_eq!(layout.next_position, 9);
-    }
-
-    /// Three images of different, non-square shapes share one feature slot: each
-    /// run uses its own grid and the feature ordinals accumulate. This is the
-    /// row layout the serve path stages for `images: [a, b, c]`.
-    #[test]
-    fn three_non_square_images_reuse_one_feature_slot() {
-        let mut first = image(ImagePositions::MRoPE, 4);
-        first.width = 128;
-        first.height = 64; // 4x2
-        let mut second = image(ImagePositions::MRoPE, 3);
-        second.width = 64;
-        second.height = 128; // 2x4
-        let mut third = image(ImagePositions::MRoPE, 5);
-        third.width = 256;
-        third.height = 128; // 8x4
-        let images = [first, second, third];
-        let tokens = [
-            7u32, 1000, 1000, 1000, 1000, 8, 1000, 1000, 1000, 9, 1000, 1000, 1000, 1000, 1000, 10,
-        ];
-        let layout = token_layout(&tokens, &images, 1000, 0);
-
-        assert_eq!(
-            layout.positions,
-            vec![
-                0, 0, 0, // text
-                1, 1, 1, 1, 1, 2, 1, 1, 3, 1, 1, 4, // image 0: 4x2
-                5, 5, 5, // separator
-                6, 6, 6, 6, 6, 7, 6, 7, 6, // image 1: 2x4
-                10, 10, 10, // separator
-                11, 11, 11, 11, 11, 12, 11, 11, 13, 11, 11, 14, 11, 11, 15, // image 2: 8x4
-                19, 19, 19, // trailing text
-            ]
-        );
-        assert_eq!(
-            layout.features,
-            vec![-1, 0, 1, 2, 3, -1, 4, 5, 6, -1, 7, 8, 9, 10, 11, -1]
-        );
-        assert_eq!(
-            layout.left,
-            vec![0, 0, 1, 2, 3, 0, 0, 1, 2, 0, 0, 1, 2, 3, 4, 0]
-        );
-        assert_eq!(
-            layout.right,
-            vec![0, 3, 2, 1, 0, 0, 2, 1, 0, 0, 4, 3, 2, 1, 0, 0]
-        );
-        assert_eq!(layout.next_position, 20);
-    }
-
-    /// A multi-image prompt needs one delimited run per image in request order.
-    /// A format that renders two bare markers into one run must fail closed, not
-    /// let the layout describe both spans as image 0 while two towers published.
-    #[test]
-    fn multi_image_prompts_require_one_run_per_image() {
-        let first = image(ImagePositions::Linear, 2);
-        let second = image(ImagePositions::Linear, 3);
-        let images = [first, second];
-        let separated = [7u32, 1000, 1000, 8, 1000, 1000, 1000, 9];
-        assert_eq!(image_run_lengths(&separated, 1000), vec![2, 3]);
-        assert!(validate_image_runs(&separated, &images, 1000).is_ok());
-
-        let collapsed = [7u32, 1000, 1000, 1000, 1000, 1000, 9];
-        assert_eq!(image_run_lengths(&collapsed, 1000), vec![5]);
-        let err = validate_image_runs(&collapsed, &images, 1000).unwrap_err();
-        assert!(
-            format!("{err}").contains("cannot delimit several images"),
-            "{err}"
-        );
-
-        let missing = [7u32, 1000, 1000, 9];
-        assert!(validate_image_runs(&missing, &images, 1000).is_err());
-
-        // Single image keeps the legacy path and is not newly refused here.
-        assert!(validate_image_runs(&collapsed, &images[..1], 1000).is_ok());
-    }
-}
+#[rustfmt::skip]
+mod linear_positions;
 
 #[cfg(test)]
-mod row_major_tests {
-    use super::*;
-    use crate::vision::{preprocess_row_major, RowMajorTokens};
-
-    fn image() -> crate::vision::VisionInputs {
-        let settings = crate::contract::DeepseekRowMajorImage {
-            min_pixels: 3_136,
-            max_tokens: 1024,
-            max_width_height_ratio: None,
-        };
-        preprocess_row_major(
-            &vec![90u8; 64 * 64 * 3],
-            64,
-            64,
-            &settings,
-            RowMajorTokens {
-                start_token: 129_280,
-                end_token: 129_283,
-                interior_token: 129_282,
-            },
-        )
-        .expect("row-major image")
-    }
-
-    #[test]
-    fn a_row_major_marker_expands_to_the_declared_span() {
-        let img = image();
-        assert_eq!((img.width, img.height), (70, 70));
-        assert_eq!((img.image_tokens, img.num_patches), (4, 25));
-        assert_eq!(img.span_tokens(), 8);
-        let ids = [10u32, 11, 129_264, 12];
-        let expanded =
-            expand_image_spans(&ids, std::slice::from_ref(&img), 129_281, 129_264).unwrap();
-        assert_eq!(
-            expanded,
-            vec![
-                10, 11, 129_280, 129_281, 129_281, 129_282, 129_281, 129_281, 129_282, 129_283, 12
-            ]
-        );
-        validate_image_runs(&expanded, std::slice::from_ref(&img), 129_281).unwrap();
-        let layout = token_layout(&expanded, std::slice::from_ref(&img), 129_281, 0);
-        assert_eq!(
-            layout.features,
-            vec![-1, -1, -1, 0, 1, -1, 2, 3, -1, -1, -1]
-        );
-        // The span is eight tokens; its first and last are zero-distance ends.
-        assert_eq!(&layout.left[2..10], &[0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(&layout.right[2..10], &[7, 6, 5, 4, 3, 2, 1, 0]);
-        assert_eq!(layout.next_position, 11);
-    }
-
-    #[test]
-    fn two_row_major_spans_accumulate_feature_offsets() {
-        let img = image();
-        let ids = [129_264u32, 7, 129_264];
-        let expanded =
-            expand_image_spans(&ids, &[img.clone(), img.clone()], 129_281, 129_264).unwrap();
-        assert_eq!(expanded.len(), 8 + 1 + 8);
-        let layout = token_layout(&expanded, &[img.clone(), img], 129_281, 0);
-        assert_eq!(layout.features[1], 0);
-        assert_eq!(layout.features[5], 3);
-        assert_eq!(layout.features[9 + 1], 4);
-        assert_eq!(layout.features[9 + 5], 7);
-    }
-
-    #[test]
-    fn a_marker_count_mismatch_is_refused() {
-        let img = image();
-        let err = expand_image_spans(
-            &[129_264, 129_264],
-            std::slice::from_ref(&img),
-            129_281,
-            129_264,
-        )
-        .unwrap_err();
-        assert!(format!("{err}").contains("placeholder"), "{err}");
-        let err = expand_image_spans(&[7], &[img], 129_281, 129_264).unwrap_err();
-        assert!(format!("{err}").contains("0 image placeholder"), "{err}");
-    }
-
-    #[test]
-    fn a_span_with_the_wrong_delimiter_is_refused() {
-        let img = image();
-        let mut ids = vec![
-            129_280, 129_281, 129_281, 129_282, 129_281, 129_281, 129_282, 129_283,
-        ];
-        ids[6] = 7;
-        let err = validate_image_runs(&ids, &[img], 129_281).unwrap_err();
-        assert!(format!("{err}").contains("newline delimiter"), "{err}");
-    }
-}
-
-#[cfg(test)]
-mod sampling_tests {
-    use super::*;
-
-    /// The seed is staged per lane by its own `SamplingSeed` input, so it must
-    /// not split the shared six-float block's cohort. Every field in that block
-    /// still must.
-    #[test]
-    fn same_distribution_ignores_only_the_seed() {
-        let first = Sampling {
-            seed: 7,
-            ..Sampling::default()
-        };
-        let mut second = first.clone();
-        second.seed = 402;
-        assert!(
-            first.same_distribution(&second),
-            "a differing seed is not a staged difference in the shared block"
-        );
-        assert_ne!(first, second, "the derive still sees the seed");
-        assert!(first.same_distribution(&first));
-        let changes: &[fn(&mut Sampling)] = &[
-            |s| s.temperature = 0.1,
-            |s| s.top_p = 0.5,
-            |s| s.min_p = 0.1,
-            |s| s.repeat_penalty = 1.1,
-            |s| s.presence_penalty = 0.5,
-            |s| s.frequency_penalty = -0.5,
-            |s| s.top_k = 1,
-        ];
-        for change in changes {
-            let mut changed = first.clone();
-            change(&mut changed);
-            assert!(
-                !changed.same_distribution(&first),
-                "a staged sampling difference must break cohort equality"
-            );
-        }
-    }
-}
+#[rustfmt::skip]
+mod row_major_tests;

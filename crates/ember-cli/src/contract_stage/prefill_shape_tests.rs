@@ -144,10 +144,6 @@ fn request(pkg: &PackageContracts, plan: &LoadPlan, ids: &[u32]) -> Result<Vec<R
     Ok(reports)
 }
 
-/// A prompt one token past the captured 133-row buffer is prefilled by the
-/// 512 bucket instead of overflowing `prefill256`. This is the failure:
-/// every prompt of 134 or more tokens answered "prefill256 published no
-/// token"; the ladder chose the graph by its name, not its staged shape.
 #[test]
 fn a_window_past_the_captured_shape_uses_a_wider_bucket() {
     let (pkg, plan) = narrow_package(true);
@@ -165,11 +161,6 @@ fn a_window_past_the_captured_shape_uses_a_wider_bucket() {
     );
 }
 
-/// The final-chunk guard only re-cuts a remainder still on `prefill256`.
-/// When the captured-shape fit has already moved a 134..256-token window
-/// to a wider bucket, the guard leaves that bucket as the final launch:
-/// the narrow-capture package's 133-row `prefill256` becomes
-/// one `prefill512`, not a `prefill128` split.
 #[test]
 fn a_narrow_capture_fit_keeps_its_wider_final_bucket() {
     for len in [134usize, 200, 256] {
@@ -259,10 +250,6 @@ fn a_split_final_window_is_the_ladders_sampling_launch() {
     );
 }
 
-/// The `default_ladder` form has no explicit windows. The serve path uses
-/// it when MTP and prefix cache are off, and that is the path the
-/// failures ran on: the fit must reconstruct the window from the graph name
-/// rather than assume an explicit window was supplied.
 #[test]
 fn a_windowless_prefill_is_fitted_from_its_name() {
     let (pkg, plan) = narrow_package(true);

@@ -1,5 +1,3 @@
-//! Bounded admission fill and hold
-//! .
 //!
 //! The dispatch loop used to take one blocking `recv` and a non-blocking
 //! `try_iter` snapshot, so a barrier-released burst formed its first wave from
@@ -210,7 +208,7 @@ impl<T> Queue<T> {
     /// - `max_batch <= 1`, `settle == 0`, or at least `max_batch` queued: take
     ///   up to `max_batch` immediately;
     /// - adaptive and not busy: take immediately (a ready dispatch loop has
-    ///   nothing to coalesce with, so the settle window would only add latency;
+    ///   nothing to coalesce with, so the settle window would only add latency);
     /// - otherwise (adaptive while busy, or fixed in either state) wait until
     ///   `min(last_arrival + settle, oldest + hold)`.
     pub fn next(
@@ -599,9 +597,6 @@ mod tests {
         }
     }
 
-    /// Ported from the duplicate PR47 policy suite: pin the launch instant, not
-    /// only the wave shape. A full wave launches as soon as the fourth arrival is
-    /// queued; the second fills from the backlog.
     #[test]
     fn fill_launches_at_max_batch_without_waiting() {
         let arrivals = [0, 10, 20, 30, 40, 50, 60, 70];
@@ -670,8 +665,6 @@ mod tests {
         assert_eq!(waves(&arrivals, 4, 2_000, 10_000, 0), expected);
     }
 
-    /// Arrivals queued while a decode wave ran already have an expired hold; the
-    /// next decision launches at once and does not wait another settle (Q2).
     #[test]
     fn an_expired_hold_launches_immediately_after_a_decode_wave() {
         let policy = Policy::fixed(2_000, 10_000);

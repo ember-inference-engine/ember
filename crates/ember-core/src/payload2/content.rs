@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// Lookup key for one v2.1 per-slice digest record, eliminating O(N^2) table
+/// scans when verifying packages with thousands of storage slices.
+type V21TableKey<'a> = (&'a str, u32, &'a str, &'a [u8], u64, u64);
+type V21TableIndex<'a> = HashMap<V21TableKey<'a>, &'a crate::ContentIdentityItem>;
+
 /// One worker's completed v2 rank digests and the reader that computed them.
 type V2RankWorker = (Vec<(usize, [u8; 32])>, Sources);
 /// One worker's completed v2.1 rank digests, slice records and reader.
@@ -112,7 +117,6 @@ impl ContentItem<'_> {
         Ok(out)
     }
 }
-
 
 impl Payload2 {
     /// Recompute content-id v1 over this package's authenticated content.
@@ -359,7 +363,7 @@ impl Payload2 {
         };
         if workers <= 1 {
             for view in &self.rank_views {
-                let digest = self.rank_content_id_v2_stream(view, sources)?;
+                let digest = self.rank_content_id_v2_stream_with_workers(view, sources, 1)?;
                 bytes_hashed += Self::rank_content_bytes_v2(view);
                 ranks.push((format!("rank-{:08}", view.rank), digest.to_vec()));
             }
@@ -390,7 +394,11 @@ impl Payload2 {
                                 let Some(view) = self.rank_views.get(index) else {
                                     break;
                                 };
-                                match self.rank_content_id_v2_stream(view, &mut worker) {
+                                match self.rank_content_id_v2_stream_with_workers(
+                                    view,
+                                    &mut worker,
+                                    workers,
+                                ) {
                                     Ok(digest) => done.push((index, digest)),
                                     Err(error) => {
                                         Self::record_parallel_failure(&failure, index, error);
@@ -469,10 +477,20 @@ impl Payload2 {
     /// storage slice are decoded and hashed in bounded chunks, never held in
     /// memory. The framing, domains and `(name, data)` ordering are exactly
     /// [`crate::content::rank_content_id_v2`]'s.
+    #[allow(dead_code)]
     pub(super) fn rank_content_id_v2_stream(
         &self,
         view: &Payload2RankView,
         sources: &mut Sources,
+    ) -> Result<[u8; 32]> {
+        self.rank_content_id_v2_stream_with_workers(view, sources, 1)
+    }
+
+    fn rank_content_id_v2_stream_with_workers(
+        &self,
+        view: &Payload2RankView,
+        sources: &mut Sources,
+        rank_workers: usize,
     ) -> Result<[u8; 32]> {
         let body = &view.body;
         let mut graphs = Vec::with_capacity(body.graphs.len());
@@ -537,8 +555,22 @@ impl Payload2 {
         ];
         let mut stream = crate::content::ContentIdStream::new_rank_v2();
         emit_inline_section(&mut stream, "rank", rank_items);
-        self.stream_named_section(&mut stream, sources, "graphs", graphs)?;
-        self.stream_named_section(&mut stream, sources, "kernels", kernels)?;
+        let graph_workers = self.resource_section_workers(sources, graphs.len(), rank_workers);
+        let kernel_workers = self.resource_section_workers(sources, kernels.len(), rank_workers);
+        self.stream_named_section_with_workers(
+            &mut stream,
+            sources,
+            "graphs",
+            graphs,
+            graph_workers,
+        )?;
+        self.stream_named_section_with_workers(
+            &mut stream,
+            sources,
+            "kernels",
+            kernels,
+            kernel_workers,
+        )?;
         self.stream_named_section(&mut stream, sources, "storage", storage)?;
         Ok(stream.finish())
     }
@@ -564,6 +596,23 @@ impl Payload2 {
         let world = self.rank_views.len();
         let mut ranks: Vec<(String, Vec<u8>)> = Vec::with_capacity(world);
         let mut records: Vec<crate::ContentIdentityItem> = Vec::new();
+        let table_index: Option<V21TableIndex<'_>> = table.map(|items| {
+            let mut index = HashMap::with_capacity(items.len());
+            for record in items {
+                index
+                    .entry((
+                        record.section.as_str(),
+                        record.rank,
+                        record.name.as_str(),
+                        record.payload_id.as_slice(),
+                        record.offset,
+                        record.nbytes,
+                    ))
+                    .or_insert(record);
+            }
+            index
+        });
+        let table_ref = table_index.as_ref();
         let workers = if sources.pacing.is_none() {
             self.pass_workers(world)
         } else {
@@ -572,7 +621,7 @@ impl Payload2 {
         if workers <= 1 {
             for view in &self.rank_views {
                 let (digest, mut rank_records) =
-                    self.rank_content_id_v21_stream(view, sources, table)?;
+                    self.rank_content_id_v21_stream_with_workers(view, sources, table_ref, 1)?;
                 records.append(&mut rank_records);
                 ranks.push((format!("rank-{:08}", view.rank), digest.to_vec()));
             }
@@ -604,7 +653,12 @@ impl Payload2 {
                                 let Some(view) = self.rank_views.get(index) else {
                                     break;
                                 };
-                                match self.rank_content_id_v21_stream(view, &mut worker, table) {
+                                match self.rank_content_id_v21_stream_with_workers(
+                                    view,
+                                    &mut worker,
+                                    table_ref,
+                                    workers,
+                                ) {
                                     Ok((digest, records)) => done.push((index, digest, records)),
                                     Err(error) => {
                                         Self::record_parallel_failure(&failure, index, error);
@@ -639,31 +693,9 @@ impl Payload2 {
                 ranks.push((format!("rank-{:08}", view.rank), digest.to_vec()));
             }
         }
-        let mut assets = Vec::with_capacity(self.asset_plans.len());
-        for asset in &self.asset_plans {
-            let record = self.v21_slice_record(
-                sources,
-                &self.descriptors,
-                RecordKey {
-                    section: "assets",
-                    rank: crate::content::ASSET_RANK,
-                    name: asset.name.as_str(),
-                },
-                &asset.source,
-                table,
-            )?;
-            // The asset carries an independent signed SHA-256. The v2 path
-            // checks it while streaming; the v2.1 record must agree with it in
-            // both the table and full modes, or a valid table would silently
-            // drop that check.
-            if record.digest != asset.sha256 {
-                return Err(Error::Crypto(format!(
-                    "content identity: asset {}: sha256 mismatch (expected {}, got {})",
-                    asset.name,
-                    hex::encode(asset.sha256),
-                    hex::encode(record.digest)
-                )));
-            }
+        let asset_records = self.v21_asset_records(sources, table_ref)?;
+        let mut assets = Vec::with_capacity(asset_records.len());
+        for (asset, record) in self.asset_plans.iter().zip(asset_records) {
             assets.push((
                 asset.name.clone(),
                 ContentItem::Digest {
@@ -685,11 +717,22 @@ impl Payload2 {
     /// One rank's v2.1 digest, streamed. Graphs and kernels are decoded and
     /// hashed from their signed chunk chains; storage slices enter through
     /// their v2.1 records and are never read beyond the witness windows.
+    #[allow(dead_code)]
     pub(super) fn rank_content_id_v21_stream(
         &self,
         view: &Payload2RankView,
         sources: &mut Sources,
-        table: Option<&[crate::ContentIdentityItem]>,
+        table: Option<&V21TableIndex<'_>>,
+    ) -> Result<([u8; 32], Vec<crate::ContentIdentityItem>)> {
+        self.rank_content_id_v21_stream_with_workers(view, sources, table, 1)
+    }
+
+    fn rank_content_id_v21_stream_with_workers(
+        &self,
+        view: &Payload2RankView,
+        sources: &mut Sources,
+        table: Option<&V21TableIndex<'_>>,
+        rank_workers: usize,
     ) -> Result<([u8; 32], Vec<crate::ContentIdentityItem>)> {
         let body = &view.body;
         let mut graphs = Vec::with_capacity(body.graphs.len());
@@ -724,31 +767,30 @@ impl Payload2 {
                 },
             ));
         }
-        let mut storage = Vec::new();
-        let mut records = Vec::new();
-        for step in &view.steps {
-            let MaterializeOp::Slice(source) = &step.op else {
-                continue;
-            };
-            let record = self.v21_slice_record(
-                sources,
-                &view.descriptors,
-                RecordKey {
-                    section: "storage",
-                    rank: view.rank,
-                    name: step.file.as_str(),
-                },
-                source,
-                table,
-            )?;
+        let slice_steps: Vec<(&str, &PayloadUse)> = view
+            .steps
+            .iter()
+            .filter_map(|step| match &step.op {
+                MaterializeOp::Slice(source) => Some((step.file.as_str(), source)),
+                _ => None,
+            })
+            .collect();
+        let records = self.v21_storage_records(
+            view,
+            &slice_steps,
+            sources,
+            table,
+            rank_workers,
+        )?;
+        let mut storage = Vec::with_capacity(records.len());
+        for ((name, _), record) in slice_steps.iter().zip(&records) {
             storage.push((
-                step.file.clone(),
+                (*name).to_owned(),
                 ContentItem::Digest {
                     digest: record.digest,
                     nbytes: record.nbytes,
                 },
             ));
-            records.push(record);
         }
         let rank_items = vec![
             ("body".to_string(), view.body_sha256.to_vec()),
@@ -764,10 +806,298 @@ impl Payload2 {
         ];
         let mut stream = crate::content::ContentIdStream::new_rank_v21();
         emit_inline_section(&mut stream, "rank", rank_items);
-        self.stream_named_section(&mut stream, sources, "graphs", graphs)?;
-        self.stream_named_section(&mut stream, sources, "kernels", kernels)?;
+        let graph_workers = self.resource_section_workers(sources, graphs.len(), rank_workers);
+        let kernel_workers = self.resource_section_workers(sources, kernels.len(), rank_workers);
+        self.stream_named_section_with_workers(
+            &mut stream,
+            sources,
+            "graphs",
+            graphs,
+            graph_workers,
+        )?;
+        self.stream_named_section_with_workers(
+            &mut stream,
+            sources,
+            "kernels",
+            kernels,
+            kernel_workers,
+        )?;
         self.stream_named_section(&mut stream, sources, "storage", storage)?;
         Ok((stream.finish(), records))
+    }
+
+    /// Compute v2.1 storage slice records for one rank in exact step order,
+    /// parallelizing across workers when the pass is foreground (unpaced) and
+    /// enough uncached slices or witness windows exist to amortize worker setup.
+    fn v21_storage_records(
+        &self,
+        view: &Payload2RankView,
+        slice_steps: &[(&str, &PayloadUse)],
+        sources: &mut Sources,
+        table: Option<&V21TableIndex<'_>>,
+        rank_workers: usize,
+    ) -> Result<Vec<crate::ContentIdentityItem>> {
+        const WITNESS_SLICES_PER_WORKER: usize = 8;
+        if slice_steps.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workers = if sources.pacing.is_some() {
+            1
+        } else if table.is_some() {
+            let want = slice_steps.len() / WITNESS_SLICES_PER_WORKER;
+            if want >= 2 {
+                self.resource_section_workers(sources, want, rank_workers)
+            } else {
+                1
+            }
+        } else {
+            let uncached = sources.uncached_v21_slice_count(
+                slice_steps.iter().map(|(_, src)| &src.slice),
+                &view.descriptors,
+            );
+            if uncached >= 2 {
+                self.resource_section_workers(sources, uncached, rank_workers)
+            } else {
+                1
+            }
+        };
+        if workers <= 1 {
+            let mut records = Vec::with_capacity(slice_steps.len());
+            for &(name, source) in slice_steps {
+                records.push(self.v21_slice_record(
+                    sources,
+                    &view.descriptors,
+                    RecordKey {
+                        section: "storage",
+                        rank: view.rank,
+                        name,
+                    },
+                    source,
+                    table,
+                )?);
+            }
+            return Ok(records);
+        }
+        let mut order: Vec<usize> = (0..slice_steps.len()).collect();
+        if table.is_none() {
+            order.sort_unstable_by(|&a, &b| {
+                slice_steps[b]
+                    .1
+                    .slice
+                    .nbytes
+                    .cmp(&slice_steps[a].1.slice.nbytes)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+        self.run_parallel_v21_records(sources, workers, &order, |reader, orig_index| {
+            let (name, source) = slice_steps[orig_index];
+            self.v21_slice_record(
+                reader,
+                &view.descriptors,
+                RecordKey {
+                    section: "storage",
+                    rank: view.rank,
+                    name,
+                },
+                source,
+                table,
+            )
+        })
+    }
+
+    /// Compute and validate v2.1 asset records in exact asset-plan order,
+    /// parallelizing across workers on unpaced passes when multiple assets need
+    /// disk work.
+    fn v21_asset_records(
+        &self,
+        sources: &mut Sources,
+        table: Option<&V21TableIndex<'_>>,
+    ) -> Result<Vec<crate::ContentIdentityItem>> {
+        const WITNESS_ASSETS_PER_WORKER: usize = 8;
+        const FULL_PARALLEL_MIN_BYTES: u64 = 64 << 10;
+        if self.asset_plans.is_empty() {
+            return Ok(Vec::new());
+        }
+        let one_asset = |reader: &mut Sources, orig_index: usize| -> Result<crate::ContentIdentityItem> {
+            let asset = &self.asset_plans[orig_index];
+            let record = self.v21_slice_record(
+                reader,
+                &self.descriptors,
+                RecordKey {
+                    section: "assets",
+                    rank: crate::content::ASSET_RANK,
+                    name: asset.name.as_str(),
+                },
+                &asset.source,
+                table,
+            )?;
+            // The asset carries an independent signed SHA-256. The v2 path
+            // checks it while streaming; the v2.1 record must agree with it in
+            // both the table and full modes, or a valid table would silently
+            // drop that check.
+            if record.digest != asset.sha256 {
+                return Err(Error::Crypto(format!(
+                    "content identity: asset {}: sha256 mismatch (expected {}, got {})",
+                    asset.name,
+                    hex::encode(asset.sha256),
+                    hex::encode(record.digest)
+                )));
+            }
+            Ok(record)
+        };
+        let workers = if sources.pacing.is_some() || self.asset_plans.len() < 2 {
+            1
+        } else if table.is_some() {
+            let want = self.asset_plans.len() / WITNESS_ASSETS_PER_WORKER;
+            if want >= 2 {
+                self.pass_workers(want)
+            } else {
+                1
+            }
+        } else {
+            let uncached = sources.uncached_v21_slice_count(
+                self.asset_plans.iter().map(|a| &a.source.slice),
+                &self.descriptors,
+            );
+            let total_bytes: u64 = self
+                .asset_plans
+                .iter()
+                .map(|a| a.source.slice.nbytes)
+                .sum();
+            if uncached >= 2 && (total_bytes >= FULL_PARALLEL_MIN_BYTES || uncached >= 4) {
+                self.pass_workers(uncached)
+            } else {
+                1
+            }
+        };
+        if workers <= 1 {
+            let mut out = Vec::with_capacity(self.asset_plans.len());
+            for idx in 0..self.asset_plans.len() {
+                out.push(one_asset(sources, idx)?);
+            }
+            return Ok(out);
+        }
+        let mut order: Vec<usize> = (0..self.asset_plans.len()).collect();
+        if table.is_none() {
+            order.sort_unstable_by(|&a, &b| {
+                self.asset_plans[b]
+                    .source
+                    .slice
+                    .nbytes
+                    .cmp(&self.asset_plans[a].source.slice.nbytes)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+        self.run_parallel_v21_records(sources, workers, &order, one_asset)
+    }
+
+    /// Execute `work(reader, orig_index)` across `workers` threads in `order`,
+    /// preserving exact lowest-index error precedence and returning records in
+    /// ascending `orig_index` order while folding every worker's `io_stats`
+    /// back into `sources`.
+    fn run_parallel_v21_records(
+        &self,
+        sources: &mut Sources,
+        workers: usize,
+        order: &[usize],
+        work: impl Fn(&mut Sources, usize) -> Result<crate::ContentIdentityItem> + Sync,
+    ) -> Result<Vec<crate::ContentIdentityItem>> {
+        let workers = workers.max(1).min(order.len());
+        let next = AtomicUsize::new(0);
+        let min_failed = AtomicUsize::new(usize::MAX);
+        let worker_current: Vec<AtomicUsize> =
+            (0..workers).map(|_| AtomicUsize::new(usize::MAX)).collect();
+        let mut completed: Vec<(usize, crate::ContentIdentityItem)> =
+            Vec::with_capacity(order.len());
+        let mut refused: Vec<(usize, Error)> = Vec::new();
+        let mut workers_done: Vec<Sources> = Vec::with_capacity(workers);
+        let work_ref = &work;
+        let current_ref = &worker_current;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let mut spawn_failed = false;
+            for current_slot in current_ref {
+                let next = &next;
+                let min_failed = &min_failed;
+                let task = move || {
+                    let mut done: Vec<(usize, crate::ContentIdentityItem)> = Vec::new();
+                    let mut errors: Vec<(usize, Error)> = Vec::new();
+                    let mut reader = match self.new_sources() {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            min_failed.fetch_min(0, Ordering::AcqRel);
+                            return (done, vec![(0, error)], None);
+                        }
+                    };
+                    loop {
+                        let slot = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&orig_index) = order.get(slot) else {
+                            break;
+                        };
+                        if orig_index >= min_failed.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        current_slot.store(orig_index, Ordering::Release);
+                        match work_ref(&mut reader, orig_index) {
+                            Ok(record) => done.push((orig_index, record)),
+                            Err(error) => {
+                                min_failed.fetch_min(orig_index, Ordering::AcqRel);
+                                errors.push((orig_index, error));
+                            }
+                        }
+                    }
+                    (done, errors, Some(reader))
+                };
+                match std::thread::Builder::new().spawn_scoped(scope, task) {
+                    Ok(handle) => handles.push((current_slot, handle)),
+                    Err(_) => spawn_failed = true,
+                }
+            }
+            if spawn_failed || handles.is_empty() {
+                loop {
+                    let slot = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&orig_index) = order.get(slot) else {
+                        break;
+                    };
+                    if orig_index >= min_failed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    match work_ref(sources, orig_index) {
+                        Ok(record) => completed.push((orig_index, record)),
+                        Err(error) => {
+                            min_failed.fetch_min(orig_index, Ordering::AcqRel);
+                            refused.push((orig_index, error));
+                        }
+                    }
+                }
+            }
+            for (current_slot, handle) in handles {
+                match handle.join() {
+                    Ok((done, errors, reader)) => {
+                        completed.extend(done);
+                        refused.extend(errors);
+                        if let Some(reader) = reader {
+                            workers_done.push(reader);
+                        }
+                    }
+                    Err(_) => {
+                        let panicked_at = current_slot.load(Ordering::Acquire);
+                        refused.push((
+                            panicked_at,
+                            Error::Container("content identity v2.1 worker panicked".into()),
+                        ));
+                    }
+                }
+            }
+        });
+        for worker in &workers_done {
+            sources.absorb(worker);
+        }
+        if let Some((_, error)) = refused.into_iter().min_by_key(|(index, _)| *index) {
+            return Err(error);
+        }
+        completed.sort_unstable_by_key(|(orig_index, _)| *orig_index);
+        Ok(completed.into_iter().map(|(_, record)| record).collect())
     }
 
     /// The v2.1 record for one storage or asset slice.
@@ -783,25 +1113,23 @@ impl Payload2 {
         descriptors: &BTreeMap<Vec<u8>, u64>,
         key: RecordKey<'_>,
         source: &PayloadUse,
-        table: Option<&[crate::ContentIdentityItem]>,
+        table: Option<&V21TableIndex<'_>>,
     ) -> Result<crate::ContentIdentityItem> {
         if let Some(table) = table {
-            let record = table
-                .iter()
-                .find(|record| {
-                    record.section == key.section
-                        && record.rank == key.rank
-                        && record.name == key.name
-                        && record.payload_id == source.slice.payload_id
-                        && record.offset == source.slice.offset
-                        && record.nbytes == source.slice.nbytes
-                })
-                .ok_or_else(|| {
-                    Error::Manifest(format!(
-                        "content identity v2.1 has no digest record for {}/{}",
-                        key.section, key.name
-                    ))
-                })?;
+            let lookup = (
+                key.section,
+                key.rank,
+                key.name,
+                source.slice.payload_id.as_slice(),
+                source.slice.offset,
+                source.slice.nbytes,
+            );
+            let record = table.get(&lookup).copied().ok_or_else(|| {
+                Error::Manifest(format!(
+                    "content identity v2.1 has no digest record for {}/{}",
+                    key.section, key.name
+                ))
+            })?;
             let (prefix, suffix) = self.v21_witness(sources, descriptors, source)?;
             if prefix != record.prefix || suffix != record.suffix {
                 return Err(Error::Crypto(format!(
@@ -817,26 +1145,35 @@ impl Payload2 {
             return Ok(record.clone());
         }
         // The stored-byte pass has normally proved a whole-payload slice
-        // already; its signed descriptor id is the slice digest. Only a
-        // payload the pass did not prove (a content-id-only recomputation) is
-        // streamed again here.
-        let digest = match sources.verified_whole_payload(&source.slice, descriptors) {
-            Some(digest) => digest,
-            None => {
-                let mut hasher = Sha256::new();
-                sources.for_each_slice_chunk(
-                    &source.slice,
-                    descriptors,
-                    &self.locations,
-                    |chunk| {
-                        hasher.update(chunk);
-                        Ok(())
-                    },
-                )?;
-                hasher.finalize().into()
-            }
-        };
-        let (prefix, suffix) = self.v21_witness(sources, descriptors, source)?;
+        // already, capturing both its digest and 4 KiB prefix/suffix witnesses
+        // in one streaming pass. Only a payload the pass did not prove (or a
+        // partial slice) is streamed here, capturing digest + witnesses together
+        // without re-reading the slice edges from disk.
+        let (digest, (prefix, suffix)) =
+            match sources.verified_whole_payload_with_witness(&source.slice, descriptors) {
+                Some((digest, Some(witness))) => (digest, witness),
+                Some((digest, None)) => {
+                    let witness = self.v21_witness(sources, descriptors, source)?;
+                    (digest, witness)
+                }
+                None => {
+                    let mut hasher = Sha256::new();
+                    let mut witness = WitnessRing::new();
+                    sources.for_each_slice_chunk(
+                        &source.slice,
+                        descriptors,
+                        &self.locations,
+                        |chunk| {
+                            hasher.update(chunk);
+                            witness.update(chunk);
+                            Ok(())
+                        },
+                    )?;
+                    let digest: [u8; 32] = hasher.finalize().into();
+                    let pair = witness.finish_with_digest(digest);
+                    (digest, pair)
+                }
+            };
         Ok(crate::ContentIdentityItem {
             section: key.section.to_owned(),
             rank: key.rank,
@@ -860,32 +1197,36 @@ impl Payload2 {
         source: &PayloadUse,
     ) -> Result<([u8; 32], [u8; 32])> {
         let window = crate::content::WITNESS_BYTES.min(source.slice.nbytes);
-        let prefix = self.v21_window(sources, descriptors, &source.slice, 0, window)?;
-        let suffix = self.v21_window(
+        let len = usize::try_from(window)
+            .map_err(|_| Error::Container("payload witness is wider than the host".into()))?;
+        let mut buf = [0u8; crate::content::WITNESS_BYTES as usize];
+        let prefix =
+            self.v21_window_hash(sources, descriptors, &source.slice, 0, &mut buf[..len])?;
+        if source.slice.nbytes <= crate::content::WITNESS_BYTES {
+            return Ok((prefix, prefix));
+        }
+        let suffix = self.v21_window_hash(
             sources,
             descriptors,
             &source.slice,
             source.slice.nbytes - window,
-            window,
+            &mut buf[..len],
         )?;
-        Ok((sha256(&prefix), sha256(&suffix)))
+        Ok((prefix, suffix))
     }
 
-    pub(super) fn v21_window(
+    fn v21_window_hash(
         &self,
         sources: &mut Sources,
         descriptors: &BTreeMap<Vec<u8>, u64>,
         slice: &PayloadSlice,
         relative: u64,
-        len: u64,
-    ) -> Result<Vec<u8>> {
-        let len = usize::try_from(len)
-            .map_err(|_| Error::Container("payload witness is wider than the host".into()))?;
-        let mut bytes = vec![0u8; len];
-        if len != 0 {
-            sources.copy_slice_range(slice, descriptors, &self.locations, relative, &mut bytes)?;
+        buf: &mut [u8],
+    ) -> Result<[u8; 32]> {
+        if !buf.is_empty() {
+            sources.copy_slice_range_buffered(slice, descriptors, &self.locations, relative, buf)?;
         }
-        Ok(bytes)
+        Ok(sha256(buf))
     }
 
     /// Check a v2.1 declaration against the package.
@@ -948,6 +1289,18 @@ impl Payload2 {
         self.stream_named_section(stream, sources, "assets", items)
     }
 
+    fn resource_section_workers(
+        &self,
+        sources: &Sources,
+        items: usize,
+        rank_workers: usize,
+    ) -> usize {
+        if sources.pacing.is_some() || items < 2 {
+            return 1;
+        }
+        (self.pass_workers(items) / rank_workers.max(1)).max(1)
+    }
+
     /// Emit one content-id section whose items may be arbitrarily large.
     ///
     /// Items are ordered by `(name, data)` exactly like the in-memory digest
@@ -961,12 +1314,64 @@ impl Payload2 {
         stream: &mut crate::content::ContentIdStream,
         sources: &mut Sources,
         section: &str,
-        mut items: Vec<(String, ContentItem<'_>)>,
+        items: Vec<(String, ContentItem<'_>)>,
     ) -> Result<()> {
+        self.stream_named_section_with_workers(stream, sources, section, items, 1)
+    }
+
+    fn stream_named_section_with_workers(
+        &self,
+        stream: &mut crate::content::ContentIdStream,
+        sources: &mut Sources,
+        section: &str,
+        mut items: Vec<(String, ContentItem<'_>)>,
+        section_workers: usize,
+    ) -> Result<()> {
+        const PARALLEL_RESOURCE_MAX_BYTES: u64 = 16 << 20;
+        const PARALLEL_WINDOW_MAX_BYTES: u64 = 64 << 20;
+        const PARALLEL_WINDOW_MAX_ITEMS: usize = 64;
+
         items.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         stream.begin_section(section, items.len());
+        let parallel_workers = if sources.pacing.is_none() {
+            section_workers.max(1)
+        } else {
+            1
+        };
         let mut index = 0;
         while index < items.len() {
+            if parallel_workers > 1 {
+                let mut batch_end = index;
+                let mut batch_bytes = 0u64;
+                while batch_end < items.len() && batch_end - index < PARALLEL_WINDOW_MAX_ITEMS {
+                    let unique = (batch_end == 0 || items[batch_end - 1].0 != items[batch_end].0)
+                        && (batch_end + 1 == items.len()
+                            || items[batch_end + 1].0 != items[batch_end].0);
+                    if !unique {
+                        break;
+                    }
+                    let ContentItem::Resource { resource, .. } = &items[batch_end].1 else {
+                        break;
+                    };
+                    if resource.decoded_nbytes > PARALLEL_RESOURCE_MAX_BYTES {
+                        break;
+                    }
+                    if batch_end > index
+                        && batch_bytes.saturating_add(resource.decoded_nbytes)
+                            > PARALLEL_WINDOW_MAX_BYTES
+                    {
+                        break;
+                    }
+                    batch_bytes = batch_bytes.saturating_add(resource.decoded_nbytes);
+                    batch_end += 1;
+                }
+                if batch_end - index >= 2 {
+                    let batch = &items[index..batch_end];
+                    self.feed_resource_window(stream, sources, batch, parallel_workers)?;
+                    index = batch_end;
+                    continue;
+                }
+            }
             let mut end = index + 1;
             while end < items.len() && items[end].0 == items[index].0 {
                 end += 1;
@@ -999,6 +1404,217 @@ impl Payload2 {
                 }
             }
             index = end;
+        }
+        Ok(())
+    }
+
+    /// Decode one bounded window of unique-name `ContentItem::Resource` entries
+    /// across `workers` threads while pipelining decoded buffers directly into
+    /// `stream` in exact ascending batch order (recycling buffers across items
+    /// to avoid per-item `mmap`/`munmap` churn).
+    fn feed_resource_window(
+        &self,
+        stream: &mut crate::content::ContentIdStream,
+        sources: &mut Sources,
+        batch: &[(String, ContentItem<'_>)],
+        workers: usize,
+    ) -> Result<()> {
+        struct PipelineState {
+            slots: Vec<Option<Result<Vec<u8>>>>,
+            free_bufs: Vec<Vec<u8>>,
+            active_workers: usize,
+            open_error: Option<Error>,
+        }
+        struct ActiveWorkerGuard<'a> {
+            state: &'a Mutex<PipelineState>,
+            ready: &'a Condvar,
+        }
+        impl Drop for ActiveWorkerGuard<'_> {
+            fn drop(&mut self) {
+                let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.active_workers = guard.active_workers.saturating_sub(1);
+                self.ready.notify_all();
+            }
+        }
+
+        let workers = workers.max(1).min(batch.len());
+        let next = AtomicUsize::new(0);
+        let min_failed = AtomicUsize::new(usize::MAX);
+        let worker_current: Vec<AtomicUsize> =
+            (0..workers).map(|_| AtomicUsize::new(usize::MAX)).collect();
+        let state = Mutex::new(PipelineState {
+            slots: (0..batch.len()).map(|_| None).collect(),
+            free_bufs: Vec::with_capacity(workers),
+            active_workers: 0,
+            open_error: None,
+        });
+        let ready = Condvar::new();
+        let mut refused: Vec<(usize, Error)> = Vec::new();
+        let mut workers_done: Vec<Sources> = Vec::with_capacity(workers);
+        let current_ref = &worker_current;
+
+        let decode_item = |reader: &mut Sources, buf: &mut Vec<u8>, idx: usize| -> Result<()> {
+            let ContentItem::Resource {
+                resource,
+                descriptors,
+            } = &batch[idx].1
+            else {
+                unreachable!("feed_resource_window only receives ContentItem::Resource");
+            };
+            buf.clear();
+            let want = usize::try_from(resource.decoded_nbytes).unwrap_or(0);
+            if buf.capacity() < want {
+                let _ = buf.try_reserve(want - buf.len());
+            }
+            reader.decode_resource_chunks(resource, descriptors, &self.locations, |chunk| {
+                buf.extend_from_slice(chunk);
+                Ok(())
+            })
+        };
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for current_slot in current_ref {
+                let next = &next;
+                let min_failed = &min_failed;
+                let state = &state;
+                let ready = &ready;
+                let decode_item = &decode_item;
+                {
+                    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.active_workers += 1;
+                }
+                let work = move || -> Option<Sources> {
+                    let _active = ActiveWorkerGuard { state, ready };
+                    let mut reader = match self.new_sources() {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            min_failed.fetch_min(0, Ordering::AcqRel);
+                            let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                            if guard.open_error.is_none() {
+                                guard.open_error = Some(error);
+                            }
+                            ready.notify_all();
+                            return None;
+                        }
+                    };
+                    let mut buf = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= batch.len() {
+                            break;
+                        }
+                        if idx >= min_failed.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        current_slot.store(idx, Ordering::Release);
+                        if buf.capacity() == 0 {
+                            let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                            if let Some(recycled) = guard.free_bufs.pop() {
+                                buf = recycled;
+                            }
+                        }
+                        match decode_item(&mut reader, &mut buf, idx) {
+                            Ok(()) => {
+                                let filled = std::mem::take(&mut buf);
+                                let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                                guard.slots[idx] = Some(Ok(filled));
+                                if let Some(recycled) = guard.free_bufs.pop() {
+                                    buf = recycled;
+                                }
+                                ready.notify_all();
+                            }
+                            Err(error) => {
+                                buf.clear();
+                                min_failed.fetch_min(idx, Ordering::AcqRel);
+                                let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                                guard.slots[idx] = Some(Err(error));
+                                ready.notify_all();
+                            }
+                        }
+                    }
+                    Some(reader)
+                };
+                match std::thread::Builder::new().spawn_scoped(scope, work) {
+                    Ok(handle) => handles.push((current_slot, handle)),
+                    Err(_) => {
+                        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.active_workers = guard.active_workers.saturating_sub(1);
+                    }
+                }
+            }
+
+            if handles.is_empty() {
+                let mut buf = Vec::new();
+                for (idx, (name, item)) in batch.iter().enumerate() {
+                    match decode_item(sources, &mut buf, idx) {
+                        Ok(()) => {
+                            stream.begin_item(name, item.len());
+                            stream.update(&buf);
+                        }
+                        Err(error) => {
+                            refused.push((idx, error));
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (want, (name, item)) in batch.iter().enumerate() {
+                    let ready_slot = {
+                        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                        while guard.slots[want].is_none() && guard.active_workers > 0 {
+                            guard = ready.wait(guard).unwrap_or_else(|p| p.into_inner());
+                        }
+                        guard.slots[want].take()
+                    };
+                    match ready_slot {
+                        Some(Ok(mut buf)) => {
+                            stream.begin_item(name, item.len());
+                            stream.update(&buf);
+                            buf.clear();
+                            let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                            if guard.free_bufs.len() < workers {
+                                guard.free_bufs.push(buf);
+                            }
+                        }
+                        Some(Err(error)) => {
+                            min_failed.fetch_min(want, Ordering::AcqRel);
+                            refused.push((want, error));
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            }
+
+            for (current_slot, handle) in handles {
+                match handle.join() {
+                    Ok(Some(reader)) => workers_done.push(reader),
+                    Ok(None) => {}
+                    Err(_) => {
+                        let panicked_at = current_slot.load(Ordering::Acquire);
+                        refused.push((
+                            panicked_at,
+                            Error::Container("content identity resource worker panicked".into()),
+                        ));
+                    }
+                }
+            }
+        });
+        for worker in &workers_done {
+            sources.absorb(worker);
+        }
+        let mut final_state = state.into_inner().unwrap_or_else(|p| p.into_inner());
+        if let Some(error) = final_state.open_error.take() {
+            refused.push((0, error));
+        }
+        for (idx, slot) in final_state.slots.into_iter().enumerate() {
+            if let Some(Err(error)) = slot {
+                refused.push((idx, error));
+            }
+        }
+        if let Some((_, error)) = refused.into_iter().min_by_key(|(index, _)| *index) {
+            return Err(error);
         }
         Ok(())
     }
@@ -1075,8 +1691,22 @@ impl Payload2 {
 
         let mut stream = crate::content::ContentIdStream::new();
         emit_inline_section(&mut stream, "plan", vec![("plan".to_string(), plan)]);
-        self.stream_named_section(&mut stream, sources, "graphs", graphs)?;
-        self.stream_named_section(&mut stream, sources, "kernels", kernels)?;
+        let graph_workers = self.resource_section_workers(sources, graphs.len(), 1);
+        let kernel_workers = self.resource_section_workers(sources, kernels.len(), 1);
+        self.stream_named_section_with_workers(
+            &mut stream,
+            sources,
+            "graphs",
+            graphs,
+            graph_workers,
+        )?;
+        self.stream_named_section_with_workers(
+            &mut stream,
+            sources,
+            "kernels",
+            kernels,
+            kernel_workers,
+        )?;
         self.stream_assets_section(&mut stream, sources)?;
         stream.put_capacities(&capacities);
         Ok((stream.finish(), bytes_hashed))

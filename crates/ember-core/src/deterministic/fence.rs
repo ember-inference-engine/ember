@@ -1,13 +1,14 @@
-//! The D2 collective departure fence
-//! .
+//! The collective departure fence
+//! §3.2).
 //!
-//! Every `OneshotLaunch`, `TwoShotBf16Launch` and `AllGatherHeadsLaunch` node
-//! gets an Ember-owned fence node after it. The fence waits until every rank has
-//! passed the barrier, so a rank's push for the next collective cannot overwrite
-//! a partial a slow peer has not read yet. The fast logits gather replaces the
-//! hot `AllGatherHeadsLaunch`; its record is dropped from the plan (the chain's
-//! rendezvous is that record's barrier), while the package's second
-//! `AllGatherHeadsLaunch` — the tail sampling broadcast — is fenced in place.
+//! Every `OneshotLaunch`, `TwoShotBf16Launch`, `AllGatherHeadsLaunch` and
+//! `ClusterMhcAllReducePostYNorm` node gets an Ember-owned fence node after it.
+//! The fence waits until every rank has passed the barrier, so a rank's push for
+//! the next collective cannot overwrite a partial a slow peer has not read yet.
+//! The fast logits gather replaces the hot `AllGatherHeadsLaunch`; its record is
+//! dropped from the plan (the chain's rendezvous is that record's barrier),
+//! while the package's second `AllGatherHeadsLaunch` — the tail sampling
+//! broadcast — is fenced in place.
 //!
 //! The protocol needs no slot, generation or graph ordinal:
 //!
@@ -28,7 +29,7 @@ use crate::graph::Record;
 use crate::manifest::CatalogRow;
 use crate::Graph;
 
-/// Ranks in the deterministic world. D2 refuses any other world size: a
+/// Ranks in the deterministic world. Other world sizes are refused: a
 /// one-rank fallback is not a fence.
 pub const WORLD: usize = 4;
 
@@ -46,18 +47,26 @@ pub const MODULE: &str = "ember-deterministic-fence";
 /// The fence kernel's function name.
 pub const KERNEL: &str = "ember_deterministic_departure";
 
-/// Whether a catalog function is one of the three cross-rank collective
-/// launches that need a departure fence.
+/// The function-name markers of the cross-rank collective launches that get a
+/// departure fence.
 ///
 /// `AllGatherHeadsLaunch` is the package's gather kernel. The fast logits
 /// gather replaces the hot logits node, and the package's tail sampling
 /// broadcast keeps the signed node; both are cross-rank, so both need the
 /// departure rule in the plan.
+///
+pub const FENCED: [&str; 4] = [
+    "OneshotLaunch",
+    "TwoShotBf16Launch",
+    "AllGatherHeadsLaunch",
+    "ClusterMhcAllReducePostYNorm",
+];
+
+/// Whether a catalog function is one of the [`FENCED`] cross-rank collective
+/// launches that need a departure fence.
 #[must_use]
 pub fn is_collective(function: &str) -> bool {
-    function.contains("OneshotLaunch")
-        || function.contains("TwoShotBf16Launch")
-        || function.contains("AllGatherHeadsLaunch")
+    FENCED.iter().any(|marker| function.contains(marker))
 }
 
 /// Whether `function` names a cross-rank collective, including one the fence
@@ -67,19 +76,6 @@ pub fn is_collective(function: &str) -> bool {
 /// [`is_collective`] is a collective with no departure rule, and a `full`
 /// build refuses it instead of launching a nondeterministic graph.
 ///
-/// The `commpcie` needle is the payload's cross-rank comm namespace. Every
-/// collective family the package ships carries it —
-/// `b12xcommpcie_dcp_a2a_..AllGatherHeadsLaunch`,
-/// `b12xcommpcie_twoshot_bf16_..TwoShotBf16Launch`,
-/// `b12xcommpcie_oneshot_..OneshotLaunch` and the
-/// `b12xcommpcie_dma_kernels_..FlagLaunch`/`..AddLaunch` PCIe pair (plan
-/// catalogs 54/55/56,
-/// `rank0-plan.tsv.zst`) — and the C32 profile counts exactly those five
-/// families as the step's collectives
-/// . Keying the scan on
-/// the namespace rather than on the three handled spellings is what makes the
-/// refusal reach the DMA pair: no `AllGather`/`AllReduce`/`AllToAll`/
-/// `ReduceScatter` substring appears in either of its names.
 #[must_use]
 pub fn is_cross_rank_collective(function: &str) -> bool {
     [
@@ -127,7 +123,8 @@ pub enum FenceError {
     /// A cross-rank collective outside the departure fence's allow-list.
     #[error(
         "graph record {record}: the collective {function} has no departure fence; \
-         the fence handles OneshotLaunch, TwoShotBf16Launch and AllGatherHeadsLaunch"
+         the fence handles OneshotLaunch, TwoShotBf16Launch, AllGatherHeadsLaunch and \
+         ClusterMhcAllReducePostYNorm"
     )]
     UnfencedCollective { record: usize, function: String },
 }
@@ -315,7 +312,7 @@ impl FencePlan {
     /// Whether the non-edge record `record` is a fence site.
     #[must_use]
     pub fn contains(&self, record: usize) -> bool {
-        self.sites.contains(&record)
+        self.sites.binary_search(&record).is_ok()
     }
 }
 
@@ -372,5 +369,49 @@ mod tests {
             FenceAbi::new([0x1000, 0, 0x3000, 0x4000], 0),
             Err(FenceError::Unmapped { rank: 1 })
         );
+    }
+
+    #[test]
+    fn fence_plan_contains_binary_search_matches_linear_scan() {
+        let catalog = vec![
+            CatalogRow {
+                module: "m0".into(),
+                function: "gemm".into(),
+                kinds: Vec::new(),
+                attrs: Vec::new(),
+            },
+            CatalogRow {
+                module: "m0".into(),
+                function: "OneshotLaunch".into(),
+                kinds: Vec::new(),
+                attrs: Vec::new(),
+            },
+        ];
+        let empty = FencePlan::build(&Graph { records: vec![] }, &catalog, true).unwrap();
+        assert!(!empty.contains(0));
+
+        let mut records = Vec::new();
+        for i in 0..64usize {
+            let cat = u64::from(matches!(i, 0 | 3 | 17 | 31 | 32 | 63));
+            records.push(Record::Node(crate::graph::Node {
+                catalog: cat,
+                grid: [1, 1, 1],
+                block: [1, 1, 1],
+                shared: 0,
+                args: Vec::new(),
+                slots: Vec::new(),
+            }));
+        }
+        let plan = FencePlan::build(&Graph { records }, &catalog, true).unwrap();
+        let trimmed = plan.clone().without(0).without(31).without(63);
+        for candidate in [&plan, &trimmed] {
+            for r in 0..70usize {
+                assert_eq!(
+                    candidate.contains(r),
+                    candidate.sites().contains(&r),
+                    "contains mismatch at record {r}"
+                );
+            }
+        }
     }
 }

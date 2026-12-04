@@ -5,12 +5,19 @@ use super::*;
 /// is streaming. The buffered multi-rank front cannot expose client-side
 /// first-token timing, so the rank measures it at the publication seam and
 /// reports it in the reply's `ember` block.
+///
+/// `first` is the first published token of any kind, reasoning included.
+/// `first_content` is the first answer-content publication, which can arrive
+/// later when a reasoning preamble publishes tokens first.
 #[derive(Debug, Default)]
 pub(crate) struct LaneTiming {
     /// Tokens already accounted for, so a publication call that added none
     /// does not record a zero interval.
     pub(crate) seen: usize,
     pub(crate) first: Option<std::time::Instant>,
+    /// The first published answer-content byte, excluding a reasoning
+    /// preamble and answer-channel framing.
+    pub(crate) first_content: Option<std::time::Instant>,
     pub(crate) last: Option<std::time::Instant>,
     /// Milliseconds between consecutive published tokens (excluding the first).
     pub(crate) itl_ms: Vec<f64>,
@@ -24,6 +31,8 @@ impl LaneTiming {
         if out_len <= self.seen {
             return;
         }
+        #[cfg(test)]
+        let now = sample_clock::stamp(now);
         if self.first.is_none() {
             self.first = Some(now);
         }
@@ -35,6 +44,24 @@ impl LaneTiming {
         self.seen = out_len;
     }
 
+    /// Clock the first answer-content publication of this lane. Content
+    /// publication is not the token clock: `note` may have already recorded a
+    /// reasoning token, so this is a separate first-wins timestamp.
+    pub(crate) fn note_content(&mut self, now: std::time::Instant) {
+        if self.first_content.is_none() {
+            self.first_content = Some(now);
+        }
+    }
+
+    /// Clock the first answer-content publication lazily, avoiding a vDSO
+    /// `Instant::now()` call on every token after the first content byte.
+    #[inline]
+    pub(crate) fn note_content_now(&mut self) {
+        if self.first_content.is_none() {
+            self.first_content = Some(std::time::Instant::now());
+        }
+    }
+
     pub(crate) fn ttft_ms(&self, started: std::time::Instant) -> Option<f64> {
         self.first
             .map(|first| first.duration_since(started).as_secs_f64() * 1000.0)
@@ -42,13 +69,9 @@ impl LaneTiming {
 }
 
 /// The host work of one prefill rung that is safe to issue before its launch:
-/// the frame block the captured graph reads, and the H2D copies that fill it.
-/// The graph launch itself stays at the boundary/plan.
+/// the lane-scoped H2D copies are already uploaded at prebuild, and only the
+/// launch-wide deferred writes wait for the boundary launch.
 pub(crate) struct PrefillRung {
-    /// The unskipped writes for the launch, exactly the list the launch
-    /// reports to the stage dump. The lane-scoped entries were copied at
-    /// prebuild; every launch-wide entry also appears in `deferred`.
-    pub(crate) writes: Vec<ember_core::frame::FrameWrite>,
     /// Writes another launch can replace between the proposal and this launch:
     /// the shared `state_*`/grammar rows, the executor-reserved
     /// `frame_index`/`submission_sequence`, and every whole-buffer scalar.
@@ -72,12 +95,7 @@ pub(crate) struct PrefillState {
     /// the same bytes on the boundary. `None` when the boot has no device, a
     /// CPU replay owns the ladder, or the prebuild failed.
     pub(crate) first_rung: Option<PrefillRung>,
-    /// Whether this prefill stages no Engram rows (see `prepare_live`). The
-    /// per-lane wave always sets it; the batched family sets it under the
-    /// default `skip` and clears it only for the explicit
-    /// pre- host-staging experiment. The serial wave
-    /// stages no rows either: it runs `run_contract`, not this ladder
-    /// .
+    ///
     pub(crate) sentinel_staged: bool,
     /// The cohort size this lane's ladder was staged under. A refused restore
     /// hit re-stages the lane (`refuse_batch_state_transfer`) and must use the
@@ -86,7 +104,7 @@ pub(crate) struct PrefillState {
     /// choose a different arm for the same lane.
     pub(crate) cohort: usize,
     /// The next rung's Engram frame, hashed and queued on the host while the
-    /// current rung executes. The guard owns
+    /// current rung executes (the default arm). The guard owns
     /// the mailbox ticket until the next launch takes it; dropping the state
     /// without a launch aborts the ticket.
     pub(crate) prearmed: Option<PrearmedEngram>,
@@ -100,7 +118,7 @@ pub(crate) struct PrefillState {
     /// decode step between rungs, so it clears this to select the deferred
     /// arm (host gather, frame copy at the rung's own launch); the captured
     /// mailbox is now only the opt-out and the busy-slot fallback
-    /// .
+    ///
     pub(crate) whole_ladder: bool,
     /// This ladder's locked arena for its rungs' H2D copies. It is allocated
     /// on the first rung and dropped with the ladder, so one request's bytes
@@ -171,13 +189,6 @@ pub(crate) struct MtpStateRefusal {
 }
 
 /// One MTP lane's publisher ladder, staged but not launched.
-///
-/// A continuous-admission join must report its restore state before any rung
-/// runs: the step plan is the world's only agreement point, and a rank whose
-/// cache missed has to be demoted before the first suffix prefill (the dense
-/// two-boundary handshake. The frame and reports are the same
-/// ones `mtp_prefill_lane` launches; keeping them here lets the plan price the
-/// ladder and lets `demote_join_hit` drop it without a device launch.
 pub(crate) struct MtpPrefillState {
     pub(crate) frame: ember_core::Frame,
     pub(crate) reports: Vec<crate::contract_stage::Report>,
@@ -201,7 +212,7 @@ pub(crate) struct MtpPrefillState {
     pub(crate) engram_rows: Vec<usize>,
     /// The next rung's Engram frame, hashed and queued on the host while the
     /// current rung executes — the same lookahead the dense ladder takes
-    /// . The guard owns the mailbox ticket until the next launch
+    ///. The guard owns the mailbox ticket until the next launch
     /// takes it; dropping the state without a launch aborts the ticket.
     pub(crate) prearmed: Option<PrearmedEngram>,
     /// Whether this stored ladder runs to completion in one call.
@@ -214,7 +225,7 @@ pub(crate) struct MtpPrefillState {
     /// interleaves decode steps between rungs, so it clears this to select the
     /// deferred arm (host gather, frame copy at the rung's own launch); the
     /// captured mailbox is now only the opt-out and the busy-slot fallback
-    /// .
+    ///
     pub(crate) whole_ladder: bool,
     /// The cohort the ladder was staged under, for the same refusal decisions
     /// the dense `PrefillState` makes.
@@ -225,6 +236,13 @@ pub(crate) struct MtpPrefillState {
     /// request's. The caller stops the ladder and applies the dense refusal
     /// rule (`refuse_batch_state_transfer` / the single-path re-plan).
     pub(crate) refusal: Option<MtpStateRefusal>,
+    /// Whether the ladder stages images (a one-request media lane): its
+    /// prefill rungs then never take the text-only lane kernel.
+    pub(crate) media: bool,
+    /// Admission sidecar already published after `last_prefill` while a
+    /// trailing `snapshot1` rung remained. Installed onto `Live` when the
+    /// ladder finishes without double-publishing the first token.
+    pub(crate) published: Option<MtpPrefill>,
 }
 /// The per-request numbers a lane accumulates for the `[ request ]` line and
 /// the per-request histograms.
@@ -243,9 +261,26 @@ pub(crate) struct RequestTiming {
     /// that empties it.
     pub(crate) prefill_started: Option<std::time::Instant>,
     pub(crate) prefill_us: u64,
+    /// Whether the prefill span was actually measured. A zero `prefill_us` is
+    /// indistinguishable from an unmeasured path without this: the standalone
+    /// ladder and the batch/MTP ladder both stamp it when the first rung
+    /// starts, and a fully cached turn leaves it false.
+    pub(crate) prefill_measured: bool,
+    /// Runnable joiners at this request's first serviced live boundary (including itself).
+    pub(crate) join_runnable: usize,
     /// Dense step widths this lane ran in; `0` means it never decoded.
     pub(crate) width_min: u16,
     pub(crate) width_max: u16,
+    /// Decode steps this lane ran degraded by the world's decode-stage vote,
+    /// and the last such step's reason. A world verdict, so every rank's copy
+    /// of the lane carries the same pair.
+    pub(crate) gate_degrades: u32,
+    pub(crate) gate_degrade_reason: Option<crate::rank_group::DegradeReason>,
+    /// The residency-ledger owner this lane's admission and finalizer record
+    /// under. `0` when no ledger exists (fixtures/followers). Kept here rather
+    /// than on `Live` so every fixture's `..RequestTiming::default()` stays
+    /// complete.
+    pub(crate) cache_owner: u64,
 }
 
 impl RequestTiming {
@@ -261,6 +296,12 @@ impl RequestTiming {
         };
         self.width_max = self.width_max.max(width);
     }
+
+    /// Account for one degraded decode step this lane ran in.
+    pub(crate) fn note_gate_degrade(&mut self, reason: crate::rank_group::DegradeReason) {
+        self.gate_degrades = self.gate_degrades.saturating_add(1);
+        self.gate_degrade_reason = Some(reason);
+    }
 }
 
 /// One finished lane's rendered answer.
@@ -273,10 +314,19 @@ pub(crate) struct LaneFinished {
     /// [`reply_finish`] (`completed` → `stop`, `incomplete` → `length`), the
     /// same word the single path logs.
     pub(crate) finish: String,
+    /// The final answer renderer matched a decoded stop string, even if
+    /// the device had already ended for another reason.
+    pub(crate) stopped_by_string: bool,
     /// A protocol stream's terminal event pair. `None` is the chat shape, whose
     /// tail (`write_sse_tail`) and `[DONE]` sentinel are rendered at the
     /// publication seam.
     pub(crate) tail: Option<Vec<protocols::SseFrame>>,
+    /// A native tool-call mistake the answer passed through. `None` for every
+    /// other shape; the request log names it without changing the body.
+    pub(crate) anomaly: Option<ember_core::tool_parser::NativeAnomaly>,
+    /// True when `body` omitted `prompt_token_ids` so the buffered HTTP reply
+    /// streams `&lane.ids` directly via `serialize_chat_reply_body`.
+    pub(crate) deferred_prompt_token_ids: bool,
 }
 
 /// The wire shape one batch lane answers with.
@@ -320,6 +370,14 @@ impl LaneReply {
         }
     }
 }
+
+/// The `resume.prefix_slot` sentinel of a lane owning the rank's one deferred
+/// host return. It is not a row or an entry id: the host tier owns the real
+/// snapshot row until `host_restore_finish` publishes the entry, and the
+/// sentinel is what routes cancellation/demotion through the ticket abort and
+/// keeps every ordinary prefix path from naming a row that does not exist yet.
+/// No package row index is ever this value.
+pub(crate) const HOST_RETURN_PENDING_SLOT: i64 = i64::MIN;
 
 /// One request living across the prefill and the decode batch: everything a decode
 /// step needs, plus the socket its answer goes to.
@@ -395,6 +453,13 @@ pub(crate) struct Live {
     /// a boundary past it; it is fixed by the prompt, so it never moves during
     /// the lane.
     pub(crate) session_boundary: usize,
+    /// Whether this request's render carries the marker evidence an exact
+    /// prompt-end checkpoint needs (`ChatInput::exact_end_ok`): the last
+    /// rendered assistant message opened with the marker the generation tail
+    /// ends with and no forced tool-call prefix follows it. Fixed by the
+    /// prompt, like `session_boundary`; it gates the `Continue` arm of
+    /// [`crate::serve::PrefixExact`].
+    pub(crate) exact_end_ok: bool,
     /// The PX2 ticket this lane's admission issued. It closes on the lane's
     /// confirmed completion or on its release; a failed wave releases it.
     pub(crate) prefix_ticket: Option<Ticket>,
@@ -446,6 +511,13 @@ pub(crate) struct Live {
     pub(crate) sent_role: bool,
     /// Whether this lane's stream asked for a usage chunk before `[DONE]`.
     pub(crate) include_usage: bool,
+    /// Whether this lane's stream reports cumulative usage advances
+    /// (`stream_options.continuous_usage_stats`).
+    pub(crate) continuous_usage_stats: bool,
+    /// The cumulative completion count already published on this stream. A
+    /// later frame carries usage only after this advances; an unchanged count
+    /// is not repeated as a standalone progress write.
+    pub(crate) stream_usage_sent: u64,
     /// The ABI-4 host lane when this request is served by captured speculative
     /// rounds. `None` means the dense decode ladder; the batch decode step
     /// partitions the two and runs each lane's own state machine.
@@ -477,9 +549,9 @@ pub(crate) struct Live {
     /// already run).
     pub(crate) per_request: RequestTiming,
     /// A staged MTP publisher ladder a continuous-admission join has not
-    /// launched. The steady-state plan advances one rung per boundary (it
-    /// slices only a dense ladder); `None` when the lane is not an MTP join
-    /// or after its last rung. A demotion drops it before any launch.
+    /// launched. The plan may run a slice of its rungs in one boundary; `None`
+    /// when the lane is not an MTP join or after its last rung. A demotion
+    /// drops it before any launch.
     pub(crate) mtp_prefill: Option<Box<MtpPrefillState>>,
     /// The arm this lane's **prefill** staged. It is a request fact, not the
     /// decode step's arm: a lane that admitted alone and later joins a dense
@@ -493,6 +565,8 @@ pub(crate) struct Live {
     /// whose own prefill will run dense; [`Serving::prefill_stage_ladder`]
     /// keeps that promise when the cohort later shrinks.
     pub(crate) checkpoint_arm: Option<StateArm>,
+    /// Copied from the pinned source at admission, before any row can move.
+    pub(crate) host_origin: Option<[u8; 32]>,
     /// The prefill cohort size this lane was staged with. With the cohort mask
     /// off, `> 1` means the arm policy chose dense by construction
     /// (`ArmReason::MultiLane`); with the mask on, the staged arm
@@ -502,12 +576,31 @@ pub(crate) struct Live {
     /// the wave aborts. Held for its `Drop`.
     #[allow(dead_code)]
     pub(crate) active: Option<ActiveRequests>,
+    /// Generation requests active on this rank when this lane was admitted,
+    /// read before this lane's own `active` guard. The JSONL log's lane
+    /// column; no request decision reads it.
+    pub(crate) lanes_at_admission: u16,
+    /// The client's session header (`X-Session-Id`), only a grouping key for the digest.
+    pub(crate) session: Option<String>,
 }
 
 impl Live {
+    /// Whether this lane owns the rank's one deferred host-tier return. Such a
+    /// lane has a reserved image, page lease and snapshot row inside the host
+    /// tier but no resident source entry and no PX2 ticket yet: promotion is
+    /// the all-rank plan vote's decision, never this rank's. Cancellation and
+    /// demotion abort the ticket through `prefix_abandon`'s sentinel arm.
+    pub(crate) fn host_return_pending(&self) -> bool {
+        self.resume.prefix_slot == HOST_RETURN_PENDING_SLOT
+    }
+
     /// Whether a rank-local world fact is still waiting for its step plan. A
     /// lane in this state is not finished, answered or freed: the plan that
     /// carries the fact releases or retires it.
+    ///
+    /// A plain lane-local failure waits for the plan too, but only on a
+    /// multi-rank world; that decision needs the boot's world degree, so it
+    /// lives on [`Serving::lane_failure_waits_for_plan`] instead of here.
     pub(crate) fn holds_world_fact(&self) -> bool {
         self.sink.is_held()
     }
@@ -516,6 +609,29 @@ impl Live {
     /// not this request's.
     pub(crate) fn restore_refused(&self) -> bool {
         self.sink.holds(LaneFact::RestoreRefused)
+    }
+
+    /// The local finalizer and the world vote use the same eligibility rule.
+    pub(crate) fn cut_keeps_checkpoint(&self) -> bool {
+        self.cut_checkpoint_span() > 0
+    }
+
+    /// Zero until this lane has a usable prompt checkpoint. Admission alone
+    /// sets `cache_boundary` to the proposed hit span: don't confirm a restore
+    /// that never ran. A larger accepted span already proves the prefill ran.
+    pub(crate) fn cut_checkpoint_span(&self) -> usize {
+        if self.failure.is_some()
+            || self.holds_world_fact()
+            || self.prefill.is_some()
+            || self.mtp_prefill.is_some()
+            || self.cache_boundary == 0
+            || (self.resume.prefix_len > 0
+                && self.cache_boundary == self.resume.prefix_len
+                && self.per_request.prefill_started.is_none())
+        {
+            return 0;
+        }
+        self.cache_boundary
     }
 
     /// The tokens this lane's gated usage counts: everything it sampled up to
@@ -531,21 +647,178 @@ impl Live {
             .as_ref()
             .map_or(self.generated, |lane| lane.lane.usage)
     }
+
+    /// The cumulative Chat usage a `continuous_usage_stats` stream carries on
+    /// its next frame, or `None` when the count has not advanced. The completion
+    /// count follows the reply trailer exactly: a default-EOS lane counts the
+    /// published answer (`out.len()`); a lane with EOS suppression counts every
+    /// sampled token, including a terminal stop id the answer omits.
+    pub(crate) fn chat_stream_usage(&self) -> Option<super::wire::ChatUsage> {
+        if !self.continuous_usage_stats {
+            return None;
+        }
+        let completion = if self.eos == EosPolicy::default() {
+            self.out.len()
+        } else {
+            self.usage_generated()
+        } as u64;
+        (completion > self.stream_usage_sent)
+            .then(|| super::wire::ChatUsage::new(self.ids.len() as u64, completion))
+    }
+
+    /// Record the cumulative count a published frame carried, so the next
+    /// frame does not repeat an unchanged snapshot.
+    pub(crate) fn note_chat_usage(&mut self, usage: super::wire::ChatUsage) {
+        self.stream_usage_sent = usage.completion_tokens;
+    }
+}
+
+/// The fence ledger: the `wait_until_stop` polls this boot has made and the
+/// host time their sleep back-off accumulated. A step record reports the delta
+/// across one round; the process ledger is static because the fence is reached
+/// from the lane sink without a `Serving` borrow. Two relaxed adds per fence,
+/// and a poll only happens on a fence.
+pub(crate) struct FenceLedger {
+    waits: std::sync::atomic::AtomicU64,
+    sleep_us: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    virtual_time: bool,
+}
+
+impl FenceLedger {
+    pub(crate) const fn new() -> Self {
+        Self {
+            waits: std::sync::atomic::AtomicU64::new(0),
+            sleep_us: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            virtual_time: false,
+        }
+    }
+
+    /// For fence policy tests, let each back-off advance the wait clock
+    /// instead of parking the thread. Measurement harnesses use `new`.
+    #[cfg(test)]
+    pub(crate) fn with_virtual_time() -> Self {
+        Self {
+            virtual_time: true,
+            ..Self::new()
+        }
+    }
+
+    fn note_wait(&self) {
+        self.waits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn note_sleep(&self, pause: std::time::Duration) {
+        // The back-off, not the device wait: the step record reports it as
+        // `fence_sleep_us` and leaves the launch's own span to the sync.
+        self.sleep_us.fetch_add(
+            u64::try_from(pause.as_micros()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// `(polls, sleep microseconds)` recorded through this ledger.
+    pub(crate) fn totals(&self) -> (u64, u64) {
+        (
+            self.waits.load(std::sync::atomic::Ordering::Relaxed),
+            self.sleep_us.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+}
+
+static FENCE_LEDGER: FenceLedger = FenceLedger::new();
+
+/// Spin through a normal outstanding dense launch (a C32 round is ~34 ms).
+/// A stuck launch must not pin its rank core indefinitely.
+pub(super) const DENSE_FENCE_SPIN: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The process fence ledger `(polls, sleep microseconds)` since boot.
+pub(crate) fn fence_totals() -> (u64, u64) {
+    FENCE_LEDGER.totals()
+}
+
+/// Wait for `query` to report completion, for `stop` to request a stop, or for
+/// `bound` to expire.
+///
+/// The first phase polls with `std::hint::spin_loop` for at most `spin`.
+/// The second phase sleeps 50 µs doubling to 1 ms. The ledger records those
+/// requested sleeps, not elapsed wall time. `query` runs first in both
+/// phases, and `stop` is checked on every
+/// iteration, so a launch that completed before the stop was observed is still
+/// released. The deadline is checked on the same iterations: an event whose
+/// launch never retires is a typed [`ember_cuda::PollEnd::Expired`] instead of
+/// a wait with no outcome.
+pub(crate) fn poll_until_stop(
+    mut query: impl FnMut() -> Result<bool>,
+    stop: impl Fn() -> bool,
+    spin: std::time::Duration,
+    ledger: &FenceLedger,
+    bound: std::time::Duration,
+) -> Result<ember_cuda::PollEnd> {
+    ledger.note_wait();
+    let started = std::time::Instant::now();
+    #[cfg(test)]
+    let mut virtual_elapsed = std::time::Duration::ZERO;
+    let mut spinning = spin > std::time::Duration::ZERO;
+    let mut pause = std::time::Duration::from_micros(50);
+    loop {
+        if query()? {
+            return Ok(ember_cuda::PollEnd::Done);
+        }
+        let waited = started.elapsed();
+        #[cfg(test)]
+        let waited = if ledger.virtual_time {
+            virtual_elapsed
+        } else {
+            waited
+        };
+        if stop() {
+            return Ok(ember_cuda::PollEnd::Stopped(waited));
+        }
+        if waited >= bound {
+            return Ok(ember_cuda::PollEnd::Expired(waited));
+        }
+        if spinning && waited < spin {
+            std::hint::spin_loop();
+            continue;
+        }
+        // The low-CPU fallback begins only after the spin window expires.
+        spinning = false;
+        #[cfg(test)]
+        if ledger.virtual_time {
+            virtual_elapsed += pause;
+        } else {
+            std::thread::sleep(pause);
+        }
+        #[cfg(not(test))]
+        std::thread::sleep(pause);
+        ledger.note_sleep(pause);
+        pause = (pause * 2).min(std::time::Duration::from_millis(1));
+    }
 }
 
 /// A CUDA event owned by the launch that recorded it.
 ///
-/// The drain waits on this event and orders the readback stream behind it. The
-/// event is destroyed exactly once, when the [`DenseInflight`] that owns it is
-/// dropped, on every path: a committed step, a refused prefetch, the
-/// `dense_inflight = None` clear, and every `?` exit from the drain. Owning an
-/// `Rc<Cuda>` rather than borrowing `Serving` is what lets `Drop` run after a
-/// `&mut self` method has returned; it also keeps the context alive if a stored
-/// inflight outlives the session field's drop order.
+/// A drain waits on this event and orders the readback stream behind it. A
+/// dense completion event is destroyed exactly once, when the
+/// [`DenseInflight`] that owns it is dropped, on every path: a committed step,
+/// a refused prefetch, the `dense_inflight = None` clear, and every `?` exit
+/// from the drain. An always-on speculative timing event may instead be leased
+/// from a [`TimelineEventPool`]; its close calls `recycle`, which returns the
+/// completed handle to the pool. Every failed, skipped or dropped path still
+/// destroys it, exactly once. Owning an `Rc<Cuda>` rather than borrowing
+/// `Serving` is what lets `Drop` run after a `&mut self` method has returned;
+/// it also keeps the context alive if a stored inflight outlives the session
+/// field's drop order.
 pub(crate) struct DenseEvent {
     /// Taken by `destroy`, so the event is released once and only once.
     pub(crate) event: Option<u64>,
     pub(crate) owner: DenseEventOwner,
+    /// Set only on an always-on speculative launch-bracket event leased from
+    /// the pool. `recycle` returns its completed handle; `Drop` destroys it.
+    pool: Option<Rc<TimelineEventPool>>,
 }
 
 pub(crate) enum DenseEventOwner {
@@ -558,6 +831,9 @@ pub(crate) enum DenseEventOwner {
         counter: Arc<std::sync::atomic::AtomicUsize>,
         waits: Arc<std::sync::atomic::AtomicUsize>,
         record_fails: bool,
+        /// A fixed elapsed interval for tests that must reach a branch after
+        /// the device-clock read; `None` models a probe with no device clock.
+        elapsed_ns: Option<u64>,
     },
     /// Test-only probe for a device event the stop cannot complete: `query`
     /// reports "not ready" until the process is stopped and `wait` never
@@ -656,7 +932,7 @@ impl DenseEventOwner {
                 .ok()
                 .map(|ms| (f64::from(ms) * 1_000_000.0).round() as u64),
             #[cfg(test)]
-            DenseEventOwner::Probe { .. } => None,
+            DenseEventOwner::Probe { elapsed_ns, .. } => *elapsed_ns,
             // A blocking probe has no device clock either; it models a launch
             // whose query never reports ready (the four-rank stop test).
             #[cfg(test)]
@@ -673,7 +949,43 @@ impl DenseEvent {
         Ok(Self {
             event: Some(event),
             owner: DenseEventOwner::Cuda(cuda),
+            pool: None,
         })
+    }
+
+    /// Lease one always-on launch-bracket event from `pool`. A completed
+    /// handle from an earlier round is re-recorded here; only the first two
+    /// completed rounds create a timing event.
+    pub(crate) fn new_pooled(
+        cuda: Rc<ember_cuda::Cuda>,
+        pool: Rc<TimelineEventPool>,
+    ) -> Result<Self> {
+        let event = match pool.take() {
+            Some(event) => event,
+            None => pool.create()?,
+        };
+        Ok(Self {
+            event: Some(event),
+            owner: DenseEventOwner::Cuda(cuda),
+            pool: Some(pool),
+        })
+    }
+
+    /// Return a completed launch-bracket handle to its pool, or destroy an
+    /// unpooled event. Only a caller that has proved the round's completion
+    /// wait returned and issued every elapsed read on this event may call
+    /// this: once returned, no other reference to the handle may exist.
+    pub(crate) fn recycle(&mut self) {
+        let Some(event) = self.event.take() else {
+            return;
+        };
+        let Some(pool) = self.pool.take() else {
+            self.owner.destroy(event);
+            return;
+        };
+        if !pool.release(event) {
+            pool.destroy(event);
+        }
     }
 
     /// Record the event after the launch. A failed record still leaves the
@@ -704,27 +1016,35 @@ impl DenseEvent {
     /// The fences use this instead of [`Self::wait`]: a prefetched successor
     /// can be blocked behind a device-side wait (an Engram mailbox, a graph
     /// that never retires), and `cuEventSynchronize` cannot be woken by the
-    /// stop. The poll starts at 50 µs and backs off to 1 ms, so a launch that
-    /// is about to complete costs one query and the steady state wakes the
-    /// thread 1000 times/s, not in a spin. `false` means *no proof of
-    /// completion*: the caller must not free the launch's staging frames or
-    /// recycle its rows' pages.
-    pub(crate) fn wait_until_stop(&self) -> Result<bool> {
-        let mut pause = std::time::Duration::from_micros(50);
-        loop {
-            // Query first: a launch that has demonstrably completed is safe to
-            // release even while the rank is stopping, and leaking it would
-            // freeze the pool for no reason. Only a launch that is still
-            // running when the flag is seen is abandoned.
-            if self.query()? {
-                return Ok(true);
-            }
-            if crate::serve::shutdown::requested() {
-                return Ok(false);
-            }
-            std::thread::sleep(pause);
-            pause = (pause * 2).min(std::time::Duration::from_millis(1));
-        }
+    /// stop. Query first, spin on a pending event for at most 50 ms, then
+    /// sleep 50 µs doubling to 1 ms between queries. A short pending fence
+    /// avoids the sleep overshoot at the cost of the waiting rank's CPU; a
+    /// stuck launch backs off. A stop is checked on every iteration.
+    /// [`ember_cuda::PollEnd::Stopped`] or `Expired` means *no proof of
+    /// completion*: the caller must not free the launch's staging frames
+    /// or recycle its rows' pages.
+    ///
+    /// `bound` is the wait's deadline ([`crate::serve::stall::DECODE_STREAM_BOUND`]).
+    /// A fence's launch can never retire — the same device-side wait the
+    /// restore hang sat behind — and an event query with no deadline is the
+    /// decode path's last unbounded wait.
+    pub(crate) fn wait_until_stop(
+        &self,
+        bound: std::time::Duration,
+    ) -> Result<ember_cuda::PollEnd> {
+        poll_until_stop(
+            || self.query(),
+            crate::serve::shutdown::requested,
+            DENSE_FENCE_SPIN,
+            &FENCE_LEDGER,
+            bound,
+        )
+    }
+
+    /// Whether this event wraps a live CUDA driver handle that can be
+    /// recycled into `Serving::event_pool`.
+    pub(crate) fn is_cuda_reusable(&self) -> bool {
+        self.event.is_some() && matches!(self.owner, DenseEventOwner::Cuda(_))
     }
 
     /// Whether the launch has completed, without waiting.
@@ -736,8 +1056,10 @@ impl DenseEvent {
         self.event.expect("a live dense event has a handle")
     }
 
-    /// Release the event before `Drop` runs. Idempotent.
+    /// Release the event before `Drop` runs. Idempotent. A pooled handle is
+    /// destroyed, never returned: this is the fail-closed path.
     pub(crate) fn destroy(&mut self) {
+        self.pool = None;
         if let Some(event) = self.event.take() {
             self.owner.destroy(event);
         }
@@ -764,7 +1086,9 @@ impl DenseEvent {
                 counter,
                 waits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 record_fails,
+                elapsed_ns: None,
             },
+            pool: None,
         }
     }
 
@@ -779,7 +1103,32 @@ impl DenseEvent {
                 counter,
                 waits,
                 record_fails: false,
+                elapsed_ns: None,
             },
+            pool: None,
+        }
+    }
+
+    /// A pooled launch-bracket probe. `destroy` counts `counter` when the
+    /// handle is dropped without recycle; `elapsed_ns` supplies the device
+    /// interval a test needs to reach the sampled branch. The pool's handles
+    /// are test values, so no driver call is made.
+    #[cfg(test)]
+    pub(crate) fn probe_pooled(
+        handle: u64,
+        counter: Arc<std::sync::atomic::AtomicUsize>,
+        pool: Rc<TimelineEventPool>,
+        elapsed_ns: Option<u64>,
+    ) -> Self {
+        Self {
+            event: Some(handle),
+            owner: DenseEventOwner::Probe {
+                counter,
+                waits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                record_fails: false,
+                elapsed_ns,
+            },
+            pool: Some(pool),
         }
     }
 
@@ -791,6 +1140,7 @@ impl DenseEvent {
         Self {
             event: Some(1),
             owner: DenseEventOwner::Blocking { entered },
+            pool: None,
         }
     }
 }
@@ -815,7 +1165,9 @@ pub(crate) struct DenseTimelineStep {
     pub(crate) end: Option<DenseEvent>,
     pub(crate) gate_ns: u64,
     pub(crate) events_ok: bool,
-    pub(crate) gap: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The sampled timeline's gap flag. `None` when only the always-on
+    /// device/wall account armed this pair (`EMBER_STEP_TIMELINE` off).
+    pub(crate) gap: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl DenseTimelineStep {
@@ -833,10 +1185,18 @@ impl Drop for DenseTimelineStep {
     fn drop(&mut self) {
         // An armed launch whose end event is still owned was never drained:
         // the next idle gap cannot be measured from its completion.
-        if self.end.is_some() {
-            self.gap.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let (Some(_), Some(gap)) = (self.end.as_ref(), self.gap.as_ref()) {
+            gap.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
+}
+
+/// Stable device-side copy of the session's pending page, plus its copy fence.
+pub(crate) struct PendingPageScratch {
+    pub(crate) source: u64,
+    pub(crate) buf: ember_cuda::DeviceBuffer,
+    /// Recorded on the serving stream after the device copy.
+    pub(crate) event: DenseEvent,
 }
 
 /// One dense decode launch that has been enqueued but not yet committed.
@@ -849,6 +1209,105 @@ impl Drop for DenseTimelineStep {
 /// row and must not be committed for this one. `frame` is the completion-table
 /// frame this launch was staged with, so the readback never depends on the
 /// device's current `frame_index` (the prefetched launch already advanced it).
+/// Host source storage kept alive until a dense launch's H2D staging copies
+/// are proven complete.
+/// Ownership wrapper for a host source backing asynchronous CUDA H2D copies
+///. Dropping an armed guard without calling [`Self::disarm`] after a
+/// proven stream sync leaks the inner value via `std::mem::forget` rather than
+/// freeing host memory while DMA may still read it.
+pub(crate) struct UnprovenGuard<T>(Option<T>);
+
+impl<T> UnprovenGuard<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    pub(crate) fn disarm(mut self) -> Option<T> {
+        self.0.take()
+    }
+
+    pub(crate) fn as_ref(&self) -> Option<&T> {
+        self.0.as_ref()
+    }
+}
+
+impl<T> Drop for UnprovenGuard<T> {
+    fn drop(&mut self) {
+        if let Some(unproven) = self.0.take() {
+            std::mem::forget(unproven);
+        }
+    }
+}
+
+/// Host staging backing an in-flight asynchronous dense decode launch.
+///
+/// Both variants hold their host source behind [`UnprovenGuard`] so any
+/// unproven drop (lookahead prefetch error before `Drain(0)`, shutdown-skipped
+/// cleanup, or failed stream sync) leaks the backing allocation rather than
+/// freeing memory while `copy_htod_async` may still read it. Call
+/// [`Self::release_proven`] only after a stream sync proves the copies complete.
+pub(crate) enum DenseStaged<A = crate::session::RoundUploadArena, F = ember_core::Frame> {
+    /// Pageable fallback frame whose slices were passed to `copy_htod_async`.
+    Frame {
+        frame: UnprovenGuard<F>,
+        writes: usize,
+    },
+    /// Locked pinned staging arena leased from `Serving::dense_upload_arenas`
+    /// and returned to the pool only via [`Self::release_proven`].
+    Arena {
+        arena: UnprovenGuard<A>,
+        writes: usize,
+    },
+}
+
+impl<A, F> DenseStaged<A, F> {
+    pub(crate) fn arena(arena: A, writes: usize) -> Self {
+        Self::Arena {
+            arena: UnprovenGuard::new(arena),
+            writes,
+        }
+    }
+
+    pub(crate) fn arena_ref(&self) -> Option<&A> {
+        match self {
+            Self::Arena { arena, .. } => arena.as_ref(),
+            Self::Frame { .. } => None,
+        }
+    }
+
+    pub(crate) fn frame_raw(frame: F, writes: usize) -> Self {
+        Self::Frame {
+            frame: UnprovenGuard::new(frame),
+            writes,
+        }
+    }
+
+    /// Disarm the unproven-drop guard after a proven stream sync: returns the
+    /// pooled pinned arena for reuse or drops the pageable frame cleanly.
+    pub(crate) fn release_proven(self) -> Option<A> {
+        match self {
+            Self::Frame { frame, .. } => {
+                drop(frame.disarm());
+                None
+            }
+            Self::Arena { arena, .. } => arena.disarm(),
+        }
+    }
+
+    pub(crate) fn writes(&self) -> usize {
+        match self {
+            Self::Frame { writes, .. } | Self::Arena { writes, .. } => *writes,
+        }
+    }
+}
+
+impl DenseStaged {
+    pub(crate) fn frame(frame: ember_core::Frame) -> Self {
+        let writes = frame.writes.len();
+        Self::frame_raw(frame, writes)
+    }
+}
+
 pub(crate) struct DenseInflight {
     pub(crate) sequence: i64,
     pub(crate) frame: usize,
@@ -885,8 +1344,7 @@ pub(crate) struct DenseInflight {
     /// Host source buffers for an asynchronous staging pass. The H2D copies are
     /// queued behind the committed launch, so these must outlive this struct's
     /// first drain; dropping them earlier would let CUDA read freed memory.
-    #[allow(dead_code)]
-    pub(crate) staged: Option<ember_core::Frame>,
+    pub(crate) staged: Option<DenseStaged>,
     pub(crate) plan_us: u64,
     pub(crate) stage_us: u64,
     pub(crate) build_us: u64,
@@ -928,13 +1386,44 @@ impl DenseInflight {
 /// does not reach a staged byte for a graph that binds neither the committed
 /// position nor the pending token. The device reads its own state row and
 /// clips to it, so the same frame is the successor's for every acceptance
-/// outcome (an unlaunched round's guard is aborted as soon as it is fenced).
+/// outcome. A staged round holds no Engram ticket: its launch arms one.
 /// `staged` and `zeros` are the host source bytes the asynchronous H2D copies
 /// read; they must outlive the staging event. A round that is launched keeps
 /// them until its own sync; a round the dense path fences keeps them in
 /// `Serving::spec_fenced` until `spec_upload_event` proves the copies complete,
 /// while the serving stream waits for that event, so the host never blocks on
 /// it.
+/// Two-phase split state carried on a pipelined C1 [`StagedSpecRound`].
+///
+/// Phase 1 (`packed-proposal`) is staged and queued behind the previous
+/// round's `packed-verify` on the serving stream with zero Engram tickets.
+/// Once `packed-proposal` completes, the midpoint reads `proposal_confidence`,
+/// selects the optimal `packed-verify` rung `P_t` across all TP ranks, and
+/// launches phase 2 reusing the already-staged ABI-6 device inputs.
+pub(crate) struct StagedSplitRound {
+    /// Phase-1 `packed-proposal` graph that produced `proposal_confidence`.
+    pub(crate) proposal: crate::mtp_serve::NamedSpecGraph,
+    /// Legal phase-2 `packed-verify` candidates sorted ascending by `packed`.
+    pub(crate) verifiers: Vec<crate::mtp_serve::NamedSpecGraph>,
+    /// Wall instant when phase 1 (`packed-proposal`) began executing on the
+    /// GPU (previous round's `verify_done_at` when queued, or phase-1 launch
+    /// when serial/first).
+    pub(crate) round_started_at: std::time::Instant,
+    /// Measured phase-1 (`packed-proposal`) duration in microseconds.
+    pub(crate) draft_us: u64,
+    /// Measured midpoint (`proposal_confidence` read + Dinkelbach + TP
+    /// agreement + phase-2 launch) duration in microseconds.
+    pub(crate) mid_us: u64,
+    /// Why [`SplitDepthController`] picked phase 2's `packed-verify` rung.
+    pub(crate) reason: crate::mtp_serve::split_depth::SplitVerifyReason,
+    /// `true` once phase 2 (`packed-verify`) has been launched on `self.stream`
+    /// and the enclosing [`StagedSpecRound`] reflects the verify graph.
+    pub(crate) verify_launched: bool,
+    /// Phase-1 `proposal_confidence` matrix read at the midpoint, carried into
+    /// `settle_spec_round` so phase 2 never re-reads `proposal_confidence`.
+    pub(crate) confidence: Option<crate::session::FeedbackMatrix>,
+}
+
 pub(crate) struct StagedSpecRound {
     pub(crate) plan: crate::mtp_serve::RoundPlan,
     pub(crate) graph: String,
@@ -947,6 +1436,11 @@ pub(crate) struct StagedSpecRound {
     pub(crate) slots: Vec<usize>,
     /// Request generations, parallel to `slots`.
     pub(crate) generations: Vec<i64>,
+    /// The lane's page count when its page-table row was staged. The next
+    /// boundary may grow a pooled lane after this stage, and the frame cannot
+    /// be patched then; a different count means this successor's page row is
+    /// short and it must be fenced, not launched.
+    pub(crate) pages_len: usize,
     /// Device executable the staged frame launches.
     pub(crate) exec: u64,
     /// Host source buffers for the asynchronous staging pass. They are held
@@ -956,17 +1450,16 @@ pub(crate) struct StagedSpecRound {
     pub(crate) staged: Option<ember_core::Frame>,
     #[allow(dead_code)]
     pub(crate) zeros: Vec<Vec<u8>>,
-    /// The Engram ticket armed for this launch while the previous round ran.
-    /// Taken by `launch_with_engram_armed`; dropping it before that aborts the
-    /// delivery so the FIFO never keeps another launch's ticket.
-    pub(crate) engram: Option<crate::engram_delivery::EngramTicketGuard>,
-    /// The ticket this launch returned. It must outlive the launch record; the
+    /// The ticket this launch armed. It must outlive the launch record; the
     /// drain consumes the delivery's ticket with `finish_engram_after`.
     pub(crate) ticket: Option<crate::engram_delivery::EngramTicketGuard>,
     /// Staging-stream event the launch waits on. `None` for a round staged on
     /// the serving stream (the wave's first round), where today's order is
     /// already the only order.
     pub(crate) upload_event: Option<u64>,
+    /// The pageable H2D copies this round's frame staging enqueued (the
+    /// `[ batch ] spec round` line's `uploads`/`skipped`/`staged_bytes`).
+    pub(crate) upload_counts: super::mtp::wave_upload::UploadCounts,
     /// The previous round's observed end when staging started, so the trace
     /// prices the inherited idle window the same way the sequential path does.
     pub(crate) stage_began: std::time::Instant,
@@ -985,6 +1478,31 @@ pub(crate) struct StagedSpecRound {
     pub(crate) queued: bool,
     /// Host microseconds inside this round's launch call.
     pub(crate) launch_us: u64,
+    /// Host microseconds the graph build inside `stage_us` took.
+    pub(crate) build_us: u64,
+    /// Host microseconds this round's launch waited at the world launch gate.
+    pub(crate) gate_us: u64,
+    /// The gate wait in nanoseconds, the step timeline's unit.
+    pub(crate) gate_ns: u64,
+    /// The armed event pair and whether both events recorded. `None` unless
+    /// `EMBER_PROFILE_STEPS` or `EMBER_STEP_TIMELINE` asked for a window.
+    pub(crate) events: Option<(DenseEvent, DenseEvent)>,
+    pub(crate) events_ok: bool,
+    /// The host's reaction lag from this round's `end` event to a wake event
+    /// the host recorded on the stream its completion wait drained, in device
+    /// microseconds. `None` when the pair was not armed or not recorded, or
+    /// the probe could not be read.
+    pub(crate) wake_us: Option<u64>,
+    /// The world plan-board rendezvous that decided this round's plan:
+    /// submission to the last rank's arrival, and that arrival to the wake.
+    pub(crate) board_wait_us: u64,
+    pub(crate) board_wake_us: u64,
+    /// The fence ledger when this round's launch was submitted, so its step
+    /// record reports the polls this round made, not the boot's.
+    pub(crate) fence_before: (u64, u64),
+    /// Two-phase split proposal/verify metadata when this C1 pipeline round
+    /// runs `packed-proposal` -> `proposal_confidence` -> `packed-verify`.
+    pub(crate) split: Option<StagedSplitRound>,
 }
 
 /// The host-blocking device calls one speculative boundary made.
@@ -1104,6 +1622,15 @@ impl StagedSpecRound {
         };
         self.slots == [usize::try_from(lane.slot).unwrap_or(usize::MAX)]
             && self.generations == [sidecar.lane.generation]
+    }
+
+    /// Whether the page-table row this round staged still covers the lane.
+    ///
+    /// A pooled lane can grow between the stage and the launch. The staged
+    /// frame carries the old row, so a length change retires the round rather
+    /// than launching a graph whose KV writes the table cannot name.
+    pub(crate) fn page_row_fits(&self, lane: &Live) -> bool {
+        self.pages_len == lane.pages.len()
     }
 }
 
@@ -1248,13 +1775,136 @@ pub(crate) fn decode_readback(
     (sampled, terminal)
 }
 
-/// Apply one committed speculative outcome to its serving lane.
+impl Serving {
+    /// Publish only the ABI-validated lane transaction. The stream writer
+    /// handoff, if enabled, is a subset of this host span.
+    ///
+    /// A grouped wave passes `defer`: it applies the state now and leaves a
+    /// lane that may defer owing its stream write; [`Self::hand_off_publications`]
+    /// renders it after the next launch. The inline callers (a lane that must
+    /// publish now) pass `false`. A publication still owed from an earlier
+    /// round is settled first, and an inline one waits for the lane's batched
+    /// frames, so the lane's frames stay in round order.
+    pub(crate) fn apply_mtp_commit(
+        &mut self,
+        live: &mut Live,
+        outcome: &crate::mtp_serve::CommitOutcome,
+        trace_step: i64,
+        graph: &str,
+        defer: bool,
+    ) -> Result<()> {
+        if live.sink.owes_publication() {
+            self.settle_owed_publication(live)?;
+        }
+        let clock = self.spec_publish_clock();
+        if clock.is_some() {
+            host_trace::begin_publication();
+        }
+        let prev_len = live.out.len();
+        commit_mtp_outcome(live, outcome, trace_step, graph, self.trace_tokens)?;
+        super::host_stop::apply_mtp_host_stop(
+            live,
+            &self.tokenizer,
+            prev_len,
+            Some(&outcome.publish),
+        )?;
+        // A lane the window plan saw hang up stays held/ended here, before the
+        // defer decision: it publishes nothing, so it must never leave a
+        // publication owed.
+        self.hold_window_hangup(live);
+        if defer && publication_may_defer(live) {
+            live.sink.owe_publication();
+        } else {
+            self.drain_lane_batches(live);
+            publish_mtp_round(live, &self.tokenizer, &mut self.metrics)?;
+        }
+        self.note_spec_publish(clock);
+        Ok(())
+    }
+
+    /// Wait until no handed-off batch still holds this lane's frames, so a
+    /// direct write cannot overtake them.
+    fn drain_lane_batches(&mut self, live: &mut Live) {
+        if live.sink.take_in_flight() {
+            self.round_publisher.drain();
+        }
+    }
+
+    /// After a round's launch: render every lane's owed publication into one
+    /// batch (`RoundSpan::Render`) and give the batch to the publication
+    /// thread in one send (`RoundSpan::Handoff`), which fans it out to the
+    /// lanes' writers off this thread. Every lane is rendered even after an
+    /// error; the first error is returned.
+    pub(crate) fn hand_off_publications(&mut self, lives: &mut [Live]) -> Result<()> {
+        self.acct(super::RoundSpan::Render);
+        let mut first = Ok(());
+        for live in lives.iter_mut() {
+            if !live.sink.take_owed() {
+                continue;
+            }
+            live.sink.begin_staging();
+            let rendered = publish_mtp_round(live, &self.tokenizer, &mut self.metrics);
+            live.sink.end_staging(&mut self.round_publisher);
+            if first.is_ok() {
+                first = rendered;
+            }
+        }
+        self.acct(super::RoundSpan::Handoff);
+        self.round_publisher.hand_off();
+        first
+    }
+
+    /// Make the stream write a deferred commit left owing, if any, after the
+    /// lane's batched frames are delivered. Every seam that could write
+    /// anything else to the lane (a dense round, a finish, a failure answer,
+    /// a wave abort) calls this first.
+    pub(crate) fn settle_owed_publication(&mut self, live: &mut Live) -> Result<()> {
+        self.drain_lane_batches(live);
+        if !live.sink.take_owed() {
+            return Ok(());
+        }
+        publish_mtp_round(live, &self.tokenizer, &mut self.metrics)
+    }
+
+    /// [`Self::settle_owed_publication`] for every lane, in lane order. Every
+    /// lane is settled even after an error; the first error is returned.
+    pub(crate) fn settle_owed_publications(&mut self, lives: &mut [Live]) -> Result<()> {
+        let mut first = Ok(());
+        for live in lives {
+            let settled = self.settle_owed_publication(live);
+            if first.is_ok() {
+                first = settled;
+            }
+        }
+        first
+    }
+}
+
+/// Whether a committed lane's stream write may wait for the next launch.
 ///
-/// This is the part of the batch wave that is host-only: it advances the
-/// published text, the pending/budget/terminal state and the step count, then
-/// streams the new delta through the normal transform. Keeping it as
-/// a free function lets the deterministic seam harness exercise the exact code
-/// `decode_spec_group` runs without constructing a CUDA-backed `Serving`.
+/// Only a plain streaming lane that keeps decoding: a finishing or stopped
+/// lane publishes its finalisation inline (the boundary finishes it next), a
+/// held lane publishes nothing anyway, and a completion choice or a logprob
+/// stream keeps its shared-socket and entry bookkeeping on today's path.
+pub(crate) fn publication_may_defer(live: &Live) -> bool {
+    live.streaming
+        && !live.done
+        && !live.stopped
+        && !live.gone
+        && !live.sink.is_held()
+        && live.completion.is_none()
+        && live.logprobs.is_none()
+}
+
+/// Apply one committed speculative outcome to its serving lane: the inline
+/// publication [`Serving::apply_mtp_commit`] makes when the round does not
+/// defer its frames.
+///
+/// It advances the published text, the pending/budget/terminal state and the
+/// step count, then streams the new delta through the normal transform.
+/// Keeping it as a free function lets the deterministic seam harness exercise
+/// the exact code `decode_spec_group` runs without a CUDA-backed `Serving`.
+#[cfg(test)]
 pub(crate) fn apply_mtp_outcome(
     live: &mut Live,
     outcome: &crate::mtp_serve::CommitOutcome,
@@ -1262,6 +1912,98 @@ pub(crate) fn apply_mtp_outcome(
     metrics: &mut Metrics,
     trace_step: i64,
     graph: &str,
+) -> Result<()> {
+    let prev_len = live.out.len();
+    commit_mtp_outcome(
+        live,
+        outcome,
+        trace_step,
+        graph,
+        crate::session::trace_tokens_enabled(),
+    )?;
+    super::host_stop::apply_mtp_host_stop(live, tokenizer, prev_len, Some(&outcome.publish))?;
+    publish_mtp_round(live, tokenizer, metrics)
+}
+
+impl crate::profile::RoundLedgerRow {
+    /// Assemble one full ledger row from the plan/length, the committed
+    /// [`ember_core::mtp::Publish`] and the committed lane sidecar.
+    ///
+    /// Called only inside an `EMBER_PROFILE_STEPS` gate. `p`/`drafts` come from
+    /// the executed signed graph, `planned` is the lane's staged length, and
+    /// the sidecar supplies the counters the publish projection does not keep.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_commit(
+        slot: i64,
+        p: usize,
+        drafts: usize,
+        planned: usize,
+        publish: &ember_core::mtp::Publish,
+        limits: &ember_core::mtp::Limits,
+        lane: &ember_core::mtp::Lane,
+    ) -> crate::profile::RoundLedgerRow {
+        use ember_core::mtp::CommitCause;
+        let end = match publish.cause {
+            CommitCause::Continuing => crate::profile::RoundEnd::Continuing,
+            CommitCause::Eos => crate::profile::RoundEnd::Eos,
+            CommitCause::StopString => crate::profile::RoundEnd::StopString,
+            CommitCause::Grammar => crate::profile::RoundEnd::Grammar,
+            CommitCause::Budget => crate::profile::RoundEnd::Budget,
+            CommitCause::Context => crate::profile::RoundEnd::Context,
+            CommitCause::Device => crate::profile::RoundEnd::Device,
+        };
+        Self::new(
+            slot,
+            crate::profile::RoundLedger {
+                generation: lane.generation,
+                sequence: lane.last_sequence.unwrap_or(-1),
+                p,
+                legal: drafts.min(planned.saturating_sub(1)),
+                offered: publish.offered,
+                accepted: publish.accepted,
+                emitted: publish.published.len(),
+                device_emitted: publish.device_emitted,
+                remaining_output: limits.max_new_tokens.saturating_sub(lane.generated),
+                remaining_context: limits.context_tokens.saturating_sub(lane.consumed),
+                end,
+            },
+        )
+    }
+
+    /// Add only the causes the serving lane owns. The core commit already
+    /// separated EOS from a host stop string and the budget from the context
+    /// tail; this never re-derives those from `End`. Grammar completion stays
+    /// `Grammar` here: whether the final answer is a tool call is the request
+    /// parser's decision at finalisation, not a property of the declared
+    /// tools.
+    pub(crate) fn observe_live(&mut self, live: &Live) {
+        use crate::profile::RoundEnd;
+        if live.gone {
+            // The request has no reader left; this is the observed delivery
+            // end even when the round also sampled a terminal.
+            self.round.end = RoundEnd::Disconnect;
+        } else if live.finish_detail.is_some() {
+            // A plan-level retirement (today the exhausted KV pool) ended the
+            // lane without another committed round to carry it.
+            self.round.end = RoundEnd::Retirement;
+        } else if live
+            .mtp
+            .as_ref()
+            .is_some_and(|sidecar| sidecar.host_stopped)
+        {
+            self.round.end = RoundEnd::StopString;
+        }
+    }
+}
+
+/// The state half of [`apply_mtp_outcome`]: the published text, the
+/// pending/budget/terminal state and the step count. Writes no byte.
+pub(crate) fn commit_mtp_outcome(
+    live: &mut Live,
+    outcome: &crate::mtp_serve::CommitOutcome,
+    trace_step: i64,
+    graph: &str,
+    trace_tokens: bool,
 ) -> Result<()> {
     let lane = live
         .mtp
@@ -1279,12 +2021,18 @@ pub(crate) fn apply_mtp_outcome(
     }
     live.pending = lane.lane.pending.map(i64::from).unwrap_or(-1);
     live.generated = lane.lane.generated;
-    live.stopped = mtp_end_is_stop(lane.lane.end);
-    live.done = lane.lane.end.is_some()
-        || live.out.len() as u32 >= live.budget
-        || live.generated as u32 >= live.budget;
+    // A client that left stays stopped and done; only a pending window plan
+    // holds it in the launch set (`Serving::hold_window_hangup`), and that
+    // hold is re-applied at every commit it covers. Inline, a hang-up is seen
+    // at this round's own publication, after which the lane takes no commit; a
+    // deferred publication sees it after the next launch, so that round's
+    // commit still lands here and must not revive the lane. `gone` alone
+    // decides the hold; the committed tokens decide the finish
+    // (`mtp_lane_done`).
+    live.stopped = live.gone || mtp_end_is_stop(lane.lane.end);
+    live.done = live.gone || mtp_lane_done(live, lane.lane.end);
     live.steps = live.steps.saturating_add(1);
-    if std::env::var("EMBER_TRACE_TOKENS").is_ok() {
+    if trace_tokens {
         serve_out!(
             "[mtp] round={trace_step} graph={graph} slot={} consumed={} generated={} \
              width={} offered={} accepted={} rejected={} published={:?} end={:?} out={}",
@@ -1302,6 +2050,22 @@ pub(crate) fn apply_mtp_outcome(
             lane.lane.end,
             live.out.len()
         );
+    }
+    Ok(())
+}
+
+/// The stream half of [`apply_mtp_outcome`]: the lane's new delta through the
+/// normal transform. A client that left cancels this lane only.
+pub(crate) fn publish_mtp_round(
+    live: &mut Live,
+    tokenizer: &ember_core::Tokenizer,
+    metrics: &mut Metrics,
+) -> Result<()> {
+    // A client that already left reads nothing more. Inline this never
+    // happens (the round that saw the hang-up was the lane's last commit); a
+    // deferred publication can see it after a later round committed.
+    if live.gone {
+        return Ok(());
     }
     // The speculative publication is this lane's first visible content, so the
     // clock starts here, not at `finish_lane`. `note` ignores a round that

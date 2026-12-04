@@ -18,6 +18,13 @@ fn completion_table(layer: u32) -> (MailboxTable, Arc<PrefetchSlot>, Vec<u8>) {
     let geometry = geometry();
     let mut buffer = vec![0u8; geometry.staging_bytes];
     let slot = Arc::new(PrefetchSlot::new(buffer.as_mut_ptr() as usize));
+    let staging: [ember_cuda::Pinned; STAGING_FRAMES] = std::array::from_fn(|_| {
+        ember_cuda::Pinned::new(geometry.staging_bytes).expect("staging plane")
+    });
+    let staging_ptrs = Arc::new([
+        AtomicUsize::new(staging[0].as_ptr() as usize),
+        AtomicUsize::new(staging[1].as_ptr() as usize),
+    ]);
     let table = MailboxTable {
         layer,
         geometry,
@@ -27,13 +34,14 @@ fn completion_table(layer: u32) -> (MailboxTable, Arc<PrefetchSlot>, Vec<u8>) {
         staging_flag: std::array::from_fn(|_| {
             ember_cuda::Pinned::new_mapped(4).expect("staging flag")
         }),
-        staging: std::array::from_fn(|_| {
-            ember_cuda::Pinned::new(geometry.staging_bytes).expect("staging plane")
-        }),
+        staging_flag_dev: [0; STAGING_FRAMES],
+        staging,
+        staging_ptrs,
+        prefetch_plane: None,
         sender: None,
         worker: None,
         cancel_generation: Arc::new(AtomicU64::new(0)),
-        error: Arc::new(Mutex::new(std::array::from_fn(|_| None))),
+        error: Arc::new(ErrorSlots::new()),
         stats: Arc::new(std::array::from_fn(|_| Stats::default())),
         ring_consumed: Arc::new(AtomicU64::new(0)),
         prefetch: Arc::clone(&slot),
@@ -113,8 +121,6 @@ fn next_prefetch_request_completes(
         )
         .expect("the next request completes");
     assert_eq!(enqueued, vec![1, 2], "both tables enqueue their HtoD");
-    // The caller's `finish` consumes the ticket; the test does not launch a
-    // graph, so clear the arm it leaves here.
     delivery.state.borrow_mut().tickets.clear();
     for (index, slot) in slots.iter().enumerate() {
         assert!(
@@ -210,4 +216,74 @@ fn both_tables_failing_leaves_both_prefetch_slots_free_for_the_next_request() {
         );
     }
     next_prefetch_request_completes(&mut delivery, &slots, 2);
+}
+
+/// When `MailboxTable` owns a CUDA-pinned `prefetch_plane`, completing a
+/// deferred gather swaps it with the idle `staging[frame]` allocation in O(1)
+/// instead of copying bytes, updating both atomic pointer tables for the next
+/// round.
+#[test]
+fn complete_prefetch_swaps_pinned_plane_without_copy() {
+    let geometry = geometry();
+    let staging: [ember_cuda::Pinned; STAGING_FRAMES] = std::array::from_fn(|_| {
+        ember_cuda::Pinned::new(geometry.staging_bytes).expect("staging plane")
+    });
+    let mut prefetch_plane =
+        ember_cuda::Pinned::new(geometry.staging_bytes).expect("prefetch plane");
+    let orig_staging0 = staging[0].as_ptr() as usize;
+    let orig_prefetch = prefetch_plane.as_ptr() as usize;
+    assert_ne!(orig_staging0, orig_prefetch);
+    // SAFETY: `prefetch_plane` owns `geometry.staging_bytes` writable bytes.
+    unsafe {
+        std::ptr::write_bytes(prefetch_plane.as_mut_ptr(), 0x5Au8, geometry.staging_bytes);
+    }
+    let staging_ptrs = Arc::new([
+        AtomicUsize::new(staging[0].as_ptr() as usize),
+        AtomicUsize::new(staging[1].as_ptr() as usize),
+    ]);
+    let slot = Arc::new(PrefetchSlot::new(orig_prefetch));
+    let mut delivery = MailboxDelivery::empty_for_test();
+    delivery.tables.push(MailboxTable {
+        layer: 1,
+        geometry,
+        ring: 0,
+        stream: 0,
+        event: 0,
+        staging_flag: std::array::from_fn(|_| {
+            ember_cuda::Pinned::new_mapped(4).expect("staging flag")
+        }),
+        staging_flag_dev: [0; STAGING_FRAMES],
+        staging,
+        staging_ptrs: Arc::clone(&staging_ptrs),
+        prefetch_plane: Some(prefetch_plane),
+        sender: None,
+        worker: None,
+        cancel_generation: Arc::new(AtomicU64::new(0)),
+        error: Arc::new(ErrorSlots::new()),
+        stats: Arc::new(std::array::from_fn(|_| Stats::default())),
+        ring_consumed: Arc::new(AtomicU64::new(0)),
+        prefetch: Arc::clone(&slot),
+    });
+
+    let pending = prefetch_pending(std::slice::from_ref(&slot), 1, &[]);
+    let mut seen_ptr = 0usize;
+    let mut seen_first_byte = 0u8;
+    delivery
+        .complete_prefetch_with("prefill", 1, pending, |table, _, frame, _, _| {
+            seen_ptr = table.staging[frame].as_ptr() as usize;
+            // SAFETY: `staging[frame]` is `geometry.staging_bytes >= 1` bytes.
+            seen_first_byte = unsafe { *table.staging[frame].as_ptr() };
+            Ok(())
+        })
+        .expect("zero-copy swap completes");
+    assert_eq!(
+        seen_ptr, orig_prefetch,
+        "staging[0] took ownership of prefetch_plane"
+    );
+    assert_eq!(
+        seen_first_byte, 0x5A,
+        "swapped plane carries gathered bytes"
+    );
+    assert_eq!(staging_ptrs[0].load(Ordering::Acquire), orig_prefetch);
+    assert_eq!(slot.buffer.load(Ordering::Acquire), orig_staging0);
 }

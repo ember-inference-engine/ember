@@ -3,7 +3,7 @@
 //!
 //! `ember_core::logprobs::LogprobGeometry` validates the two signed buffer
 //! shapes and extents. That proves a *table* exists; it does not prove a graph
-//! ever writes it. Packager's producer (docs `GENERATION-LOGPROBS.md`) emits a
+//! ever writes it. Packaged's producer (docs `GENERATION-LOGPROBS.md`) emits a
 //! `generation_logprob_kernel` after `sample_kernel`/`completion_model_kernel`
 //! and binds the host gate into every prefill/decode/resume graph. Ember
 //! mirrors the structural half of packager's `logprob.writer` check here,
@@ -19,6 +19,12 @@
 //! package routes its own logits row through the producer into the declared
 //! table. A missing/garbled writer is refused as `logprobs_writer_unproven`
 //! rather than decoded later into a plausible-looking stale row.
+//!
+//! The official runtime's packages carry a second producer, the
+//! full-vocabulary `_statistics`/`_normalization`/`_candidates`/`_finish`
+//! chain; [`ignition`] proves it to the same standard.
+
+mod ignition;
 
 use crate::Session;
 use ember_core::logprobs::LogprobGeometry;
@@ -45,6 +51,16 @@ impl SurfaceError {
             code: "logprobs_writer_unproven",
             detail: detail.into(),
         }
+    }
+
+    /// A package with no dense decode graphs serves every request on its
+    /// speculative graphs, whose logprob writer this boot has not proven; the
+    /// proven writer rides the dense launches the package does not have.
+    pub(crate) fn speculative_only() -> Self {
+        Self::unproven(
+            "this package has no dense decode graphs; its speculative graphs' logprob writer \
+             is not proven, so generation logprobs are not served",
+        )
     }
 }
 
@@ -87,10 +103,22 @@ fn proof_buffer_va(plan: &ember_core::LoadPlan, name: &str) -> Result<u64, Surfa
     })
 }
 
-/// The graph classes the producer writes (`GraphOperation` 4/5/6 in the
-/// signed model contract). They are not inferred from graph names.
-fn is_sampling_kind(kind: u64) -> bool {
-    matches!(kind, 4..=6)
+/// Whether the producer writes a generation (and so a logprob row) from this
+/// graph: `GraphOperation` 5/6, and the complete prefills — 14
+/// (`TERMINAL_PREFILL`) and every 4 that is not a terminal export's
+/// encoder-only twin (`contract_stage::is_ladder_prefill`). The class comes
+/// from the signed model contract, never from graph names.
+fn is_sampling_graph(
+    graphs: &[ember_core::GraphContract],
+    graph: &ember_core::GraphContract,
+) -> bool {
+    match graph.kind {
+        5 | 6 => true,
+        4 | ember_core::contract::TERMINAL_PREFILL => {
+            crate::contract_stage::is_ladder_prefill(graphs, graph)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -169,9 +197,32 @@ fn checked_u32(args: &[&[u8]], index: usize, what: &str) -> Result<u32, SurfaceE
         .map_err(|_| SurfaceError::unproven(format!("{what} arg {index} is not a 4-byte value")))
 }
 
-/// Features the generation-logprob producer does not emit. The producer refuses
-/// them at pack time; Ember must refuse the logprob surface independently
-/// rather than trusting that the package came from a producer that did.
+/// Which signed producer writes the table, from the package's own catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProducerAbi {
+    /// Packaged's `sample_kernel`/`completion_model_kernel`/
+    /// `generation_logprob_kernel` triple.
+    Packaged,
+    /// The official runtime's full-vocabulary chain ([`ignition`]).
+    Ignition,
+}
+
+impl ProducerAbi {
+    fn of(catalog: &[ember_core::manifest::CatalogRow]) -> Self {
+        let packager = catalog
+            .iter()
+            .any(|row| row.function == "generation_logprob_kernel");
+        if !packager && ignition::declared(catalog) {
+            Self::Ignition
+        } else {
+            Self::Packaged
+        }
+    }
+}
+
+/// Features a producer does not cover. Packaged refuses them at pack time;
+/// Ember must refuse the logprob surface independently rather than trusting
+/// that the package came from a producer that did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ProducerSurface {
     pub format6: bool,
@@ -217,7 +268,17 @@ impl ProducerSurface {
         })
     }
 
-    pub(crate) fn refusal(&self) -> Option<SurfaceError> {
+    /// The features the proven producer does not cover.
+    ///
+    /// Packaged's writer exists only on a single-rank text-only package. The
+    /// official chain is in every dense sampling graph of every rank, so the
+    /// remaining surfaces need no refusal of their own: vision graphs never
+    /// sample (the prompt's sampling launch is a proven prefill/terminal
+    /// graph), speculative and MTP graphs never serve a logprob lane (it is
+    /// routed to the dense arm at admission and in the batch planner), and
+    /// each tensor-parallel rank proves its own launch graphs, whose full
+    /// vocabulary scan reads the gathered logits row.
+    pub(crate) fn refusal(&self, abi: ProducerAbi) -> Option<SurfaceError> {
         let mut unsupported = Vec::new();
         if self.format6 {
             unsupported.push("format 6".to_string());
@@ -228,28 +289,36 @@ impl ProducerSurface {
         if self.audio {
             unsupported.push("an audio surface".to_string());
         }
-        if self.vision {
-            unsupported.push("a vision surface".to_string());
-        }
-        if self.mtp {
-            unsupported.push("MTP graphs".to_string());
-        }
-        if self.speculative {
-            unsupported.push("speculative graphs".to_string());
-        }
-        if self.tensor_parallel_degree > 1 {
-            unsupported.push(format!(
-                "a tensor-parallel package ({} ranks)",
-                self.tensor_parallel_degree
-            ));
+        if abi == ProducerAbi::Packaged {
+            if self.vision {
+                unsupported.push("a vision surface".to_string());
+            }
+            if self.mtp {
+                unsupported.push("MTP graphs".to_string());
+            }
+            if self.speculative {
+                unsupported.push("speculative graphs".to_string());
+            }
+            if self.tensor_parallel_degree > 1 {
+                unsupported.push(format!(
+                    "a tensor-parallel package ({} ranks)",
+                    self.tensor_parallel_degree
+                ));
+            }
         }
         if unsupported.is_empty() {
             return None;
         }
+        let supported = match abi {
+            ProducerAbi::Packaged => {
+                "a single-rank format-4 text-only package without grammar, audio, vision, MTP \
+                 or speculative graphs"
+            }
+            ProducerAbi::Ignition => "a package without format 6, grammar or audio",
+        };
         Some(SurfaceError::unproven(format!(
             "the generation-logprob producer does not emit {}; Ember refuses the logprob \
-             surface before admission. The supported surface is a single-rank format-4 \
-             text-only package without grammar, audio, vision, MTP or speculative graphs",
+             surface before admission. The supported surface is {supported}",
             unsupported.join(", ")
         )))
     }
@@ -278,15 +347,6 @@ struct SamplingNode<'a> {
 /// lets the full ordering/argument/value check run on synthetic nodes without a
 /// session or device.
 ///
-/// **Uniqueness rule.** The executor builds a CUDA graph from every
-/// `Record::Node` in the record stream, so every node of these three signed
-/// functions runs. The producer contract is exactly one `sample_kernel`, one
-/// `completion_model_kernel` and one `generation_logprob_kernel` per sampling
-/// graph. A graph with zero or more than one node of any of the three is
-/// refused as `logprobs_writer_unproven`: Ember cannot pair an extra node with
-/// the writer, and silently validating only one of several executed nodes is
-/// the earlier check-2069/2070 fail-open. Uniqueness also rules out an earlier
-/// malformed duplicate hiding behind a later valid node.
 fn validate_writer_graph(
     graph_name: &str,
     nodes: &[&ember_core::Node],
@@ -463,13 +523,16 @@ fn validate_writer_graph(
 /// Prove the signed producer for `geometry` on `s`, whose package has already
 /// passed the publisher/signature verification performed by `prepare_session`.
 ///
-/// `Ok()` means every prefill/decode/resume graph carries exactly one
-/// `sample_kernel`, one `completion_model_kernel` and one ordered
-/// `generation_logprob_kernel`, and that the writer's arguments and scalars
-/// match its sampler, the signed catalog signature, the declared table and the
-/// signed vocabulary. A missing node, or a second node of any of the three
-/// producer functions, is refused: the executor runs every decrypted node, so
-/// no earlier duplicate may hide behind a later valid one.
+/// `Ok(())` means every prefill/decode/resume graph carries the producer the
+/// signed catalog declares, proven against the declared table, the signed
+/// catalog signatures and the signed vocabulary: packager's ordered
+/// `sample_kernel`/`completion_model_kernel`/`generation_logprob_kernel`
+/// ([`validate_writer_graph`]) or the official full-vocabulary chain
+/// ([`ignition::validate_graph`]). A missing node, or a second node of any
+/// producer function, is refused: the executor runs every decrypted node, so
+/// no earlier duplicate may hide behind a later valid one. The graphs read are
+/// the ones this session launches (a tensor-parallel rank's own signed graph),
+/// so every rank proves its own table.
 /// When the package carries signed execution rows they must also bind the
 /// whole `logprob_requested` row; format-4 packages carry no execution rows, so
 /// that binding leg is not visible here and the writer's flag argument is the
@@ -498,43 +561,54 @@ pub(crate) fn prove(
         .ok_or_else(|| SurfaceError::malformed("row_slot_ids has no device address"))?;
     let generations_va = crate::session::buffer_va(s, "row_generations")
         .ok_or_else(|| SurfaceError::malformed("row_generations has no device address"))?;
+    let abi = ProducerAbi::of(&s.dir.catalog);
+    let man_raw = std::sync::Arc::clone(&s.man_raw);
+    let metadata = s
+        .pkg
+        .metadata_of(&man_raw)
+        .map_err(|error| SurfaceError::malformed(error.to_string()))?;
+    // The producer's supported package shape is checked before any graph
+    // is read: a surface the producer does not cover is refused even when
+    // the buffers happen to be present. This refusal disables logprobs
+    // only; ordinary requests still serve from the package.
+    if let Some(error) = ProducerSurface::from_package(&metadata, model)?.refusal(abi) {
+        return Err(error);
+    }
+    let ignition_vas = match abi {
+        ProducerAbi::Packaged => None,
+        ProducerAbi::Ignition => {
+            if !geometry.selection_ids {
+                return Err(SurfaceError::unproven(
+                    "the full-vocabulary producer reads logprob_token_ids and \
+                     logprob_token_id_counts, which the signed plan does not declare",
+                ));
+            }
+            Some(ignition::Vas {
+                records: records_va,
+                frame: frame_va,
+                requested: flag_va,
+                slots: slots_va,
+                generations: generations_va,
+                live: proof_buffer_va(&s.plan, "live_rows")?,
+                out: out_va,
+                token_ids: proof_buffer_va(&s.plan, "logprob_token_ids")?,
+                token_counts: proof_buffer_va(&s.plan, "logprob_token_id_counts")?,
+            })
+        }
+    };
+    let flag_nbytes = (geometry.lanes as u64)
+        .checked_mul(4)
+        .ok_or_else(|| SurfaceError::malformed("logprob_requested extent overflows"))?;
     let scheduler = s
         .dir
         .scheduler
         .as_ref()
         .ok_or_else(|| SurfaceError::malformed("package has no signed scheduler table"))?;
-    let man_raw = s.man_raw.clone();
-    let metadata = s
-        .pkg
-        .metadata_of(&man_raw)
-        .map_err(|error| SurfaceError::malformed(error.to_string()))?;
-    // The producer's supported package shape is checked before any graph is
-    // read: format6/grammar/audio/vision/MTP/speculative/TP packages are not a
-    // generation-logprob producer surface even when the buffers happen to be
-    // present. This refusal disables logprobs only; ordinary requests still
-    // serve from the package.
-    if let Some(error) = ProducerSurface::from_package(&metadata, model)?.refusal() {
-        return Err(error);
-    }
-    let flag_nbytes = (geometry.lanes as u64)
-        .checked_mul(4)
-        .ok_or_else(|| SurfaceError::malformed("logprob_requested extent overflows"))?;
-    let mut checked = 0usize;
 
-    if std::env::var("EMBER_LOGPROB_DEBUG").is_ok() {
-        eprintln!(
-            "logprob debug: scheduler graphs {:?}",
-            scheduler
-                .graphs
-                .iter()
-                .map(|g| (&g.name, &g.kind))
-                .collect::<Vec<_>>()
-        );
-    }
     let sampling: Vec<&ember_core::GraphContract> = model
         .graphs
         .iter()
-        .filter(|graph| is_sampling_kind(graph.kind))
+        .filter(|graph| is_sampling_graph(&model.graphs, graph))
         .collect();
     // Format-4 packages carry the graph contracts but not ABI-5 execution
     // rows, so the host-input binding is only visible on packages that do.
@@ -542,9 +616,8 @@ pub(crate) fn prove(
     // flag argument (checked below) still proves the graph consumes the
     // declared buffer. The producer's signed verifier checks the binding at
     // pack time; here we never invent one.
-    let has_execution_rows = !scheduler.graphs.is_empty();
-    for contract in sampling {
-        if has_execution_rows {
+    if !scheduler.graphs.is_empty() {
+        for contract in &sampling {
             let row = scheduler
                 .graphs
                 .iter()
@@ -566,34 +639,53 @@ pub(crate) fn prove(
                 )));
             }
         }
-        let graph = s
-            .pkg
-            .graph(&metadata, &s.pk, namespace, &contract.name)
-            .map_err(|error| {
-                SurfaceError::unproven(format!("{} cannot be decrypted: {error}", contract.name))
-            })?;
-        let nodes: Vec<&ember_core::Node> = graph.nodes().collect();
-        validate_writer_graph(
-            &contract.name,
-            &nodes,
-            &s.dir.catalog,
-            geometry,
-            vocabulary,
-            &WriterVas {
-                out: out_va,
-                flag: flag_va,
-                records: records_va,
-                frame: frame_va,
-                slots: slots_va,
-                generations: generations_va,
-            },
-        )?;
-        checked += 1;
     }
-    if checked == 0 {
+    if sampling.is_empty() {
         return Err(SurfaceError::unproven(
             "package declares no prefill/decode/resume graph",
         ));
+    }
+    for chunk in sampling.chunks(crate::session::graph_batch::LOGPROBS_LOAD_BATCH) {
+        let names: Vec<&str> = chunk.iter().map(|c| c.name.as_str()).collect();
+        let loaded = crate::session::graph_batch::load_graphs_for_launch_batch_with_meta(
+            s, &metadata, &names, namespace,
+        );
+        for (contract, graph_res) in chunk.iter().zip(loaded) {
+            let loaded_graph = graph_res.map_err(|error| {
+                SurfaceError::unproven(format!("{} cannot be decrypted: {error}", contract.name))
+            })?;
+            crate::session::graph_batch::record_session_audit(
+                s,
+                &contract.name,
+                loaded_graph.audit.as_ref(),
+            );
+            let nodes: Vec<&ember_core::Node> = loaded_graph.graph.nodes().collect();
+            match &ignition_vas {
+                None => validate_writer_graph(
+                    &contract.name,
+                    &nodes,
+                    &s.dir.catalog,
+                    geometry,
+                    vocabulary,
+                    &WriterVas {
+                        out: out_va,
+                        flag: flag_va,
+                        records: records_va,
+                        frame: frame_va,
+                        slots: slots_va,
+                        generations: generations_va,
+                    },
+                )?,
+                Some(vas) => ignition::validate_graph(
+                    &contract.name,
+                    &nodes,
+                    &s.dir.catalog,
+                    geometry,
+                    vocabulary,
+                    vas,
+                )?,
+            }
+        }
     }
     Ok(())
 }
@@ -615,12 +707,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_three_committed_sampling_kinds_are_checked() {
-        for kind in [4, 5, 6] {
-            assert!(is_sampling_kind(kind), "{kind}");
-        }
-        for kind in [0, 1, 2, 3, 7, 8, 9, 10, 11, 12, 13] {
-            assert!(!is_sampling_kind(kind), "{kind}");
+    fn only_the_committed_sampling_kinds_are_checked() {
+        let graphs: Vec<ember_core::GraphContract> = (0..=15)
+            .map(|kind| ember_core::GraphContract {
+                pending_token: None,
+                name: format!("graph{kind}"),
+                kind,
+                state_rows_per_request: 1,
+                draft_cursor_lag: None,
+                inputs: Vec::new(),
+            })
+            .collect();
+        for graph in &graphs {
+            let sampling = matches!(graph.kind, 4 | 5 | 6 | 14);
+            assert_eq!(
+                is_sampling_graph(&graphs, graph),
+                sampling,
+                "{}",
+                graph.name
+            );
         }
     }
 
@@ -755,8 +860,6 @@ mod tests {
     #[test]
     fn a_real_producer_frame_index_offset_zero_backing_is_resolved_through_the_signed_plan() {
         let dir = real_producer_directory();
-        // This is the GPU- blocker: the raw directory path has no
-        // entry for the offset-0 buffer even though the plan resolves it.
         assert_eq!(ember_core::RequestFrame::address(&dir, "frame_index"), None);
         let plan = ember_core::LoadPlan::build(&dir).expect("the plan builds");
         let frame = plan
@@ -1032,7 +1135,10 @@ mod tests {
         assert!(surface.audio);
         assert!(surface.mtp);
         assert!(surface.speculative);
-        let detail = surface.refusal().expect("all surfaces are refused").detail;
+        let detail = surface
+            .refusal(ProducerAbi::Packaged)
+            .expect("all surfaces are refused")
+            .detail;
         for needle in [
             "grammar claim",
             "vision surface",
@@ -1092,7 +1198,7 @@ mod tests {
         assert!(surface.format6);
         assert_eq!(surface.tensor_parallel_degree, 1);
         assert!(surface
-            .refusal()
+            .refusal(ProducerAbi::Ignition)
             .expect("format 6 is refused")
             .detail
             .contains("format 6"));
@@ -1107,7 +1213,6 @@ mod tests {
         validate_writer_graph("decode1", &refs, &catalogs, &geometry, 128, &vas)
             .expect("the complete producer graph is accepted");
 
-        // Zero-arg sampler: the exact  panic case.
         let (catalogs, mut nodes, vas) = writer_fixture();
         nodes[0] = node_for(0, &[], [4, 1, 1]);
         let refs: Vec<&ember_core::Node> = nodes.iter().collect();
@@ -1197,11 +1302,11 @@ mod tests {
 
     #[test]
     fn an_earlier_malformed_sampler_or_writer_cannot_hide_behind_a_valid_later_node() {
-        // The executor builds a CUDA graph from every
+        // Reviews 2069/2070: the executor builds a CUDA graph from every
         // `Record::Node`, so an earlier node is not discarded when a valid one
         // of the same function appears later. The production helper used to
         // keep only the last sampler/writer index; these fail-before cases must
-        // now be typed refusals, never `Ok()`.
+        // now be typed refusals, never `Ok(())`.
 
         // Zero-argument writer before the valid writer.
         let (catalogs, nodes, vas) = writer_fixture();
@@ -1308,7 +1413,9 @@ mod tests {
 
     #[test]
     fn unsupported_producer_features_disable_the_logprob_surface() {
-        assert_eq!(ProducerSurface::default().refusal(), None);
+        for abi in [ProducerAbi::Packaged, ProducerAbi::Ignition] {
+            assert_eq!(ProducerSurface::default().refusal(abi), None);
+        }
         let cases = [
             (
                 ProducerSurface {
@@ -1360,10 +1467,52 @@ mod tests {
                 "tensor-parallel package (2 ranks)",
             ),
         ];
-        for (surface, needle) in cases {
-            let error = surface.refusal().expect("unsupported surface");
+        // Every producer refuses the first three. The official chain sits in
+        // every dense sampling graph of every rank, so vision, MTP,
+        // speculative and tensor-parallel packages keep its surface.
+        for (index, (surface, needle)) in cases.into_iter().enumerate() {
+            let error = surface
+                .refusal(ProducerAbi::Packaged)
+                .expect("unsupported surface");
             assert_eq!(error.code, "logprobs_writer_unproven");
             assert!(error.detail.contains(needle), "{}", error.detail);
+            let ignition = surface.refusal(ProducerAbi::Ignition);
+            assert_eq!(ignition.is_some(), index < 3, "{needle}: {ignition:?}");
         }
+        let official = ProducerSurface {
+            grammar: true,
+            vision: true,
+            mtp: true,
+            speculative: true,
+            tensor_parallel_degree: 4,
+            ..Default::default()
+        };
+        let detail = official
+            .refusal(ProducerAbi::Ignition)
+            .expect("grammar is refused")
+            .detail;
+        assert!(detail.contains("grammar claim"), "{detail}");
+        assert!(!detail.contains("tensor-parallel"), "{detail}");
+    }
+
+    #[test]
+    fn the_catalog_names_its_producer() {
+        let row = |function: &str| ember_core::manifest::CatalogRow {
+            module: "m".into(),
+            function: function.into(),
+            kinds: Vec::new(),
+            attrs: Vec::new(),
+        };
+        let official: Vec<_> = ["_statistics", "_normalization", "_candidates", "_finish"]
+            .into_iter()
+            .map(row)
+            .collect();
+        assert_eq!(ProducerAbi::of(&official), ProducerAbi::Ignition);
+        let mut both = official.clone();
+        both.push(row("generation_logprob_kernel"));
+        assert_eq!(ProducerAbi::of(&both), ProducerAbi::Packaged);
+        // A package with neither falls to the packager proof, which refuses
+        // the missing writer.
+        assert_eq!(ProducerAbi::of(&official[1..]), ProducerAbi::Packaged);
     }
 }

@@ -1,36 +1,6 @@
-//! Speculative (MTP) round state machine — the pure model behind.
-//!
-//! This module is a design artifact for wave-2 speculative decoding
-//! . It contains no CUDA, no
-//! session and no server wiring: only the per-lane state transaction a runtime
-//! must perform around one `speculative{B}x{W}` launch, and the ABI-4
-//! completion-record contract that drives it. The sources it encodes are:
-//!
-//! - `helios/manifest.md` (upstream, ABI 4): the 24-field completion record
-//!   with its eight-word header, its reserved fields and its transport
-//!   invariants;
-//! - `helios/model-contract.md` (upstream): `SPECULATIVE` as one complete
-//!   captured operation with extents B/D/W/P, the single length source, the
-//!   per-lane cap `min(D + 1, W)` and the completion cursor
-//!   `max(consumed - lag, 0)`;
-//! - (upstream): "a speculative round is a state
-//!   transaction" — draft, verify, accept, commit with EOS/budget clipping,
-//!   the terminal token remaining pending, and no transition at the limit;
-//! - a captured MTP round against a signed reference package: the staged shape
-//!   of a real round (`query_lengths = W`, seven `copy_*` proposal slots, W rows
-//!   of PLE weights and scales), plus the package's declared speculative
-//!   graphs in its signed catalogue.
-//!
-//! Ember's current `--mtp`/`--spec-steps` path (`infer.rs`) replays a captured
-//! speculative frame: it stages the mailbox rows, launches, and prints the
-//! record's counters. It has no proposal stream, no acceptance, no rollback and
-//! no publication rule — that is the scaffolding this module replaces in the
-//! integration slices. Nothing here claims a speedup.
-//!
-//! The device side is modelled by [`device_round`], an oracle that emits
-//! records by the same rules. A GPU slice can diff real completion records
-//! against this oracle; the host side ([`commit_round`]) is what turns a
-//! record into published text and lane state.
+//! Speculative decoding as a per-lane state transaction. [`device_round`]
+//! models the completion records emitted by a packed launch; [`commit_round`]
+//! uses the accepted rows to publish tokens and advance the lane.
 
 pub mod abi4;
 pub mod metrics;
@@ -63,12 +33,6 @@ pub struct SpecGraph {
 }
 
 impl SpecGraph {
-    /// Parse `speculative{B}x{W}[p{P}]` into the rectangular default
-    /// `D = W - 1`, `P = B * W`, or `packed-speculative{B}x{W}-drafts{D}-tokens{P}`
-    /// with every extent named. Widths live in `1..=8` per ABI 5/6; `D <= W`
-    /// and `B <= P <= B * W` (the bounds are checked, never assumed). The
-    /// reference catalogue tops out at `speculative1x6` (five drafts — the
-    /// checkpoint default) and at `P = 16` rows.
     pub fn from_name(name: &str) -> Option<Self> {
         if let Some(rest) = name.strip_prefix("packed-speculative") {
             let (b, rest) = rest.split_once('x')?;
@@ -78,7 +42,7 @@ impl SpecGraph {
             let width = w.parse::<usize>().ok()?;
             let drafts = d.parse::<usize>().ok()?;
             let packed = p.parse::<usize>().ok()?;
-            if batch == 0 || !(1..=8).contains(&width) || drafts > width {
+            if batch == 0 || !(1..=MAX_RECORD_TOKENS).contains(&width) || drafts > width {
                 return None;
             }
             let capacity = batch.checked_mul(width)?;
@@ -103,7 +67,7 @@ impl SpecGraph {
         };
         let batch = b.parse::<usize>().ok()?;
         let width = w.parse::<usize>().ok()?;
-        if batch == 0 || !(1..=8).contains(&width) {
+        if batch == 0 || !(1..=MAX_RECORD_TOKENS).contains(&width) {
             return None;
         }
         let capacity = batch.checked_mul(width)?;
@@ -134,8 +98,114 @@ impl SpecGraph {
     }
 }
 
+/// Which phase of a two-phase split speculative round a captured graph
+/// implements (`packed-proposal{B}x{W}-drafts{D}` or
+/// `packed-verify{B}x{W}-drafts{D}-tokens{P}`).
+///
+/// Splitting proposal generation from target verification lets the host read
+/// round `t`'s own `proposal_confidence` after phase 1 and launch the
+/// confidence-optimal `packed-verify` width `P_t` for phase 2 without
+/// re-drafting or wasting wide-graph verification rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SplitPhase {
+    /// Phase 1 (`packed-proposal{B}x{W}-drafts{D}`): drafts `D` tokens,
+    /// commits draft RNG, writes `proposal_confidence`, and persists the
+    /// cross-phase proposal tensors for phase 2.
+    Proposal,
+    /// Phase 2 (`packed-verify{B}x{W}-drafts{D}-tokens{P}`): reads the
+    /// persisted proposal tensors, allocates up to `P` rows, runs target
+    /// verification, and commits `completion_records`.
+    Verify,
+}
+
+/// Parsed split speculative graph name (`packed-proposal...` or
+/// `packed-verify...`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitSpecGraph {
+    pub phase: SplitPhase,
+    pub graph: SpecGraph,
+}
+
+impl SplitSpecGraph {
+    /// Parse `packed-proposal{B}x{W}-drafts{D}` (with `packed = B`, since phase 1
+    /// runs only proposal generation and never verifies target rows beyond the
+    /// batch floor) or `packed-verify{B}x{W}-drafts{D}-tokens{P}` (with
+    /// `B <= P <= B * W`). Both require `B >= 1`, `2 <= W <= MAX_RECORD_TOKENS`,
+    /// and `1 <= D <= W`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        if let Some(rest) = name.strip_prefix("packed-proposal") {
+            let (b, rest) = rest.split_once('x')?;
+            let (w, d) = rest.split_once("-drafts")?;
+            let batch = b.parse::<usize>().ok()?;
+            let width = w.parse::<usize>().ok()?;
+            let drafts = d.parse::<usize>().ok()?;
+            if batch == 0
+                || !(2..=MAX_RECORD_TOKENS).contains(&width)
+                || drafts == 0
+                || drafts > width
+            {
+                return None;
+            }
+            return Some(Self {
+                phase: SplitPhase::Proposal,
+                graph: SpecGraph {
+                    batch,
+                    drafts,
+                    width,
+                    packed: batch,
+                },
+            });
+        }
+        if let Some(rest) = name.strip_prefix("packed-verify") {
+            let (b, rest) = rest.split_once('x')?;
+            let (w, rest) = rest.split_once("-drafts")?;
+            let (d, p) = rest.split_once("-tokens")?;
+            let batch = b.parse::<usize>().ok()?;
+            let width = w.parse::<usize>().ok()?;
+            let drafts = d.parse::<usize>().ok()?;
+            let packed = p.parse::<usize>().ok()?;
+            if batch == 0
+                || !(2..=MAX_RECORD_TOKENS).contains(&width)
+                || drafts == 0
+                || drafts > width
+            {
+                return None;
+            }
+            let capacity = batch.checked_mul(width)?;
+            if !(batch..=capacity).contains(&packed) {
+                return None;
+            }
+            return Some(Self {
+                phase: SplitPhase::Verify,
+                graph: SpecGraph {
+                    batch,
+                    drafts,
+                    width,
+                    packed,
+                },
+            });
+        }
+        None
+    }
+}
+
+impl SpecGraph {
+    /// Parse any served speculative graph spelling: a complete graph
+    /// (`speculative*`, `packed-speculative*`) returns `(None, graph)` and a
+    /// two-phase split graph (`packed-proposal*`, `packed-verify*`) returns
+    /// `(Some(phase), graph)`.
+    #[must_use]
+    pub fn from_any_name(name: &str) -> Option<(Option<SplitPhase>, Self)> {
+        if let Some(graph) = Self::from_name(name) {
+            return Some((None, graph));
+        }
+        SplitSpecGraph::from_name(name).map(|split| (Some(split.phase), split.graph))
+    }
+}
+
 /// Whether a graph name claims speculative semantics in either accepted
-/// spelling (`speculative{B}x{W}[p{P}]` and
+/// complete spelling (`speculative{B}x{W}[p{P}]` and
 /// `packed-speculative{B}x{W}-drafts{D}-tokens{P}`). Classifiers must use
 /// this, not a `speculative` prefix test, or the packed spelling silently
 /// falls out of the ladder, the sampling classification and the replay list.
@@ -144,16 +214,43 @@ pub fn is_speculative_name(name: &str) -> bool {
     name.starts_with("speculative") || name.starts_with("packed-speculative")
 }
 
+/// Whether a graph name claims two-phase split speculative semantics
+/// (`packed-proposal{B}x{W}-drafts{D}` or
+/// `packed-verify{B}x{W}-drafts{D}-tokens{P}`).
+#[must_use]
+pub fn is_split_speculative_name(name: &str) -> bool {
+    name.starts_with("packed-proposal") || name.starts_with("packed-verify")
+}
+
+/// Whether a graph name claims any served speculative family (complete or
+/// two-phase split).
+#[must_use]
+pub fn is_any_speculative_name(name: &str) -> bool {
+    is_speculative_name(name) || is_split_speculative_name(name)
+}
+
 /// Words before a completion record's emitted-id vector: the eight-word
 /// header and fields 8..15 (emitted, offered, accepted, copy mask, two
 /// reserved words, draft cursor and verification width).
 pub const RECORD_FIELD_WORDS: usize = 16;
 
+/// Token slots in a strict ABI-4 completion record (24 words total).
+pub const ABI4_RECORD_TOKENS: usize = 8;
+
 /// Most token slots a completion record can carry. ABI-4 writes eight; an
 /// ABI-6 package declares its own `T` in `Execution.completion_token_capacity`
-/// and writes `16 + T` words, with `T` in `1..=8` because field 15's
-/// verification width is itself bounded by eight.
-pub const MAX_RECORD_TOKENS: usize = 8;
+/// and writes `16 + T` words, with `T` in `1..=128`.
+pub const MAX_RECORD_TOKENS: usize = 128;
+
+/// Build a `-1`-padded token-id vector of `capacity` slots with `emitted` in
+/// the prefix.
+#[must_use]
+pub fn padded_tokens(capacity: usize, emitted: &[i64]) -> Vec<i64> {
+    let mut tokens = vec![-1i64; capacity];
+    let n = emitted.len().min(capacity);
+    tokens[..n].copy_from_slice(&emitted[..n]);
+    tokens
+}
 
 /// Why a completion record does not parse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,7 +290,7 @@ impl std::fmt::Display for RecordFault {
         match self {
             RecordFault::WrongWordCount(n) => write!(
                 f,
-                "record has {n} words; a completion row is 16 + T words for T in 1..=8 \
+                "record has {n} words; a completion row is 16 + T words for T in 1..={MAX_RECORD_TOKENS} \
                  (ABI 4 writes 24)"
             ),
             RecordFault::ReservedNotMinusOne(v) => {
@@ -208,7 +305,9 @@ impl std::fmt::Display for RecordFault {
                 generated,
             } => write!(f, "consumed {consumed} / generated {generated} is negative"),
             RecordFault::BadStatus(v) => write!(f, "status {v} is not 0..=3"),
-            RecordFault::BadWidth(v) => write!(f, "verification width {v} is not 1..=8"),
+            RecordFault::BadWidth(v) => {
+                write!(f, "verification width {v} is not 1..={MAX_RECORD_TOKENS}")
+            }
             RecordFault::WidthExceedsCapacity { width, capacity } => write!(
                 f,
                 "verification width {width} needs {width} token slots; the completion row \
@@ -257,10 +356,10 @@ impl std::error::Error for RecordFault {}
 /// 15 verification width, then `T` emitted ids padded with -1.
 ///
 /// ABI-4 writes the full 24-word layout (`T = 8`). ABI-6 sizes the row from
-/// `Execution.completion_token_capacity`: `16 + T` words, `T` in `1..=8`.
+/// `Execution.completion_token_capacity`: `16 + T` words, `T` in `1..=128`.
 /// [`Record::from_words`] stays the strict 24-word ABI-4 constructor;
-/// [`Record::from_row_words`] accepts any ABI-6 row and pads the host-side
-/// vector to eight slots with `-1`.
+/// [`Record::from_row_words`] accepts any ABI-6 row and stores the exact
+/// `T` slots from `w[16..]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     pub generation: i64,
@@ -276,70 +375,408 @@ pub struct Record {
     pub copy_mask: u32,
     pub draft_cursor: i64,
     pub width: usize,
-    pub tokens: [i64; 8],
+    pub tokens: Vec<i64>,
 }
 
 impl Record {
     /// Decode and structurally validate one 24-word ABI-4 record.
     ///
     /// This is the strict ABI-4 constructor: the row layout is part of the
-    /// format, so a shorter ABI-6 row is refused here rather than guessed at.
-    /// A caller holding a `16 + T` row uses [`Record::from_row_words`].
+    /// format, so a non-24-word ABI-6 row is refused here rather than guessed
+    /// at, and `width <= 8` is enforced by the 8-slot capacity. A caller
+    /// holding a `16 + T` row uses [`Record::from_row_words`].
     pub fn from_words(w: &[i64]) -> Result<Self, RecordFault> {
-        if w.len() != RECORD_FIELD_WORDS + MAX_RECORD_TOKENS {
+        if w.len() != RECORD_FIELD_WORDS + ABI4_RECORD_TOKENS {
             return Err(RecordFault::WrongWordCount(w.len()));
         }
         Self::from_row_words(w)
     }
 
-    /// Decode and structurally validate one `16 + T` completion record.
+    /// Create a scratch record with pre-reserved token capacity for in-place
+    /// decoding via [`Record::read_from_row_words_into`].
+    #[must_use]
+    pub fn with_token_capacity(capacity: usize) -> Self {
+        Self {
+            generation: 0,
+            sequence: 0,
+            consumed: 0,
+            generated: 0,
+            sampled: -1,
+            status: 0,
+            error: 0,
+            emitted: 0,
+            offered: 0,
+            accepted: 0,
+            copy_mask: 0,
+            draft_cursor: -1,
+            width: 0,
+            tokens: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Validate all structural invariants of a `16 + T` completion record in
+    /// place without allocating a token vector.
     ///
-    /// `T` is read from the row length: `w.len() - 16`, in `1..=8`. Fields
-    /// 0..=15 are common to ABI-4 and ABI-6; `w[16..]` is the emitted-id
-    /// vector, which is padded to the host record's eight slots with `-1`.
-    /// A field-15 width past the row's slot count is refused: the round could
-    /// not have written the ids the record claims to verify.
-    pub fn from_row_words(w: &[i64]) -> Result<Self, RecordFault> {
+    /// Enforces the exact same checks and fault precedence as
+    /// [`Record::from_row_words`].
+    #[inline]
+    pub fn check_row_words(w: &[i64]) -> Result<(), RecordFault> {
+        Self::validate_row_words(w).map(|_| ())
+    }
+
+    /// Decode and structurally validate one `16 + T` completion record into
+    /// `self`, reusing `self.tokens`'s existing allocation.
+    pub fn read_from_row_words_into(&mut self, w: &[i64]) -> Result<(), RecordFault> {
+        let (emitted, offered, accepted, copy_mask, width) = Self::validate_row_words(w)?;
+        self.generation = w[0];
+        self.sequence = w[1];
+        self.consumed = w[2];
+        self.generated = w[3];
+        self.sampled = w[4];
+        self.status = w[5];
+        self.error = w[6];
+        self.emitted = emitted;
+        self.offered = offered;
+        self.accepted = accepted;
+        self.copy_mask = copy_mask;
+        self.draft_cursor = w[13];
+        self.width = width;
+        self.tokens.clear();
+        self.tokens.extend_from_slice(&w[RECORD_FIELD_WORDS..]);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn le_word(bytes: &[u8], idx: usize) -> i64 {
+        let off = idx * 8;
+        i64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+    }
+
+    /// Validate a little-endian encoded `16 + T` completion row directly from
+    /// raw bytes without staging an intermediate stack `[i64; N]` copy.
+    #[inline]
+    pub(crate) fn validate_le_bytes(
+        bytes: &[u8],
+    ) -> Result<(usize, usize, usize, u32, usize), RecordFault> {
+        let words = bytes.len() / 8;
+        let capacity = words
+            .checked_sub(RECORD_FIELD_WORDS)
+            .filter(|capacity| (1..=MAX_RECORD_TOKENS).contains(capacity))
+            .ok_or(RecordFault::WrongWordCount(words))?;
+        let w0 = Self::le_word(bytes, 0);
+        let w2 = Self::le_word(bytes, 2);
+        let w3 = Self::le_word(bytes, 3);
+        let w4 = Self::le_word(bytes, 4);
+        let w5 = Self::le_word(bytes, 5);
+        let w7 = Self::le_word(bytes, 7);
+        let w8 = Self::le_word(bytes, 8);
+        let w9 = Self::le_word(bytes, 9);
+        let w10 = Self::le_word(bytes, 10);
+        let w11 = Self::le_word(bytes, 11);
+        let w12 = Self::le_word(bytes, 12);
+        let w13 = Self::le_word(bytes, 13);
+        let w14 = Self::le_word(bytes, 14);
+        let w15 = Self::le_word(bytes, 15);
+        if w12 == -1
+            && (w7 | w14) == 0
+            && (w5 as u64) <= 3
+            && w15 >= 1
+            && (w15 as usize) <= capacity
+            && w8 >= 0
+            && w8 <= w15
+            && w9 >= 0
+            && w9 < w15
+            && w10 >= 0
+            && w10 <= w9
+            && w10 <= w8
+            && (w11 as u64) <= u64::from(u32::MAX)
+            && w0 > 0
+            && (w2 | w3) >= 0
+            && w13 >= -1
+        {
+            let width = w15 as usize;
+            let emitted = w8 as usize;
+            let offered = w9 as usize;
+            let accepted = w10 as usize;
+            let copy_mask = w11 as u32;
+            if offered >= 32 || (copy_mask >> offered) == 0 {
+                let tok_bytes = &bytes[RECORD_FIELD_WORDS * 8..];
+                let (head_bytes, tail_bytes) = tok_bytes.split_at(emitted * 8);
+                let last = if emitted == 0 {
+                    -1
+                } else {
+                    Self::le_word(head_bytes, emitted - 1)
+                };
+                let mut neg_or = 0i64;
+                for chunk in head_bytes.chunks_exact(8) {
+                    neg_or |= i64::from_le_bytes(chunk.try_into().unwrap());
+                }
+                let mut pad_and = -1i64;
+                for chunk in tail_bytes.chunks_exact(8) {
+                    pad_and &= i64::from_le_bytes(chunk.try_into().unwrap());
+                }
+                if neg_or >= 0 && pad_and == -1 && w4 == last {
+                    return Ok((emitted, offered, accepted, copy_mask, width));
+                }
+            }
+        }
+        Err(Self::validate_le_bytes_fault(bytes))
+    }
+
+    /// Validate fields 8..15 and the token vector of a row whose 8-word header
+    /// already passed `RecordHeader::check`, reading directly from `bytes`.
+    #[inline]
+    pub(crate) fn check_le_bytes_body_after_header(bytes: &[u8], sampled: i64) -> bool {
+        let words = bytes.len() / 8;
+        let Some(capacity) = words
+            .checked_sub(RECORD_FIELD_WORDS)
+            .filter(|c| (1..=MAX_RECORD_TOKENS).contains(c))
+        else {
+            return false;
+        };
+        let w8 = Self::le_word(bytes, 8);
+        let w9 = Self::le_word(bytes, 9);
+        let w10 = Self::le_word(bytes, 10);
+        let w11 = Self::le_word(bytes, 11);
+        let w12 = Self::le_word(bytes, 12);
+        let w13 = Self::le_word(bytes, 13);
+        let w14 = Self::le_word(bytes, 14);
+        let w15 = Self::le_word(bytes, 15);
+        if w12 != -1
+            || w14 != 0
+            || w15 < 1
+            || (w15 as usize) > capacity
+            || w8 < 0
+            || w8 > w15
+            || w9 < 0
+            || w9 >= w15
+            || w10 < 0
+            || w10 > w9
+            || w10 > w8
+            || (w11 as u64) > u64::from(u32::MAX)
+            || w13 < -1
+        {
+            return false;
+        }
+        let emitted = w8 as usize;
+        let offered = w9 as usize;
+        let copy_mask = w11 as u32;
+        if offered < 32 && (copy_mask >> offered) != 0 {
+            return false;
+        }
+        let tok_bytes = &bytes[RECORD_FIELD_WORDS * 8..];
+        let (head_bytes, tail_bytes) = tok_bytes.split_at(emitted * 8);
+        let last = if emitted == 0 {
+            -1
+        } else {
+            Self::le_word(head_bytes, emitted - 1)
+        };
+        if sampled != last {
+            return false;
+        }
+        let mut neg_or = 0i64;
+        for chunk in head_bytes.chunks_exact(8) {
+            neg_or |= i64::from_le_bytes(chunk.try_into().unwrap());
+        }
+        let mut pad_and = -1i64;
+        for chunk in tail_bytes.chunks_exact(8) {
+            pad_and &= i64::from_le_bytes(chunk.try_into().unwrap());
+        }
+        neg_or >= 0 && pad_and == -1
+    }
+
+    /// Decode and validate a little-endian `16 + T` completion row directly
+    /// into `self` with no intermediate stack `[i64; N]` copy.
+    #[inline]
+    pub(crate) fn read_from_le_bytes_into(&mut self, bytes: &[u8]) -> Result<(), RecordFault> {
+        let (emitted, offered, accepted, copy_mask, width) = Self::validate_le_bytes(bytes)?;
+        self.generation = Self::le_word(bytes, 0);
+        self.sequence = Self::le_word(bytes, 1);
+        self.consumed = Self::le_word(bytes, 2);
+        self.generated = Self::le_word(bytes, 3);
+        self.sampled = Self::le_word(bytes, 4);
+        self.status = Self::le_word(bytes, 5);
+        self.error = Self::le_word(bytes, 6);
+        self.emitted = emitted;
+        self.offered = offered;
+        self.accepted = accepted;
+        self.copy_mask = copy_mask;
+        self.draft_cursor = Self::le_word(bytes, 13);
+        self.width = width;
+        let tok_bytes = &bytes[RECORD_FIELD_WORDS * 8..];
+        let capacity = tok_bytes.len() / 8;
+        self.tokens.clear();
+        self.tokens.reserve(capacity);
+        for chunk in tok_bytes.chunks_exact(8) {
+            self.tokens
+                .push(i64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        Ok(())
+    }
+
+    /// Decode and validate a little-endian `16 + T` completion row directly
+    /// into a new [`Record`] with no intermediate stack `[i64; N]` copy.
+    pub(crate) fn from_le_bytes(bytes: &[u8]) -> Result<Self, RecordFault> {
+        let capacity = (bytes.len() / 8).saturating_sub(RECORD_FIELD_WORDS);
+        let mut out = Self::with_token_capacity(capacity);
+        out.read_from_le_bytes_into(bytes)?;
+        Ok(out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn validate_le_bytes_fault(bytes: &[u8]) -> RecordFault {
+        let words = bytes.len() / 8;
+        let mut buf = [0i64; RECORD_FIELD_WORDS + MAX_RECORD_TOKENS];
+        let n = words.min(buf.len());
+        for (dst, chunk) in buf[..n].iter_mut().zip(bytes.chunks_exact(8)) {
+            *dst = i64::from_le_bytes(chunk.try_into().unwrap());
+        }
+        let Some(capacity) = words
+            .checked_sub(RECORD_FIELD_WORDS)
+            .filter(|c| (1..=MAX_RECORD_TOKENS).contains(c))
+        else {
+            return RecordFault::WrongWordCount(words);
+        };
+        Self::validate_row_words_fault(&buf[..n], capacity)
+    }
+
+    #[inline]
+    fn validate_row_words(w: &[i64]) -> Result<(usize, usize, usize, u32, usize), RecordFault> {
         let capacity = w
             .len()
             .checked_sub(RECORD_FIELD_WORDS)
             .filter(|capacity| (1..=MAX_RECORD_TOKENS).contains(capacity))
             .ok_or(RecordFault::WrongWordCount(w.len()))?;
+        let width_i64 = w[15];
+        let emitted_i64 = w[8];
+        let offered_i64 = w[9];
+        let accepted_i64 = w[10];
+        if w[12] == -1
+            && (w[7] | w[14]) == 0
+            && (w[5] as u64) <= 3
+            && width_i64 >= 1
+            && (width_i64 as usize) <= capacity
+            && emitted_i64 >= 0
+            && emitted_i64 <= width_i64
+            && offered_i64 >= 0
+            && offered_i64 < width_i64
+            && accepted_i64 >= 0
+            && accepted_i64 <= offered_i64
+            && accepted_i64 <= emitted_i64
+            && (w[11] as u64) <= u64::from(u32::MAX)
+            && w[0] > 0
+            && (w[2] | w[3]) >= 0
+            && w[13] >= -1
+        {
+            let width = width_i64 as usize;
+            let emitted = emitted_i64 as usize;
+            let offered = offered_i64 as usize;
+            let accepted = accepted_i64 as usize;
+            let copy_mask = w[11] as u32;
+            if offered >= 32 || (copy_mask >> offered) == 0 {
+                let (head, tail) = w[RECORD_FIELD_WORDS..].split_at(emitted);
+                let last = if emitted == 0 { -1 } else { head[emitted - 1] };
+                let mut neg_or = 0i64;
+                for &t in head {
+                    neg_or |= t;
+                }
+                let mut pad_and = -1i64;
+                for &t in tail {
+                    pad_and &= t;
+                }
+                if neg_or >= 0 && pad_and == -1 && w[4] == last {
+                    return Ok((emitted, offered, accepted, copy_mask, width));
+                }
+            }
+        }
+        Err(Self::validate_row_words_fault(w, capacity))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn validate_row_words_fault(w: &[i64], capacity: usize) -> RecordFault {
         if w[12] != -1 {
-            return Err(RecordFault::ReservedNotMinusOne(w[12]));
+            return RecordFault::ReservedNotMinusOne(w[12]);
         }
         for i in [7usize, 14] {
             if w[i] != 0 {
-                return Err(RecordFault::ReservedNotZero(i, w[i]));
+                return RecordFault::ReservedNotZero(i, w[i]);
             }
         }
         if !(0..=3).contains(&w[5]) {
-            return Err(RecordFault::BadStatus(w[5]));
+            return RecordFault::BadStatus(w[5]);
         }
-        if !(1..=8).contains(&w[15]) {
-            return Err(RecordFault::BadWidth(w[15]));
+        if !(1..=MAX_RECORD_TOKENS as i64).contains(&w[15]) {
+            return RecordFault::BadWidth(w[15]);
         }
         let width = w[15] as usize;
         if width > capacity {
-            return Err(RecordFault::WidthExceedsCapacity { width, capacity });
+            return RecordFault::WidthExceedsCapacity { width, capacity };
         }
-        if !(0..=8).contains(&w[8]) || w[8] as usize > width {
-            return Err(RecordFault::BadEmitted(w[8]));
+        if !(0..=width as i64).contains(&w[8]) {
+            return RecordFault::BadEmitted(w[8]);
         }
-        let offered = w[9];
-        if !(0..=width as i64 - 1).contains(&offered) {
-            return Err(RecordFault::BadOffered(offered));
+        let offered_i64 = w[9];
+        if !(0..=width as i64 - 1).contains(&offered_i64) {
+            return RecordFault::BadOffered(offered_i64);
         }
         if w[10] < 0 {
-            return Err(RecordFault::BadAccepted(w[10]));
+            return RecordFault::BadAccepted(w[10]);
         }
-        // Field 11 is a 32-bit bitmask stored in a 64-bit word. Casting with `as`
-        // would silently truncate a high bit (for example `1 << 32` to zero) and
-        // accept a mask that names drafts the round never offered.
-        let copy_mask = u32::try_from(w[11]).map_err(|_| RecordFault::CopyMaskOutOfRange(w[11]))?;
-        let mut tokens = [-1i64; MAX_RECORD_TOKENS];
-        tokens[..capacity].copy_from_slice(&w[RECORD_FIELD_WORDS..]);
-        let rec = Self {
+        let Ok(copy_mask) = u32::try_from(w[11]) else {
+            return RecordFault::CopyMaskOutOfRange(w[11]);
+        };
+        let emitted = w[8] as usize;
+        let offered = offered_i64 as usize;
+        let accepted = w[10] as usize;
+        if w[0] <= 0 {
+            return RecordFault::BadGeneration(w[0]);
+        }
+        if w[2] < 0 || w[3] < 0 {
+            return RecordFault::BadCounters {
+                consumed: w[2],
+                generated: w[3],
+            };
+        }
+        if accepted > offered || accepted > emitted {
+            return RecordFault::BadAccepted(accepted as i64);
+        }
+        if offered < 32 && copy_mask >> offered != 0 {
+            return RecordFault::BadCopyMask(copy_mask);
+        }
+        let tokens = &w[RECORD_FIELD_WORDS..];
+        for (at, token) in tokens[..emitted].iter().enumerate() {
+            if *token < 0 {
+                return RecordFault::BadToken { at, token: *token };
+            }
+        }
+        for token in &tokens[emitted..] {
+            if *token != -1 {
+                return RecordFault::VectorNotPadded;
+            }
+        }
+        let last = if emitted == 0 {
+            -1
+        } else {
+            tokens[emitted - 1]
+        };
+        if w[4] != last {
+            return RecordFault::SampledNotLastVector;
+        }
+        RecordFault::BadDraftCursor(w[13])
+    }
+
+    /// Decode and structurally validate one `16 + T` completion record.
+    ///
+    /// `T` is read from the row length: `w.len() - 16`, in `1..=128`. Fields
+    /// 0..=15 are common to ABI-4 and ABI-6; `w[16..]` is the emitted-id
+    /// vector of length `T`. A field-15 width past the row's slot count is
+    /// refused: the round could not have written the ids the record claims to
+    /// verify.
+    pub fn from_row_words(w: &[i64]) -> Result<Self, RecordFault> {
+        let (emitted, offered, accepted, copy_mask, width) = Self::validate_row_words(w)?;
+        Ok(Self {
             generation: w[0],
             sequence: w[1],
             consumed: w[2],
@@ -347,57 +784,104 @@ impl Record {
             sampled: w[4],
             status: w[5],
             error: w[6],
-            emitted: w[8] as usize,
-            offered: offered as usize,
-            accepted: w[10] as usize,
+            emitted,
+            offered,
+            accepted,
             copy_mask,
             draft_cursor: w[13],
             width,
-            tokens,
-        };
-        rec.check()?;
-        Ok(rec)
+            tokens: w[RECORD_FIELD_WORDS..].to_vec(),
+        })
     }
 
     /// The structural invariants a record must satisfy once decoded. Split from
     /// [`Record::from_words`] so a directly constructed record (an oracle, a
     /// test, a captured replay) cannot skip them.
+    #[inline]
     pub fn check(&self) -> Result<(), RecordFault> {
+        let capacity = self.tokens.len();
+        if (1..=MAX_RECORD_TOKENS).contains(&capacity)
+            && self.generation > 0
+            && (self.consumed | self.generated) >= 0
+            && (self.status as u64) <= 3
+            && self.width >= 1
+            && self.width <= capacity
+            && self.emitted <= self.width
+            && self.offered < self.width
+            && self.accepted <= self.offered
+            && self.accepted <= self.emitted
+            && (self.offered >= 32 || (self.copy_mask >> self.offered) == 0)
+            && self.draft_cursor >= -1
+        {
+            let (head, tail) = self.tokens.split_at(self.emitted);
+            let last = if self.emitted == 0 {
+                -1
+            } else {
+                head[self.emitted - 1]
+            };
+            let mut neg_or = 0i64;
+            for &t in head {
+                neg_or |= t;
+            }
+            let mut pad_and = -1i64;
+            for &t in tail {
+                pad_and &= t;
+            }
+            if neg_or >= 0 && pad_and == -1 && self.sampled == last {
+                return Ok(());
+            }
+        }
+        Err(self.check_fault())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_fault(&self) -> RecordFault {
+        let capacity = self.tokens.len();
+        if !(1..=MAX_RECORD_TOKENS).contains(&capacity) {
+            return RecordFault::WrongWordCount(RECORD_FIELD_WORDS + capacity);
+        }
         if self.generation <= 0 {
-            return Err(RecordFault::BadGeneration(self.generation));
+            return RecordFault::BadGeneration(self.generation);
         }
         if self.consumed < 0 || self.generated < 0 {
-            return Err(RecordFault::BadCounters {
+            return RecordFault::BadCounters {
                 consumed: self.consumed,
                 generated: self.generated,
-            });
+            };
         }
         if !(0..=3).contains(&self.status) {
-            return Err(RecordFault::BadStatus(self.status));
+            return RecordFault::BadStatus(self.status);
         }
-        if !(1..=8).contains(&self.width) {
-            return Err(RecordFault::BadWidth(self.width as i64));
+        if !(1..=MAX_RECORD_TOKENS).contains(&self.width) {
+            return RecordFault::BadWidth(self.width as i64);
         }
-        if self.emitted > self.width || self.emitted > 8 {
-            return Err(RecordFault::BadEmitted(self.emitted as i64));
+        if self.width > capacity {
+            return RecordFault::WidthExceedsCapacity {
+                width: self.width,
+                capacity,
+            };
+        }
+        if self.emitted > self.width {
+            return RecordFault::BadEmitted(self.emitted as i64);
         }
         if self.offered > self.width - 1 {
-            return Err(RecordFault::BadOffered(self.offered as i64));
+            return RecordFault::BadOffered(self.offered as i64);
         }
         if self.accepted > self.offered || self.accepted > self.emitted {
-            return Err(RecordFault::BadAccepted(self.accepted as i64));
+            return RecordFault::BadAccepted(self.accepted as i64);
         }
         if self.offered < 32 && self.copy_mask >> self.offered != 0 {
-            return Err(RecordFault::BadCopyMask(self.copy_mask));
+            return RecordFault::BadCopyMask(self.copy_mask);
         }
         for (at, token) in self.tokens[..self.emitted].iter().enumerate() {
             if *token < 0 {
-                return Err(RecordFault::BadToken { at, token: *token });
+                return RecordFault::BadToken { at, token: *token };
             }
         }
         for token in &self.tokens[self.emitted..] {
             if *token != -1 {
-                return Err(RecordFault::VectorNotPadded);
+                return RecordFault::VectorNotPadded;
             }
         }
         let last = if self.emitted == 0 {
@@ -406,12 +890,9 @@ impl Record {
             self.tokens[self.emitted - 1]
         };
         if self.sampled != last {
-            return Err(RecordFault::SampledNotLastVector);
+            return RecordFault::SampledNotLastVector;
         }
-        if self.draft_cursor < -1 {
-            return Err(RecordFault::BadDraftCursor(self.draft_cursor));
-        }
-        Ok(())
+        RecordFault::BadDraftCursor(self.draft_cursor)
     }
 
     /// The emitted ids as content ids. Slots past the emitted count are
@@ -636,7 +1117,7 @@ pub fn device_eos_count(limits: &Limits) -> usize {
 /// Per-lane host state. `consumed`/`generated` mirror the device counters
 /// after the last committed round; `text` is what the request has visibly
 /// published — never the terminal token, never tokens past a stop string.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct Lane {
     pub generation: i64,
     /// Prompt tokens already consumed at admission.
@@ -670,9 +1151,97 @@ pub struct Lane {
     pub stop_strings: Vec<Vec<u32>>,
     /// Last committed submission sequence, for stale-row rejection.
     pub last_sequence: Option<i64>,
+    /// Prefix length of `text` already verified clean of every stop string
+    /// fingerprinted by `stop_clean_fp`, keeping repeated rounds `O(T)`.
+    stop_clean_len: usize,
+    /// 64-bit FNV-1a fingerprint of `stop_strings` when `stop_clean_len` was
+    /// recorded; any change to `stop_strings` invalidates the cursor.
+    stop_clean_fp: u64,
+}
+
+impl PartialEq for Lane {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.prompt_tokens == other.prompt_tokens
+            && self.consumed == other.consumed
+            && self.generated == other.generated
+            && self.usage == other.usage
+            && self.pending == other.pending
+            && self.end == other.end
+            && self.text == other.text
+            && self.grammar == other.grammar
+            && self.stop_strings == other.stop_strings
+            && self.last_sequence == other.last_sequence
+    }
 }
 
 impl Lane {
+    /// Construct a lane from planning/snapshot counters without published text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_planning_state(
+        generation: i64,
+        prompt_tokens: usize,
+        consumed: usize,
+        generated: usize,
+        usage: usize,
+        pending: Option<u32>,
+        end: Option<End>,
+        grammar: bool,
+        stop_strings: Vec<Vec<u32>>,
+        last_sequence: Option<i64>,
+    ) -> Self {
+        Self {
+            generation,
+            prompt_tokens,
+            consumed,
+            generated,
+            usage,
+            pending,
+            end,
+            text: Vec::new(),
+            grammar,
+            stop_strings,
+            last_sequence,
+            stop_clean_len: 0,
+            stop_clean_fp: 0,
+        }
+    }
+
+    /// Clone this lane while moving `text` out so a transactional round does
+    /// not copy `O(T)` published tokens on every step. Pair with
+    /// [`Self::restore_moved_text`] on any error exit before write-back.
+    pub fn clone_moving_text(&mut self) -> Self {
+        let text = std::mem::take(&mut self.text);
+        let stop_clean_len = self.stop_clean_len;
+        let stop_clean_fp = self.stop_clean_fp;
+        self.stop_clean_len = 0;
+        self.stop_clean_fp = 0;
+        Self {
+            generation: self.generation,
+            prompt_tokens: self.prompt_tokens,
+            consumed: self.consumed,
+            generated: self.generated,
+            usage: self.usage,
+            pending: self.pending,
+            end: self.end,
+            text,
+            grammar: self.grammar,
+            stop_strings: self.stop_strings.clone(),
+            last_sequence: self.last_sequence,
+            stop_clean_len,
+            stop_clean_fp,
+        }
+    }
+
+    /// Restore a `text` buffer previously moved out by
+    /// [`Self::clone_moving_text`].
+    pub fn restore_moved_text(&mut self, from: &mut Self) {
+        self.text = std::mem::take(&mut from.text);
+        self.stop_clean_len = from.stop_clean_len;
+        self.stop_clean_fp = from.stop_clean_fp;
+        from.stop_clean_len = 0;
+        from.stop_clean_fp = 0;
+    }
     /// A lane the prefill has just admitted: the prompt is consumed and the
     /// last prefill launch has already emitted and published one token
     ///
@@ -732,6 +1301,8 @@ impl Lane {
             grammar: false,
             stop_strings: Vec::new(),
             last_sequence: None,
+            stop_clean_len: 0,
+            stop_clean_fp: 0,
         }
     }
 
@@ -881,11 +1452,64 @@ pub fn plan_round(lanes: &[&Lane], limits: &Limits, graph: &SpecGraph) -> Vec<Op
         .collect()
 }
 
+/// The authoritative cause of one committed round's end.
+///
+/// This is the only cause state `Publish` keeps: [`End::Stop`] deliberately
+/// collapses a device terminal id and a host stop string, while the profile
+/// ledger needs them apart. The enum is one byte; a full ledger row is built
+/// from it, the plan/length and the committed sidecar only while the profile
+/// is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitCause {
+    /// The round committed and the lane can run another one.
+    Continuing,
+    /// A device-visible terminal id ended the round (the terminal stays
+    /// pending and is never content). If the same round also honored a host
+    /// stop string, [`Self::StopString`] is reported instead: that is the
+    /// actual publication path.
+    Eos,
+    /// A host stop string matched the published stream and truncated it. This
+    /// takes precedence over a pending device terminal in the same round.
+    StopString,
+    /// Grammar completion ended the lane. The serving lane upgrades the
+    /// cause after the grammar callback; the request parser decides later
+    /// whether the wire finish is `stop` or `tool_calls`.
+    Grammar,
+    /// The output budget (`max_tokens`) is spent.
+    Budget,
+    /// The backed context window is full.
+    Context,
+    /// The device reported `status == 2` with no terminal token, no stop
+    /// string and budget left. No `finish_reason` is invented for it.
+    Device,
+}
+
+impl CommitCause {
+    /// The legacy [`End`] the non-ledger callers consume, derived once from
+    /// the authoritative cause.
+    #[must_use]
+    pub const fn end(self) -> Option<End> {
+        match self {
+            CommitCause::Continuing => None,
+            CommitCause::Eos | CommitCause::StopString => Some(End::Stop),
+            CommitCause::Grammar => Some(End::Grammar),
+            CommitCause::Budget | CommitCause::Context => Some(End::Length),
+            CommitCause::Device => Some(End::Device),
+        }
+    }
+}
+
 /// What a committed round published.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Publish {
     /// Content tokens appended to the lane's text, in order.
     pub published: Vec<u32>,
+    /// Cumulative emitted token count in this round through each entry in
+    /// [`Self::published`] (1-based index in the committed vector). Counts
+    /// suppressed EOS ids sampled before a published token and excludes any
+    /// trailing tokens or EOS ids committed after it, so host-stop truncation
+    /// can remove post-stop EOS billing as well as post-stop content tokens.
+    pub published_usage: Vec<usize>,
     /// The token the next round verifies first (the terminal token if done).
     pub pending: Option<u32>,
     /// Report fields for scheduling: offered and accepted draft counts.
@@ -901,9 +1525,63 @@ pub struct Publish {
     /// advance for it either.
     pub usage: usize,
     /// Why the lane ended with this commit, or `None` while it continues.
-    /// `End::finish_reason` maps it to the non-MTP `finish_reason`; a bool
-    /// could not tell `stop` from `length`, which is what S2 must reproduce.
+    /// Derived once from [`Self::cause`]; `End::finish_reason` maps it to the
+    /// non-MTP `finish_reason`.
     pub end: Option<End>,
+    /// The authoritative end cause, kept compact for the profile ledger. It
+    /// distinguishes EOS from a host stop string and the output budget from a
+    /// full context, which [`End`] cannot.
+    pub cause: CommitCause,
+    /// The raw completion record's emitted count, before host clipping. The
+    /// host-released count is `published.len()`; this raw count is the one
+    /// fact about the frame that is gone once `commit_round` returns.
+    pub device_emitted: usize,
+}
+
+impl Publish {
+    /// An empty publication shell suitable for reuse across rounds with
+    /// [`commit_round_into`].
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            published: Vec::new(),
+            published_usage: Vec::new(),
+            pending: None,
+            offered: 0,
+            accepted: 0,
+            copy_mask: 0,
+            usage: 0,
+            end: None,
+            cause: CommitCause::Continuing,
+            device_emitted: 0,
+        }
+    }
+
+    /// Emitted tokens from this round sampled after the `kept`-th published
+    /// content token (`kept` in `1..=self.published.len()`), including any
+    /// trailing EOS id committed after that boundary.
+    #[must_use]
+    pub fn suppressed_usage_after(&self, kept: usize) -> usize {
+        if kept == 0 {
+            return 0;
+        }
+        let used_through_stop = if self.published_usage.is_empty() {
+            // Fast path: `commit_round` leaves `published_usage` unallocated
+            // when no suppressed EOS preceded any published token, so the
+            // 1-based emitted position of the `kept`-th published token is
+            // identically `kept`.
+            if kept > self.published.len() {
+                return 0;
+            }
+            kept
+        } else {
+            let Some(&used) = self.published_usage.get(kept - 1) else {
+                return 0;
+            };
+            used
+        };
+        self.usage.saturating_sub(used_through_stop)
+    }
 }
 
 /// Why a lane ended, in the terms `finish_reason` needs.
@@ -950,19 +1628,138 @@ impl End {
 /// every round. Ordered matching across token and round boundaries is what
 /// keeps multi-token stops honest.
 pub fn earliest_stop(stream: &[u32], stops: &[Vec<u32>]) -> Option<usize> {
+    if stream.is_empty() || stops.is_empty() {
+        return None;
+    }
+    // Fast path for the common 1..=4 non-empty stop strings (OpenAI caps
+    // `stop` at 4): scan `stream` once in 8-token chunks checking all first
+    // tokens simultaneously, returning on the earliest full match.
+    let mut active: [&[u32]; 4] = [&[]; 4];
+    let mut active_len = 0usize;
+    let mut overflow = false;
+    for stop in stops {
+        if stop.is_empty() || stop.len() > stream.len() {
+            continue;
+        }
+        if active_len < 4 {
+            active[active_len] = stop.as_slice();
+            active_len += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if active_len == 0 {
+        return None;
+    }
+    if !overflow {
+        let active = &active[..active_len];
+        let min_len = active.iter().map(|s| s.len()).min().unwrap_or(1);
+        let max_limit = stream.len() + 1 - min_len;
+        let f0 = active[0][0];
+        let f1 = if active_len > 1 { active[1][0] } else { f0 };
+        let f2 = if active_len > 2 { active[2][0] } else { f0 };
+        let f3 = if active_len > 3 { active[3][0] } else { f0 };
+        let check_at = |start: usize| -> bool {
+            let tok = stream[start];
+            for stop in active {
+                if stop[0] == tok
+                    && start + stop.len() <= stream.len()
+                    && stream[start + 1..start + stop.len()] == stop[1..]
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        let mut base = 0usize;
+        while base + 8 <= max_limit {
+            let chunk = &stream[base..base + 8];
+            let mut hit = false;
+            for &t in chunk {
+                hit |= (t == f0) | (t == f1) | (t == f2) | (t == f3);
+            }
+            if hit {
+                for (offset, &t) in chunk.iter().enumerate() {
+                    if ((t == f0) | (t == f1) | (t == f2) | (t == f3)) && check_at(base + offset) {
+                        return Some(base + offset);
+                    }
+                }
+            }
+            base += 8;
+        }
+        for (offset, &t) in stream[base..max_limit].iter().enumerate() {
+            if ((t == f0) | (t == f1) | (t == f2) | (t == f3)) && check_at(base + offset) {
+                return Some(base + offset);
+            }
+        }
+        return None;
+    }
+
     let mut best: Option<usize> = None;
     for stop in stops {
         if stop.is_empty() || stop.len() > stream.len() {
             continue;
         }
-        for start in 0..=stream.len() - stop.len() {
-            if stream[start..start + stop.len()] == stop[..] {
-                best = Some(best.map_or(start, |b| b.min(start)));
+        let max_start = stream.len() - stop.len();
+        let limit = match best {
+            Some(b) => b.min(max_start + 1),
+            None => max_start + 1,
+        };
+        if limit == 0 {
+            break;
+        }
+        let first = stop[0];
+        let rest = &stop[1..];
+        let mut pos = 0;
+        while pos < limit {
+            let Some(rel) = stream[pos..limit].iter().position(|&t| t == first) else {
+                break;
+            };
+            let start = pos + rel;
+            if rest.is_empty() || stream[start + 1..start + 1 + rest.len()] == *rest {
+                best = Some(start);
                 break;
             }
+            pos = start + 1;
         }
     }
     best
+}
+
+fn stop_strings_meta(stops: &[Vec<u32>]) -> (usize, u64) {
+    let mut max_len = 0usize;
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for stop in stops {
+        if stop.is_empty() {
+            continue;
+        }
+        max_len = max_len.max(stop.len());
+        for b in (stop.len() as u64).to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        for &tok in stop {
+            for b in tok.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+    }
+    if max_len > 0 && h == 0 {
+        h = 1;
+    }
+    (max_len, h)
+}
+
+#[inline]
+fn is_eos_token(eos_ids: &[u32], token: u32) -> bool {
+    match eos_ids {
+        [] => false,
+        [a] => token == *a,
+        [a, b] => token == *a || token == *b,
+        _ => eos_ids.contains(&token),
+    }
 }
 
 /// Host-side commit of one round: validate the record against the graph and
@@ -985,6 +1782,25 @@ pub fn commit_round(
     record: &Record,
     pending_word: i64,
 ) -> Result<Publish, RoundFault> {
+    let mut out = Publish::empty();
+    commit_round_into(lane, limits, graph, planned, record, pending_word, &mut out)?;
+    Ok(out)
+}
+
+/// [`commit_round`] writing into a caller-owned [`Publish`] scratch buffer so
+/// steady-state rounds reuse `out.published` (and `out.published_usage` when
+/// suppressed terminals occur) with zero per-round heap allocations.
+///
+/// On [`Err`] both `lane` and `out` are left untouched.
+pub fn commit_round_into(
+    lane: &mut Lane,
+    limits: &Limits,
+    graph: &SpecGraph,
+    planned: usize,
+    record: &Record,
+    pending_word: i64,
+    out: &mut Publish,
+) -> Result<(), RoundFault> {
     record.check().map_err(RoundFault::Malformed)?;
     if record.generation != lane.generation {
         return Err(RoundFault::Epoch {
@@ -1097,96 +1913,137 @@ pub fn commit_round(
         });
     }
 
-    let vector: Vec<u32> = record.vector().iter().map(|t| *t as u32).collect();
-    for token in &vector {
-        if *token >= limits.vocab {
-            return Err(RoundFault::OutOfVocab {
-                token: *token,
-                vocab: limits.vocab,
-            });
-        }
-    }
-
-    // Terminal accounting. With the device's stop ids active the graph clips at
-    // the first terminal, so a valid record carries it as the last vector
-    // token; one hiding behind it is a contract violation, not a clip. When the
-    // round was staged with `admission_eos_count = 0` (the official
-    // `ignore_eos` spelling, a `min_tokens` window, or a suppressed pending
-    // stop), the graph emits stop ids as ordinary tokens and any position in
-    // the vector is legitimate.
+    // Single pass over `record.vector()` validating vocabulary bounds and
+    // terminal accounting without allocating an intermediate `Vec<u32>`.
+    // `OutOfVocab` returns immediately while `first_inner_terminal` is
+    // deferred until after the loop, preserving exact fault precedence.
+    let raw_vector = record.vector();
+    let vec_len = raw_vector.len();
     let device_eos = device_eos_count(limits) > 0;
     let base = lane.generated;
-    let mut terminated = None;
-    for (i, token) in vector.iter().enumerate() {
-        if !limits.eos_ids.contains(token) {
-            continue;
+    let vocab = limits.vocab;
+    let eos_ids = limits.eos_ids.as_slice();
+    let mut first_inner_terminal: Option<usize> = None;
+    let mut terminated: Option<(usize, u32)> = None;
+    let mut any_suppressed_eos = false;
+    let mut last_is_eos = false;
+    for (i, &raw) in raw_vector.iter().enumerate() {
+        let token = raw as u32;
+        if token >= vocab {
+            return Err(RoundFault::OutOfVocab { token, vocab });
         }
-        if device_eos && i + 1 != vector.len() {
-            return Err(RoundFault::InnerTerminal { at: i });
+        if is_eos_token(eos_ids, token) {
+            if i + 1 == vec_len {
+                last_is_eos = true;
+            }
+            if terminated.is_none() && first_inner_terminal.is_none() {
+                if device_eos && i + 1 != vec_len {
+                    first_inner_terminal = Some(i);
+                } else if limits.eos.suppresses(base + i) {
+                    // Committed and counted as an ordinary token, never
+                    // content; the lane continues past it and the last one
+                    // stays pending as the next input.
+                    any_suppressed_eos = true;
+                } else {
+                    terminated = Some((i, token));
+                }
+            }
         }
-        if limits.eos.suppresses(base + i) {
-            // Committed and counted as an ordinary token, never content; the
-            // lane continues past it and the last one stays pending as the
-            // next input.
-            continue;
-        }
-        terminated = Some((i, *token));
-        break;
+    }
+    if let Some(at) = first_inner_terminal {
+        return Err(RoundFault::InnerTerminal { at });
     }
     // Dense packages report the terminal token only through the pending slot.
+    // That word is the sample after the vector and is never counted in
+    // `generated` (the delta check above), so a round that spent the output
+    // budget leaves it beyond the request: the end is `length` whatever the
+    // word says. Reading it there would also let one rank's stale copy of the
+    // word decide the finish alone.
     let pending_terminal = terminated.is_none()
         && record.status == 2
+        && (record.generated as usize) < limits.max_new_tokens
         && pending_word >= 0
-        && limits.eos_ids.contains(&(pending_word as u32));
+        && is_eos_token(eos_ids, pending_word as u32);
     // A status-2 row whose last emitted token is a suppressed terminal is a
     // continued lane, not a device-only finish: the terminal is the next input.
-    let last_terminal = vector
-        .last()
-        .copied()
-        .filter(|token| limits.eos_ids.contains(token));
     let suppressed_terminal = terminated.is_none()
-        && (pending_terminal || last_terminal.is_some())
+        && (pending_terminal || last_is_eos)
         && limits
             .eos
             .suppresses(base + record.emitted.saturating_sub(1));
 
-    let content_end = terminated.map_or(vector.len(), |(at, _)| at);
+    let content_end = terminated.map_or(vec_len, |(at, _)| at);
     // Gated usage counts what the request generated through its honored stop:
     // every content token, every suppressed terminal, and the ending terminal,
     // but never the device-committed tail after it. Dense
     // `extend_answer_with` stops counting at the same element.
     let usage = terminated.map_or(record.emitted, |(at, _)| at + 1);
-    let mut published: Vec<u32> = Vec::with_capacity(content_end);
-    for token in vector.iter().take(content_end) {
-        // A suppressed terminal is committed but is not content, exactly as
-        // the dense ladder counts it and never appends it.
-        if !limits.eos_ids.contains(token) {
-            published.push(*token);
+    out.published.clear();
+    out.published_usage.clear();
+    if !any_suppressed_eos {
+        // Common path: no suppressed EOS preceded `content_end`, so every
+        // token in `raw_vector[..content_end]` is content and its 1-based
+        // usage index is identically `pos + 1`. Leave `out.published_usage`
+        // empty (zero heap allocation); `Publish::suppressed_usage_after`
+        // handles the empty fast path identically.
+        out.published.reserve(content_end);
+        for &raw in &raw_vector[..content_end] {
+            out.published.push(raw as u32);
+        }
+    } else {
+        out.published.reserve(content_end);
+        out.published_usage.reserve(content_end);
+        for (at, &raw) in raw_vector[..content_end].iter().enumerate() {
+            let token = raw as u32;
+            // A suppressed terminal is committed but is not content, exactly as
+            // the dense ladder counts it and never appends it.
+            if !is_eos_token(eos_ids, token) {
+                out.published.push(token);
+                out.published_usage.push(at + 1);
+            }
         }
     }
-    let mut stop_matched = (terminated.is_some() || pending_terminal) && !suppressed_terminal;
+    let device_stop_matched = (terminated.is_some() || pending_terminal) && !suppressed_terminal;
+    let mut host_stop_matched = false;
 
     // Host stop strings: matched on the published stream across round
     // boundaries. The device has already committed this round, so a match ends
     // the request and the matched tail is withheld from publication —
     // including tokens an earlier round already published. A host truncation
     // never rolls the device's committed counters back.
+    // All fallible checks have already returned above, so append in place and
+    // scan directly without cloning the whole prefix every round.
+    let prev_len = lane.text.len();
+    lane.text.extend_from_slice(&out.published);
     if !lane.stop_strings.is_empty() {
-        let mut scan = lane.text.clone();
-        scan.extend_from_slice(&published);
-        if let Some(keep) = earliest_stop(&scan, &lane.stop_strings) {
-            let keep_text = keep.min(lane.text.len());
-            lane.text.truncate(keep_text);
-            published.truncate(keep - keep_text);
-            stop_matched = true;
+        let (max_stop_len, fp) = stop_strings_meta(&lane.stop_strings);
+        if max_stop_len > 0 {
+            let scan_start = if lane.stop_clean_fp == fp && lane.stop_clean_len <= prev_len {
+                lane.stop_clean_len.saturating_sub(max_stop_len - 1)
+            } else {
+                0
+            };
+            if let Some(rel) = earliest_stop(&lane.text[scan_start..], &lane.stop_strings) {
+                let keep = scan_start + rel;
+                let keep_text = keep.min(prev_len);
+                lane.text.truncate(keep);
+                out.published.truncate(keep - keep_text);
+                if !out.published_usage.is_empty() {
+                    out.published_usage.truncate(out.published.len());
+                }
+                host_stop_matched = true;
+                lane.stop_clean_len = keep;
+                lane.stop_clean_fp = fp;
+            } else {
+                lane.stop_clean_len = lane.text.len();
+                lane.stop_clean_fp = fp;
+            }
         }
     }
 
-    lane.text.extend_from_slice(&published);
-
     let next_pending = terminated
         .map(|(_, token)| token)
-        .or_else(|| vector.last().copied())
+        .or_else(|| raw_vector.last().map(|&raw| raw as u32))
         .or(lane.pending);
     lane.consumed = record.consumed as usize;
     lane.generated = record.generated as usize;
@@ -1197,30 +2054,41 @@ pub fn commit_round(
         next_pending
     };
     lane.last_sequence = Some(record.sequence);
-    // Precedence: a terminal id or stop string is `stop`; a spent budget is
-    // `length`; a bare device finish is neither, and S2 maps it against the
-    // measured non-MTP path rather than this type inventing a reason.
-    let end = if stop_matched {
-        Some(End::Stop)
-    } else if lane.remaining(limits) == 0 || lane.consumed >= limits.context_tokens {
-        Some(End::Length)
+    // One authoritative cause, then one `End` derivation. Keep the causes
+    // apart instead of re-deriving them from `End::Stop`: a device terminal is
+    // not a host stop string, and the output budget is not a full context
+    // window. The row's remaining counters are built only when the profile is
+    // on; `commit_round` stores just this compact cause and the raw frame
+    // count.
+    let cause = if host_stop_matched {
+        // The host path actually truncated the publication. If the pending
+        // word also held a terminal id, that device word did not decide the
+        // end the client saw.
+        CommitCause::StopString
+    } else if device_stop_matched {
+        CommitCause::Eos
+    } else if lane.remaining(limits) == 0 {
+        CommitCause::Budget
+    } else if lane.consumed >= limits.context_tokens {
+        CommitCause::Context
     } else if record.status == 2 && !suppressed_terminal {
         // A status-2 record that carried a suppressed terminal is a continued
         // lane, not a device-only finish: the terminal is the next input.
-        Some(End::Device)
+        CommitCause::Device
     } else {
-        None
+        CommitCause::Continuing
     };
+    let end = cause.end();
     lane.end = end;
-    Ok(Publish {
-        published,
-        pending: lane.pending,
-        offered: record.offered,
-        accepted: record.accepted,
-        copy_mask: record.copy_mask,
-        usage,
-        end,
-    })
+    out.pending = lane.pending;
+    out.offered = record.offered;
+    out.accepted = record.accepted;
+    out.copy_mask = record.copy_mask;
+    out.usage = usage;
+    out.end = end;
+    out.cause = cause;
+    out.device_emitted = record.emitted;
+    Ok(())
 }
 
 /// The device-side oracle: how a correct captured program answers one round.
@@ -1285,8 +2153,7 @@ impl DeviceLane {
     /// This lane's own record for a round it is not part of: status 0, no
     /// vector, current counters.
     pub fn inactive_record(&self, width: usize) -> Record {
-        let mut tokens = [-1i64; 8];
-        tokens[0] = -1;
+        let tokens = vec![-1i64; width.max(ABI4_RECORD_TOKENS)];
         Record {
             generation: self.generation,
             sequence: self.sequence,
@@ -1379,7 +2246,7 @@ impl DeviceLane {
         self.pending = *emitted.last().unwrap();
         self.finished = terminal || self.generated >= limits.max_new_tokens;
         self.sequence += 1;
-        let mut tokens = [-1i64; 8];
+        let mut tokens = vec![-1i64; graph.width.max(ABI4_RECORD_TOKENS)];
         for (i, tok) in emitted.iter().enumerate() {
             tokens[i] = *tok as i64;
         }
@@ -1406,1431 +2273,230 @@ impl DeviceLane {
 }
 
 #[cfg(test)]
-mod tests {
+#[rustfmt::skip]
+mod tests;
+
+#[cfg(test)]
+mod incremental_stop_tests {
     use super::*;
 
-    const EOS: u32 = 248044; // `<|im_end|>`, the reference package's own stop id
-    const EOS2: u32 = 248046;
-    const VOCAB: u32 = 248320;
-
-    fn limits(max_new: usize) -> Limits {
+    fn test_limits() -> Limits {
         Limits {
-            max_new_tokens: max_new,
-            context_tokens: 512,
-            eos_ids: vec![EOS, EOS2],
+            max_new_tokens: 1_024,
+            context_tokens: 2_048,
+            eos_ids: vec![2],
             eos: EosPolicy::default(),
-            lag_tokens: Some(1),
-            vocab: VOCAB,
+            lag_tokens: None,
+            vocab: 100_000,
         }
     }
 
-    /// A lane as the prefill admits it: 53 prompt tokens consumed, the
-    /// prefill's own sample `first` counted, published and pending.
-    fn lane(lim: &Limits, first: u32) -> Lane {
-        Lane::admit(7, 53, first, lim)
-    }
-
-    fn words(r: &Record) -> Vec<i64> {
-        let mut w = vec![0i64; 24];
-        w[0] = r.generation;
-        w[1] = r.sequence;
-        w[2] = r.consumed;
-        w[3] = r.generated;
-        w[4] = r.sampled;
-        w[5] = r.status;
-        w[6] = r.error;
-        w[8] = r.emitted as i64;
-        w[9] = r.offered as i64;
-        w[10] = r.accepted as i64;
-        w[11] = r.copy_mask as i64;
-        w[12] = -1;
-        w[13] = r.draft_cursor;
-        w[15] = r.width as i64;
-        w[16..24].copy_from_slice(&r.tokens);
-        w
-    }
-
-    // ---- graph names -------------------------------------------------
-
     #[test]
-    fn graph_names_parse_to_the_catalog_shape() {
-        let g = SpecGraph::from_name("speculative1x3").unwrap();
-        assert_eq!(
-            (g.batch, g.drafts, g.width, g.packed),
-            (1, 2, 3, 3),
-            "1x3 verifies the pending token plus two drafts"
-        );
-        assert_eq!(g.lane_limit(), 3);
-        let g = SpecGraph::from_name("speculative1x1").unwrap();
-        assert_eq!(
-            (g.drafts, g.lane_limit()),
-            (0, 1),
-            "width one draws nothing"
-        );
-        let g = SpecGraph::from_name("speculative16x1").unwrap();
-        assert_eq!((g.batch, g.packed), (16, 16));
-        let g = SpecGraph::from_name("speculative4x4").unwrap();
-        assert_eq!(
-            g.rows(),
-            16,
-            "the reference catalog caps aggregate rows at 16"
-        );
-        let g = SpecGraph::from_name("speculative2x3p5").unwrap();
-        assert_eq!(
-            (g.batch, g.drafts, g.width, g.packed),
-            (2, 2, 3, 5),
-            "payload-2 packed names carry their physical row capacity"
-        );
-        assert!(
-            SpecGraph::from_name("speculative1x9").is_none(),
-            "W is 1..=8"
-        );
-        assert!(SpecGraph::from_name("decode1").is_none());
-        assert!(SpecGraph::from_name("speculative2x").is_none());
-        assert!(
-            SpecGraph::from_name("speculative18446744073709551615x8").is_none(),
-            "the packed extent must not overflow"
-        );
-    }
+    fn incremental_stop_cursor_matches_fresh_scan_including_boundaries_and_mutations() {
+        let graph = SpecGraph::from_name("speculative1x1").unwrap();
+        let limits = test_limits();
+        let stops = vec![
+            vec![500, 501, 502],
+            vec![600, 601, 602, 603],
+            vec![700],
+            Vec::new(),
+        ];
 
-    #[test]
-    fn packed_graph_names_parse_all_four_extents() {
-        assert_eq!(
-            SpecGraph::from_name("packed-speculative16x8-drafts7-tokens61"),
-            Some(SpecGraph {
-                batch: 16,
-                drafts: 7,
-                width: 8,
-                packed: 61,
-            })
-        );
-        assert_eq!(
-            SpecGraph::from_name("packed-speculative8x8-drafts7-tokens15"),
-            Some(SpecGraph {
-                batch: 8,
-                drafts: 7,
-                width: 8,
-                packed: 15,
-            })
-        );
-        assert!(
-            SpecGraph::from_name("packed-speculative16x9-drafts7-tokens61").is_none(),
-            "W is 1..=8"
-        );
-        assert!(
-            SpecGraph::from_name("packed-speculative16x8-drafts9-tokens61").is_none(),
-            "D must not exceed W"
-        );
-        assert!(
-            SpecGraph::from_name("packed-speculative0x8-drafts7-tokens61").is_none(),
-            "B must be positive"
-        );
-        assert!(
-            SpecGraph::from_name("packed-speculative16x8-drafts7-tokens15").is_none(),
-            "P must be at least B"
-        );
-        assert!(
-            SpecGraph::from_name("packed-speculative16x8-drafts7-tokens129").is_none(),
-            "P must not exceed B * W"
-        );
-        assert!(
-            SpecGraph::from_name("packed-speculative16x8-drafts7").is_none(),
-            "the tokens extent is required"
-        );
-    }
+        // Part 1: partial prefixes across round boundaries, then real match spanning 4 rounds.
+        let mut dev = DeviceLane::new(1, 1, 16, 10, &limits);
+        let mut inc = Lane::admit(1, 16, 10, &limits);
+        inc.last_sequence = Some(1);
+        inc.stop_strings = stops.clone();
+        let mut oracle = inc.clone();
 
-    #[test]
-    fn both_spellings_classify_as_speculative() {
-        for name in [
-            "speculative1x3",
-            "speculative2x3p5",
-            "packed-speculative16x8-drafts7-tokens61",
-            "packed-speculative8x8-drafts7-tokens15",
-        ] {
-            assert!(is_speculative_name(name), "{name}");
-        }
-        for name in ["decode1", "prefill128", "speculated", "packed-speculation"] {
-            assert!(!is_speculative_name(name), "{name}");
-        }
-    }
-
-    // ---- record parsing ----------------------------------------------
-
-    #[test]
-    fn record_roundtrip_and_structural_gates() {
-        let lim = limits(32);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let rec = dev.round(
-            &SpecGraph::from_name("speculative1x6").unwrap(),
-            &lim,
-            &[10, 11, 12, 13, 14],
-            3,
-            20,
-        );
-        let parsed = Record::from_words(&words(&rec)).unwrap();
-        assert_eq!(parsed, rec);
-        assert_eq!(parsed.vector(), &[10, 11, 12, 20]);
-
-        let mutate = |f: &dyn Fn(&mut Vec<i64>)| {
-            let mut w = words(&rec);
-            f(&mut w);
-            Record::from_words(&w)
-        };
-        assert_eq!(
-            mutate(&|w| w[12] = 0),
-            Err(RecordFault::ReservedNotMinusOne(0))
-        );
-        assert_eq!(
-            mutate(&|w| w[14] = 1),
-            Err(RecordFault::ReservedNotZero(14, 1))
-        );
-        assert_eq!(mutate(&|w| w[15] = 9), Err(RecordFault::BadWidth(9)));
-        assert_eq!(
-            mutate(&|w| w[9] = 6),
-            Err(RecordFault::BadOffered(6)),
-            "field 9 is bounded by width minus one"
-        );
-        assert_eq!(
-            mutate(&|w| w[10] = 5),
-            Err(RecordFault::BadAccepted(5)),
-            "field 10 is bounded by the emitted count"
-        );
-        assert_eq!(
-            mutate(&|w| w[11] = 1 << 5),
-            Err(RecordFault::BadCopyMask(1 << 5)),
-            "copy bits name offered drafts only (five offered here)"
-        );
-        assert_eq!(
-            mutate(&|w| w[11] = 1 << 32),
-            Err(RecordFault::CopyMaskOutOfRange(1 << 32)),
-            "the int64 word must not lose a high bit to a u32 cast"
-        );
-        assert_eq!(
-            mutate(&|w| w[11] = -1),
-            Err(RecordFault::CopyMaskOutOfRange(-1)),
-            "a negative mask is outside the 32-bit field"
-        );
-        assert_eq!(
-            mutate(&|w| w[16] = -5),
-            Err(RecordFault::BadToken { at: 0, token: -5 })
-        );
-        assert_eq!(
-            mutate(&|w| w[16 + rec.emitted] = 5),
-            Err(RecordFault::VectorNotPadded)
-        );
-        assert_eq!(
-            mutate(&|w| w[4] = 12345),
-            Err(RecordFault::SampledNotLastVector)
-        );
-        assert_eq!(
-            mutate(&|w| w[13] = -2),
-            Err(RecordFault::BadDraftCursor(-2))
-        );
-        assert_eq!(
-            Record::from_words(&words(&rec)[..23]),
-            Err(RecordFault::WrongWordCount(23))
-        );
-    }
-
-    /// A directly constructed record (an oracle, a capture, a test) cannot
-    /// skip the structural gates: commit refuses it before looking at state.
-    #[test]
-    fn malformed_direct_records_are_refused() {
-        let lim = limits(32);
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut ln = lane(&lim, 900);
-        let before = ln.clone();
-        let mut r = DeviceLane::new(7, 6, 53, 900, &lim).round(&g, &lim, &[10], 0, 11);
-        r.tokens[5] = 4; // padding must stay -1
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
-            Err(RoundFault::Malformed(RecordFault::VectorNotPadded))
-        );
-        assert_eq!(ln, before);
-    }
-
-    // ---- admission ---------------------------------------------------
-
-    /// The prefill launch already emitted one token; the next round's record
-    /// counts it, and the lane must already have published it.
-    #[test]
-    fn admission_counts_and_publishes_the_prefill_token() {
-        let lim = limits(4);
-        let mut ln = lane(&lim, 900);
-        assert_eq!((ln.consumed, ln.generated), (53, 1));
-        assert_eq!(ln.text, vec![900], "the prefill's sample is content");
-        assert_eq!(ln.remaining(&lim), 3, "the budget counts it");
-        let g = SpecGraph::from_name("speculative1x3").unwrap();
-        assert_eq!(lane_ceiling(&ln, &lim, &g), 3);
-
-        // The device's first round advances generated from 1 to 1+t; a lane
-        // that started at 0 would refuse this record.
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let rec = dev.round(&g, &lim, &[10, 11], 2, 12);
-        assert_eq!((rec.consumed, rec.generated), (56, 4));
-        let p = commit_round(&mut ln, &lim, &g, 3, &rec, rec.sampled).unwrap();
-        assert_eq!(p.published, vec![10, 11, 12]);
-        assert_eq!(ln.text, vec![900, 10, 11, 12]);
-        assert_eq!((ln.consumed, ln.generated), (56, 4));
-        assert!(ln.is_finished(), "4 of 4 published");
-        assert_eq!(p.end, Some(End::Length), "the budget ended the lane");
-
-        // A terminal first token is never content.
-        let ln = lane(&lim, EOS);
-        assert!(ln.is_finished());
-        assert!(ln.text.is_empty());
-        assert_eq!(ln.pending, Some(EOS));
-    }
-
-    // ---- the ticket's cases ------------------------------------------
-
-    /// A rejected draft never reaches text or committed state.
-    #[test]
-    fn rejected_draft_never_reaches_text_or_state() {
-        let lim = limits(32);
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let mut ln = lane(&lim, 900);
-        // All five drafts offered, none accepted: only the target's own
-        // sample after the pending token is emitted.
-        let rec = dev.round(&g, &lim, &[10, 11, 12, 13, 14], 0, 20);
-        assert_eq!(rec.offered, 5);
-        assert_eq!(rec.accepted, 0);
-        let p = commit_round(&mut ln, &lim, &g, 6, &rec, rec.sampled).unwrap();
-        assert_eq!(p.published, vec![20], "only the bonus token publishes");
-        assert_eq!(p.accepted, 0);
-        assert_eq!(p.end, None);
-        assert_eq!(ln.text, vec![900, 20]);
-        assert_eq!(ln.consumed, 54, "one input consumed: the pending token");
-        assert_eq!(ln.generated, 2);
-        assert_eq!(ln.pending, Some(20));
-        for rejected in [10u32, 11, 12, 13, 14] {
-            assert!(
-                !ln.text.contains(&rejected),
-                "draft {rejected} leaked into text"
-            );
-        }
-        // And the committed cursor a snapshot would publish did not move past
-        // the one accepted input either.
-        assert_eq!(ln.snapshot_point(), 54);
-        assert_eq!(ln.draft_cursor(&lim), 53, "max(consumed - lag, 0)");
-    }
-
-    /// A repeated published token is content, not a duplicate to collapse.
-    #[test]
-    fn repeated_published_token_is_preserved() {
-        let lim = limits(32);
-        let g = SpecGraph::from_name("speculative1x2").unwrap();
-        let mut dev = DeviceLane::new(7, 6, 53, 30, &lim);
-        let mut ln = lane(&lim, 30);
-        // Round 1: draft 30 accepted, sample 30 -> [30, 30].
-        let rec = dev.round(&g, &lim, &[30], 1, 30);
-        commit_round(&mut ln, &lim, &g, 2, &rec, rec.sampled).unwrap();
-        // Round 2: no drafts, sample 30 again -> [30].
-        let rec = dev.round(&g, &lim, &[31], 0, 30);
-        commit_round(&mut ln, &lim, &g, 2, &rec, rec.sampled).unwrap();
-        assert_eq!(
-            ln.text,
-            vec![30, 30, 30, 30],
-            "the admission token plus every emission is content"
-        );
-        assert_eq!(ln.generated, 4);
-    }
-
-    /// EOS inside the accepted prefix: accepted == emitted, terminal stays
-    /// pending, the control token itself never publishes.
-    #[test]
-    fn eos_clips_inside_the_accepted_prefix() {
-        let lim = limits(32);
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let mut ln = lane(&lim, 900);
-        // Drafts [10, EOS, 12,...]: two accepted, the terminal second.
-        let rec = dev.round(&g, &lim, &[10, EOS, 12, 13, 14], 2, 99);
-        assert_eq!(rec.emitted, 2, "device clips at the terminal draft");
-        assert_eq!(rec.accepted, 2, "accepted == emitted on an EOS clip");
-        assert_eq!(rec.status, 2);
-        let p = commit_round(&mut ln, &lim, &g, 6, &rec, rec.sampled).unwrap();
-        assert_eq!(p.published, vec![10], "the terminal token is not content");
-        assert_eq!(p.end, Some(End::Stop));
-        assert!(ln.is_finished());
-        assert_eq!(ln.pending, Some(EOS), "a terminal token remains pending");
-        assert_eq!(ln.consumed, 55);
-        assert_eq!(ln.generated, 3);
-        // A finished lane executes no further transition.
-        let again = dev.round(&g, &lim, &[1, 2, 3, 4, 5], 0, 8);
-        assert_eq!(again.status, 0, "device suppresses queued rounds");
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 6, &again, again.sampled),
-            Err(RoundFault::NoTransition)
-        );
-        assert_eq!(ln.text, vec![900, 10], "nothing changed after finish");
-    }
-
-    /// `ignore_eos` and `min_tokens` on the speculative path: the terminal
-    /// stays pending as the next input, is counted, and never publishes as
-    /// content; the policy decides when it finishes.
-    #[test]
-    fn eos_policy_suppresses_the_terminal_and_continues() {
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-
-        // ignore_eos at admission: the first token is terminal but the lane
-        // keeps going with it pending.
-        let mut ignore = limits(8);
-        ignore.eos = EosPolicy::new(true, 0);
-        let mut ln = lane(&ignore, EOS);
-        assert_eq!(ln.end, None);
-        assert!(ln.text.is_empty(), "a terminal is never content");
-        assert_eq!(ln.pending, Some(EOS));
-        assert_eq!(ln.generated, 1);
-
-        let mut dev = DeviceLane::new(7, 6, 53, EOS, &ignore);
-        let rec = dev.round(&g, &ignore, &[10], 1, EOS);
-        assert_eq!(rec.emitted, 2, "the accepted draft plus the terminal");
-        assert_eq!(
-            rec.status, 1,
-            "the policy tells the oracle this terminal does not finish the lane"
-        );
-        let p = commit_round(&mut ln, &ignore, &g, 3, &rec, rec.sampled).unwrap();
-        assert_eq!(p.end, None, "ignore_eos continues");
-        assert_eq!(p.published, vec![10]);
-        assert_eq!(ln.pending, Some(EOS), "the terminal stays the next input");
-        assert_eq!(ln.text, vec![10]);
-        assert_eq!(ln.generated, 3);
-
-        // min_tokens = 2: the first terminal (one token generated before it)
-        // is suppressed; the next terminal (two generated before it) ends.
-        let mut minimum = limits(8);
-        minimum.eos = EosPolicy::new(false, 2);
-        let mut ln = lane(&minimum, 900);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &minimum);
-        let rec = dev.round(&g, &minimum, &[], 0, EOS);
-        let p = commit_round(&mut ln, &minimum, &g, 1, &rec, rec.sampled).unwrap();
-        assert_eq!(p.end, None, "inside min_tokens");
-        assert_eq!(ln.pending, Some(EOS));
-        assert_eq!(ln.generated, 2);
-        let rec = dev.round(&g, &minimum, &[], 0, EOS);
-        let p = commit_round(&mut ln, &minimum, &g, 1, &rec, rec.sampled).unwrap();
-        assert_eq!(p.end, Some(End::Stop), "two tokens preceded this terminal");
-        assert_eq!(p.published, Vec::<u32>::new());
-        assert_eq!(ln.generated, 3);
-    }
-
-    /// A terminal accepted as a draft is still a terminal: under `ignore_eos`
-    /// the device's stop count is zero, so the graph emits the draft and the
-    /// token after it as ordinary tokens. The host counts the terminal, never
-    /// publishes it as content, and the lane continues with the sample after
-    /// it pending.
-    #[test]
-    fn eos_policy_suppresses_an_accepted_draft_terminal() {
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut ignore = limits(8);
-        ignore.eos = EosPolicy::new(true, 0);
-        let mut ln = lane(&ignore, 900);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &ignore);
-        assert_eq!(
-            device_eos_count(&ignore),
-            0,
-            "ignore_eos stages the official zero stop count"
-        );
-        // The graph emits the accepted draft, the terminal, and the sample.
-        let rec = dev.round(&g, &ignore, &[10, EOS, 11], 2, 12);
-        assert_eq!(rec.emitted, 3, "the terminal is an ordinary emitted token");
-        assert_eq!(rec.status, 1, "the policy keeps the lane live");
-        let p = commit_round(&mut ln, &ignore, &g, g.width, &rec, rec.sampled).unwrap();
-        assert_eq!(p.published, vec![10, 12], "the terminal is not content");
-        assert_eq!(p.end, None);
-        assert_eq!(ln.pending, Some(12), "decoding continues past the terminal");
-        assert_eq!(ln.text, vec![900, 10, 12]);
-        assert_eq!(ln.generated, 4);
-    }
-
-    /// The reported GPU failure exactly: a suppressed stop is the next input.
-    /// Staging the full stop list makes the graph clip the verification vector
-    /// at element zero and answer `status 2, emitted 0`; the zero count the
-    /// official runtime uses for `ignore_eos` lets the round emit and the lane
-    /// continue.
-    #[test]
-    fn a_suppressed_terminal_is_not_a_zero_emission_terminal() {
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut ignore = limits(8);
-        ignore.eos = EosPolicy::new(true, 0);
-        let mut ln = lane(&ignore, 900);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &ignore);
-
-        // Round 1 samples the stop id and commits it as the next input.
-        let rec = dev.round(&g, &ignore, &[], 0, EOS);
-        let p = commit_round(&mut ln, &ignore, &g, 1, &rec, rec.sampled).unwrap();
-        assert_eq!(p.end, None);
-        assert_eq!(ln.pending, Some(EOS));
-        assert_eq!(ln.generated, 2);
-        assert_eq!(
-            device_eos_count(&ignore),
-            0,
-            "a suppressed pending stop stages the official zero count"
-        );
-
-        // The pre-fix spelling: the full list is active, so the pending stop is
-        // the first verified element and the round emits nothing.
-        let clipped = dev.round_with_eos_count(&g, &ignore, &[20], 1, 21, ignore.eos_ids.len());
-        assert_eq!(clipped.status, 2);
-        assert_eq!(clipped.emitted, 0);
-        assert_eq!(
-            commit_round(&mut ln, &ignore, &g, 2, &clipped, clipped.sampled),
-            Err(RoundFault::Suppressed {
-                status: 2,
-                emitted: 0
-            }),
-            "the pre-fix round is a rollback, never a publication"
-        );
-        assert_eq!(ln.generated, 2, "a refused round leaves the lane untouched");
-        assert_eq!(ln.pending, Some(EOS));
-
-        // The zero count: the stop id is ordinary, the round emits both tokens,
-        // and decoding continues.
-        let rec = dev.round(&g, &ignore, &[20], 1, 21);
-        assert_eq!(rec.status, 1);
-        assert_eq!(rec.emitted, 2);
-        let p = commit_round(&mut ln, &ignore, &g, 2, &rec, rec.sampled).unwrap();
-        assert_eq!(p.published, vec![20, 21]);
-        assert_eq!(p.end, None, "ignore_eos continues");
-        assert_eq!(ln.pending, Some(21));
-        assert_eq!(ln.generated, 4);
-    }
-
-    /// The same sequence under `min_tokens`: the terminal is ordinary while the
-    /// window is unspent, then the device honours it once the count is reached.
-    #[test]
-    fn min_tokens_suppresses_a_pending_terminal_then_honours_it() {
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut minimum = limits(8);
-        minimum.eos = EosPolicy::new(false, 3);
-        let mut ln = lane(&minimum, 900);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &minimum);
-
-        // Position 2 is still inside the window; the device emits the stop as
-        // an ordinary token and the lane continues.
-        let rec = dev.round(&g, &minimum, &[10, EOS], 2, 11);
-        assert_eq!(rec.emitted, 3);
-        let p = commit_round(&mut ln, &minimum, &g, g.width, &rec, rec.sampled).unwrap();
-        assert_eq!(p.published, vec![10, 11]);
-        assert_eq!(p.end, None);
-        assert_eq!(ln.pending, Some(11));
-        assert_eq!(ln.generated, 4);
-
-        // The window is spent; the device still emits the stop as an ordinary
-        // token (its admission count is zero), and the host now honours it.
-        let rec = dev.round(&g, &minimum, &[], 0, EOS);
-        assert_eq!(rec.status, 1);
-        assert_eq!(rec.emitted, 1);
-        let p = commit_round(&mut ln, &minimum, &g, 1, &rec, rec.sampled).unwrap();
-        assert_eq!(p.published, Vec::<u32>::new());
-        assert_eq!(p.end, Some(End::Stop), "the host applies the spent window");
-        assert_eq!(ln.generated, 5);
-    }
-
-    /// The earlier check's B1 probe: an honored stop in the middle of a
-    /// multi-token vector ends the lane at that element, and gated usage counts
-    /// only through it. `min_tokens = 1` lets a terminal at position 1 end the
-    /// request; the device (staged with `admission_eos_count = 0`) still emits
-    /// the two tokens after it. Usage is admission 900 + content `10` +
-    /// terminal = 3, never the device's 5 or the withheld `12`/`13`.
-    #[test]
-    fn an_honored_stop_counts_usage_to_the_stop_not_the_tail() {
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut minimum = limits(8);
-        minimum.eos = EosPolicy::new(false, 1);
-        let mut ln = lane(&minimum, 900);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &minimum);
-
-        let rec = dev.round(&g, &minimum, &[10, EOS, 12], 3, 13);
-        assert_eq!(rec.vector(), &[10, EOS as i64, 12, 13]);
-        assert_eq!(rec.emitted, 4);
-        let p = commit_round(&mut ln, &minimum, &g, g.width, &rec, rec.sampled).unwrap();
-        assert_eq!(
-            p.published,
-            vec![10],
-            "only content before the stop is visible"
-        );
-        assert_eq!(p.end, Some(End::Stop));
-        assert_eq!(p.usage, 2, "one content token plus the ending terminal");
-        assert_eq!(
-            ln.generated, 5,
-            "the device counter keeps every committed token"
-        );
-        assert_eq!(
-            ln.usage, 3,
-            "admission 900 + content 10 + terminal; never the tail 12/13"
-        );
-    }
-
-    /// A dense/MTP package can report `status == 2` with no terminal in the
-    /// token vector; the pending slot is the only carrier. The policy applies
-    /// there too, under `ignore_eos` and by default.
-    #[test]
-    fn eos_policy_reads_a_pending_only_terminal() {
-        let g = SpecGraph::from_name("speculative1x1").unwrap();
-        let rec = |lim: &Limits| {
-            let mut r = DeviceLane::new(7, 6, 53, 900, lim).inactive_record(1);
-            r.sequence = 7;
-            r.status = 2;
-            r.emitted = 1;
-            r.tokens[0] = 42;
-            r.sampled = 42;
-            r.consumed = 54;
-            r.generated = 2;
-            r.draft_cursor = 53;
-            r
-        };
-
-        let mut ignore = limits(8);
-        ignore.eos = EosPolicy::new(true, 0);
-        let mut ln = lane(&ignore, 900);
-        let p = commit_round(&mut ln, &ignore, &g, 1, &rec(&ignore), EOS as i64).unwrap();
-        assert_eq!(p.published, vec![42]);
-        assert_eq!(p.end, None, "ignore_eos suppresses the pending terminal");
-        assert_eq!(ln.pending, Some(EOS), "the pending terminal stays pending");
-        assert_eq!(ln.generated, 2);
-
-        let lim = limits(8);
-        let mut ln = lane(&lim, 900);
-        let p = commit_round(&mut ln, &lim, &g, 1, &rec(&lim), EOS as i64).unwrap();
-        assert_eq!(p.end, Some(End::Stop), "default honours the pending EOS");
-        assert_eq!(ln.pending, Some(EOS));
-        assert_eq!(ln.generated, 2);
-    }
-
-    /// The output budget binds both the plan and the emitted vector; the lane
-    /// finishes at its cap with the end reported.
-    #[test]
-    fn output_budget_clips_the_round() {
-        // Tight budget: the admission token leaves two, so the plan is two.
-        let lim = limits(3);
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let mut ln = lane(&lim, 900);
-        assert_eq!(lane_ceiling(&ln, &lim, &g), 2);
-        let rec = dev.round(&g, &lim, &[10], 1, 11);
-        let p = commit_round(&mut ln, &lim, &g, 2, &rec, rec.sampled).unwrap();
-        assert_eq!(p.published, vec![10, 11], "both remaining tokens");
-        assert!(ln.is_finished(), "generated == max_new_tokens");
-        assert_eq!(
-            p.end,
-            Some(End::Length),
-            "the budget is an end, so finish_reason says so"
-        );
-        assert_eq!(lane_ceiling(&ln, &lim, &g), 0);
-        let idle = dev.round(&g, &lim, &[16, 17], 1, 18);
-        assert_eq!(idle.status, 0, "no transition at the limit");
-        assert_eq!(dev.consumed, 55, "device counters did not move");
-
-        // A wider budget: the accepted prefix is clipped (accepted = t-1).
-        let lim = limits(6);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let mut ln = lane(&lim, 900);
-        assert_eq!(lane_ceiling(&ln, &lim, &g), 5);
-        let rec = dev.round(&g, &lim, &[10, 11, 12, 13], 4, 15);
-        assert_eq!(rec.emitted, 5, "the budget caps the vector");
-        assert_eq!(rec.accepted, 4, "clip inside the accepted prefix");
-        let p = commit_round(&mut ln, &lim, &g, 5, &rec, rec.sampled).unwrap();
-        assert_eq!(p.published, vec![10, 11, 12, 13, 15]);
-        assert!(ln.is_finished());
-        assert_eq!(p.end, Some(End::Length));
-    }
-
-    /// A successor queued behind a running round is planned for that round's
-    /// widest outcome: whatever the round accepts, the successor verifies no
-    /// row past the budget or the context tail.
-    #[test]
-    fn the_ceiling_after_a_running_round_holds_for_every_outcome() {
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        for budget in 2..=14 {
-            let lim = limits(budget);
-            let ln = lane(&lim, 900);
-            let reserved = lane_ceiling(&ln, &lim, &g);
-            let after = lane_ceiling_after(&ln, &lim, &g, reserved);
-            assert_eq!(lane_ceiling_after(&ln, &lim, &g, 0), reserved);
-            for accepted in 0..reserved {
-                let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-                let mut committed = lane(&lim, 900);
-                let drafts: Vec<u32> = (0..accepted as u32).map(|i| 10 + i).collect();
-                let rec = dev.round(&g, &lim, &drafts, accepted, 30);
-                commit_round(&mut committed, &lim, &g, reserved, &rec, rec.sampled).unwrap();
-                assert!(
-                    after <= lane_ceiling(&committed, &lim, &g),
-                    "budget {budget}, accepted {accepted}: queued {after} exceeds the serial plan"
-                );
-            }
-        }
-        // The context tail is reserved the same way.
-        let mut lim = limits(64);
-        lim.context_tokens = 53 + 7;
-        let ln = lane(&lim, 900);
-        assert_eq!(lane_ceiling(&ln, &lim, &g), 6);
-        assert_eq!(lane_ceiling_after(&ln, &lim, &g, 5), 2);
-        assert_eq!(lane_ceiling_after(&ln, &lim, &g, 7), 0);
-    }
-
-    /// A device `status == 2` with no terminal token still ends the lane and
-    /// is reported as an end.
-    #[test]
-    fn device_finished_status_ends_the_lane() {
-        let lim = limits(32);
-        let g = SpecGraph::from_name("speculative1x1").unwrap();
-        let mut ln = lane(&lim, 900);
-        let mut r = DeviceLane::new(7, 6, 53, 900, &lim).inactive_record(1);
-        r.sequence = 7;
-        r.status = 2;
-        r.emitted = 1;
-        r.tokens[0] = 42;
-        r.sampled = 42;
-        r.consumed = 54;
-        r.generated = 2;
-        r.draft_cursor = 53;
-        let p = commit_round(&mut ln, &lim, &g, 1, &r, r.sampled).unwrap();
-        assert_eq!(p.published, vec![42]);
-        assert_eq!(p.end, Some(End::Device));
-        assert_eq!(p.end.and_then(End::finish_reason), None);
-        assert!(ln.is_finished());
-    }
-
-    /// Host stop strings force width one and cut publication, while the
-    /// device's committed counters keep their own truth.
-    #[test]
-    fn stop_string_forces_width_one_and_cuts_publication() {
-        let lim = limits(16);
-        let mut ln = lane(&lim, 900);
-        ln.stop_strings = vec![vec![40, 41]];
-        assert_eq!(choose_width(&ln, WidthPolicy::Fixed(6)), 1);
-        let g = SpecGraph::from_name("speculative1x1").unwrap();
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let mut ends = Vec::new();
-        for sample in [10u32, 40, 41, 42] {
-            if ln.is_finished() {
+        let tokens = [
+            11, 500, 501, 12, 600, 601, 602, 13, 14, 15, 600, 601, 602, 603,
+        ];
+        for &tok in &tokens {
+            let rec = dev.round(&graph, &limits, &[], 0, tok);
+            let out_inc = commit_round(&mut inc, &limits, &graph, 1, &rec, -1).unwrap();
+            // Force a fresh scan on the oracle every round by resetting its private cursor.
+            oracle.stop_clean_len = 0;
+            oracle.stop_clean_fp = 0;
+            let out_ref = commit_round(&mut oracle, &limits, &graph, 1, &rec, -1).unwrap();
+            assert_eq!(out_inc, out_ref);
+            assert_eq!(inc, oracle);
+            if inc.is_finished() {
                 break;
             }
-            assert_eq!(lane_ceiling(&ln, &lim, &g), 1);
-            let rec = dev.round(&g, &lim, &[], 0, sample);
-            let p = commit_round(&mut ln, &lim, &g, 1, &rec, rec.sampled).unwrap();
-            ends.push(p.end);
         }
+        assert_eq!(inc.end, Some(End::Stop));
         assert_eq!(
-            ends,
-            vec![None, None, Some(End::Stop)],
-            "the stop ends the third"
+            inc.text,
+            vec![10, 11, 500, 501, 12, 600, 601, 602, 13, 14, 15]
         );
-        assert!(ln.is_finished());
-        assert!(!ln.text.contains(&40), "the stop string is withheld");
-        assert!(!ln.text.contains(&41), "the stop string is withheld");
-        assert_eq!(ln.text, vec![900, 10], "publication stopped at the match");
-        // The device had already committed the round that completed the stop:
-        // its counters are ahead of publication, by design.
-        assert_eq!(dev.consumed, 56);
-        assert_eq!(ln.consumed, 56);
-        assert_eq!(ln.text.len(), 2);
-        // A finished lane is not revived.
-        let idle = dev.round(&g, &lim, &[], 0, 43);
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 1, &idle, idle.sampled),
-            Err(RoundFault::NoTransition)
-        );
+
+        // Part 2: mutating stop_strings mid-generation invalidates the fingerprint and
+        // detects a stop already present earlier in `lane.text`.
+        let mut dev2 = DeviceLane::new(2, 1, 16, 20, &limits);
+        let mut ln = Lane::admit(2, 16, 20, &limits);
+        ln.last_sequence = Some(1);
+        ln.stop_strings = vec![vec![999, 998]];
+        for &tok in &[21u32, 22, 23, 24] {
+            let rec = dev2.round(&graph, &limits, &[], 0, tok);
+            commit_round(&mut ln, &limits, &graph, 1, &rec, -1).unwrap();
+        }
+        assert_eq!(ln.stop_clean_len, 5);
+        // Now change stop_strings to match [21, 22] earlier in the prefix.
+        ln.stop_strings = vec![vec![21, 22]];
+        let rec = dev2.round(&graph, &limits, &[], 0, 25);
+        let out = commit_round(&mut ln, &limits, &graph, 1, &rec, -1).unwrap();
+        assert_eq!(out.cause, CommitCause::StopString);
+        assert_eq!(ln.text, vec![20]);
+
+        // Part 3: truncating `lane.text` resets the cursor safely, and `PartialEq`
+        // ignores internal stop-cursor fields.
+        let mut dev3 = DeviceLane::new(3, 1, 16, 30, &limits);
+        let mut a = Lane::admit(3, 16, 30, &limits);
+        a.last_sequence = Some(1);
+        a.stop_strings = vec![vec![800, 801]];
+        let r1 = dev3.round(&graph, &limits, &[], 0, 31);
+        commit_round(&mut a, &limits, &graph, 1, &r1, -1).unwrap();
+        let mut b = a.clone();
+        b.stop_clean_len = 0;
+        b.stop_clean_fp = 0;
+        assert_eq!(a, b);
+
+        // Move and restore text preserve both tokens and cursor.
+        let mut moved = a.clone_moving_text();
+        assert!(a.text.is_empty());
+        assert_eq!(moved.text, vec![30, 31]);
+        a.restore_moved_text(&mut moved);
+        assert_eq!(a.text, vec![30, 31]);
+        assert!(moved.text.is_empty());
+
+        a.text.truncate(1);
+        let r2 = dev3.round(&graph, &limits, &[], 0, 800);
+        commit_round(&mut a, &limits, &graph, 1, &r2, -1).unwrap();
+        let r3 = dev3.round(&graph, &limits, &[], 0, 801);
+        let out3 = commit_round(&mut a, &limits, &graph, 1, &r3, -1).unwrap();
+        assert_eq!(out3.cause, CommitCause::StopString);
+        assert_eq!(a.text, vec![30]);
     }
 
-    /// Ordered matching: `earliest_stop` finds the first occurrence anywhere
-    /// in the stream (not just a suffix), and a stop-string lane can never be
-    /// wide enough for an in-round stop to be reachable in the first place.
     #[test]
-    fn stop_matching_is_ordered_and_stop_lanes_stay_width_one() {
-        let stream = [900u32, 10, 40, 41, 7, 40, 41];
-        assert_eq!(earliest_stop(&stream, &[vec![40, 41]]), Some(2));
-        assert_eq!(
-            earliest_stop(&stream, &[vec![41, 7], vec![40, 41]]),
-            Some(2),
-            "the earliest occurrence wins across stop strings"
-        );
-        assert_eq!(
-            earliest_stop(&stream, &[vec![]]),
-            None,
-            "empty stops match nothing"
-        );
-        assert_eq!(earliest_stop(&[900, 10], &[vec![40, 41]]), None);
+    fn commit_round_into_reuses_buffers_and_preserves_usage_and_fault_precedence() {
+        let graph = SpecGraph::from_name("speculative1x6").unwrap();
+        let mut limits = test_limits();
+        limits.eos_ids = vec![2, 3];
 
-        // The in-round case is unreachable by construction: a stop-string lane
-        // plans one input and a wide record is refused.
-        let lim = limits(16);
-        let wide = SpecGraph::from_name("speculative1x4").unwrap();
-        let mut ln = lane(&lim, 900);
-        ln.stop_strings = vec![vec![5, 6]];
-        assert_eq!(lane_ceiling(&ln, &lim, &wide), 1);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let rec = dev.round(&wide, &lim, &[4, 5, 6], 3, 7);
-        assert_eq!(
-            commit_round(&mut ln, &lim, &wide, 4, &rec, rec.sampled),
-            Err(RoundFault::WidthOne { emitted: 4 })
-        );
-        assert_eq!(ln.text, vec![900], "a refused wide round publishes nothing");
-    }
+        // 1. Steady-state round: zero-alloc `published_usage` fast path & exact
+        // `suppressed_usage_after` semantics for normal and trailing-EOS rounds.
+        let mut dev = DeviceLane::new(1, 1, 16, 10, &limits);
+        let mut lane_a = Lane::admit(1, 16, 10, &limits);
+        lane_a.last_sequence = Some(1);
+        let mut lane_b = lane_a.clone();
+        let mut scratch = Publish::empty();
 
-    /// Grammar-constrained requests run width one; the committed grammar
-    /// advances only with committed tokens.
-    #[test]
-    fn grammar_forces_width_one() {
-        let lim = limits(16);
-        let mut ln = lane(&lim, 900);
-        ln.grammar = true;
-        assert_eq!(choose_width(&ln, WidthPolicy::Fixed(6)), 1);
-        let g = SpecGraph::from_name("speculative1x1").unwrap();
-        assert_eq!(lane_ceiling(&ln, &lim, &g), 1);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let rec = dev.round(&g, &lim, &[], 0, 55);
-        let p = commit_round(&mut ln, &lim, &g, 1, &rec, rec.sampled).unwrap();
-        assert_eq!(p.published, vec![55]);
-        assert_eq!(ln.consumed, 54, "one committed token advances the grammar");
-        assert_eq!(ln.generated, 2);
-    }
+        let rec1 = dev.round(&graph, &limits, &[11, 12, 13, 14, 15], 3, 16);
+        let out_a = commit_round(&mut lane_a, &limits, &graph, 6, &rec1, rec1.sampled).unwrap();
+        commit_round_into(
+            &mut lane_b,
+            &limits,
+            &graph,
+            6,
+            &rec1,
+            rec1.sampled,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(out_a, scratch);
+        assert_eq!(lane_a, lane_b);
+        assert!(scratch.published_usage.is_empty());
+        assert_eq!(scratch.published, vec![11, 12, 13, 16]);
+        assert_eq!(scratch.suppressed_usage_after(0), 0);
+        assert_eq!(scratch.suppressed_usage_after(2), 2);
+        assert_eq!(scratch.suppressed_usage_after(4), 0);
+        assert_eq!(scratch.suppressed_usage_after(5), 0);
 
-    /// A lane finishing early leaves its slot inactive and contributes
-    /// nothing to later rounds of the batch.
-    #[test]
-    fn lane_finishing_early_contributes_nothing() {
-        let lim = limits(4);
-        let g2 = SpecGraph::from_name("speculative2x6").unwrap();
-        let mut dev_a = DeviceLane::new(7, 6, 53, 900, &lim);
-        let mut dev_b = DeviceLane::new(8, 6, 40, 700, &lim);
-        let mut ln_a = lane(&lim, 900);
-        let mut ln_b = Lane::admit(8, 40, 700, &lim);
-        // Round 1: A spends the whole budget (two accepted drafts plus the
-        // sample); B accepts nothing and keeps going.
-        let rec_a = dev_a.round(&g2, &lim, &[10, 11], 2, 12);
-        let rec_b = dev_b.round(&g2, &lim, &[20, 21], 0, 22);
-        commit_round(&mut ln_a, &lim, &g2, 3, &rec_a, rec_a.sampled).unwrap();
-        commit_round(&mut ln_b, &lim, &g2, 3, &rec_b, rec_b.sampled).unwrap();
-        assert!(ln_a.is_finished());
-        assert!(!ln_b.is_finished());
-        assert_eq!(ln_a.text, vec![900, 10, 11, 12]);
-        // Round 2: A is not submitted; its slot reads inactive. The host
-        // treats that as "no transition", never as content.
-        let rec_a2 = dev_a.round(&g2, &lim, &[1, 2], 0, 9);
-        assert_eq!(rec_a2.status, 0);
-        assert_eq!(
-            commit_round(&mut ln_a, &lim, &g2, 0, &rec_a2, rec_a2.sampled),
-            Err(RoundFault::NoTransition)
-        );
-        assert_eq!(ln_a.text.len(), 4, "A published nothing more");
-        let rec_b2 = dev_b.round(&g2, &lim, &[26, 27], 0, 28);
-        commit_round(&mut ln_b, &lim, &g2, 3, &rec_b2, rec_b2.sampled).unwrap();
-        assert_eq!(ln_b.text, vec![700, 22, 28], "B kept generating");
-        assert!(!ln_b.is_finished());
-    }
+        // Trailing honored EOS: `published_usage` still empty; trailing EOS billed via `usage`.
+        let rec2 = dev.round(&graph, &limits, &[20, 21, 22], 2, 2);
+        commit_round_into(
+            &mut lane_b,
+            &limits,
+            &graph,
+            6,
+            &rec2,
+            rec2.sampled,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(scratch.published_usage.is_empty());
+        assert_eq!(scratch.published, vec![20, 21]);
+        assert_eq!(scratch.usage, 3);
+        assert_eq!(scratch.suppressed_usage_after(1), 2);
+        assert_eq!(scratch.suppressed_usage_after(2), 1);
+        assert_eq!(scratch.suppressed_usage_after(3), 0);
 
-    /// Mixed batch widths: one graph, per-lane lengths bounded by each
-    /// lane's own ceiling and the graph's packed capacity.
-    #[test]
-    fn mixed_batch_widths_share_one_graph() {
-        let lim = limits(16);
-        let g = SpecGraph::from_name("speculative4x4").unwrap();
-        let mut lanes = [
-            lane(&lim, 900),
-            Lane::admit(8, 53, 901, &lim),
-            Lane::admit(9, 53, 902, &lim),
-        ];
-        lanes[1].generated = 14; // two tokens of budget left
-        lanes[2].end = Some(End::Stop);
-        let ceilings: Vec<usize> = lanes.iter().map(|l| lane_ceiling(l, &lim, &g)).collect();
-        assert_eq!(
-            ceilings,
-            vec![4, 2, 0],
-            "graph, budget and finish bound each lane"
-        );
-        let refs: Vec<&Lane> = lanes.iter().collect();
-        assert_eq!(
-            plan_round(&refs, &lim, &g),
-            vec![Some(4), Some(2), None],
-            "P = 16 leaves room for both"
-        );
-        let mut devs: Vec<DeviceLane> = lanes
-            .iter()
-            .map(|l| DeviceLane::new(l.generation, 6, l.prompt_tokens, l.pending.unwrap(), &lim))
-            .collect();
-        devs[1].generated = 14;
-        // Lane 1 offers one draft (length 2), lane 0 three (length 4).
-        let rec0 = devs[0].round(&g, &lim, &[10, 11, 12], 3, 13);
-        let rec1 = devs[1].round(&g, &lim, &[20], 1, 21);
-        commit_round(&mut lanes[0], &lim, &g, 4, &rec0, rec0.sampled).unwrap();
-        commit_round(&mut lanes[1], &lim, &g, 2, &rec1, rec1.sampled).unwrap();
-        assert_eq!(lanes[0].text, vec![900, 10, 11, 12, 13]);
-        assert_eq!(lanes[1].text, vec![901, 20, 21]);
-        assert!(lanes[1].is_finished(), "budget exhausted at 16");
-        assert_eq!(
-            lanes[2].text,
-            vec![902],
-            "the finished lane keeps only its admission token: nothing more publishes"
-        );
-    }
+        // 2. Suppressed EOS inside the vector populates `published_usage` and
+        // reports exact non-identity usage offsets.
+        let mut min_limits = limits.clone();
+        min_limits.eos = EosPolicy::new(false, 4);
+        let mut dev_s = DeviceLane::new(2, 1, 16, 10, &min_limits);
+        let mut lane_s = Lane::admit(2, 16, 10, &min_limits);
+        lane_s.last_sequence = Some(1);
+        // generated = 1 -> pos 0 is gen 1 (suppressed), pos 1 is gen 2 (suppressed),
+        // pos 2 is gen 3 (suppressed EOS), pos 3 is gen 4 (honored EOS).
+        let rec_s = dev_s.round(&graph, &min_limits, &[30, 2, 31, 3], 3, 2);
+        commit_round_into(
+            &mut lane_s,
+            &min_limits,
+            &graph,
+            6,
+            &rec_s,
+            rec_s.sampled,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(scratch.published, vec![30, 31]);
+        assert_eq!(scratch.published_usage, vec![1, 3]);
+        assert_eq!(scratch.usage, 4);
+        assert_eq!(scratch.suppressed_usage_after(1), 3);
+        assert_eq!(scratch.suppressed_usage_after(2), 1);
 
-    /// `QUERY_LENGTH` totals must fit the graph's packed capacity, and a lane
-    /// past `B` is never named. A rectangular name cannot express `P < B*W`,
-    /// so the capacity rule is exercised on a packed descriptor.
-    #[test]
-    fn round_plan_respects_packed_capacity_and_batch() {
-        let lim = limits(16);
-        // 2x3: P = 6 = B*W, so only the batch bound can refuse a lane.
-        let g = SpecGraph::from_name("speculative2x3").unwrap();
-        let lanes = [lane(&lim, 900), lane(&lim, 901), lane(&lim, 902)];
-        let refs: Vec<&Lane> = lanes.iter().collect();
-        assert_eq!(
-            plan_round(&refs, &lim, &g),
-            vec![Some(3), Some(3), None],
-            "the third lane is past B"
-        );
-        // A packed descriptor (P < B*W) leaves the second lane no row.
-        let packed = SpecGraph {
-            batch: 2,
-            drafts: 2,
-            width: 3,
-            packed: 4,
+        // 3. Fault precedence: `OutOfVocab` beats an earlier `InnerTerminal`,
+        // leaving both `lane` and `out` completely untouched on `Err`.
+        let mut lane_err = Lane::admit(3, 16, 10, &limits);
+        lane_err.last_sequence = Some(1);
+        let lane_before = lane_err.clone();
+        let scratch_before = scratch.clone();
+        let bad_rec = Record {
+            generation: 3,
+            sequence: 2,
+            consumed: 19,
+            generated: 4,
+            sampled: i64::from(limits.vocab + 5),
+            status: 1,
+            error: 0,
+            emitted: 3,
+            offered: 2,
+            accepted: 2,
+            copy_mask: 0,
+            draft_cursor: -1,
+            width: 6,
+            tokens: padded_tokens(8, &[2, 40, i64::from(limits.vocab + 5)]),
         };
-        let lanes = [lane(&lim, 900), lane(&lim, 901)];
-        let refs: Vec<&Lane> = lanes.iter().collect();
         assert_eq!(
-            plan_round(&refs, &lim, &packed),
-            vec![Some(3), None],
-            "3 + 3 > P = 4, so the second lane waits"
-        );
-        // A finished lane is skipped without consuming capacity.
-        let mut lanes = [lane(&lim, 900), lane(&lim, 901)];
-        lanes[0].end = Some(End::Stop);
-        let refs: Vec<&Lane> = lanes.iter().collect();
-        assert_eq!(plan_round(&refs, &lim, &packed), vec![None, Some(3)]);
-    }
-
-    // ---- refusal and rollback ----------------------------------------
-
-    #[test]
-    fn faulty_records_are_refused_and_the_lane_rolls_back() {
-        let lim = limits(32);
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut ln = lane(&lim, 900);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let good = dev.round(&g, &lim, &[10, 11], 2, 12);
-        commit_round(&mut ln, &lim, &g, 6, &good, good.sampled).unwrap();
-        let before = ln.clone();
-
-        // A refusal never advances the oracle either: probe a clone so the
-        // counters each case presents match the lane it is validated against.
-        let probe = |dev: &DeviceLane, drafts: &[u32], accepted: usize, sample: u32| {
-            let mut copy = dev.clone();
-            copy.round(&g, &lim, drafts, accepted, sample)
-        };
-
-        // Width mismatch: the record must name the submitted graph's W.
-        let mut r = probe(&dev, &[13], 1, 14);
-        r.width = 4;
-        r.tokens = [-1; 8];
-        r.tokens[0] = 13;
-        r.tokens[1] = 14;
-        r.emitted = 2;
-        r.sampled = 14;
-        r.accepted = 1;
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
-            Err(RoundFault::Width {
-                record: 4,
-                graph: 6
-            })
-        );
-
-        // Consumed advance must equal the emitted count.
-        let mut r = probe(&dev, &[13], 1, 14);
-        r.consumed += 1;
-        assert!(matches!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
-            Err(RoundFault::ConsumedDelta { .. })
-        ));
-
-        // A record may not carry rows the lane never reserved.
-        let r = probe(&dev, &[13, 14, 15], 3, 16);
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 2, &r, r.sampled),
-            Err(RoundFault::BeyondPlan {
-                emitted: 4,
-                offered: 3,
-                planned: 2
-            })
-        );
-
-        // Accepted may never exceed offered: that is malformed, not a
-        // scheduling mismatch.
-        let mut r = probe(&dev, &[13], 1, 14);
-        r.accepted = 2;
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
-            Err(RoundFault::Malformed(RecordFault::BadAccepted(2)))
-        );
-
-        // A stale epoch (slot reuse) is refused by generation.
-        let mut r = probe(&dev, &[13], 1, 14);
-        r.generation = 6;
-        assert!(matches!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
-            Err(RoundFault::Epoch { .. })
-        ));
-
-        // A replayed record must not advance state twice.
-        let mut r = probe(&dev, &[13], 1, 14);
-        r.sequence = ln.last_sequence.unwrap();
-        assert!(matches!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
-            Err(RoundFault::Sequence { .. })
-        ));
-
-        // The draft cursor is contract state, not decoration.
-        let mut r = probe(&dev, &[13], 1, 14);
-        r.draft_cursor += 1;
-        assert!(matches!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
-            Err(RoundFault::DraftCursor { .. })
-        ));
-
-        // A token outside the vocabulary never publishes.
-        let mut r = probe(&dev, &[13], 1, VOCAB + 7);
-        r.tokens[1] = (VOCAB + 7) as i64;
-        r.sampled = r.tokens[1];
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
+            commit_round_into(
+                &mut lane_err,
+                &limits,
+                &graph,
+                6,
+                &bad_rec,
+                bad_rec.sampled,
+                &mut scratch,
+            ),
             Err(RoundFault::OutOfVocab {
-                token: VOCAB + 7,
-                vocab: VOCAB
+                token: limits.vocab + 5,
+                vocab: limits.vocab,
             })
         );
-
-        assert_eq!(ln, before, "every refused round left the lane untouched");
-    }
-
-    /// Device error 6 (`INVALID_SPECULATION`) suppresses commit; the host
-    /// publishes nothing and narrows the next round.
-    #[test]
-    fn device_error_suppresses_the_round() {
-        let lim = limits(32);
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut ln = lane(&lim, 900);
-        let mut r = DeviceLane::new(7, 6, 53, 900, &lim).inactive_record(6);
-        r.sequence = 7;
-        r.status = 3;
-        r.error = 6;
-        r.emitted = 2;
-        r.tokens[0] = 10;
-        r.tokens[1] = 11;
-        r.sampled = 11;
-        r.offered = 2;
-        r.accepted = 1;
-        r.consumed = 55;
-        r.generated = 3;
-        r.draft_cursor = 54;
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
-            Err(RoundFault::Device { code: 6 })
-        );
-        assert_eq!(ln.text, vec![900]);
-        assert_eq!(ln.consumed, 53, "state did not advance");
-        // Recovery: the same lane runs a width-one round and continues.
-        let g1 = SpecGraph::from_name("speculative1x1").unwrap();
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let rec = dev.round(&g1, &lim, &[], 0, 42);
-        let p = commit_round(&mut ln, &lim, &g1, 1, &rec, rec.sampled).unwrap();
-        assert_eq!(p.published, vec![42]);
-        assert_eq!(ln.consumed, 54);
-    }
-
-    /// A submitted live lane answered with no emission and no error code is a
-    /// typed suppression, not `device error 0`: word 6 `0` is success. Both
-    /// ways the device expresses it (status 3 and a zero-emission running row)
-    /// must be the same recoverable fault, and the display must not name a
-    /// device code the record did not carry.
-    #[test]
-    fn a_suppressed_round_is_typed_and_never_device_error_zero() {
-        let lim = limits(32);
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut ln = lane(&lim, 900);
-        let before = ln.clone();
-        let dev = DeviceLane::new(7, 6, 53, 900, &lim);
-
-        // Status 3 (the device's error class) with an empty error word.
-        let mut r = dev.inactive_record(6);
-        r.sequence = 7;
-        r.status = 3;
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
-            Err(RoundFault::Suppressed {
-                status: 3,
-                emitted: 0
-            })
-        );
-        assert_eq!(ln, before, "a suppression is a rollback");
-        let message = RoundFault::Suppressed {
-            status: 3,
-            emitted: 0,
-        }
-        .to_string();
-        assert!(!message.contains("device error 0"), "{message}");
-        assert!(message.contains("without an error code"), "{message}");
-
-        // Status 1 (running) with zero emitted tokens is the other spelling.
-        r.sequence = 8;
-        r.status = 1;
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
-            Err(RoundFault::Suppressed {
-                status: 1,
-                emitted: 0
-            })
-        );
-        assert_eq!(ln, before, "a suppression is a rollback");
-
-        // A real nonzero code keeps the device fault and its code.
-        r.sequence = 9;
-        r.status = 3;
-        r.error = 6;
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 6, &r, r.sampled),
-            Err(RoundFault::Device { code: 6 })
-        );
-    }
-
-    // ---- snapshot / resume interaction --------------------------------
-
-    /// A prefix snapshot publishes only committed state; a round's rejected
-    /// rows never enter it, and the draft cache trails by the declared lag.
-    #[test]
-    fn snapshot_publishes_only_the_committed_prefix() {
-        let lim = limits(32);
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        let mut ln = lane(&lim, 900);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        // Round 1: two accepted, one rejected.
-        let rec = dev.round(&g, &lim, &[10, 11, 12], 2, 13);
-        commit_round(&mut ln, &lim, &g, 6, &rec, rec.sampled).unwrap();
-        assert_eq!(ln.snapshot_point(), 56, "prompt + three committed tokens");
-        assert!(
-            !ln.text.contains(&12),
-            "the rejected draft is not committed"
-        );
-        assert_eq!(ln.draft_cursor(&lim), 55);
-        // Round 2 is still speculative when the snapshot is taken: the
-        // snapshot names only the committed cursor, never the round in
-        // flight (its pages are private suffix pages).
-        let inflight = ln.snapshot_point();
-        let rec = dev.round(&g, &lim, &[20, 21, 22], 0, 23);
-        assert_eq!(
-            ln.snapshot_point(),
-            inflight,
-            "before commit, nothing moved"
-        );
-        commit_round(&mut ln, &lim, &g, 6, &rec, rec.sampled).unwrap();
-        assert_eq!(ln.snapshot_point(), 57);
-        // A package without a draft cache reports -1, and any other cursor is
-        // refused; the same record then commits under the no-cache contract.
-        let mut nolag = lim.clone();
-        nolag.lag_tokens = None;
-        assert_eq!(ln.draft_cursor(&nolag), -1);
-        let next = dev.round(&g, &lim, &[20], 0, 21);
-        let mut stale = next.clone();
-        stale.draft_cursor = 99;
-        assert!(matches!(
-            commit_round(&mut ln, &lim, &g, 6, &stale, stale.sampled),
-            Err(RoundFault::DraftCursor { .. })
-        ));
-        let mut nocache = next;
-        nocache.draft_cursor = -1;
-        assert!(commit_round(&mut ln, &nolag, &g, 6, &nocache, nocache.sampled).is_ok());
-    }
-
-    // ---- oracle / commit agreement ------------------------------------
-
-    /// Every record the oracle produces commits, and the host's lane tracks
-    /// the device counters exactly across a mixed sequence.
-    #[test]
-    fn device_oracle_and_host_commit_agree() {
-        let lim = limits(24);
-        let g6 = SpecGraph::from_name("speculative1x6").unwrap();
-        let g1 = SpecGraph::from_name("speculative1x1").unwrap();
-        let mut dev = DeviceLane::new(3, 9, 53, 700, &lim);
-        let mut ln = Lane::admit(3, 53, 700, &lim);
-        // (graph, drafts, accepted, sample): accept-all, reject-all, partial,
-        // width-one, and a terminal at the end.
-        let script: Vec<(&SpecGraph, Vec<u32>, usize, u32)> = vec![
-            (&g6, vec![5, 6, 7, 8, 9], 5, 10),
-            (&g6, vec![11, 12, 13, 14, 15], 0, 16),
-            (&g6, vec![17, 18, 19, 20, 21], 2, 22),
-            (&g1, vec![], 0, 23),
-            (&g6, vec![24, 25, 26, 27, 28], 1, EOS),
-            (&g6, vec![30, 31, 32, 33, 34], 3, 35), // never runs: finished
-        ];
-        for (g, drafts, accepted, sample) in script {
-            let rec = dev.round(g, &lim, &drafts, accepted, sample);
-            let planned = lane_ceiling(&ln, &lim, g);
-            match commit_round(&mut ln, &lim, g, planned, &rec, rec.sampled) {
-                Ok(_) => {
-                    assert_eq!(ln.consumed as i64, rec.consumed);
-                    assert_eq!(ln.generated as i64, rec.generated);
-                    assert_eq!(ln.pending, Some(dev.pending));
-                }
-                Err(RoundFault::NoTransition) => {
-                    assert!(ln.is_finished(), "only a finished lane refuses");
-                    assert_eq!(rec.status, 0);
-                }
-                Err(e) => panic!("oracle record refused: {e}"),
-            }
-        }
-        assert!(ln.is_finished());
-        assert_eq!(ln.pending, Some(EOS), "the terminal token stays pending");
-        assert!(!ln.text.contains(&EOS), "and never publishes");
-        // 1 (admission) + 6 + 1 + 3 + 1 + 2 = 14 generated, 13 of them
-        // content: only the terminal token is withheld.
-        assert_eq!(ln.generated, 14);
-        assert_eq!(ln.text.len(), 13);
-    }
-
-    // ---- admission, end reasons, width-one enforcement ----------------
-
-    /// B1: a budget the prefill token already spent ends the lane at
-    /// admission, with `length`, and no round may be planned or committed.
-    #[test]
-    fn max_tokens_one_finishes_at_admission() {
-        let lim = limits(1);
-        let g = SpecGraph::from_name("speculative1x3").unwrap();
-        let mut ln = lane(&lim, 900);
-        assert_eq!((ln.consumed, ln.generated, ln.remaining(&lim)), (53, 1, 0));
-        assert_eq!(ln.end, Some(End::Length));
-        assert_eq!(ln.end.and_then(End::finish_reason), Some("length"));
-        assert_eq!(
-            (ln.end, ln.text.clone()),
-            (Some(End::Length), vec![900u32]),
-            "the admission token is the answer of a max_tokens = 1 request: the              non-MTP path publishes it, so withholding it would answer empty"
-        );
-        assert_eq!(lane_ceiling(&ln, &lim, &g), 0, "nothing to plan");
-        assert_eq!(plan_round(&[&ln], &lim, &g), vec![None]);
-        // No record can advance it, so no path can report an end late.
-        let rec = DeviceLane::new(7, 6, 53, 900, &lim).inactive_record(3);
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g, 0, &rec, -1),
-            Err(RoundFault::NoTransition)
-        );
-        // `max_tokens = 0` is unreachable from serve (the budget is clamped to
-        // >= 1 there); modelled so `generated <= max_new_tokens` never lies.
-        // Degenerate, so it publishes nothing — unlike the max_tokens = 1 case.
-        let zero = limits(0);
-        let ln0 = lane(&zero, 900);
-        assert_eq!(
-            (ln0.end, ln0.text.clone()),
-            (Some(End::Length), Vec::<u32>::new())
-        );
-        assert_eq!(ln0.remaining(&zero), 0);
-        // A terminal first token is still the only reason for empty text when
-        // the budget is spent.
-        assert!(lane(&lim, EOS).text.is_empty());
-        assert_eq!(lane(&lim, EOS).end, Some(End::Stop));
-    }
-
-    /// B2: a grammar or stop-string lane is width one in the plan *and* in the
-    /// commit, not only in `choose_width`.
-    #[test]
-    fn width_one_is_structural_for_grammar_and_stops() {
-        let lim = limits(32);
-        let wide = SpecGraph::from_name("speculative1x3").unwrap();
-        for configure in [
-            (|l: &mut Lane| l.grammar = true) as fn(&mut Lane),
-            |l: &mut Lane| l.stop_strings = vec![vec![40, 41]],
-        ] {
-            let mut ln = lane(&lim, 900);
-            configure(&mut ln);
-            assert_eq!(
-                lane_ceiling(&ln, &lim, &wide),
-                1,
-                "the plan caps the lane at one input"
-            );
-            assert_eq!(plan_round(&[&ln], &lim, &wide), vec![Some(1)]);
-            // A wide record is refused structurally even if the caller plans
-            // three inputs itself (the W=3 graph really is loaded).
-            let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-            let rec = dev.round(&wide, &lim, &[10, 11], 2, 12);
-            assert_eq!(rec.emitted, 3);
-            assert_eq!(
-                commit_round(&mut ln, &lim, &wide, 3, &rec, rec.sampled),
-                Err(RoundFault::WidthOne { emitted: 3 })
-            );
-            // Width one still commits.
-            let g1 = SpecGraph::from_name("speculative1x1").unwrap();
-            let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-            let rec = dev.round(&g1, &lim, &[], 0, 55);
-            let p = commit_round(&mut ln, &lim, &g1, 1, &rec, rec.sampled).unwrap();
-            assert_eq!(p.published, vec![55]);
-        }
-    }
-
-    /// B3: `Publish.end` carries the reason S2 needs, for every end.
-    #[test]
-    fn end_reasons_are_explicit() {
-        let lim = limits(32);
-        let g = SpecGraph::from_name("speculative1x6").unwrap();
-        // EOS in the vector -> stop.
-        let mut ln = lane(&lim, 900);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let rec = dev.round(&g, &lim, &[10, EOS], 2, 99);
-        let p = commit_round(&mut ln, &lim, &g, 6, &rec, rec.sampled).unwrap();
-        assert_eq!(p.end, Some(End::Stop));
-        assert_eq!(p.end.and_then(End::finish_reason), Some("stop"));
-
-        // Budget -> length.
-        let lim2 = limits(3);
-        let mut ln = lane(&lim2, 900);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim2);
-        let rec = dev.round(&g, &lim2, &[10], 1, 11);
-        let p = commit_round(&mut ln, &lim2, &g, 2, &rec, rec.sampled).unwrap();
-        assert_eq!(p.end, Some(End::Length));
-        assert_eq!(p.end.and_then(End::finish_reason), Some("length"));
-
-        // A stop string -> stop, even with budget left.
-        let mut ln = lane(&lim, 900);
-        ln.stop_strings = vec![vec![40, 41]];
-        let g1 = SpecGraph::from_name("speculative1x1").unwrap();
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        commit_round(&mut ln, &lim, &g1, 1, &dev.round(&g1, &lim, &[], 0, 40), 40).unwrap();
-        let p = commit_round(&mut ln, &lim, &g1, 1, &dev.round(&g1, &lim, &[], 0, 41), 41).unwrap();
-        assert_eq!(p.end, Some(End::Stop));
-        assert!(p.published.is_empty());
-
-        // A running round carries no end.
-        let mut ln = lane(&lim, 900);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let rec = dev.round(&g, &lim, &[10], 0, 11);
-        let p = commit_round(&mut ln, &lim, &g, 6, &rec, rec.sampled).unwrap();
-        assert_eq!(p.end, None);
-        assert_eq!(p.end.and_then(End::finish_reason), None);
-    }
-
-    /// B4: grammar completion is a normal end; only committed
-    /// tokens advance the grammar, so the note lands after the commit and the
-    /// next round is refused.
-    #[test]
-    fn grammar_completion_finishes_the_lane() {
-        let lim = limits(32);
-        let g1 = SpecGraph::from_name("speculative1x1").unwrap();
-        let mut ln = lane(&lim, 900);
-        ln.grammar = true;
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        // The committed token is what the grammar consumed.
-        let rec = dev.round(&g1, &lim, &[], 0, 42);
-        let p = commit_round(&mut ln, &lim, &g1, 1, &rec, rec.sampled).unwrap();
-        assert_eq!(
-            p.end, None,
-            "a grammar round does not end the lane by itself"
-        );
-        assert_eq!(ln.consumed, 54, "one committed token");
-        ln.note_grammar_complete();
-        assert_eq!(ln.end, Some(End::Grammar));
-        assert_eq!(
-            ln.end.and_then(End::finish_reason),
-            None,
-            "schema completion is stop and tool completion is tool_calls:              the model cannot see the request, so S4 maps it"
-        );
-        assert_eq!(lane_ceiling(&ln, &lim, &g1), 0);
-        let again = dev.round(&g1, &lim, &[], 0, 43);
-        assert_eq!(
-            commit_round(&mut ln, &lim, &g1, 1, &again, again.sampled),
-            Err(RoundFault::NoTransition),
-            "no round may publish positions the grammar already finished"
-        );
-        assert_eq!(ln.text, vec![900, 42]);
-    }
-
-    /// B3 precedence: `Grammar` upgrades `Length` (a grammar that completes on
-    /// the round which spends the budget is still a grammar completion) and
-    /// never replaces `Stop` or `Device`.
-    #[test]
-    fn grammar_upgrades_length_but_never_stop_or_device() {
-        // Budget spent in the same round the grammar completes.
-        let lim = limits(2);
-        let g1 = SpecGraph::from_name("speculative1x1").unwrap();
-        let mut ln = lane(&lim, 900);
-        ln.grammar = true;
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let rec = dev.round(&g1, &lim, &[], 0, 42);
-        let p = commit_round(&mut ln, &lim, &g1, 1, &rec, rec.sampled).unwrap();
-        assert_eq!(p.end, Some(End::Length), "the budget ended the round");
-        ln.note_grammar_complete();
-        assert_eq!(
-            ln.end,
-            Some(End::Grammar),
-            "grammar outranks length in the precedence"
-        );
-
-        // A stop string ended the lane: grammar never replaces it.
-        let lim = limits(32);
-        let mut ln = lane(&lim, 900);
-        ln.grammar = true;
-        ln.stop_strings = vec![vec![40, 41]];
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        commit_round(&mut ln, &lim, &g1, 1, &dev.round(&g1, &lim, &[], 0, 40), 40).unwrap();
-        let p = commit_round(&mut ln, &lim, &g1, 1, &dev.round(&g1, &lim, &[], 0, 41), 41).unwrap();
-        assert_eq!(p.end, Some(End::Stop));
-        ln.note_grammar_complete();
-        assert_eq!(ln.end, Some(End::Stop), "stop outranks grammar");
-
-        // A bare device finish is not upgraded either.
-        let mut ln = lane(&lim, 900);
-        let mut r = DeviceLane::new(7, 6, 53, 900, &lim).inactive_record(1);
-        r.sequence = 7;
-        r.status = 2;
-        r.emitted = 1;
-        r.tokens[0] = 42;
-        r.sampled = 42;
-        r.consumed = 54;
-        r.generated = 2;
-        r.draft_cursor = 53;
-        commit_round(&mut ln, &lim, &g1, 1, &r, r.sampled).unwrap();
-        assert_eq!(ln.end, Some(End::Device));
-        ln.note_grammar_complete();
-        assert_eq!(ln.end, Some(End::Device), "device outranks grammar");
-    }
-
-    /// Minor 1/2: context exhaustion is an end (`End::Length`), at admission
-    /// and after a round, and it bounds a width-one lane too.
-    #[test]
-    fn context_end_finishes_the_lane() {
-        // Admission on a prompt that already fills the context: the pending
-        // token has no slot, but it is still the answer that was sampled.
-        let lim = Limits {
-            max_new_tokens: 32,
-            context_tokens: 53,
-            eos_ids: vec![EOS, EOS2],
-            eos: EosPolicy::default(),
-            lag_tokens: Some(1),
-            vocab: VOCAB,
-        };
-        let ln = lane(&lim, 900);
-        assert_eq!((ln.end, ln.text.clone()), (Some(End::Length), vec![900u32]));
-        let g = SpecGraph::from_name("speculative1x3").unwrap();
-        assert_eq!(lane_ceiling(&ln, &lim, &g), 0);
-
-        // A round that reaches the edge ends the lane as `length`.
-        let lim = Limits {
-            context_tokens: 54,
-            ..limits(32)
-        };
-        let mut ln = lane(&lim, 900);
-        let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
-        let rec = dev.round(&g, &lim, &[10], 0, 11);
-        let p = commit_round(&mut ln, &lim, &g, 3, &rec, rec.sampled).unwrap();
-        assert_eq!(ln.consumed, 54);
-        assert_eq!(p.end, Some(End::Length));
-        assert_eq!(p.end.and_then(End::finish_reason), Some("length"));
-
-        // Minor 2: a grammar lane at the context edge reserves nothing.
-        let mut ln = lane(&lim, 900);
-        ln.grammar = true;
-        ln.consumed = 54;
-        assert_eq!(lane_ceiling(&ln, &lim, &g), 0);
-        assert_eq!(lane_ceiling(&lane(&lim, 900), &lim, &g), 1);
+        assert_eq!(lane_err, lane_before);
+        assert_eq!(scratch, scratch_before);
     }
 }

@@ -14,8 +14,80 @@ use crate::{Error, Result};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Upper bound on concurrently open `flare-data` companion handles inside one
+/// [`Package`]. Keeps scattered archive reads from re-opening the hot working
+/// set on every call while staying far below the default 1024-FD process limit.
+const MAX_OPEN_COMPANIONS: usize = 32;
+
+/// Small LRU cache of open companion file handles.
+#[derive(Default)]
+struct CompanionHandles {
+    entries: Vec<(String, File)>,
+}
+
+impl CompanionHandles {
+    fn insert(&mut self, name: &str, file: File) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == name) {
+            self.entries[pos].1 = file;
+            let last = self.entries.len() - 1;
+            if pos != last {
+                let item = self.entries.remove(pos);
+                self.entries.push(item);
+            }
+            return;
+        }
+        if self.entries.len() >= MAX_OPEN_COMPANIONS {
+            self.entries.remove(0);
+        }
+        self.entries.push((name.to_owned(), file));
+    }
+
+    fn get_or_open(&mut self, dir: &Path, name: &str) -> Result<&mut File> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == name) {
+            let last = self.entries.len() - 1;
+            if pos + 8 < self.entries.len() {
+                let item = self.entries.remove(pos);
+                self.entries.push(item);
+                return Ok(&mut self.entries[last].1);
+            }
+            return Ok(&mut self.entries[pos].1);
+        }
+        let file = File::open(dir.join(name))
+            .map_err(|e| Error::Container(format!("companion {name}: {e}")))?;
+        if self.entries.len() >= MAX_OPEN_COMPANIONS {
+            self.entries.remove(0);
+        }
+        self.entries.push((name.to_owned(), file));
+        Ok(&mut self.entries.last_mut().expect("just pushed").1)
+    }
+}
+
+#[inline]
+fn read_exact_at_offset(file: &mut File, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        file.read_exact_at(dst, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(dst)
+    }
+}
+
+/// Precomputed cumulative end-offsets for one logical archive file.
+#[derive(Debug, Clone)]
+struct ArchiveFileIndex {
+    /// Total logical length, or `None` if summing part sizes overflowed `u64`.
+    total: Option<u64>,
+    /// Cumulative end-offset of each part (empty if summing overflowed `u64`).
+    part_ends: Vec<u64>,
+}
 
 /// One `flare-data` companion: a safetensors file whose payload is a slice of the
 /// package's logical payload. Only its geometry is kept: a 22 GiB package has over a
@@ -40,6 +112,9 @@ struct Blob {
 pub struct Archive {
     /// Logical file name ("" is the payload) -> its ordered parts.
     files: std::collections::BTreeMap<String, Vec<(u64, String)>>,
+    /// Precomputed per-file total length and cumulative part end-offsets for
+    /// O(log P) random reads without scanning all preceding parts.
+    index: HashMap<String, ArchiveFileIndex>,
 }
 
 impl Archive {
@@ -63,16 +138,38 @@ impl Archive {
                 "archive layout has no payload file (\"\")".into(),
             ));
         }
-        Ok(Self { files: raw.files })
+        let mut index = HashMap::with_capacity(raw.files.len());
+        for (name, parts) in &raw.files {
+            let mut total = Some(0u64);
+            let mut part_ends = Vec::with_capacity(parts.len());
+            let mut cursor = 0u64;
+            for (nbytes, _) in parts {
+                match cursor.checked_add(*nbytes) {
+                    Some(next) => {
+                        cursor = next;
+                        part_ends.push(next);
+                    }
+                    None => {
+                        total = None;
+                        part_ends.clear();
+                        break;
+                    }
+                }
+            }
+            if total.is_some() {
+                total = Some(cursor);
+            }
+            index.insert(name.clone(), ArchiveFileIndex { total, part_ends });
+        }
+        Ok(Self {
+            files: raw.files,
+            index,
+        })
     }
 
     /// Total logical length of a named file.
     pub fn logical_len(&self, name: &str) -> Option<u64> {
-        self.files.get(name).and_then(|parts| {
-            parts
-                .iter()
-                .try_fold(0u64, |total, (nbytes, _)| total.checked_add(*nbytes))
-        })
+        self.index.get(name).and_then(|entry| entry.total)
     }
 
     pub fn names(&self) -> impl Iterator<Item = &String> {
@@ -382,10 +479,22 @@ impl<'a> Metadata<'a> {
 
     /// Fail-closed load preflight. Format 4 and 6 have no tuning catalog, so
     /// this is a no-op for them; payload 2 validates the startup tuning
-    /// bindings and refuses referenced producers.
+    /// bindings. A referenced producer passes here: `serve` runs it, and every
+    /// other launcher calls [`Metadata::refuse_startup_tuning`].
     pub fn preflight(&self) -> Result<()> {
         match self {
             Metadata::P2(p) => p.preflight(),
+            Metadata::V4(_) | Metadata::V6(_) => Ok(()),
+        }
+    }
+
+    /// Refuse a non-serving boot of a package whose serving graphs reference
+    /// a startup tuning producer (see
+    /// [`crate::payload2::Payload2::refuse_startup_tuning`]).
+    /// Formats 4 and 6 have no tuning catalog.
+    pub fn refuse_startup_tuning(&self, rank: usize) -> Result<()> {
+        match self {
+            Metadata::P2(p) => p.refuse_startup_tuning(rank as u32),
             Metadata::V4(_) | Metadata::V6(_) => Ok(()),
         }
     }
@@ -399,9 +508,13 @@ pub struct Package {
     /// Set when the primary is only an index and the payload lives in `flare-data`
     /// companions (`flare.layout` tensor present).
     archive: Option<Archive>,
-    /// Companion geometry, filled on first use. The files themselves are opened per
-    /// read, not kept.
+    /// Companion geometry, filled on first use.
     blobs: HashMap<String, Blob>,
+    /// Bounded LRU cache of open companion handles (at most
+    /// [`MAX_OPEN_COMPANIONS`], far below the 1024-FD process limit).
+    companions: CompanionHandles,
+    /// Cached `(abs_offset, byte_len)` of the primary's `flare.payload` tensor.
+    payload_extent: Option<(u64, u64)>,
     /// The synthetic payload image of a payload-format-2 package, opened
     /// lazily on the first authenticated read (not in the reference-counted
     /// metadata) so payload reads need no lock. The image materializes range
@@ -427,6 +540,7 @@ impl Package {
         let mut f = File::open(&path)?;
         let layout = container::read_header(&mut f)?;
         layout.validate(f.metadata()?.len())?;
+        let payload_extent = layout.tensor_abs("flare.payload");
         // Carrier detection is by tensor presence, not by file name or extension:
         // a payload-format-2 primary carries `flare.manifest`, while format 4 and
         // 6 carry `flare.metadata`.
@@ -443,6 +557,8 @@ impl Package {
                 file: f,
                 archive: None,
                 blobs: HashMap::new(),
+                companions: CompanionHandles::default(),
+                payload_extent,
                 p2_file: None,
                 payload2: Some(payload2),
             });
@@ -500,6 +616,8 @@ impl Package {
             file: f,
             archive,
             blobs: HashMap::new(),
+            companions: CompanionHandles::default(),
+            payload_extent,
             p2_file: None,
             payload2: None,
         })
@@ -539,6 +657,7 @@ impl Package {
         let path = Self::primary_path(path);
         let mut file = File::open(&path)?;
         let layout = container::read_header(&mut file)?;
+        let payload_extent = layout.tensor_abs("flare.payload");
         if !layout
             .header
             .tensors
@@ -555,6 +674,8 @@ impl Package {
             file,
             archive: None,
             blobs: HashMap::new(),
+            companions: CompanionHandles::default(),
+            payload_extent,
             p2_file: None,
             payload2: Some(payload2),
         })
@@ -576,19 +697,19 @@ impl Package {
         self.archive.as_ref()
     }
 
-    fn dir(&self) -> PathBuf {
-        self.path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
-    }
-
-    /// A companion's geometry, read once from its header.
-    fn blob(&mut self, name: &str) -> Result<Blob> {
-        if let Some(b) = self.blobs.get(name) {
+    /// A companion's geometry, read once from its header. Keeps the opened file
+    /// handle in the bounded LRU cache so the immediately following read avoids
+    /// a second `open(2)`.
+    fn blob_cached(
+        dir: &Path,
+        blobs: &mut HashMap<String, Blob>,
+        companions: &mut CompanionHandles,
+        name: &str,
+    ) -> Result<Blob> {
+        if let Some(b) = blobs.get(name) {
             return Ok(*b);
         }
-        let mut f = File::open(self.dir().join(name))
+        let mut f = File::open(dir.join(name))
             .map_err(|e| Error::Container(format!("companion {name}: {e}")))?;
         let layout = container::read_header(&mut f)?;
         if layout.header.__metadata__.get("format").map(String::as_str) != Some("flare-data") {
@@ -600,47 +721,61 @@ impl Package {
             .tensor_abs("flare.payload")
             .ok_or_else(|| Error::Container(format!("companion {name} has no payload")))?;
         let blob = Blob { base, len };
-        self.blobs.insert(name.to_owned(), blob);
+        blobs.insert(name.to_owned(), blob);
+        companions.insert(name, f);
         Ok(blob)
     }
 
     /// Read `length` bytes of a logical file at `offset`, across as many companions as
-    /// the range spans.
+    /// the range spans. Uses precomputed cumulative part offsets (`O(log P)`) and
+    /// the bounded companion handle cache (`pread` on Unix) with zero per-read
+    /// heap allocations on warm handles.
     fn read_logical(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Result<()> {
-        let parts = match &self.archive {
-            Some(a) => a
-                .files
-                .get(name)
-                .ok_or_else(|| Error::Container(format!("archive has no file {name:?}")))?
-                .clone(),
-            None => return Err(Error::Container("not an archive package".into())),
-        };
         let end = offset
             .checked_add(out.len() as u64)
             .ok_or_else(|| Error::Container("logical range overflow".into()))?;
-        let mut cursor = 0u64;
+        let archive = self
+            .archive
+            .as_ref()
+            .ok_or_else(|| Error::Container("not an archive package".into()))?;
+        let parts = archive
+            .files
+            .get(name)
+            .ok_or_else(|| Error::Container(format!("archive has no file {name:?}")))?;
+        let (start_idx, mut cursor) = match archive.index.get(name) {
+            Some(entry) if entry.part_ends.len() == parts.len() => {
+                let i = entry.part_ends.partition_point(|&stop| stop <= offset);
+                let c = if i == 0 { 0 } else { entry.part_ends[i - 1] };
+                (i, c)
+            }
+            _ => (0, 0),
+        };
+        if out.is_empty() {
+            return Ok(());
+        }
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let blobs = &mut self.blobs;
+        let companions = &mut self.companions;
         let mut written = 0usize;
-        for (size, blob) in parts {
+        for &(size, ref blob_name) in &parts[start_idx..] {
             let stop = cursor + size;
             if cursor < end && offset < stop {
                 let first = offset.max(cursor);
                 let count = (end.min(stop) - first) as usize;
                 let dst = &mut out[written..written + count];
-                if blob.is_empty() {
+                if blob_name.is_empty() {
                     dst.fill(0);
                 } else {
                     let local = first - cursor;
-                    let b = self.blob(&blob)?;
+                    let b = Self::blob_cached(dir, blobs, companions, blob_name)?;
                     if b.len != size {
                         return Err(Error::Container(format!(
-                            "companion {blob} holds {} bytes of payload, the layout declares {size}",
+                            "companion {blob_name} holds {} bytes of payload, the layout declares {size}",
                             b.len
                         )));
                     }
-                    let mut f = File::open(self.dir().join(&blob))
-                        .map_err(|e| Error::Container(format!("companion {blob}: {e}")))?;
-                    f.seek(SeekFrom::Start(b.base + local))?;
-                    f.read_exact(dst)?;
+                    let f = companions.get_or_open(dir, blob_name)?;
+                    read_exact_at_offset(f, b.base + local, dst)?;
                 }
                 written += count;
             }
@@ -686,10 +821,7 @@ impl Package {
 
     /// Absolute file offset where `flare.payload` starts.
     pub fn payload_base(&self) -> u64 {
-        self.layout
-            .tensor_abs("flare.payload")
-            .map(|(o, _)| o)
-            .unwrap_or(0)
+        self.payload_extent.map(|(o, _)| o).unwrap_or(0)
     }
 
     /// The lazily materialized synthetic image. A payload-2 package refuses
@@ -715,11 +847,11 @@ impl Package {
         let end = offset
             .checked_add(buf.len() as u64)
             .ok_or_else(|| Error::Container("payload read range overflows u64".into()))?;
-        if end > self.payload_len()? {
+        let payload_len = self.payload_len()?;
+        if end > payload_len {
             return Err(Error::Container(format!(
-                "payload read {offset}+{} ends at {end} but the payload is {} B",
+                "payload read {offset}+{} ends at {end} but the payload is {payload_len} B",
                 buf.len(),
-                self.payload_len()?
             )));
         }
         if self.payload2.is_some() {
@@ -728,22 +860,19 @@ impl Package {
             // an unplanned range is refused by name.
             p2.ensure_range(offset, buf.len() as u64)?;
             let file = self.payload2_file()?;
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(buf)?;
+            read_exact_at_offset(file, offset, buf)?;
             return Ok(());
         }
         if self.archive.is_some() {
             return self.read_logical("", offset, buf);
         }
         let (base, _) = self
-            .layout
-            .tensor_abs("flare.payload")
+            .payload_extent
             .ok_or_else(|| Error::Container("no flare.payload tensor".into()))?;
         let start = base.checked_add(offset).ok_or_else(|| {
             Error::Container("payload file offset overflows the host address space".into())
         })?;
-        self.file.seek(SeekFrom::Start(start))?;
-        self.file.read_exact(buf)?;
+        read_exact_at_offset(&mut self.file, start, buf)?;
         Ok(())
     }
 
@@ -811,8 +940,7 @@ impl Package {
                 Error::Container("archive layout has no payload file (\"\")".into())
             });
         }
-        self.layout
-            .tensor_abs("flare.payload")
+        self.payload_extent
             .map(|(_, len)| len)
             .ok_or_else(|| Error::Container("no flare.payload tensor".into()))
     }
@@ -848,8 +976,17 @@ impl Package {
     /// Read and hash-check every asset up front. A caller that reads assets on
     /// demand only when it needs them can use [`read_asset`] instead.
     pub fn verify_assets(&mut self) -> Result<()> {
-        for asset in self.assets()? {
-            self.read_asset(&asset.name)?;
+        if self.payload2.is_some() {
+            for asset in self.assets()? {
+                self.read_asset(&asset.name)?;
+            }
+            return Ok(());
+        }
+        let raw = self.manifest_raw.clone();
+        let payload_len = self.payload_len()?;
+        let metadata = Metadata::parse(&raw, payload_len)?;
+        for asset in metadata.assets()? {
+            self.read_asset_with_metadata(&metadata, &asset, payload_len)?;
         }
         Ok(())
     }
@@ -862,18 +999,13 @@ impl Package {
     pub fn read_asset(&mut self, name: &str) -> Result<Vec<u8>> {
         if let Some(p2) = &self.payload2 {
             let p2 = p2.clone();
-            p2.require_authenticated()?;
-            let asset = p2
-                .assets
-                .iter()
-                .find(|asset| asset.name == name)
-                .cloned()
-                .ok_or_else(|| {
-                    Error::Container(format!("no asset {name} in the payload package"))
-                })?;
-            // Materialize the asset's range (the only package-scoped bytes a
-            // diagnostic or frontend reader touches) before reading it.
-            p2.ensure_range(asset.offset, asset.size)?;
+            // Materializes the asset's range into the synthetic image on first
+            // read and returns the just-verified bytes directly, avoiding a
+            // temp-file readback and duplicate SHA-256 while keeping the image
+            // populated identically.
+            if let Some(bytes) = p2.ensure_asset_and_read(name)? {
+                return Ok(bytes);
+            }
             if self.p2_file.is_none() {
                 self.p2_file = Some(File::open(p2.synthetic_path())?);
             }
@@ -883,9 +1015,18 @@ impl Package {
         // Parse from the owned copy: the metadata borrows these bytes, while
         // the read below needs `&mut self`.
         let raw = self.manifest_raw.clone();
-        let metadata = Metadata::parse(&raw, self.payload_len()?)?;
-        let asset = metadata.asset(name)?;
         let payload_len = self.payload_len()?;
+        let metadata = Metadata::parse(&raw, payload_len)?;
+        let asset = metadata.asset(name)?;
+        self.read_asset_with_metadata(&metadata, &asset, payload_len)
+    }
+
+    fn read_asset_with_metadata(
+        &mut self,
+        metadata: &Metadata<'_>,
+        asset: &Asset,
+        payload_len: u64,
+    ) -> Result<Vec<u8>> {
         let end = asset.end()?;
         if end > payload_len {
             return Err(Error::Container(format!(
@@ -894,7 +1035,7 @@ impl Package {
             )));
         }
         let bytes = self.read_payload(asset.offset, asset.size)?;
-        let expected = match &metadata {
+        let expected = match metadata {
             Metadata::V4(_) => asset.digest()?,
             Metadata::V6(f6) => {
                 // The join already proved the asset matches a one-digest
@@ -993,12 +1134,14 @@ impl Package {
         offset: u64,
         nbytes: u64,
     ) -> Result<Vec<u8>> {
-        if metadata.as_payload2().is_some() {
-            // Request-time resource reads keep the synthetic image path. The
-            // boot's module loop uses `read_payload2_resource` directly
-            // routing graph resources through a second shared
-            // `Sources` mutex while another rank materializes the image is a
-            // lock-order hazard the image path does not have.
+        if let Some(p2) = metadata.as_payload2() {
+            // Decode executable resources directly from stored chunks via the
+            // pooled `SourcesLease` (no nested lock, no synthetic-image disk
+            // roundtrip), falling back to `read_payload` only for non-resource
+            // spans.
+            if let Some(bytes) = p2.try_read_resource(offset, nbytes)? {
+                return Ok(bytes);
+            }
             return self.read_payload(offset, nbytes);
         }
         let f6 = metadata.as_format6().ok_or_else(|| {
@@ -1054,6 +1197,35 @@ impl Package {
         }
     }
 
+    /// Whether this package is backed by a single primary `flare.payload` file
+    /// (neither a multi-shard archive nor payload format 2), allowing concurrent
+    /// lock-free `pread` reads through [`Self::read_primary_payload_at`].
+    #[cfg(unix)]
+    pub(crate) fn can_parallel_read_primary(&self) -> bool {
+        self.archive.is_none() && self.payload2.is_none() && self.payload_extent.is_some()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn read_primary_payload_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| Error::Container("payload read range overflows u64".into()))?;
+        let (base, payload_len) = self
+            .payload_extent
+            .ok_or_else(|| Error::Container("no flare.payload tensor".into()))?;
+        if end > payload_len {
+            return Err(Error::Container(format!(
+                "payload read {offset}+{} ends at {end} but the payload is {payload_len} B",
+                buf.len(),
+            )));
+        }
+        let start = base.checked_add(offset).ok_or_else(|| {
+            Error::Container("payload file offset overflows the host address space".into())
+        })?;
+        self.file.read_exact_at(buf, start)?;
+        Ok(())
+    }
+
     /// Verify every payload digest the package declares: for format 6 that is
     /// every stored-data range (the weights) and every catalog resource
     /// (stored-chunk digests, the zstd frame and its plain length). A format-4
@@ -1074,15 +1246,17 @@ impl Package {
         let Some(f6) = metadata.as_format6() else {
             return Ok(());
         };
-        f6.verify_stored_data(&mut |off, len| self.read_payload(off, len))?;
-        f6.verify_resources(&mut |off, len| self.read_payload(off, len))?;
+        #[cfg(unix)]
+        if self.archive.is_none() && self.payload_extent.is_some() {
+            f6.verify_stored_data_parallel(|off, dst| self.read_primary_payload_at(off, dst))?;
+            f6.verify_resources_parallel(|off, dst| self.read_primary_payload_at(off, dst))?;
+            return Ok(());
+        }
+        f6.verify_stored_data_into(&mut |off, dst| self.read_payload_into(off, dst))?;
+        f6.verify_resources_into(&mut |off, dst| self.read_payload_into(off, dst))?;
         Ok(())
     }
 
-    /// B0.2: everything `serve`/`infer` verify before
-    /// any plan, CUDA context, mapping or session exists — the package-level
-    /// trust check `ember load`/`ember verify` already run, with no skip flag
-    /// and no warn-only mode:
     ///
     /// * [`crate::rank::verify_rank`] — every signed group under the
     ///   publisher's Ed25519 key, with the rank-0 directory record among the
@@ -1122,9 +1296,6 @@ impl Package {
         payload2.authenticate(publisher_public_key)
     }
 
-    /// Run the complete payload-2 pass and write an install-time sealed
-    /// receipt for it. A first `serve` with that receipt starts no background
-    /// byte pass. Non-payload-2 packages are refused by name.
     pub fn seal_payload2(
         &self,
         publisher_public_key: &[u8; 32],
@@ -1139,10 +1310,6 @@ impl Package {
 
     /// Admit a payload-format-2 package under one boot policy.
     ///
-    /// `Fast` verifies every signed body and the signed structure, then defers
-    /// the byte-level pass (or accepts a matching receipt). `Paranoid` is
-    /// exactly [`Package::authenticate_payload2`]. A non-payload-2 package is
-    /// refused by name: formats 4/6 have no deferred admission.
     pub fn admit_payload2(
         &self,
         publisher_public_key: &[u8; 32],
@@ -1319,14 +1486,23 @@ impl Package {
         namespace: &str,
         name: &str,
     ) -> Result<Graph> {
-        let dir = metadata.directory()?;
+        // The payload-2 directory already owns the decoded rank-0 catalogue.
+        // A ladder scan must not clone its modules and functions per frame.
+        let legacy;
+        let dir = match metadata.as_payload2() {
+            Some(p2) => &p2.directory,
+            None => {
+                legacy = metadata.directory()?;
+                &legacy
+            }
+        };
         let row = dir
             .graph(name)
             .ok_or_else(|| Error::Graph(format!("no graph named {name}")))?;
         let f = dir
             .file(&row.file)
             .ok_or_else(|| Error::Graph(format!("graph {} has no file row", row.file)))?;
-        let plain = self.read_graph_blob(metadata, publisher_key, namespace, &dir, f)?;
+        let plain = self.read_graph_blob(metadata, publisher_key, namespace, dir, f)?;
         Graph::parse(&plain)
     }
 
@@ -1348,6 +1524,16 @@ impl Package {
     ) -> Result<()> {
         if let Some(p2) = metadata.as_payload2() {
             if p2.is_authenticated() {
+                p2.require_authenticated()?;
+                if let Ok(rank_u32) = u32::try_from(rank) {
+                    if p2.is_rank_verified(rank_u32, publisher_key) {
+                        return Ok(());
+                    }
+                    crate::rank::verify_rank(metadata, publisher_key, rank)?;
+                    p2.preflight_for_rank(rank_u32)?;
+                    p2.mark_rank_verified(rank_u32, publisher_key);
+                    return Ok(());
+                }
                 crate::rank::verify_rank(metadata, publisher_key, rank)?;
                 p2.preflight_for_rank(rank as u32)?;
                 return Ok(());
@@ -1380,6 +1566,37 @@ impl Package {
         name: &str,
     ) -> Result<crate::rank::graph::RankGraph> {
         self.ensure_rank_readable(metadata, publisher_key, rank)?;
+        if let Some(p2) = metadata.as_payload2() {
+            let rank_u32 = u32::try_from(rank).map_err(|_| {
+                Error::Manifest(format!(
+                    "rank {rank} is outside the payload-2 rank id space"
+                ))
+            })?;
+            let view = p2.rank_view(rank_u32)?;
+            let row =
+                view.directory.graph(name).cloned().ok_or_else(|| {
+                    Error::Graph(format!("rank {rank} has no graph named {name}"))
+                })?;
+            let file = view.directory.file(&row.file).cloned().ok_or_else(|| {
+                Error::Graph(format!("rank {rank} graph {} has no file row", row.file))
+            })?;
+            let binding = view
+                .graphs
+                .iter()
+                .find(|binding| binding.name == row.name)
+                .cloned();
+            let bytes = match p2.try_read_resource(file.offset, file.size)? {
+                Some(bytes) => bytes,
+                None => self.read_payload(file.offset, file.size)?,
+            };
+            return Ok(crate::rank::graph::RankGraph {
+                rank,
+                name: row.name.clone(),
+                row,
+                binding,
+                bytes,
+            });
+        }
         let directory = metadata.directory_for_rank(rank)?;
         let row = directory
             .graph(name)
@@ -1403,6 +1620,302 @@ impl Package {
         })
     }
 
+    /// Verify rank membership once before a batch or pipelined read of graphs
+    /// belonging to `rank`.
+    pub fn prepare_rank_read(
+        &mut self,
+        metadata: &Metadata<'_>,
+        publisher_key: &[u8; 32],
+        rank: crate::rank::RankId,
+    ) -> Result<()> {
+        self.ensure_rank_readable(metadata, publisher_key, rank)
+    }
+
+    /// Fetch and decode a selected batch of rank-0 graph blobs in parallel,
+    /// returning one `Result<Vec<u8>>` per requested name in exact order so a
+    /// missing or corrupt graph stays isolated to its own slot.
+    pub fn graph_blobs_batch(
+        &mut self,
+        metadata: &Metadata<'_>,
+        publisher_key: &[u8; 32],
+        namespace: &str,
+        names: &[&str],
+    ) -> Result<Vec<Result<Vec<u8>>>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(p2) = metadata.as_payload2() {
+            let direct = p2.read_graph_blobs_direct(names, usize::MAX)?;
+            let mut out = Vec::with_capacity(names.len());
+            for (name, res) in names.iter().zip(direct) {
+                match res {
+                    Ok(Some(bytes)) => out.push(Ok(bytes)),
+                    Ok(None) => {
+                        let fallback = (|| -> Result<Vec<u8>> {
+                            let row = p2
+                                .directory
+                                .graph(name)
+                                .ok_or_else(|| Error::Graph(format!("no graph named {name}")))?;
+                            let f = p2.directory.file(&row.file).ok_or_else(|| {
+                                Error::Graph(format!("graph {} has no file row", row.file))
+                            })?;
+                            self.read_payload(f.offset, f.size)
+                        })();
+                        out.push(fallback);
+                    }
+                    Err(e) => out.push(Err(e)),
+                }
+            }
+            return Ok(out);
+        }
+        let dir = metadata.directory()?;
+        let mut graph_by_name: HashMap<&str, &crate::manifest::GraphRow> =
+            HashMap::with_capacity(dir.graphs.len());
+        for row in &dir.graphs {
+            graph_by_name.entry(row.name.as_str()).or_insert(row);
+        }
+        let mut file_by_name: HashMap<&str, &crate::manifest::FileRow> =
+            HashMap::with_capacity(dir.files.len());
+        for file in &dir.files {
+            file_by_name.entry(file.name.as_str()).or_insert(file);
+        }
+        let table3_by_offset: Option<HashMap<u64, &Row>> = matches!(metadata, Metadata::V4(_))
+            .then(|| {
+                let mut map = HashMap::with_capacity(dir.table3.len());
+                for r in &dir.table3 {
+                    map.entry(r.offset).or_insert(r);
+                }
+                map
+            });
+        let mut unique_files: Vec<&crate::manifest::FileRow> = Vec::new();
+        let mut span_to_unique: HashMap<(u64, u64), usize> = HashMap::new();
+        let mut remaining: Vec<usize> = Vec::new();
+        let mut slot_plan: Vec<Result<usize>> = Vec::with_capacity(names.len());
+        for &name in names {
+            let Some(&row) = graph_by_name.get(name) else {
+                slot_plan.push(Err(Error::Graph(format!("no graph named {name}"))));
+                continue;
+            };
+            let Some(&file) = file_by_name.get(row.file.as_str()) else {
+                slot_plan.push(Err(Error::Graph(format!(
+                    "graph {} has no file row",
+                    row.file
+                ))));
+                continue;
+            };
+            let key = (file.offset, file.size);
+            let u = match span_to_unique.get(&key) {
+                Some(&u) => {
+                    remaining[u] += 1;
+                    u
+                }
+                None => {
+                    let u = unique_files.len();
+                    unique_files.push(file);
+                    span_to_unique.insert(key, u);
+                    remaining.push(1);
+                    u
+                }
+            };
+            slot_plan.push(Ok(u));
+        }
+        let mut unique_blobs: Vec<Option<Result<Vec<u8>>>> = self
+            .read_unique_graph_blobs_fallible(
+                metadata,
+                publisher_key,
+                namespace,
+                &dir,
+                &unique_files,
+                table3_by_offset.as_ref(),
+            )
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut out = Vec::with_capacity(names.len());
+        for plan in slot_plan {
+            let u = match plan {
+                Ok(u) => u,
+                Err(e) => {
+                    out.push(Err(e));
+                    continue;
+                }
+            };
+            remaining[u] -= 1;
+            let bytes = if remaining[u] == 0 {
+                unique_blobs[u]
+                    .take()
+                    .expect("unique graph blob taken on last use")
+            } else {
+                match unique_blobs[u]
+                    .as_ref()
+                    .expect("unique graph blob present for alias")
+                {
+                    Ok(b) => Ok(b.clone()),
+                    Err(e) => Err(Error::Graph(e.to_string())),
+                }
+            };
+            out.push(bytes);
+        }
+        Ok(out)
+    }
+
+    /// Read a selected batch of rank-local graphs in parallel, unparsed, with
+    /// one up-front rank authentication check and per-name error isolation.
+    pub fn graphs_for_rank_batch(
+        &mut self,
+        metadata: &Metadata<'_>,
+        publisher_key: &[u8; 32],
+        namespace: &str,
+        rank: crate::rank::RankId,
+        names: &[&str],
+    ) -> Result<Vec<Result<crate::rank::graph::RankGraph>>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_rank_readable(metadata, publisher_key, rank)?;
+        if let Some(p2) = metadata.as_payload2() {
+            let rank_u32 = u32::try_from(rank).map_err(|_| {
+                Error::Manifest(format!(
+                    "rank {rank} is outside the payload-2 rank id space"
+                ))
+            })?;
+            let direct = p2.read_rank_graphs_direct(rank_u32, names, usize::MAX)?;
+            let mut out = Vec::with_capacity(names.len());
+            for (&name, res) in names.iter().zip(direct) {
+                match res {
+                    Ok(Some(graph)) => out.push(Ok(graph)),
+                    Ok(None) => {
+                        out.push(self.graph_for_rank(
+                            metadata,
+                            publisher_key,
+                            namespace,
+                            rank,
+                            name,
+                        ));
+                    }
+                    Err(e) => out.push(Err(e)),
+                }
+            }
+            return Ok(out);
+        }
+        let directory = metadata.directory_for_rank(rank)?;
+        let bindings = rank_graph_bindings(metadata, rank)?;
+        let mut graph_by_name: HashMap<&str, &crate::manifest::GraphRow> =
+            HashMap::with_capacity(directory.graphs.len());
+        for row in &directory.graphs {
+            graph_by_name.entry(row.name.as_str()).or_insert(row);
+        }
+        let mut file_by_name: HashMap<&str, &crate::manifest::FileRow> =
+            HashMap::with_capacity(directory.files.len());
+        for f in &directory.files {
+            file_by_name.entry(f.name.as_str()).or_insert(f);
+        }
+        let binding_by_name: Option<HashMap<&str, &crate::payload2::RankGraphBinding>> =
+            bindings.as_ref().map(|bs| {
+                let mut map = HashMap::with_capacity(bs.len());
+                for b in bs {
+                    map.entry(b.name.as_str()).or_insert(b);
+                }
+                map
+            });
+        let table3_by_offset: Option<HashMap<u64, &Row>> = matches!(metadata, Metadata::V4(_))
+            .then(|| {
+                let mut map = HashMap::with_capacity(directory.table3.len());
+                for r in &directory.table3 {
+                    map.entry(r.offset).or_insert(r);
+                }
+                map
+            });
+        let mut unique_files: Vec<&crate::manifest::FileRow> = Vec::new();
+        let mut span_to_unique: HashMap<(u64, u64), usize> = HashMap::new();
+        let mut remaining: Vec<usize> = Vec::new();
+        let mut slot_plan: Vec<Result<(&crate::manifest::GraphRow, usize)>> =
+            Vec::with_capacity(names.len());
+        for &name in names {
+            let Some(&row) = graph_by_name.get(name) else {
+                slot_plan.push(Err(Error::Graph(format!(
+                    "rank {rank} has no graph named {name}"
+                ))));
+                continue;
+            };
+            let Some(&file) = file_by_name.get(row.file.as_str()) else {
+                slot_plan.push(Err(Error::Graph(format!(
+                    "rank {rank} graph {} has no file row",
+                    row.file
+                ))));
+                continue;
+            };
+            let key = (file.offset, file.size);
+            let u = match span_to_unique.get(&key) {
+                Some(&u) => {
+                    remaining[u] += 1;
+                    u
+                }
+                None => {
+                    let u = unique_files.len();
+                    unique_files.push(file);
+                    span_to_unique.insert(key, u);
+                    remaining.push(1);
+                    u
+                }
+            };
+            slot_plan.push(Ok((row, u)));
+        }
+        let mut unique_blobs: Vec<Option<Result<Vec<u8>>>> = self
+            .read_unique_graph_blobs_fallible(
+                metadata,
+                publisher_key,
+                namespace,
+                &directory,
+                &unique_files,
+                table3_by_offset.as_ref(),
+            )
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut out = Vec::with_capacity(names.len());
+        for plan in slot_plan {
+            let (row, u) = match plan {
+                Ok(entry) => entry,
+                Err(e) => {
+                    out.push(Err(e));
+                    continue;
+                }
+            };
+            remaining[u] -= 1;
+            let bytes = if remaining[u] == 0 {
+                unique_blobs[u]
+                    .take()
+                    .expect("unique graph blob taken on last use")
+            } else {
+                match unique_blobs[u]
+                    .as_ref()
+                    .expect("unique graph blob present for alias")
+                {
+                    Ok(b) => Ok(b.clone()),
+                    Err(e) => Err(Error::Graph(e.to_string())),
+                }
+            };
+            match bytes {
+                Ok(bytes) => {
+                    let binding = binding_by_name
+                        .as_ref()
+                        .and_then(|map| map.get(row.name.as_str()).copied())
+                        .cloned();
+                    out.push(Ok(crate::rank::graph::RankGraph {
+                        rank,
+                        name: row.name.clone(),
+                        row: row.clone(),
+                        binding,
+                        bytes,
+                    }));
+                }
+                Err(e) => out.push(Err(e)),
+            }
+        }
+        Ok(out)
+    }
+
     /// Read every graph in the selected rank's signed directory, unparsed.
     ///
     /// Authentication runs once, before the first graph byte is read. The
@@ -1420,33 +1933,169 @@ impl Package {
         rank: crate::rank::RankId,
     ) -> Result<Vec<crate::rank::graph::RankGraph>> {
         self.ensure_rank_readable(metadata, publisher_key, rank)?;
+        if let Some(p2) = metadata.as_payload2() {
+            let rank_u32 = u32::try_from(rank).map_err(|_| {
+                Error::Manifest(format!(
+                    "rank {rank} is outside the payload-2 rank id space"
+                ))
+            })?;
+            let view = p2.rank_view(rank_u32)?;
+            let directory = &view.directory;
+            let mut file_by_name: HashMap<&str, &crate::manifest::FileRow> =
+                HashMap::with_capacity(directory.files.len());
+            for f in &directory.files {
+                file_by_name.entry(f.name.as_str()).or_insert(f);
+            }
+            let mut binding_by_name: HashMap<&str, &crate::payload2::RankGraphBinding> =
+                HashMap::with_capacity(view.graphs.len());
+            for b in &view.graphs {
+                binding_by_name.entry(b.name.as_str()).or_insert(b);
+            }
+            let mut unique_spans: Vec<(u64, u64)> = Vec::new();
+            let mut span_to_unique: HashMap<(u64, u64), usize> = HashMap::new();
+            let mut row_to_unique: Vec<usize> = Vec::with_capacity(directory.graphs.len());
+            let mut remaining: Vec<usize> = Vec::new();
+            for row in &directory.graphs {
+                let file = file_by_name
+                    .get(row.file.as_str())
+                    .copied()
+                    .ok_or_else(|| {
+                        Error::Graph(format!("rank {rank} graph {} has no file row", row.file))
+                    })?;
+                let key = (file.offset, file.size);
+                let u = match span_to_unique.get(&key) {
+                    Some(&u) => {
+                        remaining[u] += 1;
+                        u
+                    }
+                    None => {
+                        let u = unique_spans.len();
+                        unique_spans.push(key);
+                        span_to_unique.insert(key, u);
+                        remaining.push(1);
+                        u
+                    }
+                };
+                row_to_unique.push(u);
+            }
+            let decoded = p2.try_read_resources_parallel(&unique_spans)?;
+            let mut unique_blobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(unique_spans.len());
+            for (u, item) in decoded.into_iter().enumerate() {
+                let bytes = match item? {
+                    Some(bytes) => bytes,
+                    None => {
+                        let (offset, size) = unique_spans[u];
+                        self.read_payload(offset, size)?
+                    }
+                };
+                unique_blobs.push(Some(bytes));
+            }
+            let mut graphs = Vec::with_capacity(directory.graphs.len());
+            for (row, u) in directory.graphs.iter().zip(row_to_unique) {
+                remaining[u] -= 1;
+                let bytes = if remaining[u] == 0 {
+                    unique_blobs[u]
+                        .take()
+                        .expect("unique graph blob taken on last use")
+                } else {
+                    unique_blobs[u]
+                        .as_ref()
+                        .expect("unique graph blob present for alias")
+                        .clone()
+                };
+                let binding = binding_by_name.get(row.name.as_str()).copied().cloned();
+                graphs.push(crate::rank::graph::RankGraph {
+                    rank,
+                    name: row.name.clone(),
+                    row: row.clone(),
+                    binding,
+                    bytes,
+                });
+            }
+            crate::rank::graph::validate_graph_set(
+                rank,
+                &graphs,
+                Some(view.graphs.as_slice()),
+                view.speculation.as_ref(),
+            )
+            .map_err(|error| Error::Graph(error.to_string()))?;
+            return Ok(graphs);
+        }
         let directory = metadata.directory_for_rank(rank)?;
         let bindings = rank_graph_bindings(metadata, rank)?;
         let speculation = rank_speculation(metadata, rank)?;
-        let mut cache: HashMap<(u64, u64), Vec<u8>> = HashMap::new();
-        let mut graphs = Vec::with_capacity(directory.graphs.len());
+        let mut file_by_name: HashMap<&str, &crate::manifest::FileRow> =
+            HashMap::with_capacity(directory.files.len());
+        for f in &directory.files {
+            file_by_name.entry(f.name.as_str()).or_insert(f);
+        }
+        let binding_by_name: Option<HashMap<&str, &crate::payload2::RankGraphBinding>> =
+            bindings.as_ref().map(|bs| {
+                let mut map = HashMap::with_capacity(bs.len());
+                for b in bs {
+                    map.entry(b.name.as_str()).or_insert(b);
+                }
+                map
+            });
+        let table3_by_offset: Option<HashMap<u64, &Row>> = matches!(metadata, Metadata::V4(_))
+            .then(|| {
+                let mut map = HashMap::with_capacity(directory.table3.len());
+                for r in &directory.table3 {
+                    map.entry(r.offset).or_insert(r);
+                }
+                map
+            });
+        let mut unique_files: Vec<&crate::manifest::FileRow> = Vec::new();
+        let mut span_to_unique: HashMap<(u64, u64), usize> = HashMap::new();
+        let mut row_to_unique: Vec<usize> = Vec::with_capacity(directory.graphs.len());
+        let mut remaining: Vec<usize> = Vec::new();
         for row in &directory.graphs {
-            let file = directory.file(&row.file).cloned().ok_or_else(|| {
-                Error::Graph(format!("rank {rank} graph {} has no file row", row.file))
-            })?;
+            let file = file_by_name
+                .get(row.file.as_str())
+                .copied()
+                .ok_or_else(|| {
+                    Error::Graph(format!("rank {rank} graph {} has no file row", row.file))
+                })?;
             let key = (file.offset, file.size);
-            let bytes = match cache.get(&key) {
-                Some(bytes) => bytes.clone(),
+            let u = match span_to_unique.get(&key) {
+                Some(&u) => {
+                    remaining[u] += 1;
+                    u
+                }
                 None => {
-                    let bytes = self.read_graph_blob(
-                        metadata,
-                        publisher_key,
-                        namespace,
-                        &directory,
-                        &file,
-                    )?;
-                    cache.insert(key, bytes.clone());
-                    bytes
+                    let u = unique_files.len();
+                    unique_files.push(file);
+                    span_to_unique.insert(key, u);
+                    remaining.push(1);
+                    u
                 }
             };
-            let binding = bindings
+            row_to_unique.push(u);
+        }
+        let mut unique_blobs: Vec<Option<Vec<u8>>> = self.read_unique_graph_blobs(
+            metadata,
+            publisher_key,
+            namespace,
+            &directory,
+            &unique_files,
+            table3_by_offset.as_ref(),
+        )?;
+        let mut graphs = Vec::with_capacity(directory.graphs.len());
+        for (row, u) in directory.graphs.iter().zip(row_to_unique) {
+            remaining[u] -= 1;
+            let bytes = if remaining[u] == 0 {
+                unique_blobs[u]
+                    .take()
+                    .expect("unique graph blob taken on last use")
+            } else {
+                unique_blobs[u]
+                    .as_ref()
+                    .expect("unique graph blob present for alias")
+                    .clone()
+            };
+            let binding = binding_by_name
                 .as_ref()
-                .and_then(|bindings| bindings.iter().find(|binding| binding.name == row.name))
+                .and_then(|map| map.get(row.name.as_str()).copied())
                 .cloned();
             graphs.push(crate::rank::graph::RankGraph {
                 rank,
@@ -1464,6 +2113,357 @@ impl Package {
         )
         .map_err(|error| Error::Graph(error.to_string()))?;
         Ok(graphs)
+    }
+
+    fn read_unique_graph_blobs(
+        &mut self,
+        metadata: &Metadata<'_>,
+        publisher_key: &[u8; 32],
+        namespace: &str,
+        directory: &Directory,
+        unique_files: &[&crate::manifest::FileRow],
+        table3_by_offset: Option<&HashMap<u64, &Row>>,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        #[cfg(unix)]
+        if self.archive.is_none() && self.payload_extent.is_some() && unique_files.len() >= 2 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(unique_files.len());
+            if workers > 1 {
+                match (metadata, table3_by_offset) {
+                    (Metadata::V4(man), Some(t3_map)) => {
+                        let rows: Vec<&Row> = unique_files
+                            .iter()
+                            .map(|file| {
+                                t3_map.get(&file.offset).copied().ok_or_else(|| {
+                                    Error::Graph(format!(
+                                        "graph file {} is not in table 3",
+                                        file.name
+                                    ))
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let pkg_ref: &Package = self;
+                        let chunk = rows.len().div_ceil(workers);
+                        let chunk_count = rows.len().div_ceil(chunk);
+                        let results: Vec<Result<Vec<u8>>> = std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(chunk_count);
+                            let mut buckets: Vec<Option<Vec<Result<Vec<u8>>>>> =
+                                (0..chunk_count).map(|_| None).collect();
+                            for (worker_idx, slice) in rows.chunks(chunk).enumerate() {
+                                let slice_len = slice.len();
+                                let run_chunk = move || -> Vec<Result<Vec<u8>>> {
+                                    let mut out = Vec::with_capacity(slice_len);
+                                    for &row in slice {
+                                        let res = (|| -> Result<Vec<u8>> {
+                                            let key = crate::crypto::derive_resource_key(
+                                                publisher_key,
+                                                &man.hash_a,
+                                                namespace,
+                                                row.offset,
+                                            );
+                                            let size = usize::try_from(row.size).map_err(|_| {
+                                                Error::Container(
+                                                    "payload read is wider than the host address space"
+                                                        .into(),
+                                                )
+                                            })?;
+                                            let mut ct = Vec::new();
+                                            ct.try_reserve_exact(size).map_err(|e| {
+                                                Error::Container(format!(
+                                                    "cannot allocate {size} B for a payload read: {e}"
+                                                ))
+                                            })?;
+                                            ct.resize(size, 0);
+                                            pkg_ref.read_primary_payload_at(row.offset, &mut ct)?;
+                                            crate::crypto::decrypt_resource(
+                                                &ct,
+                                                &key,
+                                                &man.hash_a,
+                                                row.offset,
+                                                row.plain,
+                                            )
+                                        })();
+                                        out.push(res);
+                                    }
+                                    out
+                                };
+                                match std::thread::Builder::new().spawn_scoped(scope, run_chunk) {
+                                    Ok(handle) => handles.push((worker_idx, slice_len, handle)),
+                                    Err(_) => buckets[worker_idx] = Some(run_chunk()),
+                                }
+                            }
+                            for (worker_idx, slice_len, handle) in handles {
+                                let chunk_res = handle.join().unwrap_or_else(|_| {
+                                    (0..slice_len)
+                                        .map(|_| {
+                                            Err(Error::Graph(
+                                                "graph decrypt worker panicked".into(),
+                                            ))
+                                        })
+                                        .collect()
+                                });
+                                buckets[worker_idx] = Some(chunk_res);
+                            }
+                            buckets.into_iter().flatten().flatten().collect()
+                        });
+                        return results
+                            .into_iter()
+                            .map(|res| res.map(Some))
+                            .collect::<Result<Vec<_>>>();
+                    }
+                    (Metadata::V6(f6), _) => {
+                        for file in unique_files {
+                            let Some((_, entry)) = f6.resources.get(&file.offset) else {
+                                return Err(Error::Manifest(format!(
+                                    "no signed resource is catalogued at +{:#x}",
+                                    file.offset
+                                )));
+                            };
+                            if entry.stored_bytes != file.size {
+                                return Err(Error::Manifest(format!(
+                                    "resource at +{:#x} stores {} B but the file table declares {} B",
+                                    file.offset, entry.stored_bytes, file.size
+                                )));
+                            }
+                        }
+                        let pkg_ref: &Package = self;
+                        let chunk = unique_files.len().div_ceil(workers);
+                        let chunk_count = unique_files.len().div_ceil(chunk);
+                        let results: Vec<Result<Vec<u8>>> = std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(chunk_count);
+                            let mut buckets: Vec<Option<Vec<Result<Vec<u8>>>>> =
+                                (0..chunk_count).map(|_| None).collect();
+                            for (worker_idx, slice) in unique_files.chunks(chunk).enumerate() {
+                                let slice_len = slice.len();
+                                let run_chunk = move || -> Vec<Result<Vec<u8>>> {
+                                    let mut out = Vec::with_capacity(slice_len);
+                                    let mut stored_buf = Vec::new();
+                                    let mut read_into = |off: u64, dst: &mut [u8]| {
+                                        pkg_ref.read_primary_payload_at(off, dst)
+                                    };
+                                    for &file in slice {
+                                        out.push(f6.read_resource_with_buf(
+                                            file.offset,
+                                            &mut stored_buf,
+                                            &mut read_into,
+                                        ));
+                                    }
+                                    out
+                                };
+                                match std::thread::Builder::new().spawn_scoped(scope, run_chunk) {
+                                    Ok(handle) => handles.push((worker_idx, slice_len, handle)),
+                                    Err(_) => buckets[worker_idx] = Some(run_chunk()),
+                                }
+                            }
+                            for (worker_idx, slice_len, handle) in handles {
+                                let chunk_res = handle.join().unwrap_or_else(|_| {
+                                    (0..slice_len)
+                                        .map(|_| {
+                                            Err(Error::Graph("graph decode worker panicked".into()))
+                                        })
+                                        .collect()
+                                });
+                                buckets[worker_idx] = Some(chunk_res);
+                            }
+                            buckets.into_iter().flatten().flatten().collect()
+                        });
+                        return results
+                            .into_iter()
+                            .map(|res| res.map(Some))
+                            .collect::<Result<Vec<_>>>();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut blobs = Vec::with_capacity(unique_files.len());
+        for &file in unique_files {
+            let bytes = match (metadata, table3_by_offset) {
+                (Metadata::V4(man), Some(t3_map)) => {
+                    let t3 = t3_map.get(&file.offset).copied().ok_or_else(|| {
+                        Error::Graph(format!("graph file {} is not in table 3", file.name))
+                    })?;
+                    self.decrypt_resource(man, publisher_key, namespace, t3)?
+                }
+                _ => self.read_graph_blob(metadata, publisher_key, namespace, directory, file)?,
+            };
+            blobs.push(Some(bytes));
+        }
+        Ok(blobs)
+    }
+
+    /// Fallible parallel counterpart to [`Self::read_unique_graph_blobs`] that
+    /// returns one `Result<Vec<u8>>` per unique file so one corrupt or missing
+    /// entry does not abort sibling graphs in a batch seed pass.
+    fn read_unique_graph_blobs_fallible(
+        &mut self,
+        metadata: &Metadata<'_>,
+        publisher_key: &[u8; 32],
+        namespace: &str,
+        directory: &Directory,
+        unique_files: &[&crate::manifest::FileRow],
+        table3_by_offset: Option<&HashMap<u64, &Row>>,
+    ) -> Vec<Result<Vec<u8>>> {
+        #[cfg(unix)]
+        if self.archive.is_none() && self.payload_extent.is_some() && unique_files.len() >= 2 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(unique_files.len());
+            if workers > 1 {
+                match (metadata, table3_by_offset) {
+                    (Metadata::V4(man), Some(t3_map)) => {
+                        let pkg_ref: &Package = self;
+                        let chunk = unique_files.len().div_ceil(workers);
+                        let chunk_count = unique_files.len().div_ceil(chunk);
+                        return std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(chunk_count);
+                            let mut buckets: Vec<Option<Vec<Result<Vec<u8>>>>> =
+                                (0..chunk_count).map(|_| None).collect();
+                            for (worker_idx, slice) in unique_files.chunks(chunk).enumerate() {
+                                let slice_len = slice.len();
+                                let run_chunk = move || -> Vec<Result<Vec<u8>>> {
+                                    let mut out = Vec::with_capacity(slice_len);
+                                    for &file in slice {
+                                        let res = (|| -> Result<Vec<u8>> {
+                                            let row = t3_map
+                                                .get(&file.offset)
+                                                .copied()
+                                                .ok_or_else(|| {
+                                                    Error::Graph(format!(
+                                                        "graph file {} is not in table 3",
+                                                        file.name
+                                                    ))
+                                                })?;
+                                            let key = crate::crypto::derive_resource_key(
+                                                publisher_key,
+                                                &man.hash_a,
+                                                namespace,
+                                                row.offset,
+                                            );
+                                            let size = usize::try_from(row.size).map_err(|_| {
+                                                Error::Container(
+                                                    "payload read is wider than the host address space"
+                                                        .into(),
+                                                )
+                                            })?;
+                                            let mut ct = Vec::new();
+                                            ct.try_reserve_exact(size).map_err(|e| {
+                                                Error::Container(format!(
+                                                    "cannot allocate {size} B for a payload read: {e}"
+                                                ))
+                                            })?;
+                                            ct.resize(size, 0);
+                                            pkg_ref.read_primary_payload_at(row.offset, &mut ct)?;
+                                            crate::crypto::decrypt_resource(
+                                                &ct,
+                                                &key,
+                                                &man.hash_a,
+                                                row.offset,
+                                                row.plain,
+                                            )
+                                        })();
+                                        out.push(res);
+                                    }
+                                    out
+                                };
+                                match std::thread::Builder::new().spawn_scoped(scope, run_chunk) {
+                                    Ok(handle) => handles.push((worker_idx, slice_len, handle)),
+                                    Err(_) => buckets[worker_idx] = Some(run_chunk()),
+                                }
+                            }
+                            for (worker_idx, slice_len, handle) in handles {
+                                let chunk_res = handle.join().unwrap_or_else(|_| {
+                                    (0..slice_len)
+                                        .map(|_| {
+                                            Err(Error::Graph(
+                                                "graph decrypt worker panicked".into(),
+                                            ))
+                                        })
+                                        .collect()
+                                });
+                                buckets[worker_idx] = Some(chunk_res);
+                            }
+                            buckets.into_iter().flatten().flatten().collect()
+                        });
+                    }
+                    (Metadata::V6(f6), _) => {
+                        let pkg_ref: &Package = self;
+                        let chunk = unique_files.len().div_ceil(workers);
+                        let chunk_count = unique_files.len().div_ceil(chunk);
+                        return std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(chunk_count);
+                            let mut buckets: Vec<Option<Vec<Result<Vec<u8>>>>> =
+                                (0..chunk_count).map(|_| None).collect();
+                            for (worker_idx, slice) in unique_files.chunks(chunk).enumerate() {
+                                let slice_len = slice.len();
+                                let run_chunk = move || -> Vec<Result<Vec<u8>>> {
+                                    let mut out = Vec::with_capacity(slice_len);
+                                    let mut stored_buf = Vec::new();
+                                    let mut read_into = |off: u64, dst: &mut [u8]| {
+                                        pkg_ref.read_primary_payload_at(off, dst)
+                                    };
+                                    for &file in slice {
+                                        let res = match f6.resources.get(&file.offset) {
+                                            None => Err(Error::Manifest(format!(
+                                                "no signed resource is catalogued at +{:#x}",
+                                                file.offset
+                                            ))),
+                                            Some((_, entry)) if entry.stored_bytes != file.size => {
+                                                Err(Error::Manifest(format!(
+                                                    "resource at +{:#x} stores {} B but the file table declares {} B",
+                                                    file.offset, entry.stored_bytes, file.size
+                                                )))
+                                            }
+                                            Some(_) => f6.read_resource_with_buf(
+                                                file.offset,
+                                                &mut stored_buf,
+                                                &mut read_into,
+                                            ),
+                                        };
+                                        out.push(res);
+                                    }
+                                    out
+                                };
+                                match std::thread::Builder::new().spawn_scoped(scope, run_chunk) {
+                                    Ok(handle) => handles.push((worker_idx, slice_len, handle)),
+                                    Err(_) => buckets[worker_idx] = Some(run_chunk()),
+                                }
+                            }
+                            for (worker_idx, slice_len, handle) in handles {
+                                let chunk_res = handle.join().unwrap_or_else(|_| {
+                                    (0..slice_len)
+                                        .map(|_| {
+                                            Err(Error::Graph("graph decode worker panicked".into()))
+                                        })
+                                        .collect()
+                                });
+                                buckets[worker_idx] = Some(chunk_res);
+                            }
+                            buckets.into_iter().flatten().flatten().collect()
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut blobs = Vec::with_capacity(unique_files.len());
+        for &file in unique_files {
+            let res = match (metadata, table3_by_offset) {
+                (Metadata::V4(man), Some(t3_map)) => match t3_map.get(&file.offset).copied() {
+                    Some(t3) => self.decrypt_resource(man, publisher_key, namespace, t3),
+                    None => Err(Error::Graph(format!(
+                        "graph file {} is not in table 3",
+                        file.name
+                    ))),
+                },
+                _ => self.read_graph_blob(metadata, publisher_key, namespace, directory, file),
+            };
+            blobs.push(res);
+        }
+        blobs
     }
 
     /// Read one graph file through the authenticated carrier path.
@@ -1487,7 +2487,10 @@ impl Package {
                 self.decrypt_resource(man, publisher_key, namespace, t3)
             }
             Metadata::V6(_) => self.read_resource(metadata, file.offset, file.size),
-            Metadata::P2(_) => self.read_payload(file.offset, file.size),
+            Metadata::P2(p2) => match p2.try_read_resource(file.offset, file.size)? {
+                Some(bytes) => Ok(bytes),
+                None => self.read_payload(file.offset, file.size),
+            },
         }
     }
 }
@@ -1599,473 +2602,9 @@ impl PayloadIndex {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pb::{put_bytes, put_msg, put_str, put_u64};
-    use sha2::Digest;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn digest(bytes: &[u8]) -> [u8; 32] {
-        sha2::Sha256::digest(bytes).into()
-    }
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("ember-assets-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&path).unwrap();
-            TempDir(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn asset(name: &str, offset: u64, size: u64, sha: &[u8; 32]) -> Vec<u8> {
-        let mut span = Vec::new();
-        put_u64(&mut span, 1, offset);
-        put_u64(&mut span, 2, size);
-        let mut record = Vec::new();
-        put_str(&mut record, 1, name);
-        put_msg(&mut record, 2, &span);
-        put_str(&mut record, 3, &hex::encode(sha));
-        record
-    }
-
-    fn row(offset: u64, size: u64, sha: &[u8; 32]) -> Vec<u8> {
-        let mut row = Vec::new();
-        put_u64(&mut row, 1, offset);
-        put_u64(&mut row, 2, size);
-        put_u64(&mut row, 3, size);
-        put_bytes(&mut row, 4, sha);
-        row
-    }
-
-    fn manifest(assets: &[Vec<u8>], rows: &[Vec<u8>]) -> Vec<u8> {
-        let mut sec1 = Vec::new();
-        let mut info = Vec::new();
-        put_u64(&mut info, 1, 1);
-        for record in assets {
-            put_msg(&mut info, 5, record);
-        }
-        put_msg(&mut sec1, 1, &info);
-
-        let mut sec2 = Vec::new();
-        for record in rows {
-            put_msg(&mut sec2, 1, record);
-        }
-
-        let mut man = Vec::new();
-        put_u64(&mut man, 1, 4);
-        put_bytes(&mut man, 2, &[0x11; 32]);
-        put_bytes(&mut man, 3, &[0x22; 32]);
-        for (id, payload) in [(1u64, &sec1), (2, &sec2), (3, &vec![]), (4, &vec![])] {
-            let mut rec = Vec::new();
-            put_u64(&mut rec, 1, id);
-            put_bytes(&mut rec, 2, payload);
-            put_msg(&mut man, 4, &rec);
-        }
-        man
-    }
-
-    fn container(payload: &[u8], manifest: &[u8]) -> Vec<u8> {
-        let header = serde_json::json!({
-            "__metadata__": {"format": "flare"},
-            "flare.payload": {
-                "dtype": "U8",
-                "shape": [payload.len()],
-                "data_offsets": [0, payload.len()],
-            },
-            "flare.metadata": {
-                "dtype": "U8",
-                "shape": [manifest.len()],
-                "data_offsets": [payload.len(), payload.len() + manifest.len()],
-            },
-        });
-        let header = serde_json::to_vec(&header).unwrap();
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&header);
-        bytes.extend_from_slice(payload);
-        bytes.extend_from_slice(manifest);
-        bytes
-    }
-
-    fn open(payload: &[u8], manifest: &[u8]) -> (TempDir, Package) {
-        let dir = TempDir::new();
-        let path = dir.path().join("pkg.safetensors");
-        std::fs::write(&path, container(payload, manifest)).unwrap();
-        let package = Package::open(&path).unwrap();
-        (dir, package)
-    }
-
-    #[test]
-    fn a_directory_opens_its_model_safetensors_primary() {
-        let dir = TempDir::new();
-        let primary = dir.path().join("model.safetensors");
-        let manifest = manifest(&[], &[]);
-        std::fs::write(&primary, container(&[1, 2, 3, 4], &manifest)).unwrap();
-
-        let package = Package::open(dir.path()).unwrap();
-
-        assert_eq!(package.path, primary);
-        assert_eq!(package.manifest_raw, manifest);
-    }
-
-    fn companion(path: &Path, data: &[u8]) {
-        let header = serde_json::json!({
-            "__metadata__": {"format": "flare-data"},
-            "flare.payload": {
-                "dtype": "U8",
-                "shape": [data.len()],
-                "data_offsets": [0, data.len()],
-            },
-        });
-        let header = serde_json::to_vec(&header).unwrap();
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&header);
-        bytes.extend_from_slice(data);
-        std::fs::write(path, bytes).unwrap();
-    }
-
-    fn archive(manifest: &[u8], declared: u64, companion_bytes: &[u8]) -> (TempDir, Package) {
-        let dir = TempDir::new();
-        let layout = serde_json::json!({
-            "version": 1,
-            "files": {"": [[declared, "part.safetensors"]]},
-        });
-        let layout = serde_json::to_vec(&layout).unwrap();
-        let header = serde_json::json!({
-            "__metadata__": {"format": "flare"},
-            "flare.payload": {"dtype": "U8", "shape": [0], "data_offsets": [0, 0]},
-            "flare.metadata": {
-                "dtype": "U8",
-                "shape": [manifest.len()],
-                "data_offsets": [0, manifest.len()],
-            },
-            "flare.layout": {
-                "dtype": "U8",
-                "shape": [layout.len()],
-                "data_offsets": [manifest.len(), manifest.len() + layout.len()],
-            },
-        });
-        let header = serde_json::to_vec(&header).unwrap();
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&header);
-        bytes.extend_from_slice(manifest);
-        bytes.extend_from_slice(&layout);
-        let path = dir.path().join("pkg.safetensors");
-        std::fs::write(&path, bytes).unwrap();
-        companion(&dir.path().join("part.safetensors"), companion_bytes);
-        let package = Package::open(&path).unwrap();
-        (dir, package)
-    }
-
-    #[test]
-    fn reads_a_valid_asset_and_verifies_its_digest() {
-        let payload = b"0123456789";
-        let sha = digest(b"23456");
-        let (_dir, mut package) = open(
-            payload,
-            &manifest(&[asset("tokenizer", 2, 5, &sha)], &[row(2, 5, &sha)]),
-        );
-        assert_eq!(package.payload_len().unwrap(), 10);
-        assert_eq!(package.assets().unwrap().len(), 1);
-        assert_eq!(package.asset("tokenizer").unwrap().offset, 2);
-        assert_eq!(package.read_asset("tokenizer").unwrap(), b"23456");
-        assert_eq!(package.read_blob("tokenizer").unwrap(), b"23456");
-        package.validate_assets().unwrap();
-        package.verify_assets().unwrap();
-    }
-
-    #[test]
-    fn reads_multiple_assets() {
-        let payload = b"AAAABBBB";
-        let (a, b) = (digest(b"AAAA"), digest(b"BBBB"));
-        let (_dir, mut package) = open(
-            payload,
-            &manifest(
-                &[
-                    asset("tokenizer", 0, 4, &a),
-                    asset("chat_template", 4, 4, &b),
-                ],
-                &[row(0, 4, &a), row(4, 4, &b)],
-            ),
-        );
-        assert_eq!(package.assets().unwrap().len(), 2);
-        assert_eq!(package.read_asset("tokenizer").unwrap(), b"AAAA");
-        assert_eq!(package.read_asset("chat_template").unwrap(), b"BBBB");
-    }
-
-    #[test]
-    fn out_of_bounds_asset_is_rejected() {
-        let payload = b"0123456789";
-        let sha = digest(b"23456");
-        let (_dir, mut package) = open(
-            payload,
-            &manifest(&[asset("tokenizer", 8, 5, &sha)], &[row(8, 5, &sha)]),
-        );
-        let err = package.validate_assets().unwrap_err().to_string();
-        assert!(err.contains("ends at 13 B"), "{err}");
-        let err = package.read_asset("tokenizer").unwrap_err().to_string();
-        assert!(err.contains("ends at 13 B"), "{err}");
-    }
-
-    #[test]
-    fn overflowing_asset_span_is_rejected_at_manifest_join() {
-        let sha = digest(b"x");
-        let (_dir, mut package) = open(
-            b"0123456789",
-            &manifest(
-                &[asset("tokenizer", u64::MAX, 2, &sha)],
-                &[row(u64::MAX, 2, &sha)],
-            ),
-        );
-        // Overflow is a manifest-record error, so both the metadata view and
-        // the read path fail here, before the payload-length guard is reached.
-        let err = package.assets().unwrap_err().to_string();
-        assert!(err.contains("overflows u64"), "{err}");
-        let err = package.read_asset("tokenizer").unwrap_err().to_string();
-        assert!(err.contains("overflows u64"), "{err}");
-    }
-
-    #[test]
-    fn bad_digest_is_rejected_instead_of_returning_bytes() {
-        let payload = b"hello";
-        let wrong = digest(b"other");
-        let (_dir, mut package) = open(
-            payload,
-            &manifest(&[asset("tokenizer", 0, 5, &wrong)], &[row(0, 5, &wrong)]),
-        );
-        // The manifest is internally consistent; only the payload disagrees.
-        package.validate_assets().unwrap();
-        let err = package.read_asset("tokenizer").unwrap_err().to_string();
-        assert!(err.contains("sha256 mismatch"), "{err}");
-        assert!(err.contains(&hex::encode(digest(b"hello"))), "{err}");
-        assert!(package.verify_assets().is_err());
-    }
-
-    #[test]
-    fn package_without_assets_reads_no_bytes() {
-        let (_dir, mut package) = open(b"weights", &manifest(&[], &[]));
-        assert!(package.assets().unwrap().is_empty());
-        package.validate_assets().unwrap();
-        let err = package.read_asset("tokenizer").unwrap_err().to_string();
-        assert!(err.contains("no asset tokenizer"), "{err}");
-    }
-
-    #[test]
-    fn asset_in_an_archive_companion_is_read_logically() {
-        let payload = b"the-logical-payload";
-        let sha = digest(b"logical");
-        let man = manifest(&[asset("tokenizer", 4, 7, &sha)], &[row(4, 7, &sha)]);
-        let (_dir, mut package) = archive(&man, payload.len() as u64, payload);
-        assert_eq!(package.payload_len().unwrap(), payload.len() as u64);
-        assert_eq!(package.read_asset("tokenizer").unwrap(), b"logical");
-    }
-
-    #[test]
-    fn short_archive_companion_is_rejected() {
-        let sha = digest(b"logical");
-        let man = manifest(&[asset("tokenizer", 4, 7, &sha)], &[row(4, 7, &sha)]);
-        // The layout claims 20 bytes; the companion holds 11. The span itself
-        // is inside the declared logical payload, so only the actual read can
-        // discover the truncation.
-        let (_dir, mut package) = archive(&man, 20, b"the-logical");
-        let err = package.read_asset("tokenizer").unwrap_err().to_string();
-        assert!(err.contains("holds 11 bytes"), "{err}");
-    }
-}
+#[rustfmt::skip]
+mod tests;
 
 #[cfg(test)]
-mod format6_package_tests {
-    use super::*;
-    use crate::format6::tests::{build, Opts};
-
-    fn container_bytes(payload: &[u8], manifest: &[u8]) -> Vec<u8> {
-        let header = serde_json::json!({
-            "__metadata__": {"format": "flare"},
-            "flare.payload": {
-                "dtype": "U8", "shape": [payload.len()],
-                "data_offsets": [0, payload.len()],
-            },
-            "flare.metadata": {
-                "dtype": "U8", "shape": [manifest.len()],
-                "data_offsets": [payload.len(), payload.len() + manifest.len()],
-            },
-        });
-        let header = serde_json::to_vec(&header).unwrap();
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&header);
-        bytes.extend_from_slice(payload);
-        bytes.extend_from_slice(manifest);
-        bytes
-    }
-
-    fn write_package(dir: &Path, payload: &[u8], envelope: &[u8]) -> PathBuf {
-        let path = dir.join("pkg6.safetensors");
-        std::fs::write(&path, container_bytes(payload, envelope)).unwrap();
-        path
-    }
-
-    fn temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ember-v6-{}-{}", std::process::id(), {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static N: AtomicUsize = AtomicUsize::new(0);
-            N.fetch_add(1, Ordering::Relaxed)
-        }));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn a_format6_package_round_trips_through_the_facade() {
-        let dir = temp_dir();
-        let f = build(Opts::default());
-        let path = write_package(&dir, &f.payload, &f.envelope);
-        let mut pkg = Package::open(&path).unwrap();
-
-        let meta = pkg.metadata().unwrap();
-        assert!(meta.as_format6().is_some());
-        assert_eq!(meta.version(), 6);
-        assert_eq!(meta.hash_a(), [0x42u8; 32]);
-
-        let key = f.signing.verifying_key().to_bytes();
-        assert_eq!(pkg.verify_signatures(&key).unwrap(), 4);
-        pkg.verify_payload().unwrap();
-
-        // Assets read through the signed catalog; executables through the
-        // chunk digests and the zstd decoder.
-        assert_eq!(pkg.read_asset("tokenizer").unwrap(), f.asset);
-        let exe_stored = {
-            let meta = pkg.metadata().unwrap();
-            let f6 = meta.as_format6().unwrap();
-            f6.resources[&f.exe_offsets[0]].1.stored_bytes
-        };
-        // The documented caller pattern: parse from the owned copy so the
-        // read below can take `&mut pkg`.
-        let raw = pkg.manifest_raw.clone();
-        let meta = Metadata::parse(&raw, pkg.payload_len().unwrap()).unwrap();
-        assert_eq!(
-            pkg.read_resource(&meta, f.exe_offsets[0], exe_stored)
-                .unwrap(),
-            f.graph_plain
-        );
-
-        // The directory view is the rank-0 bundle: the graph row resolves and
-        // the facts carry the contract's model id.
-        let dir_view = meta.directory().unwrap();
-        assert_eq!(dir_view.graph("decode1").unwrap().file, "graph.bin");
-        assert_eq!(
-            meta.facts().unwrap().info.base.unwrap().id,
-            "test/tiny-model"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_flipped_payload_byte_in_a_real_container_fails_closed() {
-        let dir = temp_dir();
-        let f = build(Opts::default());
-        let mut payload = f.payload.clone();
-        payload[f.exe_offsets[0] as usize + 5] ^= 0xff;
-        let path = write_package(&dir, &payload, &f.envelope);
-        let mut pkg = Package::open(&path).unwrap();
-        let err = pkg.verify_payload().unwrap_err().to_string();
-        assert!(err.contains("stored chunk 0 digest mismatch"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_truncated_container_names_the_metadata_tensor() {
-        let dir = temp_dir();
-        let f = build(Opts::default());
-        let mut bytes = container_bytes(&f.payload, &f.envelope);
-        bytes.truncate(bytes.len() - 16);
-        let path = dir.join("pkg6-truncated.safetensors");
-        std::fs::write(&path, &bytes).unwrap();
-        let err = Package::open(&path)
-            .err()
-            .expect("truncated opens must fail")
-            .to_string();
-        assert!(err.contains("truncated package"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // The serving-path verification entry: `serve`/`infer`
-    // call `verify_serving` before any plan, CUDA context or session exists.
-    // The matrix here is the format-6 half; the CLI seam in ember-cli proves
-    // the ordering with signed format-4 fixtures.
-
-    #[test]
-    fn a_valid_format6_package_verifies_for_serving() {
-        let dir = temp_dir();
-        let f = build(Opts::default());
-        let path = write_package(&dir, &f.payload, &f.envelope);
-        let mut pkg = Package::open(&path).unwrap();
-        pkg.verify_serving(&f.signing.verifying_key().to_bytes())
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn serving_verification_selects_rank_one_and_requires_every_rank() {
-        let dir = temp_dir();
-        let f = crate::format6::tests::build_two_rank();
-        let path = write_package(&dir, &f.payload, &f.envelope);
-        let key = f.signing.verifying_key().to_bytes();
-        let mut pkg = Package::open(&path).unwrap();
-        pkg.verify_serving_rank(&key, 0).unwrap();
-        pkg.verify_serving_rank(&key, 1).unwrap();
-        let err = pkg.verify_serving_rank(&key, 2).unwrap_err().to_string();
-        assert!(err.contains("no signed rank group covers rank 2"), "{err}");
-        assert_eq!(pkg.verify_serving_all_ranks(&key).unwrap(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn serving_verification_refuses_a_foreign_publisher() {
-        let dir = temp_dir();
-        let f = build(Opts::default());
-        let path = write_package(&dir, &f.payload, &f.envelope);
-        let mut pkg = Package::open(&path).unwrap();
-        let stranger = ed25519_dalek::SigningKey::from_bytes(&[77u8; 32])
-            .verifying_key()
-            .to_bytes();
-        let err = pkg.verify_serving(&stranger).unwrap_err().to_string();
-        assert!(err.contains("does not sign this package"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn serving_verification_refuses_tampered_stored_data() {
-        // The weights are stored data: flipping one byte inside them must
-        // refuse serving, not surface later during upload.
-        let dir = temp_dir();
-        let f = build(Opts::default());
-        let mut payload = f.payload.clone();
-        payload[100] ^= 0xff;
-        let path = write_package(&dir, &payload, &f.envelope);
-        let mut pkg = Package::open(&path).unwrap();
-        let err = pkg
-            .verify_serving(&f.signing.verifying_key().to_bytes())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("stored-data digest mismatch"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[rustfmt::skip]
+mod format6_package_tests;

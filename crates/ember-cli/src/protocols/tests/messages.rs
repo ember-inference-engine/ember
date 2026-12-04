@@ -126,10 +126,6 @@ use super::*;
         );
     }
 
-    /// `/v1/messages` forwards any JSON integer `top_k`; the one resolver
-    /// clamps it into the package range. `-1` is the keep-all sentinel, not a
-    /// client error (`helios/src/server/request.rs:510-522`, commit
-    /// `18b16e17`).
     #[test]
     fn messages_top_k_accepts_any_integer_including_keep_all() {
         let request = |top_k: serde_json::Value| {
@@ -158,10 +154,6 @@ use super::*;
         }
     }
 
-    /// `seed` is an OpenAI/Ember sampling control, not an Anthropic Messages
-    /// control: `/v1/messages` refuses a non-null one instead of dropping it
-    /// . A null is the neutral absent spelling, like every
-    /// other control in the same refusal list.
     #[test]
     fn messages_refuses_a_non_null_seed() {
         let request = |seed: serde_json::Value| {

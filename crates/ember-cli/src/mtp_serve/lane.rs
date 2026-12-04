@@ -1,23 +1,25 @@
 //! A serving lane's record/commit transaction and stop-aware text streaming.
 use super::*;
 /// One request's host transaction state. `host_stop` is intentionally separate
-/// from `Lane::stop_strings`: HTTP stops are matched on decoded text, not on a
-/// guessed standalone tokenisation. It still pins graph selection to width one.
+/// from `Lane::stop_strings`: HTTP stops are matched incrementally on decoded
+/// text across multi-token bursts, so the lane speculates at full width and
+/// uses two-frame pipelining.
 #[derive(Clone, Debug)]
 pub struct ServingLane {
     pub lane: Lane,
     pub limits: Limits,
     pub host_stop: bool,
+    /// Whether an incremental host-stop scan ended this lane mid-burst.
+    pub host_stopped: bool,
     /// Rounds this lane was live for but left out of the packed mask. The
     /// cohort policy's decode-age term (`mtp_cohort`), reset by a committed
     /// round; it keeps a low-forecast lane from being pinned out forever.
     pub skipped: u32,
-    /// A suppressed round set this lane to width one for its next round. The
-    /// device declined a wide round without advancing the lane; the width-one
-    /// graph carries the guaranteed target token and needs no verification
-    /// state, so it is the documented recovery, `mtp.rs`'s
-    /// `device_error_suppresses_the_round` recovery).
     pub force_width_one: bool,
+    /// At least one committed speculative round has advanced this sidecar, so
+    /// a profile `ledger_end` may key to `(lane.generation, lane.last_sequence)`
+    /// and a matching committed row exists. Admission alone does not set it.
+    pub(crate) ledger_committed: bool,
     /// What the last committed round actually accepted. The adaptive policy
     /// reads this before the next round; a refused commit never changes it.
     pub acceptance: AcceptanceEstimate,
@@ -74,8 +76,10 @@ impl ServingLane {
             lane,
             limits,
             host_stop,
+            host_stopped: false,
             skipped: 0,
             force_width_one: false,
+            ledger_committed: false,
             acceptance: AcceptanceEstimate::default(),
             forecast: AcceptanceProfile::default(),
             survival: AcceptanceProfile::default(),
@@ -129,8 +133,15 @@ impl ServingLane {
         })
     }
 
+    /// The lane verifies one input per round: a grammar or the
+    /// suppressed-retry pin. A host-stop lane speculates wide and truncates any
+    /// burst at the first matching stop boundary.
     pub fn width_one(&self) -> bool {
-        self.force_width_one || self.host_stop || self.lane.grammar
+        self.force_width_one || self.lane.grammar
+    }
+
+    pub fn width_one_graph(&self) -> bool {
+        self.force_width_one || self.lane.grammar
     }
 
     /// Whether a round can still be staged for this lane: a pending token,
@@ -194,6 +205,211 @@ impl ServingLane {
             .observe_round(offered, accepted, rejected, generated, survival);
     }
 
+    /// Clone this serving lane while moving `lane.text`, `lane.stop_strings`
+    /// and `limits.eos_ids` out so a speculative group wave does not
+    /// heap-allocate `O(T)` published tokens, stop-string token sequences or
+    /// per-lane EOS token lists on every round (none of their payloads are read
+    /// while the wave is in flight). Pair with [`Self::restore_moved_text`] on
+    /// any early error path before write-back.
+    #[cfg(test)]
+    pub(crate) fn clone_moving_text(&mut self) -> Self {
+        self.clone_moving_for_wave(true)
+    }
+
+    /// [`Self::clone_moving_text`] with control over whether `self` retains a
+    /// non-empty stop-string presence sentinel for in-flight planning/ledger
+    /// snapshots. When neither a window plan nor the planner ledger will
+    /// inspect `self` during the launch, passing `false` avoids even that
+    /// sentinel allocation.
+    pub(crate) fn clone_moving_for_wave(&mut self, preserve_stop_presence: bool) -> Self {
+        let eos_ids = std::mem::take(&mut self.limits.eos_ids);
+        let stop_strings = std::mem::take(&mut self.lane.stop_strings);
+        let mut lane = self.lane.clone_moving_text();
+        if preserve_stop_presence && stop_strings.iter().any(|s| !s.is_empty()) {
+            self.lane.stop_strings = vec![vec![0]];
+        }
+        lane.stop_strings = stop_strings;
+        let limits = Limits {
+            max_new_tokens: self.limits.max_new_tokens,
+            context_tokens: self.limits.context_tokens,
+            eos_ids,
+            eos: self.limits.eos,
+            lag_tokens: self.limits.lag_tokens,
+            vocab: self.limits.vocab,
+        };
+        Self {
+            lane,
+            limits,
+            host_stop: self.host_stop,
+            host_stopped: self.host_stopped,
+            skipped: self.skipped,
+            force_width_one: self.force_width_one,
+            ledger_committed: self.ledger_committed,
+            acceptance: self.acceptance,
+            forecast: self.forecast.clone(),
+            survival: self.survival.clone(),
+        }
+    }
+
+    /// Restore `lane.text`, `lane.stop_strings` and `limits.eos_ids` moved out
+    /// by [`Self::clone_moving_text`] / [`Self::clone_moving_for_wave`].
+    pub(crate) fn restore_moved_text(&mut self, from: &mut Self) {
+        self.lane.restore_moved_text(&mut from.lane);
+        self.lane.stop_strings = std::mem::take(&mut from.lane.stop_strings);
+        self.limits.eos_ids = std::mem::take(&mut from.limits.eos_ids);
+    }
+
+    /// Clone only the planning-visible fields of this lane without copying
+    /// `lane.text` (`O(T)` published tokens), stop-string payloads, or EOS id
+    /// lists. Selectors and planner-ledger snapshots read only counters,
+    /// presence bits, limits and acceptance curves (`ServingLaneSnapshot::of`).
+    pub(crate) fn clone_for_planning(&self) -> Self {
+        let has_stop_strings = self.lane.stop_strings.iter().any(|s| !s.is_empty());
+        Self {
+            lane: Lane::from_planning_state(
+                self.lane.generation,
+                self.lane.prompt_tokens,
+                self.lane.consumed,
+                self.lane.generated,
+                self.lane.usage,
+                self.lane.pending,
+                self.lane.end,
+                self.lane.grammar,
+                if has_stop_strings {
+                    vec![vec![0]]
+                } else {
+                    Vec::new()
+                },
+                self.lane.last_sequence,
+            ),
+            limits: Limits {
+                max_new_tokens: self.limits.max_new_tokens,
+                context_tokens: self.limits.context_tokens,
+                eos_ids: Vec::new(),
+                eos: self.limits.eos,
+                lag_tokens: self.limits.lag_tokens,
+                vocab: self.limits.vocab,
+            },
+            host_stop: self.host_stop,
+            host_stopped: self.host_stopped,
+            skipped: self.skipped,
+            force_width_one: self.force_width_one,
+            ledger_committed: self.ledger_committed,
+            acceptance: self.acceptance,
+            forecast: self.forecast.clone(),
+            survival: self.survival.clone(),
+        }
+    }
+
+    /// Commit without a grammar, returning the typed core [`mtp::RoundFault`]
+    /// directly without boxing through `anyhow::Error`.
+    pub(crate) fn commit_plain_typed(
+        &mut self,
+        graph: &SpecGraph,
+        planned: usize,
+        record: &Record,
+        pending_word: i64,
+    ) -> std::result::Result<CommitOutcome, mtp::RoundFault> {
+        debug_assert!(!self.lane.grammar);
+        let mut publish = mtp::commit_round(
+            &mut self.lane,
+            &self.limits,
+            graph,
+            planned,
+            record,
+            pending_word,
+        )?;
+        if self.lane.end == Some(mtp::End::Grammar) {
+            publish.cause = mtp::CommitCause::Grammar;
+        }
+        publish.end = publish.cause.end();
+        self.acceptance.observe(publish.offered, publish.accepted);
+        self.ledger_committed = true;
+        let round_tokens = publish.published.len();
+        Ok(CommitOutcome {
+            width: record.width,
+            publish,
+            snapshot_point: self.lane.snapshot_point(),
+            published_tokens: self.lane.text.len(),
+            round_tokens,
+        })
+    }
+
+    /// Commit a grammar-constrained lane in a single core transaction,
+    /// validating the staged grammar steps against the exact published tokens
+    /// before finalizing.
+    ///
+    /// When `stop_strings` is empty, runs in place and rolls back in `O(1)` if
+    /// `validate` refuses, eliminating both the `O(T)` `Lane::text` probe clone
+    /// and a second `mtp::commit_round` pass.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_validated_grammar_steps<E>(
+        &mut self,
+        graph: &SpecGraph,
+        planned: usize,
+        record: &Record,
+        pending_word: i64,
+        completes_grammar: bool,
+        validate: impl FnOnce(&[u32]) -> std::result::Result<(), E>,
+        map_round_fault: impl FnOnce(mtp::RoundFault) -> E,
+    ) -> std::result::Result<CommitOutcome, E> {
+        debug_assert!(self.lane.grammar);
+        let needs_clone = !self.lane.stop_strings.is_empty();
+        let saved = (!needs_clone).then_some((
+            self.lane.text.len(),
+            self.lane.consumed,
+            self.lane.generated,
+            self.lane.usage,
+            self.lane.pending,
+            self.lane.last_sequence,
+            self.lane.end,
+        ));
+        let mut cloned = needs_clone.then(|| self.lane.clone());
+        let candidate = cloned.as_mut().unwrap_or(&mut self.lane);
+        let mut publish = mtp::commit_round(
+            candidate,
+            &self.limits,
+            graph,
+            planned,
+            record,
+            pending_word,
+        )
+        .map_err(map_round_fault)?;
+        if let Err(err) = validate(&publish.published) {
+            if let Some((text_len, consumed, generated, usage, pending, last_sequence, end)) = saved
+            {
+                candidate.text.truncate(text_len);
+                candidate.consumed = consumed;
+                candidate.generated = generated;
+                candidate.usage = usage;
+                candidate.pending = pending;
+                candidate.last_sequence = last_sequence;
+                candidate.end = end;
+            }
+            return Err(err);
+        }
+        if completes_grammar && !publish.published.is_empty() {
+            candidate.note_grammar_complete();
+        }
+        if candidate.end == Some(mtp::End::Grammar) {
+            publish.cause = mtp::CommitCause::Grammar;
+        }
+        publish.end = publish.cause.end();
+        self.acceptance.observe(publish.offered, publish.accepted);
+        if let Some(next) = cloned {
+            self.lane = next;
+        }
+        self.ledger_committed = true;
+        let round_tokens = publish.published.len();
+        Ok(CommitOutcome {
+            width: record.width,
+            publish,
+            snapshot_point: self.lane.snapshot_point(),
+            published_tokens: self.lane.text.len(),
+            round_tokens,
+        })
+    }
+
     /// Commit without a grammar. A grammar-marked lane refuses this entry
     /// point rather than running with uncertain completion state.
     pub fn commit(
@@ -206,26 +422,51 @@ impl ServingLane {
         if self.lane.grammar {
             bail!("a grammar lane cannot commit without its grammar state");
         }
-        self.commit_with_grammar(graph, planned, record, pending_word, None)
+        self.commit_plain_typed(graph, planned, record, pending_word)
+            .map_err(anyhow::Error::new)
+            .with_context(|| format!("refusing speculative round {}", record.sequence))
     }
 
     /// Commit, then advance grammar only over tokens that actually published.
-    /// The lane itself is cloned until every grammar step succeeds, so a record
+    /// A grammar lane is cloned until every grammar step succeeds, so a record
     /// or grammar refusal cannot partially advance host state or a snapshot.
+    /// A lane with no grammar commits the live state in place: the core
+    /// transaction's rollback contract covers every fallible validation, and
+    /// no callback can fail after it returns.
     pub fn commit_with_grammar(
         &mut self,
         graph: &SpecGraph,
         planned: usize,
         record: &Record,
         pending_word: i64,
-        mut grammar: Option<&mut dyn FnMut(u32) -> Result<GrammarStep>>,
+        grammar: Option<&mut dyn FnMut(u32) -> Result<GrammarStep>>,
     ) -> Result<CommitOutcome> {
         if grammar.is_some() != self.lane.grammar {
             bail!("grammar state presence does not match the lane's grammar flag");
         }
-        let mut next = self.lane.clone();
+        // No callback can fail after `commit_round` returns, and
+        // `commit_round` documents that on `Err` the lane is untouched. When
+        // `stop_strings` is empty, `commit_round` only appends to `lane.text`
+        // and updates scalar counters, so even a grammar lane can commit in
+        // place and roll back in `O(1)` (`text.truncate` + restoring the six
+        // scalar fields) if the grammar callback refuses — avoiding an `O(T)`
+        // deep clone of `lane.text` on every token. Only the combined
+        // grammar + `stop_strings` case (where stop truncation can shorten
+        // `lane.text`) falls back to cloning `self.lane`.
+        let needs_clone = grammar.is_some() && !self.lane.stop_strings.is_empty();
+        let saved = (grammar.is_some() && !needs_clone).then_some((
+            self.lane.text.len(),
+            self.lane.consumed,
+            self.lane.generated,
+            self.lane.usage,
+            self.lane.pending,
+            self.lane.last_sequence,
+            self.lane.end,
+        ));
+        let mut cloned = needs_clone.then(|| self.lane.clone());
+        let candidate = cloned.as_mut().unwrap_or(&mut self.lane);
         let mut publish = mtp::commit_round(
-            &mut next,
+            candidate,
             &self.limits,
             graph,
             planned,
@@ -234,28 +475,54 @@ impl ServingLane {
         )
         .map_err(anyhow::Error::new)
         .with_context(|| format!("refusing speculative round {}", record.sequence))?;
-        let published = publish.published.clone();
-        for (index, token) in published.iter().copied().enumerate() {
-            if let Some(callback) = grammar.as_deref_mut() {
-                match callback(token)? {
-                    GrammarStep::Tokens(mask) => {
-                        if mask.iter().all(|word| *word == 0) {
-                            bail!("grammar returned an all-zero Tokens row instead of Complete");
+        if let Some(callback) = grammar {
+            let advance: Result<()> = (|| {
+                for (index, token) in publish.published.iter().copied().enumerate() {
+                    match callback(token)? {
+                        GrammarStep::Tokens(mask) => {
+                            if mask.iter().all(|word| *word == 0) {
+                                bail!(
+                                    "grammar returned an all-zero Tokens row instead of Complete"
+                                );
+                            }
                         }
-                    }
-                    GrammarStep::Complete => {
-                        if index + 1 != published.len() {
-                            bail!("grammar completed before the end of a committed publication");
+                        GrammarStep::Complete => {
+                            if index + 1 != publish.published.len() {
+                                bail!(
+                                    "grammar completed before the end of a committed publication"
+                                );
+                            }
+                            candidate.note_grammar_complete();
                         }
-                        next.note_grammar_complete();
                     }
                 }
+                Ok(())
+            })();
+            if let Err(err) = advance {
+                if let Some((text_len, consumed, generated, usage, pending, last_sequence, end)) =
+                    saved
+                {
+                    candidate.text.truncate(text_len);
+                    candidate.consumed = consumed;
+                    candidate.generated = generated;
+                    candidate.usage = usage;
+                    candidate.pending = pending;
+                    candidate.last_sequence = last_sequence;
+                    candidate.end = end;
+                }
+                return Err(err);
             }
         }
-        publish.end = next.end;
+        if candidate.end == Some(mtp::End::Grammar) {
+            publish.cause = mtp::CommitCause::Grammar;
+        }
+        publish.end = publish.cause.end();
         self.acceptance.observe(publish.offered, publish.accepted);
-        self.lane = next;
-        let round_tokens = published.len();
+        if let Some(next) = cloned {
+            self.lane = next;
+        }
+        self.ledger_committed = true;
+        let round_tokens = publish.published.len();
         Ok(CommitOutcome {
             width: record.width,
             publish,
@@ -288,6 +555,7 @@ pub struct CommitOutcome {
 /// stop string stays buffered across rounds; a complete match cuts the stream.
 /// At finalisation an unmatched suffix flushes. Matching is on UTF-8 text and
 /// every returned index is a character boundary.
+#[cfg(test)]
 pub fn streamable_text<'a>(text: &'a str, stops: &[String], finalizing: bool) -> &'a str {
     if let Some(cut) = stops
         .iter()
@@ -318,4 +586,298 @@ pub fn streamable_text<'a>(text: &'a str, stops: &[String], finalizing: bool) ->
         }
     }
     &text[..safe]
+}
+
+/// Serializable form of one selection input lane.
+///
+/// The selector's exact lane input, without any user token material.
+///
+/// The planner reads counters, terminal/pending **presence**, grammar/stop
+/// **presence**, limits and both acceptance profiles. Text, stop strings,
+/// pending/eos token ids and output text never enter this record: a replay
+/// needs none of them, and they must never reach disk. [`Self::to_lane`]
+/// reconstructs a lane whose every selection predicate evaluates as the
+/// recorded one did, with placeholder token ids that no selector reads.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ServingLaneSnapshot {
+    pub(crate) lane: LaneSnapshot,
+    pub(crate) limits: LimitsSnapshot,
+    pub(crate) host_stop: bool,
+    #[serde(default)]
+    pub(crate) host_stopped: bool,
+    pub(crate) skipped: u32,
+    pub(crate) force_width_one: bool,
+    pub(crate) acceptance: super::AcceptanceEstimateSnapshot,
+    pub(crate) forecast: super::AcceptanceProfileSnapshot,
+    pub(crate) survival: super::AcceptanceProfileSnapshot,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LaneSnapshot {
+    pub(crate) generation: i64,
+    pub(crate) consumed: usize,
+    pub(crate) generated: usize,
+    pub(crate) pending: bool,
+    pub(crate) finished: bool,
+    pub(crate) grammar: bool,
+    pub(crate) stop_strings: bool,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LimitsSnapshot {
+    pub(crate) max_new_tokens: usize,
+    pub(crate) context_tokens: usize,
+}
+
+impl ServingLaneSnapshot {
+    pub(crate) fn of(lane: &ServingLane) -> Self {
+        Self {
+            lane: LaneSnapshot {
+                generation: lane.lane.generation,
+                consumed: lane.lane.consumed,
+                generated: lane.lane.generated,
+                pending: lane.lane.pending.is_some(),
+                finished: lane.lane.is_finished(),
+                grammar: lane.lane.grammar,
+                stop_strings: lane.lane.stop_strings.iter().any(|stop| !stop.is_empty()),
+            },
+            limits: LimitsSnapshot {
+                max_new_tokens: lane.limits.max_new_tokens,
+                context_tokens: lane.limits.context_tokens,
+            },
+            host_stop: lane.host_stop,
+            host_stopped: lane.host_stopped,
+            skipped: lane.skipped,
+            force_width_one: lane.force_width_one,
+            acceptance: super::AcceptanceEstimateSnapshot::of(&lane.acceptance),
+            forecast: lane.forecast.snapshot(),
+            survival: lane.survival.snapshot(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_lane(&self) -> ServingLane {
+        ServingLane {
+            // Placeholders for fields no selector reads. `lane_ceiling`
+            // and `has_legal_transition` read only the presence bits,
+            // counters and limits restored below.
+            lane: Lane::from_planning_state(
+                self.lane.generation,
+                0,
+                self.lane.consumed,
+                self.lane.generated,
+                self.lane.generated,
+                self.lane.pending.then_some(0),
+                self.lane.finished.then_some(mtp::End::Device),
+                self.lane.grammar,
+                if self.lane.stop_strings {
+                    vec![vec![0]]
+                } else {
+                    Vec::new()
+                },
+                None,
+            ),
+            limits: Limits {
+                max_new_tokens: self.limits.max_new_tokens,
+                context_tokens: self.limits.context_tokens,
+                eos_ids: Vec::new(),
+                eos: EosPolicy::new(false, 0),
+                lag_tokens: None,
+                vocab: 1,
+            },
+            host_stop: self.host_stop,
+            host_stopped: self.host_stopped,
+            skipped: self.skipped,
+            force_width_one: self.force_width_one,
+            ledger_committed: false,
+            acceptance: self.acceptance.to_estimate(),
+            forecast: super::AcceptanceProfile::from_snapshot(&self.forecast),
+            survival: super::AcceptanceProfile::from_snapshot(&self.survival),
+        }
+    }
+}
+
+#[cfg(test)]
+mod rollback_and_clone_tests {
+    use super::*;
+
+    fn sample_lane(grammar: bool, stop_strings: Vec<Vec<u32>>) -> (ServingLane, Record, SpecGraph) {
+        let graph = SpecGraph::from_name("speculative1x1").unwrap();
+        let admission = Record {
+            generation: 7,
+            sequence: 1,
+            consumed: 10,
+            generated: 1,
+            sampled: 100,
+            status: 1,
+            error: 0,
+            emitted: 1,
+            offered: 0,
+            accepted: 0,
+            copy_mask: 0,
+            draft_cursor: -1,
+            width: 1,
+            tokens: vec![100, -1, -1, -1, -1, -1, -1, -1],
+        };
+        let mut lane = ServingLane::from_admission_record(
+            &admission,
+            7,
+            10,
+            100,
+            128,
+            256,
+            vec![2],
+            EosPolicy::default(),
+            1000,
+            false,
+            grammar,
+        )
+        .unwrap();
+        lane.lane.stop_strings = stop_strings;
+        let round = Record {
+            generation: 7,
+            sequence: 2,
+            consumed: 11,
+            generated: 2,
+            sampled: 101,
+            status: 1,
+            error: 0,
+            emitted: 1,
+            offered: 0,
+            accepted: 0,
+            copy_mask: 0,
+            draft_cursor: -1,
+            width: 1,
+            tokens: vec![101, -1, -1, -1, -1, -1, -1, -1],
+        };
+        (lane, round, graph)
+    }
+
+    #[test]
+    fn grammar_in_place_rollback_restores_exact_lane_state() {
+        for stops in [Vec::new(), vec![vec![998, 999]]] {
+            let (mut lane, round, graph) = sample_lane(true, stops);
+            let before = lane.lane.clone();
+
+            // Callback error must leave lane untouched.
+            let mut err_cb =
+                |_tok: u32| -> Result<GrammarStep> { bail!("synthetic grammar error") };
+            assert!(lane
+                .commit_with_grammar(&graph, 1, &round, -1, Some(&mut err_cb))
+                .is_err());
+            assert_eq!(lane.lane, before);
+            assert!(!lane.ledger_committed);
+
+            // All-zero mask row must also roll back cleanly.
+            let mut zero_cb = |_tok: u32| Ok(GrammarStep::Tokens(vec![0, 0]));
+            assert!(lane
+                .commit_with_grammar(&graph, 1, &round, -1, Some(&mut zero_cb))
+                .is_err());
+            assert_eq!(lane.lane, before);
+            assert!(!lane.ledger_committed);
+        }
+    }
+
+    #[test]
+    fn move_and_planning_clones_preserve_invariants() {
+        let (mut lane, _, _) = sample_lane(false, vec![vec![50, 51]]);
+        lane.lane.text = vec![10, 20, 30, 40];
+        let snap_full = serde_json::to_string(&ServingLaneSnapshot::of(&lane)).unwrap();
+        let planned = lane.clone_for_planning();
+        assert!(planned.lane.text.is_empty());
+        assert_eq!(
+            serde_json::to_string(&ServingLaneSnapshot::of(&planned)).unwrap(),
+            snap_full
+        );
+
+        let text_ptr = lane.lane.text.as_ptr();
+        let eos_ptr = lane.limits.eos_ids.as_ptr();
+        let stops_ptr = lane.lane.stop_strings.as_ptr();
+        let eos_orig = lane.limits.eos_ids.clone();
+        let stops_orig = lane.lane.stop_strings.clone();
+        let mut moved = lane.clone_moving_text();
+        assert!(lane.lane.text.is_empty());
+        assert!(lane.limits.eos_ids.is_empty());
+        assert_eq!(
+            serde_json::to_string(&ServingLaneSnapshot::of(&lane)).unwrap(),
+            snap_full
+        );
+        assert_eq!(moved.lane.text, vec![10, 20, 30, 40]);
+        assert_eq!(moved.lane.text.as_ptr(), text_ptr);
+        assert_eq!(moved.limits.eos_ids, eos_orig);
+        assert_eq!(moved.limits.eos_ids.as_ptr(), eos_ptr);
+        assert_eq!(moved.lane.stop_strings, stops_orig);
+        assert_eq!(moved.lane.stop_strings.as_ptr(), stops_ptr);
+        lane.restore_moved_text(&mut moved);
+        assert_eq!(lane.lane.text, vec![10, 20, 30, 40]);
+        assert_eq!(lane.lane.text.as_ptr(), text_ptr);
+        assert_eq!(lane.limits.eos_ids, eos_orig);
+        assert_eq!(lane.limits.eos_ids.as_ptr(), eos_ptr);
+        assert_eq!(lane.lane.stop_strings, stops_orig);
+        assert_eq!(lane.lane.stop_strings.as_ptr(), stops_ptr);
+        assert!(moved.lane.text.is_empty());
+        assert!(moved.limits.eos_ids.is_empty());
+        assert!(moved.lane.stop_strings.is_empty());
+
+        let mut moved_no_sentinel = lane.clone_moving_for_wave(false);
+        assert!(lane.lane.stop_strings.is_empty());
+        assert_eq!(moved_no_sentinel.lane.stop_strings.as_ptr(), stops_ptr);
+        lane.restore_moved_text(&mut moved_no_sentinel);
+        assert_eq!(lane.lane.stop_strings, stops_orig);
+        assert_eq!(lane.lane.stop_strings.as_ptr(), stops_ptr);
+    }
+
+    #[test]
+    fn single_pass_validated_grammar_commit_matches_callback_and_rolls_back() {
+        for stops in [Vec::new(), vec![vec![998, 999]]] {
+            let (mut fast, round, graph) = sample_lane(true, stops.clone());
+            let (mut ref_lane, _, _) = sample_lane(true, stops);
+            let before = fast.lane.clone();
+
+            // Validation failure rolls back completely without touching state.
+            let refused = fast.commit_validated_grammar_steps(
+                &graph,
+                1,
+                &round,
+                -1,
+                false,
+                |_published| Err("bad grammar step"),
+                |_fault| "round fault",
+            );
+            assert_eq!(refused, Err("bad grammar step"));
+            assert_eq!(fast.lane, before);
+            assert!(!fast.ledger_committed);
+
+            // Successful completing grammar commit matches `commit_with_grammar`.
+            let got = fast
+                .commit_validated_grammar_steps(
+                    &graph,
+                    1,
+                    &round,
+                    -1,
+                    true,
+                    |published| {
+                        assert_eq!(published, &[101]);
+                        Ok::<(), &'static str>(())
+                    },
+                    |_fault| "round fault",
+                )
+                .unwrap();
+            let mut cb = |_tok: u32| Ok(GrammarStep::Complete);
+            let want = ref_lane
+                .commit_with_grammar(&graph, 1, &round, -1, Some(&mut cb))
+                .unwrap();
+            assert_eq!(got, want);
+            assert_eq!(fast.lane, ref_lane.lane);
+            assert_eq!(fast.ledger_committed, ref_lane.ledger_committed);
+        }
+
+        // Plain typed commit matches `commit`.
+        let (mut fast, round, graph) = sample_lane(false, Vec::new());
+        let (mut ref_lane, _, _) = sample_lane(false, Vec::new());
+        let got = fast.commit_plain_typed(&graph, 1, &round, -1).unwrap();
+        let want = ref_lane.commit(&graph, 1, &round, -1).unwrap();
+        assert_eq!(got, want);
+        assert_eq!(fast.lane, ref_lane.lane);
+    }
 }

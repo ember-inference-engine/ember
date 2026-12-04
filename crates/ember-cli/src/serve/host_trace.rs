@@ -1,14 +1,5 @@
 //! Opt-in host-side timing for the serving path (`EMBER_TRACE_HOST=1`).
 //!
-//! A decode "round" is one batch step: plan, stage, gated launch, device wait,
-//! readback, and the per-lane commit/publication tail. `EMBER_PROFILE_STEPS`
-//! already records the device-side phases of a dense round; this module records
-//! the same round with the *publication* split (visible-token decode, SSE
-//! render, writer enqueue) and a `host_us` that excludes the device wait. The
-//! CPU front-load cell drives the production front and protocol path with a
-//! stubbed device, so `sync_us` is the stub and `host_us` is what the host
-//! actually paid.
-//!
 //! Off by default. Disabled, [`record`] does nothing, and the only cost on a
 //! publication is one atomic load in [`enabled`] before a clock is read.
 //!
@@ -16,7 +7,7 @@
 //! a shell reader can both parse it:
 //!
 //! ```text
-//! [ host ] round rank 0 lanes 32 host_us 812 total_us 33680 plan_us 0...
+//! [ host ] round rank 0 lanes 32 host_us 812 total_us 33680 plan_us 0 ...
 //! ```
 
 use std::cell::Cell;
@@ -72,9 +63,6 @@ impl RoundSample {
         self.host_us().saturating_add(self.sync_us)
     }
 
-    /// Host time per streaming lane. A flat host does not grow with cohort
-    /// width; a serialised per-lane loop grows this number. Test-only: the
-    /// production trace line carries totals and the load cell divides.
     #[cfg(test)]
     pub(crate) fn host_per_lane_us(&self) -> f64 {
         if self.lanes == 0 {
@@ -118,8 +106,6 @@ fn enabled() -> bool {
     }
 }
 
-/// Whether host timing is armed: the environment switch is on, or a test cell
-/// has asked for a capture. Callers read this once before taking a clock.
 pub(crate) fn armed() -> bool {
     enabled() || capturing()
 }
@@ -165,9 +151,6 @@ pub(crate) fn publication_totals() -> (u64, u64) {
     (PUBLICATION_US.with(Cell::get), SINK_US.with(Cell::get))
 }
 
-/// Process user+system CPU in microseconds, all threads. Used by the
-/// front-load cell to price the poll front and relay threads, which the
-/// serving thread's own phase clocks cannot see.
 pub(crate) fn process_cpu_us() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `getrusage` writes one `libc::rusage` for RUSAGE_SELF into the
@@ -336,6 +319,14 @@ mod tests {
 
     #[test]
     fn a_captured_round_is_taken_once_and_a_disabled_clock_does_not_arm() {
+        // The capture flag and both queues are process-wide. A sibling test
+        // driving a real publication records a round or turn on its writer
+        // thread while this cell's capture is armed. Run this exact read in a
+        // child with no other tests, so "one round, no turn" is this cell's
+        // own samples rather than its neighbours'.
+        if !crate::serve::tests::run_isolated_test() {
+            return;
+        }
         start_capture();
         record(RoundSample {
             rank: 0,

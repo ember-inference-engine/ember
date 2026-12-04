@@ -29,12 +29,15 @@
 //! **One unit, one name.** Every size in this module is in **compact rows**,
 //! the `[position][head]` rows the device hashes name: one launch covers
 //! `tokens` packed positions and `rows = tokens * heads` compact rows per
-//! table. The ring, the staging plane, the two HtoD copies and the zero-fill
-//! all count the same rows. A dense step at C32 is `32 * 24 = 768` compact
-//! rows per table, `1536` across both tables and `405,504 B` at the DSV41
-//! geometry; a `prefill4096` step is `98,304` compact rows and `25,952,256 B`
-//! per table. The ring and staging planes are bounded by the package's signed
-//! capacities, not by a request.
+//! table, where `heads` is the rank's **staged** width — 24 for the canonical
+//! full layout, `24 / world` for the rank-local compact one. The ring, the
+//! staging plane, the two HtoD copies and the zero-fill all count the same
+//! rows. A dense step at C32 is `32 * 24 = 768` compact rows per table on the
+//! full layout (`1536` across both tables, `405,504 B` at the DSV41 geometry)
+//! and a quarter of that on a four-rank compact package; a `prefill4096` step
+//! is `98,304` full-layout compact rows and `25,952,256 B` per table. The ring
+//! and staging planes are bounded by the package's signed capacities, not by
+//! a request.
 //!
 //! `--engram skip` is the coherent no-Engram image: no host staging and no
 //! mailbox, with both compact planes zeroed at boot so a later launch cannot
@@ -43,7 +46,7 @@
 use std::any::Any;
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -113,14 +116,6 @@ pub(crate) fn boots_row_sources(mode: EngramMode) -> bool {
     mode.full()
 }
 
-/// Whether the prefill Engram lookahead is enabled for this boot.
-///
-/// The lookahead hashes and gathers the next prefill rung's rows on the host
-/// under the current launch. It is **on by default**. The 2026-11-14 A/B
-///  measured
-/// the staged whole-ladder form at 16.404 s → 14.972 s at 164k;
-/// the deferred join form's evidence is the CPU bench and the queued GPU
-/// design, not that A/B.
 ///
 /// There are two forms, chosen by [`prefill_lookahead_arm`]. A whole ladder
 /// stages the successor's frame and queues its HtoD behind this graph's
@@ -128,66 +123,25 @@ pub(crate) fn boots_row_sources(mode: EngramMode) -> bool {
 /// interleaves decode launches between rungs, so it only gathers the rows into
 /// a host buffer; the frame's HtoD is queued at the rung's own launch. The
 /// caller supplies the distinction as `PrefillState::whole_ladder`.
-///
-/// `EMBER_NO_PREFILL_ENGRAM_PREFETCH` (any value) is the off switch: it
-/// selects the captured mailbox handshake for every rung, the same fallback
-/// the device program runs natively. The positive
-/// `EMBER_PREFILL_ENGRAM_PREFETCH` opt-in is deleted; a stale value in the
-/// environment changes nothing.
-pub(crate) fn prefill_lookahead_enabled() -> bool {
-    prefill_lookahead_switch(std::env::var_os("EMBER_NO_PREFILL_ENGRAM_PREFETCH").is_some())
-}
-
-/// [`prefill_lookahead_enabled`]'s decision from the raw opt-out presence.
-///
-/// Separate from the environment so the default is testable without mutating
-/// the process environment: an unset opt-out is on.
-pub(crate) fn prefill_lookahead_switch(opt_out: bool) -> bool {
-    !opt_out
-}
-
-/// How one rung's tail arms the next rung's Engram delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrefillLookahead {
-    /// `EMBER_NO_PREFILL_ENGRAM_PREFETCH` selected the captured mailbox.
-    Off,
     /// The successor is the immediately following Engram launch: stage it in
     /// a spare frame and queue its HtoD behind this graph's consumer event.
     Staged,
-    /// A chunk-stepped continuous join interleaves decode launches between
-    /// rungs, so an HtoD queued now would be overwritten before its rung
-    /// launches. Gather the rows into a host buffer instead and copy them into
-    /// a frame at the rung's own launch.
     Deferred,
 }
 
-/// Whether one rung's tail may arm the next rung's Engram delivery, and which
-/// form it takes.
+/// Which form one rung's tail uses to arm the next rung's Engram delivery.
 ///
 /// The chunk-stepped continuous join (`whole_ladder == false`) is the default
 /// four-rank prefill path. It interleaves decode launches between rungs, so it
 /// cannot queue the next rung's HtoD early; it can still hash and gather its
 /// rows on the host, which is the window's whole 0.2 s gather wait.
-pub(crate) fn prefill_lookahead_arm(enabled: bool, whole_ladder: bool) -> PrefillLookahead {
-    if !enabled {
-        PrefillLookahead::Off
-    } else if whole_ladder {
+pub(crate) fn prefill_lookahead_arm(whole_ladder: bool) -> PrefillLookahead {
+    if whole_ladder {
         PrefillLookahead::Staged
     } else {
         PrefillLookahead::Deferred
-    }
-}
-
-/// Host bytes the boot's lookahead buffer allocates per table.
-///
-/// It is one extra staging plane while the lookahead is enabled, and none when
-/// `EMBER_NO_PREFILL_ENGRAM_PREFETCH` selects the captured mailbox: the off
-/// switch must restore the pre-lookahead host footprint, not only its path.
-fn prefetch_buffer_bytes(enabled: bool, staging_bytes: usize) -> usize {
-    if enabled {
-        staging_bytes
-    } else {
-        0
     }
 }
 
@@ -275,19 +229,15 @@ impl MailboxGeometry {
 
     /// Resolve one table's ring and planes from this rank's signed plan.
     ///
-    /// Multi-rank safety: `host-0`/`host-1` are the rank's **own** signed
-    /// allocations
-    /// so each rank's
-    /// `engram_<layer>_requests` ring is rank-local and a worker never reads
-    /// another rank's mailbox. The four-rank test pins that from four plan
-    /// views.
     fn resolve(
         dir: &ember_core::Directory,
         plan: &ember_core::LoadPlan,
         table: &ember_core::engram::EngramTable,
     ) -> Result<Self> {
         let layer = table.layer;
-        let heads = table.heads();
+        // Compact stages `canonical / world` columns per rank; the ring,
+        // staging plane and worker all count those rows.
+        let heads = table.staged_heads();
         let (weight_row, scale_row) = table.row_geometry();
         let (weight_row, scale_row) = (weight_row as usize, scale_row as usize);
         let weight_va = plan_buffer_va(dir, plan, &table.buffers.weight_buffer)
@@ -381,6 +331,124 @@ impl MailboxGeometry {
     }
 }
 
+/// Bucket bounds (seconds) for `ember_engram_gather_seconds`: one mailbox
+/// worker's row gather. A resident decode round is tens of microseconds; one
+/// major fault adds a disk read, and a prefill window over an evicted plane
+/// runs to seconds, so the bounds span both.
+pub(crate) const ENGRAM_GATHER_BUCKETS: [f64; 12] = [
+    0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25, 1.0, 5.0,
+];
+
+/// Exact integer nanosecond equivalents of [`ENGRAM_GATHER_BUCKETS`], used on
+/// the worker hot path so [`EngramGatherCounters::observe`] performs one
+/// non-cumulative integer bucket increment instead of 12 `f64` comparisons and
+/// up to 12 contended cross-thread atomic RMWs.
+const ENGRAM_GATHER_BUCKETS_NS: [u64; ENGRAM_GATHER_BUCKETS.len()] = [
+    25_000,
+    50_000,
+    100_000,
+    250_000,
+    500_000,
+    1_000_000,
+    2_500_000,
+    10_000_000,
+    50_000_000,
+    250_000_000,
+    1_000_000_000,
+    5_000_000_000,
+];
+
+/// One rank's mailbox gather counters, shared by every table's worker.
+///
+/// The workers write them after each job; `/metrics` reads them through
+/// `Metrics::engram_gather`, so a rank's first-request faults are visible on
+/// its own port without a trace build. Internal `buckets` store per-bucket
+/// (non-cumulative) counts so each gather touches at most one bucket atomic;
+/// [`Self::histogram`] computes the cumulative (`le`) prefix sum on scrape.
+#[derive(Debug, Default)]
+pub(crate) struct EngramGatherCounters {
+    buckets: [AtomicU64; ENGRAM_GATHER_BUCKETS.len()],
+    count: AtomicU64,
+    sum_ns: AtomicU64,
+    max_ns: AtomicU64,
+    rows: AtomicU64,
+    major_faults: AtomicU64,
+}
+
+impl EngramGatherCounters {
+    /// Record one job: its gather time, the rows it copied and the major
+    /// faults the gather took.
+    pub(crate) fn observe(&self, gather_ns: u64, rows: u64, major_faults: u64) {
+        let idx = ENGRAM_GATHER_BUCKETS_NS.partition_point(|&bound| gather_ns > bound);
+        if let Some(slot) = self.buckets.get(idx) {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_ns.fetch_add(gather_ns, Ordering::Relaxed);
+        if gather_ns > self.max_ns.load(Ordering::Relaxed) {
+            self.max_ns.fetch_max(gather_ns, Ordering::Relaxed);
+        }
+        if rows != 0 {
+            self.rows.fetch_add(rows, Ordering::Relaxed);
+        }
+        if major_faults != 0 {
+            self.major_faults.fetch_add(major_faults, Ordering::Relaxed);
+        }
+    }
+
+    /// The gather-time histogram in seconds.
+    pub(crate) fn histogram(&self) -> crate::serve::Histogram<{ ENGRAM_GATHER_BUCKETS.len() }> {
+        let mut running = 0u64;
+        let mut buckets = [0u64; ENGRAM_GATHER_BUCKETS.len()];
+        for (dst, slot) in buckets.iter_mut().zip(&self.buckets) {
+            running = running.saturating_add(slot.load(Ordering::Relaxed));
+            *dst = running;
+        }
+        crate::serve::Histogram {
+            buckets,
+            count: self.count.load(Ordering::Relaxed).max(running),
+            sum: self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9,
+        }
+    }
+
+    /// The slowest gather so far, in seconds.
+    pub(crate) fn max_seconds(&self) -> f64 {
+        self.max_ns.load(Ordering::Relaxed) as f64 / 1e9
+    }
+
+    /// Rows the workers copied.
+    pub(crate) fn rows(&self) -> u64 {
+        self.rows.load(Ordering::Relaxed)
+    }
+
+    /// Major faults the workers took inside a gather.
+    pub(crate) fn major_faults(&self) -> u64 {
+        self.major_faults.load(Ordering::Relaxed)
+    }
+
+    /// Every counter in one fixed order, for the self-test window's copy.
+    fn cells(&self) -> impl Iterator<Item = &AtomicU64> {
+        let scalars = [&self.count, &self.sum_ns, &self.max_ns, &self.rows];
+        let scalars = scalars.into_iter().chain([&self.major_faults]);
+        self.buckets.iter().chain(scalars)
+    }
+
+    /// The counters' values, for the boot self-test window to put back.
+    pub(crate) fn snapshot(&self) -> Vec<u64> {
+        self.cells()
+            .map(|cell| cell.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// Store back [`Self::snapshot`]'s values. Only the self-test window calls
+    /// this, while its gate holds every client request.
+    pub(crate) fn restore(&self, values: &[u64]) {
+        for (cell, value) in self.cells().zip(values) {
+            cell.store(*value, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Per-table worker statistics. Atomic so the serving thread can read the last
 /// step's numbers without joining the worker.
 #[derive(Default)]
@@ -429,9 +497,9 @@ struct Job {
     rows: usize,
     generation: u32,
     frame: usize,
-    /// The table's cancellation generation when this job was enqueued. The
-    /// worker cancels the job when the table's generation moves, so an abort
-    /// before this enqueue cannot reject it and an abort after it still can.
+    /// The cancellation word's value when this job was enqueued (the table's,
+    /// or for a deferred gather its slot's; [`cancel_jobs`]). The worker
+    /// cancels the job when that word moves, so an earlier abort cannot.
     cancel_generation: u64,
     /// Host-computed compact row ids for a prefill lookahead. `None` is the
     /// captured mailbox handshake: the worker waits for the graph's sequence
@@ -454,6 +522,289 @@ struct PrefetchJob {
     generation: u64,
 }
 
+/// Cache-line padded atomic index preventing false sharing between the serving
+/// thread (`tail`) and the Engram mailbox worker (`head`).
+#[repr(align(64))]
+struct PaddedAtomicUsize(AtomicUsize);
+
+const JOB_RING_SLOTS: usize = 4;
+const JOB_RING_MASK: usize = JOB_RING_SLOTS - 1;
+/// Short user-space spin before parking on the condvar; absorbs back-to-back
+/// decode rounds without a futex round-trip while staying idle when quiet.
+const WORKER_RECV_SPINS: u32 = 1024;
+/// Short producer spin when the bounded queue is full or in capacity-0
+/// rendezvous mode before parking on the producer condvar.
+const PRODUCER_SEND_SPINS: u32 = 256;
+
+/// Lock-free bounded SPSC job mailbox between one serving rank thread and one
+/// Engram mailbox worker thread, replacing `std::sync::mpsc::sync_channel`'s
+/// per-send mutex and futex round-trip on the steady-state decode path.
+///
+/// Supports `capacity == 0` (synchronous rendezvous used by test fixtures) and
+/// `1..=JOB_RING_SLOTS` (bounded ring; `STAGING_FRAMES == 2` in production).
+struct JobQueue {
+    slots: [std::cell::UnsafeCell<Option<Job>>; JOB_RING_SLOTS],
+    capacity: usize,
+    head: PaddedAtomicUsize,
+    tail: PaddedAtomicUsize,
+    closed: AtomicBool,
+    consumer_parked: AtomicBool,
+    producer_parked: AtomicBool,
+    park_mu: Mutex<()>,
+    consumer_cv: Condvar,
+    producer_cv: Condvar,
+}
+
+// SAFETY: `JobQueue` is strictly single-producer (`JobSender`, `!Clone` and
+// `!Sync`) and single-consumer (`JobReceiver`, `!Clone` and `!Sync`). Each
+// ring slot is written exclusively by the producer while
+// `tail.wrapping_sub(head) < effective_cap <= JOB_RING_SLOTS` before
+// `tail.store(next, Release)` and read exclusively by the consumer after
+// `tail.load(Acquire)` observes `next` and before `head.store(next, Release)`.
+// `Job: Send` transfers cleanly across threads.
+unsafe impl Sync for JobQueue {}
+
+impl Drop for JobQueue {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            *slot.get_mut() = None;
+        }
+    }
+}
+
+impl JobQueue {
+    #[inline]
+    fn effective_cap(&self) -> usize {
+        self.capacity.max(1)
+    }
+
+    #[inline]
+    fn wake_consumer_if_parked(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.consumer_parked.load(Ordering::Relaxed) {
+            let _guard = self
+                .park_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.consumer_cv.notify_one();
+        }
+    }
+
+    #[inline]
+    fn wake_producer_if_parked(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.producer_parked.load(Ordering::Relaxed) {
+            let _guard = self
+                .park_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.producer_cv.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _guard = self
+            .park_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.consumer_cv.notify_all();
+        self.producer_cv.notify_all();
+    }
+}
+
+/// Producer half of [`job_channel`]; `!Clone` and `!Sync` to enforce strict
+/// single-producer ownership at compile time.
+struct JobSender {
+    queue: Arc<JobQueue>,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+impl JobSender {
+    fn send(&self, job: Job) -> std::result::Result<(), ()> {
+        let q = &*self.queue;
+        if q.closed.load(Ordering::Acquire) {
+            return Err(());
+        }
+        let tail = q.tail.0.load(Ordering::Relaxed);
+        let cap = q.effective_cap();
+        if tail.wrapping_sub(q.head.0.load(Ordering::Acquire)) >= cap {
+            let mut spins = 0u32;
+            while tail.wrapping_sub(q.head.0.load(Ordering::Acquire)) >= cap {
+                if q.closed.load(Ordering::Acquire) {
+                    return Err(());
+                }
+                if spins < PRODUCER_SEND_SPINS {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else {
+                    let mut guard = q
+                        .park_mu
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    q.producer_parked.store(true, Ordering::SeqCst);
+                    if tail.wrapping_sub(q.head.0.load(Ordering::Acquire)) < cap
+                        || q.closed.load(Ordering::Acquire)
+                    {
+                        q.producer_parked.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                    guard = q
+                        .producer_cv
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    q.producer_parked.store(false, Ordering::Relaxed);
+                    drop(guard);
+                }
+            }
+            if q.closed.load(Ordering::Acquire) {
+                return Err(());
+            }
+        }
+        // SAFETY: single producer owns `tail`, and `tail - head < cap <= JOB_RING_SLOTS`
+        // guarantees the consumer has already released this ring slot.
+        unsafe {
+            *q.slots[tail & JOB_RING_MASK].get() = Some(job);
+        }
+        let next_tail = tail.wrapping_add(1);
+        q.tail.0.store(next_tail, Ordering::Release);
+        q.wake_consumer_if_parked();
+        // Capacity-0 rendezvous (test fixtures): wait until the consumer pops
+        // this item (or closes the channel) before returning.
+        if q.capacity == 0 {
+            let mut spins = 0u32;
+            while q.head.0.load(Ordering::Acquire) != next_tail {
+                if q.closed.load(Ordering::Acquire) {
+                    if q.head.0.load(Ordering::Acquire) == next_tail {
+                        break;
+                    }
+                    return Err(());
+                }
+                if spins < PRODUCER_SEND_SPINS {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else {
+                    let mut guard = q
+                        .park_mu
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    q.producer_parked.store(true, Ordering::SeqCst);
+                    if q.head.0.load(Ordering::Acquire) == next_tail
+                        || q.closed.load(Ordering::Acquire)
+                    {
+                        q.producer_parked.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                    guard = q
+                        .producer_cv
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    q.producer_parked.store(false, Ordering::Relaxed);
+                    drop(guard);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for JobSender {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
+}
+
+/// Consumer half of [`job_channel`]; `!Clone` and `!Sync` to enforce strict
+/// single-consumer ownership at compile time.
+struct JobReceiver {
+    queue: Arc<JobQueue>,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+impl JobReceiver {
+    fn recv(&self) -> Option<Job> {
+        let q = &*self.queue;
+        let head = q.head.0.load(Ordering::Relaxed);
+        loop {
+            if head != q.tail.0.load(Ordering::Acquire) {
+                // SAFETY: `head != tail` observed with `Acquire` proves the
+                // producer finished writing `slots[head & JOB_RING_MASK]` and
+                // will not overwrite it until `head` advances with `Release`.
+                let job = unsafe { (*q.slots[head & JOB_RING_MASK].get()).take() };
+                q.head.0.store(head.wrapping_add(1), Ordering::Release);
+                q.wake_producer_if_parked();
+                return job;
+            }
+            if q.closed.load(Ordering::Acquire) {
+                // Re-check `tail` once after observing `closed` so any job sent
+                // before `JobSender::drop` is drained before exiting.
+                if head != q.tail.0.load(Ordering::Acquire) {
+                    continue;
+                }
+                return None;
+            }
+            let mut found = false;
+            for _ in 0..WORKER_RECV_SPINS {
+                std::hint::spin_loop();
+                if head != q.tail.0.load(Ordering::Acquire) || q.closed.load(Ordering::Acquire) {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                continue;
+            }
+            let mut guard = q
+                .park_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.consumer_parked.store(true, Ordering::SeqCst);
+            if head != q.tail.0.load(Ordering::Acquire) || q.closed.load(Ordering::Acquire) {
+                q.consumer_parked.store(false, Ordering::Relaxed);
+                continue;
+            }
+            guard = q
+                .consumer_cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.consumer_parked.store(false, Ordering::Relaxed);
+            drop(guard);
+        }
+    }
+}
+
+impl Drop for JobReceiver {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
+}
+
+fn job_channel(capacity: usize) -> (JobSender, JobReceiver) {
+    assert!(capacity <= JOB_RING_SLOTS);
+    let queue = Arc::new(JobQueue {
+        slots: std::array::from_fn(|_| std::cell::UnsafeCell::new(None)),
+        capacity,
+        head: PaddedAtomicUsize(AtomicUsize::new(0)),
+        tail: PaddedAtomicUsize(AtomicUsize::new(0)),
+        closed: AtomicBool::new(false),
+        consumer_parked: AtomicBool::new(false),
+        producer_parked: AtomicBool::new(false),
+        park_mu: Mutex::new(()),
+        consumer_cv: Condvar::new(),
+        producer_cv: Condvar::new(),
+    });
+    (
+        JobSender {
+            queue: Arc::clone(&queue),
+            _not_sync: std::marker::PhantomData,
+        },
+        JobReceiver {
+            queue,
+            _not_sync: std::marker::PhantomData,
+        },
+    )
+}
+
 /// One table's host pre-gather slot.
 ///
 /// The worker owns the buffer; this slot is the only thing the serving thread
@@ -465,9 +816,15 @@ struct PrefetchJob {
 struct PrefetchSlot {
     state: Mutex<PrefetchState>,
     done: Condvar,
-    /// The worker's buffer base. Allocated at boot, owned by the worker for
-    /// its whole life, and only read here after `done` names this generation.
-    buffer: usize,
+    /// The current lookahead buffer base address. When `MailboxTable` owns a
+    /// pinned `prefetch_plane`, `complete_prefetch_with` swaps it with the
+    /// idle `staging[frame]` plane in O(1) and publishes the new address here
+    /// (`Release`) before the next deferred prefetch job is sent.
+    buffer: AtomicUsize,
+    /// The cancellation word a deferred gather on this table is stamped with
+    /// instead of the table's `cancel_generation`; only a stop moves it
+    /// ([`cancel_jobs`]).
+    cancel: AtomicU64,
 }
 
 #[derive(Default)]
@@ -491,7 +848,8 @@ impl PrefetchSlot {
         Self {
             state: Mutex::new(PrefetchState::default()),
             done: Condvar::new(),
-            buffer,
+            buffer: AtomicUsize::new(buffer),
+            cancel: AtomicU64::new(0),
         }
     }
 
@@ -631,6 +989,78 @@ impl fmt::Display for Failure {
 
 /// The raw pointers and geometry one worker thread owns.
 ///
+/// Per-frame failure slots with a lock-free empty fast path.
+///
+/// Healthy decode rounds clear the armed frame on enqueue (`arm` /
+/// `commit_prefetch`) and take the retiring frame in `finish`. Guarding the
+/// mutex with per-frame `AtomicBool` presence bits bypasses mutex acquisition
+/// on every healthy round while preserving linearizable `Release`/`Acquire`
+/// failure visibility.
+struct ErrorSlots {
+    has_error: [AtomicBool; STAGING_FRAMES],
+    slots: Mutex<[Option<Failure>; STAGING_FRAMES]>,
+}
+
+impl ErrorSlots {
+    fn new() -> Self {
+        Self {
+            has_error: std::array::from_fn(|_| AtomicBool::new(false)),
+            slots: Mutex::new(std::array::from_fn(|_| None)),
+        }
+    }
+
+    fn clear(&self, frame: usize) {
+        if !self.has_error[frame].load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard[frame] = None;
+        self.has_error[frame].store(false, Ordering::Release);
+    }
+
+    fn record(&self, frame: usize, failure: Failure) {
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard[frame] = Some(failure);
+        self.has_error[frame].store(true, Ordering::Release);
+    }
+
+    fn take(&self, frame: usize) -> Option<Failure> {
+        if !self.has_error[frame].load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let taken = guard[frame].take();
+        self.has_error[frame].store(false, Ordering::Release);
+        taken
+    }
+
+    #[cfg(test)]
+    fn is_all_none(&self) -> bool {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .all(Option::is_none)
+    }
+
+    #[cfg(test)]
+    fn peek(&self, frame: usize) -> Option<Failure> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[frame]
+            .clone()
+    }
+}
+
 /// The two staging frames are the same in every table: the delivery cycles
 /// frame 0, 1, 0, … in lockstep, so a table's worker can write one frame while
 /// the transfer stream still uploads the other.
@@ -640,16 +1070,25 @@ struct WorkerSetup {
     ring: usize,
     ring_flag: usize,
     staging_flag: [usize; STAGING_FRAMES],
-    staging: [usize; STAGING_FRAMES],
+    staging: Arc<[AtomicUsize; STAGING_FRAMES]>,
     /// Generation whose ring ids this worker has already copied. `begin` waits
     /// for the previous launch's value before it clears the shared ring word.
     ring_consumed: Arc<AtomicU64>,
-    error: Arc<Mutex<[Option<Failure>; STAGING_FRAMES]>>,
+    error: Arc<ErrorSlots>,
     stats: Arc<[Stats; STAGING_FRAMES]>,
-    /// This table's host prefetch buffer. The worker owns it and writes one
-    /// compact staging layout (weights then scales) into it; the serving
-    /// thread copies it into a frame when the rung launches.
+    /// Legacy pageable lookahead buffer used only by CPU test harnesses that
+    /// construct `WorkerSetup` directly without a pinned `prefetch_plane`.
+    /// Production boots allocate a CUDA-pinned `MailboxTable::prefetch_plane`
+    /// and leave this vector empty.
     prefetch: Vec<u8>,
+    /// The rank's gather counters, shared by every table's worker.
+    gather: Arc<EngramGatherCounters>,
+    /// How long the worker waits for the graph's ring sequence: the serving
+    /// loop's [`MAILBOX_TIMEOUT`]. A test that parks a worker shortens it.
+    ring_timeout: Duration,
+    /// The CPU stream model can advance just this job past its ring deadline.
+    #[cfg(test)]
+    expire_ring_generation: Option<Arc<AtomicU64>>,
 }
 
 /// One table's pinned staging frames and transfer stream.
@@ -660,10 +1099,23 @@ struct MailboxTable {
     stream: u64,
     event: u64,
     /// The graph's device-visible mailbox flag is the ring's last i64; each
-    /// frame has its own mapped staging flag and pinned plane.
+    /// frame has its own mapped staging flag and DEVICEMAP plane. Owned here
+    /// for its lifetime; launches read the boot-cached device alias below.
+    #[allow(dead_code)]
     staging_flag: [ember_cuda::Pinned; STAGING_FRAMES],
+    /// Boot-cached `cuMemHostGetDevicePointer_v2` aliases for `staging_flag`,
+    /// avoiding a driver lookup on every launch × table × rank.
+    staging_flag_dev: [u64; STAGING_FRAMES],
     staging: [ember_cuda::Pinned; STAGING_FRAMES],
-    sender: Option<std::sync::mpsc::SyncSender<Job>>,
+    /// Live base addresses of `staging[0..STAGING_FRAMES]`, shared with the
+    /// worker so an O(1) pinned swap with `prefetch_plane` updates the address
+    /// the worker writes on subsequent launches without any memcpy.
+    staging_ptrs: Arc<[AtomicUsize; STAGING_FRAMES]>,
+    /// Third CUDA-pinned DEVICEMAP staging plane reserved for deferred host
+    /// lookahead gathers (`None` in legacy test harnesses). Swapped in O(1)
+    /// with `staging[frame]` at launch.
+    prefetch_plane: Option<ember_cuda::Pinned>,
+    sender: Option<JobSender>,
     worker: Option<JoinHandle<()>>,
     /// Cancellation generation for this table. `abort` increments it; every
     /// job carries the value it saw at enqueue and is cancelled only when
@@ -673,7 +1125,7 @@ struct MailboxTable {
     /// One failure slot per frame: an aborted launch's late error cannot fail
     /// the next request, and two outstanding launches cannot overwrite each
     /// other's failure.
-    error: Arc<Mutex<[Option<Failure>; STAGING_FRAMES]>>,
+    error: Arc<ErrorSlots>,
     stats: Arc<[Stats; STAGING_FRAMES]>,
     ring_consumed: Arc<AtomicU64>,
     /// The host pre-gather slot the worker publishes into. Its buffer is the
@@ -697,16 +1149,48 @@ trait FrameTransfer {
     fn wait_consumer(&self, event: u64) -> Result<()>;
     fn wait_staging(&self, addr: u64, generation: u32) -> Result<()>;
     fn upload(&self, dst: u64, src: *const u8, bytes: usize, what: &'static str) -> Result<()>;
+    /// Upload both weight and scale planes of one frame.
+    ///
+    /// The default submits the two planes sequentially via [`Self::upload`];
+    /// [`CudaFrameTransfer`] overrides this on the SM mailbox-copy path to
+    /// launch `ember_mailbox_copy_pair` once using the frame's boot-cached
+    /// `DEVICEMAP` alias.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_pair(
+        &self,
+        weight_dst: u64,
+        weight_src: *const u8,
+        weight_bytes: usize,
+        scale_dst: u64,
+        scale_src: *const u8,
+        scale_bytes: usize,
+        _scale_offset: usize,
+    ) -> Result<()> {
+        if weight_bytes > 0 {
+            self.upload(weight_dst, weight_src, weight_bytes, "weight")?;
+        }
+        if scale_bytes > 0 {
+            self.upload(scale_dst, scale_src, scale_bytes, "scale")?;
+        }
+        Ok(())
+    }
     fn record_ready(&self) -> Result<()>;
 }
 
 /// The production transfer stream: one `cuStreamWaitValue32`, one
-/// `cuStreamWaitEvent`, two HtoD copies and `cuEventRecord`.
+/// `cuStreamWaitEvent`, two HtoD copies (or one fused SM copy kernel on the
+/// captured mailbox path) and `cuEventRecord`.
 struct CudaFrameTransfer<'a> {
     cuda: &'a ember_cuda::Cuda,
     stream: u64,
     event: u64,
     layer: u32,
+    sm_copy: Option<ember_cuda::Function>,
+    /// Boot-cached `DEVICEMAP` device alias of the active staging frame's base
+    /// pointer (`Some` on the SM mailbox-copy path; `None` for Copy-Engine
+    /// HtoD transfers).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    staging_dev: Option<u64>,
 }
 
 impl FrameTransfer for CudaFrameTransfer<'_> {
@@ -726,10 +1210,63 @@ impl FrameTransfer for CudaFrameTransfer<'_> {
         if bytes == 0 {
             return Ok(());
         }
-        // SAFETY: `src` names `bytes` inside the pinned frame the caller owns;
-        // the destination is the package's signed compact plane.
-        unsafe { self.cuda.copy_htod_async_raw(self.stream, dst, src, bytes) }
-            .with_context(|| format!("Engram layer {} {what} upload", self.layer))
+        // SAFETY: `src` names `bytes` inside a DEVICEMAP-pinned frame the
+        // caller owns; the destination is the package's signed compact plane.
+        unsafe {
+            match &self.sm_copy {
+                Some(kernel) => self
+                    .cuda
+                    .upload_mailbox_sm(kernel, self.stream, dst, src, bytes),
+                None => self.cuda.copy_htod_async_raw(self.stream, dst, src, bytes),
+            }
+        }
+        .with_context(|| format!("Engram layer {} {what} upload", self.layer))
+    }
+
+    fn upload_pair(
+        &self,
+        weight_dst: u64,
+        weight_src: *const u8,
+        weight_bytes: usize,
+        scale_dst: u64,
+        scale_src: *const u8,
+        scale_bytes: usize,
+        scale_offset: usize,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let (Some(kernel), Some(base_dev)) = (&self.sm_copy, self.staging_dev) {
+            let scale_dev = base_dev.checked_add(scale_offset as u64).ok_or_else(|| {
+                anyhow::anyhow!("Engram layer {} scale device alias overflow", self.layer)
+            })?;
+            // SAFETY: `base_dev` is the `DEVICEMAP` device alias of the live
+            // `Pinned::new_mapped` staging frame (`staging_bytes` long), and
+            // `scale_offset + scale_bytes <= staging_bytes` by
+            // `MailboxGeometry::resolve`. Both device destinations are this
+            // table's signed compact planes, ordered after the consumer and
+            // staging waits already enqueued on `self.stream`.
+            return unsafe {
+                self.cuda.upload_mailbox_sm_pair_dev(
+                    kernel,
+                    self.stream,
+                    weight_dst,
+                    base_dev,
+                    weight_bytes,
+                    scale_dst,
+                    scale_dev,
+                    scale_bytes,
+                )
+            }
+            .with_context(|| format!("Engram layer {} weight+scale upload", self.layer));
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = scale_offset;
+        if weight_bytes > 0 {
+            self.upload(weight_dst, weight_src, weight_bytes, "weight")?;
+        }
+        if scale_bytes > 0 {
+            self.upload(scale_dst, scale_src, scale_bytes, "scale")?;
+        }
+        Ok(())
     }
 
     fn record_ready(&self) -> Result<()> {
@@ -768,16 +1305,21 @@ fn enqueue_frame_copy(
         transfer.wait_staging(staging_flag, generation)?;
     }
     let weight_bytes = geometry.weight_bytes(rows);
-    if weight_bytes > 0 {
-        transfer.upload(geometry.weight_va, staging, weight_bytes, "weight")?;
-    }
     let scale_bytes = geometry.scale_bytes(rows);
-    if scale_bytes > 0 {
+    if weight_bytes > 0 || scale_bytes > 0 {
         // SAFETY: `staging` is the base of a frame of `geometry.staging_bytes`;
         // `scale_offset + scale_bytes(rows) <= staging_bytes` by the geometry
         // check, so the scale region is inside the same allocation.
         let scale = unsafe { staging.add(geometry.scale_offset) };
-        transfer.upload(geometry.scale_va, scale, scale_bytes, "scale")?;
+        transfer.upload_pair(
+            geometry.weight_va,
+            staging,
+            weight_bytes,
+            geometry.scale_va,
+            scale,
+            scale_bytes,
+            geometry.scale_offset,
+        )?;
     }
     transfer.record_ready()
 }
@@ -804,8 +1346,9 @@ const ENGRAM_LOOKBACK: usize = 3;
 /// `heads` ids for the position with `-1`. The DSV41 mix masks image
 /// positions, so the consumer never reads either id there; this is a
 /// host/graph row-id difference on a masked position, not a different text
-/// output. `ef885_window_ids_vs_pinned_graph_equation` pins the host `-1` and
+/// output. `mailbox_window_ids_vs_pinned_graph_equation` pins the host `-1` and
 /// the graph's nonnegative id for every position of a window.
+#[cfg(test)]
 fn host_prefill_rows(
     catalog: &ember_core::engram::EngramCatalog,
     table: &ember_core::engram::EngramTable,
@@ -819,50 +1362,36 @@ fn host_prefill_rows(
             prompt.len()
         );
     }
-    let lookback = table.hash.multipliers.len().saturating_sub(1);
-    let context = start.saturating_sub(lookback);
-    let window: Vec<i64> = prompt[context..end]
-        .iter()
-        .map(|token| i64::from(*token))
-        .collect();
     let hasher = table.hasher(catalog)?;
-    let heads = table.heads();
-    let rows = hasher.row_ids(&window)?;
-    let from = (start - context) * heads;
-    let to = (end - context) * heads;
-    if to > rows.len() {
-        bail!(
-            "Engram layer {} hashed {} row(s) for {} window token(s)",
-            table.layer,
-            rows.len(),
-            window.len()
-        );
-    }
-    let mut out: Vec<i64> = rows[from..to]
-        .iter()
-        .map(|row| i64::try_from(*row).unwrap_or(-1))
-        .collect();
-    let map_len = catalog.token_map.len() as i64;
-    for (position, token) in prompt[start..end].iter().enumerate() {
-        let raw = i64::from(*token);
-        if raw < 0 || raw >= map_len {
-            for head in 0..heads {
-                out[position * heads + head] = -1;
-            }
-        }
-    }
-    Ok(out)
+    Ok(hasher.hash_window_u32_to_i64(prompt, start, end)?)
 }
 
-/// One armed launch. `finish` pops the oldest ticket, so a prefetched
-/// successor's delivery is reported by the step that consumes it, not by the
-/// step that armed it.
+fn host_prefill_rows_compiled(
+    compiled: &ember_core::engram::CompiledEngramHasher,
+    catalog: &ember_core::engram::EngramCatalog,
+    table: &ember_core::engram::EngramTable,
+    prompt: &[u32],
+    start: usize,
+    end: usize,
+) -> Result<Vec<i64>> {
+    if start >= end || end > prompt.len() {
+        bail!(
+            "Engram lookahead window {start}..{end} is outside the {}-token prompt",
+            prompt.len()
+        );
+    }
+    Ok(compiled.hash_window_u32_to_i64(catalog, table, prompt, start, end)?)
+}
+
+fn trace_engram_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("EMBER_TRACE_ENGRAM").is_some())
+}
+
 struct Ticket {
-    /// The `begin` generation that armed this ticket. A launch's RAII guard
-    /// uses it to tell whether its ticket was finished or is still armed.
     generation: u32,
     frame: usize,
-    graph: String,
+    graph: std::rc::Rc<str>,
     sequence: i64,
     /// The graph's packed-token capacity.
     tokens: usize,
@@ -880,10 +1409,6 @@ struct Ticket {
 
 /// The launch ledger shared between the delivery and its launch guards.
 ///
-/// A guard must be able to clear its own ticket without borrowing the whole
-/// `MailboxDelivery` (which the owning launch record cannot keep alongside its
-/// other fields). Everything an abort mutates therefore lives here, behind one
-/// `RefCell`; the tables and their worker handles stay in the delivery.
 #[derive(Default)]
 struct TicketState {
     tickets: std::collections::VecDeque<Ticket>,
@@ -900,25 +1425,29 @@ struct TicketState {
     /// the graph launch. A launch that never armed (no Engram rows) leaves it
     /// `None`.
     pending_frame: Option<usize>,
+    /// Last armed graph name, interned so consecutive decode steps on the same
+    /// graph avoid allocating a fresh `String` or taking atomic refcounts.
+    last_graph: Option<std::rc::Rc<str>>,
+}
+
+impl TicketState {
+    fn intern_graph(&mut self, graph: &str) -> std::rc::Rc<str> {
+        if let Some(cached) = self.last_graph.as_ref() {
+            if cached.as_ref() == graph {
+                return std::rc::Rc::clone(cached);
+            }
+        }
+        let interned: std::rc::Rc<str> = std::rc::Rc::from(graph);
+        self.last_graph = Some(std::rc::Rc::clone(&interned));
+        interned
+    }
 }
 
 /// The delivery's abort action, shared with every launch guard.
 type AbortAction = std::rc::Rc<dyn Fn()>;
 
-/// RAII ownership of one armed launch's ticket.
 ///
-/// Every launch that arms an Engram ticket carries one of these from the moment
-/// `begin` returns until that launch is drained, whichever path abandons it
-/// first: the completion-group release, a failed lookahead prefetch after the
-/// current launch was armed, or a pipelined group dropped by
-/// `restore_dense_groups`. Drop therefore guarantees the ticket FIFO never
-/// outlives its launch:
 ///
-/// - a normal drain calls `MailboxDelivery::finish`, which pops this ticket;
-///   the guard then finds nothing armed and does nothing;
-/// - every abandoned launch drops its record, and the guard runs
-///   `MailboxDelivery::abort` so the next request's `finish` pops its **own**
-///   ticket.
 ///
 /// Exactly one of the two happens because `finish` removes the generation from
 /// the same ledger Drop inspects.
@@ -958,42 +1487,30 @@ pub(crate) struct MailboxDelivery {
     /// would name for the same packed window; the catalog is the authority
     /// for that hash and is small (the 99,092-entry token map).
     catalog: ember_core::engram::EngramCatalog,
+    /// Precomputed table hash reciprocals keyed by layer id, compiled once at
+    /// boot so prefill lookahead rungs avoid per-rung 64-bit divisions.
+    compiled_hashers: Vec<(u32, ember_core::engram::CompiledEngramHasher)>,
     state: std::rc::Rc<std::cell::RefCell<TicketState>>,
     /// Stamps one deferred host prefetch. Separate from the launch generation:
     /// a prefetch is claimed when the rung before it launches and consumed
     /// when its own rung launches, which can be several launches later.
     prefetch_generation: u64,
-    /// Cancels every worker, syncs every transfer stream and clears the armed
-    /// tickets. Shared with the guards so an abandoned launch record can run it
-    /// from `Drop`, where no `&Session` is available.
     abort: AbortAction,
     /// The stop variant of [`Self::abort`]: clears the same ledger and cancels
     /// the same workers, but performs no transfer-stream wait, because a SIGINT
     /// stop must not be held by a worker that is still gathering rows.
     abort_stop: AbortAction,
-    /// Set once the stop variant runs. It skipped the per-table
-    /// `cuStreamSynchronize`, so a queued H2D may still read the pinned
-    /// `MailboxTable.staging` plane or its mapped staging flag: this delivery
-    /// must then be leaked by its owner (`Serving::drop`), never dropped,
-    /// because `Drop` frees those planes and destroys the consumer events
-    /// . Monotonic: a later synced abort does not clear it,
-    /// because the disposition is an exit-time leak, not a recovery.
     unproven: std::rc::Rc<std::cell::Cell<bool>>,
     /// Set by [`Self::join_at_stop`] before it joins the workers.
     ///
-    /// Each worker owns its table's `RowSource`, and dropping that source
-    /// unmaps the table's read-only Engram weight plane
-    /// (`ember_core::engram::source::MappedPlane::drop`). The mapping is one
-    /// per table — 183.11 GiB of planes on the DSV41 package — and its unmap
-    /// costs time proportional to the pages the boot touched, so a join that
-    /// lets the worker drop the source puts that cost *inside* the stop's own
-    /// path: the receipt's `[ STOP ] Exit.` landed at +4.8 s (`--mtp`)
-    /// and +9.8 s (dense, after a cold 164k) with the mailbox workers in
-    /// `__vm_munmap`. The process is about to `_exit(0)`,
-    /// which reclaims the address space anyway, so a worker that ends on this
-    /// disposition forgets its source instead of dropping it; a normal close
-    /// (`Drop for MailboxDelivery`) still drops it.
     leak_row_sources: Arc<AtomicBool>,
+    /// The rank's gather counters; `/metrics` holds a clone.
+    gather: Arc<EngramGatherCounters>,
+    /// Per-graph packed-token capacity cache for [`crate::serve::Serving::engram_rows_for`],
+    /// avoiding repeated linear scans over `contracts.model.graphs` and
+    /// `plan.buffers` (and avoiding per-step `HashMap` SipHash overhead) on
+    /// every decode round.
+    graph_rows_cache: std::cell::RefCell<Vec<(Box<str>, usize)>>,
     /// One completion event per staging frame, recorded on the **serving**
     /// stream after the graph that consumes the frame's device rows. The next
     /// launch's transfer stream waits on it before its HtoD, so the shared
@@ -1029,57 +1546,52 @@ struct TestWorker {
     worker: Option<JoinHandle<()>>,
 }
 
+/// Cancel one table's enqueued jobs for an abort.
+///
+fn cancel_jobs(cancel_generation: &AtomicU64, prefetch: &PrefetchSlot, stop: bool) {
+    // Move the generation, not a shared boolean: every job already enqueued
+    // carries the old value and is cancelled; a job enqueued after this point
+    // carries the new value and is not.
+    cancel_generation.fetch_add(1, Ordering::AcqRel);
+    if stop {
+        prefetch.cancel.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// Build the abort action shared by the delivery and its launch guards.
 ///
-/// `tables` yields one `(transfer stream, cancellation generation)` per table.
-/// Keeping the action in a closure (rather than putting the tables behind a
-/// shared `RefCell`) lets a guard run the same abort from `Drop`, where no
-/// `&Session` or `&mut MailboxDelivery` exists, without changing any table
-/// ownership.
+/// `tables` yields one `(transfer stream, cancellation generation, prefetch
+/// slot)` per table ([`cancel_jobs`]). Keeping the action in a closure
+/// (rather than putting the tables behind a shared `RefCell`) lets a guard
+/// run the same abort from `Drop`, where no `&Session` or `&mut
+/// MailboxDelivery` exists, without changing any table ownership.
 ///
-/// `sync_streams` is `false` for the stop variant: the ticket ledger is still
-/// cleared (so no later `finish` pops an abandoned launch's ticket) but the
-/// transfer streams are not waited on. A worker parked in row-gather I/O
-/// observes the generation move on its own schedule, and that wait is a device
-/// wait no stop flag can wake; at a SIGINT stop the rank must reach its drain
-/// instead of the 10 s watchdog.
+/// `sync` waits on one transfer stream (`cuStreamSynchronize` in production);
+/// it is a parameter so the CPU fuzz (`tests/abort_fuzz.rs`) runs this same
+/// action over a real worker with no device.
 ///
-/// The planes that skipped wait would have proven complete belong to the
-/// **tables**, not the worker (`MailboxTable.staging` / `staging_flag`), so the
-/// stop form also sets `unproven`: the delivery's owner leaks it instead of
-/// letting `Drop` free pinned host memory a live `cuMemcpyHtoDAsync` may still
-/// read.
+///
 fn abort_action(
     state: std::rc::Rc<std::cell::RefCell<TicketState>>,
-    cuda: std::rc::Rc<ember_cuda::Cuda>,
-    tables: impl IntoIterator<Item = (u64, Arc<AtomicU64>)>,
+    sync: std::rc::Rc<dyn Fn(u64)>,
+    tables: impl IntoIterator<Item = (u64, Arc<AtomicU64>, Arc<PrefetchSlot>)>,
     unproven: std::rc::Rc<std::cell::Cell<bool>>,
     sync_streams: bool,
 ) -> AbortAction {
-    let tables: Vec<(u64, Arc<AtomicU64>)> = tables.into_iter().collect();
+    let tables: Vec<_> = tables.into_iter().collect();
     std::rc::Rc::new(move || {
         if !sync_streams {
             unproven.set(true);
         }
-        for (stream, cancel_generation) in &tables {
-            // Move the generation, not a shared boolean: every job already
-            // enqueued carries the old value and is cancelled; a job enqueued
-            // after this point carries the new value and is not.
-            cancel_generation.fetch_add(1, Ordering::AcqRel);
+        for (stream, cancel_generation, prefetch) in &tables {
+            cancel_jobs(cancel_generation, prefetch, !sync_streams);
             if sync_streams {
                 // The worker publishes its generation on cancellation, so this
                 // wait cannot outlive the timeout.
-                let _ = cuda.stream_sync(*stream);
+                sync(*stream);
             }
         }
         let mut state = state.borrow_mut();
-        // The armed launches belong to the failed step. When the streams were
-        // synced above, the workers have already copied their ring ids, so the
-        // next launch may clear the word without a stale ticket; on the stop
-        // variant they publish on their own schedule and the process is
-        // exiting, so no later launch reads the ring again. The ticket FIFO is
-        // cleared either way: a fenced/abandoned launch must not be reported by
-        // the next request's `finish`.
         state.tickets.clear();
         state.last_armed = None;
         state.pending_frame = None;
@@ -1113,9 +1625,8 @@ impl MailboxDelivery {
             );
         }
         let mut tables = Vec::with_capacity(catalog.tables.len());
-        // Shared by every worker: a stop disposition is per delivery, and the
-        // join that sets it is the only writer.
         let leak_row_sources = Arc::new(AtomicBool::new(false));
+        let gather = Arc::new(EngramGatherCounters::default());
         let mut readiness_names = std::collections::BTreeSet::new();
         for (table, source) in catalog.tables.iter().zip(sources) {
             let layer = table.layer;
@@ -1144,9 +1655,19 @@ impl MailboxDelivery {
                 .collect::<Result<Vec<_>>>()?
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("Engram layer {layer} frame count"))?;
+            let staging_flag_dev: [u64; STAGING_FRAMES] = [
+                staging_flag[0]
+                    .device_ptr()
+                    .with_context(|| format!("Engram layer {layer} staging flag 0 alias"))?,
+                staging_flag[1]
+                    .device_ptr()
+                    .with_context(|| format!("Engram layer {layer} staging flag 1 alias"))?,
+            ];
             let staging: [ember_cuda::Pinned; STAGING_FRAMES] = (0..STAGING_FRAMES)
                 .map(|frame| {
-                    ember_cuda::Pinned::new(geometry.staging_bytes)
+                    // DEVICEMAP: the mailbox capture kernel reads the frame by
+                    // its device alias, which only this allocation provides.
+                    ember_cuda::Pinned::new_mapped(geometry.staging_bytes)
                         .with_context(|| format!("Engram layer {layer} staging plane {frame}"))
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -1160,27 +1681,31 @@ impl MailboxDelivery {
             }
             let stream = s.cuda.stream_create()?;
             let event = s.readiness_event(&table.buffers.ready_event)?;
-            let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(STAGING_FRAMES);
+            let (sender, receiver) = job_channel(STAGING_FRAMES);
             let cancel_generation = Arc::new(AtomicU64::new(0));
-            let error = Arc::new(Mutex::new(std::array::from_fn(|_| None)));
+            let error = Arc::new(ErrorSlots::new());
             let stats: Arc<[Stats; STAGING_FRAMES]> =
                 Arc::new(std::array::from_fn(|_| Stats::default()));
             let ring_consumed = Arc::new(AtomicU64::new(0));
-            // The host prefetch buffer is one extra staging plane per table.
-            // Its address is stable for the worker's whole life; the slot
-            // publishes it to the serving thread only after a completed job.
-            // The opt-out allocates none: a boot that withholds the lookahead
-            // must not pay its 52 MB/table footprint.
-            let prefetch =
-                vec![
-                    0u8;
-                    prefetch_buffer_bytes(prefill_lookahead_enabled(), geometry.staging_bytes)
-                ];
-            let prefetch_slot = Arc::new(PrefetchSlot::new(if prefetch.is_empty() {
-                0
-            } else {
-                prefetch.as_ptr() as usize
-            }));
+            // The host prefetch buffer is one extra CUDA-pinned staging plane
+            // per table (same 52 MiB footprint as the former pageable Vec<u8>,
+            // but swappable in O(1) with an idle staging frame instead of
+            // copying up to 52 MiB/table synchronously on the serving thread).
+            let prefetch_plane = Some(
+                // Also a staging frame after the O(1) swap, so it must
+                // carry the same DEVICEMAP alias as `staging`.
+                ember_cuda::Pinned::new_mapped(geometry.staging_bytes)
+                    .with_context(|| format!("Engram layer {layer} prefetch plane"))?,
+            );
+            let prefetch_slot = Arc::new(PrefetchSlot::new(
+                prefetch_plane
+                    .as_ref()
+                    .map_or(0, |plane| plane.as_ptr() as usize),
+            ));
+            let staging_ptrs: Arc<[AtomicUsize; STAGING_FRAMES]> = Arc::new([
+                AtomicUsize::new(staging[0].as_ptr() as usize),
+                AtomicUsize::new(staging[1].as_ptr() as usize),
+            ]);
             let worker = {
                 let cancel_generation = Arc::clone(&cancel_generation);
                 let error = Arc::clone(&error);
@@ -1203,11 +1728,15 @@ impl MailboxDelivery {
                         staging_flag[0].as_mut_ptr() as usize,
                         staging_flag[1].as_mut_ptr() as usize,
                     ],
-                    staging: [staging[0].as_ptr() as usize, staging[1].as_ptr() as usize],
+                    staging: Arc::clone(&staging_ptrs),
                     ring_consumed,
                     error,
                     stats,
-                    prefetch,
+                    prefetch: Vec::new(),
+                    gather: Arc::clone(&gather),
+                    ring_timeout: MAILBOX_TIMEOUT,
+                    #[cfg(test)]
+                    expire_ring_generation: None,
                 };
                 let leak_row_sources = Arc::clone(&leak_row_sources);
                 thread::Builder::new()
@@ -1224,7 +1753,10 @@ impl MailboxDelivery {
                 stream,
                 event,
                 staging_flag,
+                staging_flag_dev,
                 staging,
+                staging_ptrs,
+                prefetch_plane,
                 sender: Some(sender),
                 worker: Some(worker),
                 cancel_generation,
@@ -1246,27 +1778,29 @@ impl MailboxDelivery {
         let cuda = std::rc::Rc::clone(&s.cuda);
         let state = std::rc::Rc::new(std::cell::RefCell::new(TicketState::default()));
         let unproven = std::rc::Rc::new(std::cell::Cell::new(false));
+        let words = || {
+            tables.iter().map(|table| {
+                let cancel = Arc::clone(&table.cancel_generation);
+                (table.stream, cancel, Arc::clone(&table.prefetch))
+            })
+        };
+        let sync: std::rc::Rc<dyn Fn(u64)> = {
+            let cuda = std::rc::Rc::clone(&cuda);
+            std::rc::Rc::new(move |stream| {
+                let _ = cuda.stream_sync(stream);
+            })
+        };
         let abort = abort_action(
             std::rc::Rc::clone(&state),
-            std::rc::Rc::clone(&cuda),
-            tables.iter().map(|table| {
-                (
-                    table.stream,
-                    std::sync::Arc::clone(&table.cancel_generation),
-                )
-            }),
+            std::rc::Rc::clone(&sync),
+            words(),
             std::rc::Rc::clone(&unproven),
             true,
         );
         let abort_stop = abort_action(
             std::rc::Rc::clone(&state),
-            std::rc::Rc::clone(&cuda),
-            tables.iter().map(|table| {
-                (
-                    table.stream,
-                    std::sync::Arc::clone(&table.cancel_generation),
-                )
-            }),
+            std::rc::Rc::clone(&sync),
+            words(),
             std::rc::Rc::clone(&unproven),
             false,
         );
@@ -1281,27 +1815,32 @@ impl MailboxDelivery {
             first.map_or(0, |geometry| geometry.row_capacity / geometry.heads),
             first.map_or(0, |geometry| geometry.row_capacity),
         );
-        if prefill_lookahead_enabled() {
-            serve_out!(
-                "[    OK    ] Engram lookahead.  the next prefill rung is hashed and gathered on \
-                 the host under the current launch; a whole ladder queues its HtoD early, a \
-                 chunk-stepped join copies the gathered rows at the rung's own launch"
-            );
+        serve_out!(
+            "[    OK    ] Engram lookahead.  the next prefill rung is hashed and gathered on \
+             the host under the current launch; a whole ladder queues its HtoD early, a \
+             chunk-stepped join copies the gathered rows at the rung's own launch"
+        );
+        let compiled_hashers = if catalog.token_map.is_empty() {
+            Vec::new()
         } else {
-            serve_out!(
-                "[    OK    ] Engram lookahead withheld.  EMBER_NO_PREFILL_ENGRAM_PREFETCH \
-                 selects the captured mailbox handshake for every rung"
-            );
-        }
+            catalog
+                .tables
+                .iter()
+                .filter_map(|t| t.compile_hasher(catalog).ok().map(|h| (t.layer, h)))
+                .collect()
+        };
         Ok(Self {
             tables,
             catalog: catalog.clone(),
+            compiled_hashers,
             state,
             prefetch_generation: 0,
             abort,
             abort_stop,
             unproven,
             leak_row_sources,
+            gather,
+            graph_rows_cache: std::cell::RefCell::new(Vec::new()),
             consumer,
             cuda: Some(cuda),
             #[cfg(test)]
@@ -1311,10 +1850,33 @@ impl MailboxDelivery {
         })
     }
 
+    /// The rank's gather counters, for `/metrics`.
+    pub(crate) fn gather_counters(&self) -> Arc<EngramGatherCounters> {
+        Arc::clone(&self.gather)
+    }
+
+    /// Look up a cached packed-token row capacity for `graph`.
+    pub(crate) fn cached_graph_rows(&self, graph: &str) -> Option<usize> {
+        let cache = self.graph_rows_cache.borrow();
+        cache
+            .iter()
+            .find_map(|(name, rows)| (name.as_ref() == graph).then_some(*rows))
+    }
+
+    /// Cache a validated packed-token row capacity for `graph`.
+    pub(crate) fn cache_graph_rows(&self, graph: &str, rows: usize) {
+        let mut cache = self.graph_rows_cache.borrow_mut();
+        if let Some((_, slot)) = cache.iter_mut().find(|(name, _)| name.as_ref() == graph) {
+            *slot = rows;
+        } else {
+            cache.push((Box::<str>::from(graph), rows));
+        }
+    }
+
     /// Enqueue the mailbox wait, the two plane copies and the ready-event record
     /// **before** the graph launch, so the captured event-wait node cannot see
-    /// a previous launch's signal. The worker starts spinning on the ring's
-    /// device-written sequence; the graph publishes it while executing.
+    /// a previous launch's signal. The worker polls the ring's device-written
+    /// sequence; the graph publishes it while executing.
     ///
     /// `tokens` is the graph's packed-token capacity and `live_tokens` is the
     /// prefix the launch consumes (the graph's dead tail is `-1`, and the
@@ -1342,21 +1904,20 @@ impl MailboxDelivery {
         if tokens == 0 {
             return Ok(None);
         }
-        let jobs = vec![None; self.tables.len()];
-        self.arm(s, graph, sequence, tokens, live_tokens, jobs)
+        const INLINE_TABLES: usize = 4;
+        if self.tables.len() <= INLINE_TABLES {
+            let mut stack: [Option<Vec<i64>>; INLINE_TABLES] = [None, None, None, None];
+            let n = self.tables.len();
+            self.arm(s, graph, sequence, tokens, live_tokens, &mut stack[..n])
+        } else {
+            let mut jobs = vec![None; self.tables.len()];
+            self.arm(s, graph, sequence, tokens, live_tokens, &mut jobs)
+        }
     }
 
     /// Arm one launch against rows the host hashes from its known token
     /// window.
     ///
-    /// This is the prefill lookahead: while chunk N executes, the host hashes
-    /// and stages chunk N+1's rows into the spare frame and queues its HtoD
-    /// after chunk N's consumer event. The graph still runs its own `_hash`
-    /// and `_publish` nodes, so the package's captured program is unchanged;
-    /// the lookahead only fills the compact planes earlier than the mailbox
-    /// worker could. The caller must use [`Self::guard`] with
-    /// [`Self::begin`]-free launch arming, and the returned generation is the
-    /// ticket a later `finish` pops.
     ///
     /// `start..end` must be the exact prompt window the graph's packed token
     /// buffer carries; `tokens` is the graph's packed capacity and
@@ -1391,7 +1952,32 @@ impl MailboxDelivery {
                     table.layer
                 )
             })?;
-            let ids = host_prefill_rows(&self.catalog, catalog_table, prompt, start, end)?;
+            let ids = if let Some((_, compiled)) = self
+                .compiled_hashers
+                .iter()
+                .find(|(layer, _)| *layer == table.layer)
+            {
+                host_prefill_rows_compiled(
+                    compiled,
+                    &self.catalog,
+                    catalog_table,
+                    prompt,
+                    start,
+                    end,
+                )?
+            } else {
+                let compiled = catalog_table.compile_hasher(&self.catalog)?;
+                let ids = host_prefill_rows_compiled(
+                    &compiled,
+                    &self.catalog,
+                    catalog_table,
+                    prompt,
+                    start,
+                    end,
+                )?;
+                self.compiled_hashers.push((table.layer, compiled));
+                ids
+            };
             let expected = live_tokens
                 .checked_mul(table.geometry.heads)
                 .ok_or_else(|| anyhow::anyhow!("Engram lookahead row count overflow"))?;
@@ -1405,7 +1991,7 @@ impl MailboxDelivery {
             }
             jobs.push(Some(ids));
         }
-        let Some(generation) = self.arm(s, graph, sequence, tokens, live_tokens, jobs)? else {
+        let Some(generation) = self.arm(s, graph, sequence, tokens, live_tokens, &mut jobs)? else {
             return Ok(None);
         };
         Ok(Some((generation, self.guard(generation))))
@@ -1483,7 +2069,32 @@ impl MailboxDelivery {
                     table.layer
                 )
             })?;
-            let ids = host_prefill_rows(&self.catalog, catalog_table, prompt, start, end)?;
+            let ids = if let Some((_, compiled)) = self
+                .compiled_hashers
+                .iter()
+                .find(|(layer, _)| *layer == table.layer)
+            {
+                host_prefill_rows_compiled(
+                    compiled,
+                    &self.catalog,
+                    catalog_table,
+                    prompt,
+                    start,
+                    end,
+                )?
+            } else {
+                let compiled = catalog_table.compile_hasher(&self.catalog)?;
+                let ids = host_prefill_rows_compiled(
+                    &compiled,
+                    &self.catalog,
+                    catalog_table,
+                    prompt,
+                    start,
+                    end,
+                )?;
+                self.compiled_hashers.push((table.layer, compiled));
+                ids
+            };
             if ids.len() != live_rows {
                 bail!(
                     "Engram layer {} lookahead hashed {} row(s) for {live_tokens} token(s); \
@@ -1516,7 +2127,7 @@ impl MailboxDelivery {
                         rows: *live_rows,
                         generation: 0,
                         frame: 0,
-                        cancel_generation: table.cancel_generation.load(Ordering::Acquire),
+                        cancel_generation: table.prefetch.cancel.load(Ordering::Acquire),
                         ids: Some(ids),
                         prefetch: Some(PrefetchJob {
                             slot: Arc::clone(&table.prefetch),
@@ -1567,6 +2178,8 @@ impl MailboxDelivery {
                     stream: table.stream,
                     event: table.event,
                     layer: table.layer,
+                    sm_copy: None,
+                    staging_dev: None,
                 };
                 enqueue_frame_copy(
                     &transfer,
@@ -1584,9 +2197,6 @@ impl MailboxDelivery {
 
     /// The device-independent half of [`Self::complete_prefetch`].
     ///
-    /// The per-table HtoD enqueue is injected so the CPU test can run the
-    /// real success path (pending release, slot waits, frame arithmetic and
-    /// ticket push) without a CUDA context.
     fn complete_prefetch_with(
         &mut self,
         graph: &str,
@@ -1654,10 +2264,7 @@ impl MailboxDelivery {
             (generation, frame, consumer)
         };
         for ((table, rows), done) in self.tables.iter_mut().zip(&pending.rows).zip(&completed) {
-            table
-                .error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)[frame] = None;
+            table.error.clear(frame);
             if table.worker.as_ref().is_some_and(JoinHandle::is_finished) {
                 bail!(
                     "Engram layer {} mailbox worker exited; refusing to launch a graph whose \
@@ -1665,47 +2272,65 @@ impl MailboxDelivery {
                     table.layer
                 );
             }
-            let scale_offset = table.geometry.scale_offset;
-            let weight_bytes = table.geometry.weight_bytes(*rows);
-            let scale_bytes = table.geometry.scale_bytes(*rows);
-            // SAFETY: the prefetch buffer and every staging frame hold
-            // `row_capacity * (weight_row + scale_row)` bytes, and `rows` is
-            // the live row count the prefetch validated. `wait` above
-            // established that the worker finished writing the buffer and is
-            // not writing it again. The staging frame is this launch's frame
-            // from the two-frame cursor; its previous HtoD completed before
-            // this point because every Engram launch is followed by a
-            // `stream_sync` before the next launch (`serve/prefill.rs`,
-            // `serve/mtp.rs`), so no live copy is reading it. The buffer and
-            // frame regions do not overlap.
-            unsafe {
-                let buffer = table.prefetch.buffer as *const u8;
-                let staging = table.staging[frame].as_ptr() as *mut u8;
-                std::ptr::copy_nonoverlapping(buffer, staging, weight_bytes);
-                std::ptr::copy_nonoverlapping(
-                    buffer.add(scale_offset),
-                    staging.add(scale_offset),
-                    scale_bytes,
-                );
+            if let Some(prefetch_plane) = table.prefetch_plane.as_mut() {
+                // Zero-copy O(1) swap: `slot.wait` proved the worker finished
+                // writing `prefetch_plane` and cleared `armed`, and
+                // `table.staging[frame]` is idle because every Engram launch is
+                // followed by a `stream_sync` before the next launch
+                // (`serve/prefill.rs`, `serve/mtp.rs`). Publishing the swapped
+                // pointers (`Release`) before the next channel send keeps the
+                // worker and serving thread strictly synchronized with zero
+                // host memcpy.
+                std::mem::swap(&mut table.staging[frame], prefetch_plane);
+                table.staging_ptrs[frame]
+                    .store(table.staging[frame].as_ptr() as usize, Ordering::Release);
+                table
+                    .prefetch
+                    .buffer
+                    .store(prefetch_plane.as_ptr() as usize, Ordering::Release);
+            } else {
+                let scale_offset = table.geometry.scale_offset;
+                let weight_bytes = table.geometry.weight_bytes(*rows);
+                let scale_bytes = table.geometry.scale_bytes(*rows);
+                // SAFETY: the fallback prefetch buffer and every staging frame
+                // hold `row_capacity * (weight_row + scale_row)` bytes, and
+                // `rows` is the live row count the prefetch validated. `wait`
+                // above established that the worker finished writing the buffer
+                // and is not writing it again. The staging frame is idle after
+                // the previous launch's `stream_sync`, and the regions do not
+                // overlap.
+                unsafe {
+                    let buffer = table.prefetch.buffer.load(Ordering::Acquire) as *const u8;
+                    let staging = table.staging[frame].as_ptr() as *mut u8;
+                    std::ptr::copy_nonoverlapping(buffer, staging, weight_bytes);
+                    std::ptr::copy_nonoverlapping(
+                        buffer.add(scale_offset),
+                        staging.add(scale_offset),
+                        scale_bytes,
+                    );
+                }
             }
-            let stats = &table.stats[frame];
-            stats.gather_ns.store(done.gather_ns, Ordering::Relaxed);
-            stats
-                .gather_start_ns
-                .store(done.gather_start_ns, Ordering::Relaxed);
-            stats
-                .gather_end_ns
-                .store(done.gather_end_ns, Ordering::Relaxed);
-            stats.wait_ns.store(0, Ordering::Relaxed);
+            if trace_engram_enabled() {
+                let stats = &table.stats[frame];
+                stats.gather_ns.store(done.gather_ns, Ordering::Relaxed);
+                stats
+                    .gather_start_ns
+                    .store(done.gather_start_ns, Ordering::Relaxed);
+                stats
+                    .gather_end_ns
+                    .store(done.gather_end_ns, Ordering::Relaxed);
+                stats.wait_ns.store(0, Ordering::Relaxed);
+            }
             enqueue(&*table, generation, frame, consumer, *rows)?;
         }
         {
             let mut state = self.state.borrow_mut();
+            let graph_name = state.intern_graph(graph);
             state.pending_frame = Some(frame);
             state.tickets.push_back(Ticket {
                 generation,
                 frame,
-                graph: graph.to_string(),
+                graph: graph_name,
                 sequence,
                 tokens,
                 live_tokens,
@@ -1728,7 +2353,7 @@ impl MailboxDelivery {
         sequence: i64,
         tokens: usize,
         live_tokens: usize,
-        jobs: Vec<Option<Vec<i64>>>,
+        jobs: &mut [Option<Vec<i64>>],
     ) -> Result<Option<u32>> {
         if tokens == 0 {
             return Ok(None);
@@ -1754,21 +2379,38 @@ impl MailboxDelivery {
         // stream waiting for a job that was never sent. The capacity check is
         // on the packed extent (the hash grid's real bound); the upload is the
         // live prefix.
-        let rows: Vec<usize> = self
-            .tables
-            .iter()
-            .map(|table| {
+        const INLINE_TABLES: usize = 4;
+        let mut stack_rows = [0usize; INLINE_TABLES];
+        let mut heap_rows: Vec<usize> = Vec::new();
+        let rows: &[usize] = if self.tables.len() <= INLINE_TABLES {
+            for (dst, table) in stack_rows.iter_mut().zip(&self.tables) {
                 table
                     .geometry
                     .rows_for_tokens(tokens)
                     .with_context(|| format!("Engram layer {} launch", table.layer))?;
-                table
+                *dst = table
                     .geometry
                     .rows_for_tokens(live_tokens)
-                    .with_context(|| format!("Engram layer {} live prefix", table.layer))
-            })
-            .collect::<Result<_>>()?;
-        for (job, rows) in jobs.iter().zip(&rows) {
+                    .with_context(|| format!("Engram layer {} live prefix", table.layer))?;
+            }
+            &stack_rows[..self.tables.len()]
+        } else {
+            heap_rows.reserve(self.tables.len());
+            for table in &self.tables {
+                table
+                    .geometry
+                    .rows_for_tokens(tokens)
+                    .with_context(|| format!("Engram layer {} launch", table.layer))?;
+                heap_rows.push(
+                    table
+                        .geometry
+                        .rows_for_tokens(live_tokens)
+                        .with_context(|| format!("Engram layer {} live prefix", table.layer))?,
+                );
+            }
+            &heap_rows
+        };
+        for (job, rows) in jobs.iter().zip(rows) {
             if let Some(ids) = job {
                 if ids.len() != *rows {
                     bail!(
@@ -1778,6 +2420,14 @@ impl MailboxDelivery {
                 }
             }
         }
+        // Host-hashed lookahead can finish before launch. Captured jobs
+        // cannot: the graph itself publishes their row IDs. Choose the engine
+        // before ANY table queues a wait for this generation.
+        let sm_copy = if jobs.iter().any(Option::is_none) {
+            s.cuda.prepare_mailbox_copy(graph)?
+        } else {
+            None
+        };
         // The ring's sequence word is shared by every launch. The previous
         // worker must have copied its ids before this launch clears it.
         if let Some(previous) = self.state.borrow().last_armed {
@@ -1799,14 +2449,12 @@ impl MailboxDelivery {
             let consumer = state.last_consumer.map(|frame| self.consumer[frame]);
             (generation, frame, consumer)
         };
-        for ((table, rows), ids) in self.tables.iter_mut().zip(&rows).zip(jobs) {
+        for ((table, rows), slot) in self.tables.iter_mut().zip(rows).zip(jobs.iter_mut()) {
+            let ids = slot.take();
             // A late error belongs to an older launch and must not fail this
             // one. Only this frame is cleared: the other frame may still hold
             // the outstanding launch's failure for `finish`.
-            table
-                .error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)[frame] = None;
+            table.error.clear(frame);
             if table.worker.as_ref().is_some_and(JoinHandle::is_finished) {
                 bail!(
                     "Engram layer {} mailbox worker exited; refusing to launch a graph whose \
@@ -1839,14 +2487,21 @@ impl MailboxDelivery {
                 .map_err(|_| {
                     anyhow::anyhow!("Engram layer {} mailbox worker is gone", table.layer)
                 })?;
-            let staging_flag = table.staging_flag[frame]
-                .device_ptr()
-                .with_context(|| format!("Engram layer {} staging flag alias", table.layer))?;
+            let staging_flag = table.staging_flag_dev[frame];
+            let staging_dev = if sm_copy.is_some() {
+                Some(table.staging[frame].device_ptr().with_context(|| {
+                    format!("Engram layer {} staging plane {frame} alias", table.layer)
+                })?)
+            } else {
+                None
+            };
             let transfer = CudaFrameTransfer {
                 cuda: &s.cuda,
                 stream: table.stream,
                 event: table.event,
                 layer: table.layer,
+                sm_copy,
+                staging_dev,
             };
             // The worker fills this frame while the copy is queued; the
             // staging wait inside the enqueue is what makes the bytes final.
@@ -1862,12 +2517,13 @@ impl MailboxDelivery {
             )?;
         }
         let mut state = self.state.borrow_mut();
+        let graph_name = state.intern_graph(graph);
         state.last_armed = Some(generation);
         state.pending_frame = Some(frame);
         state.tickets.push_back(Ticket {
             generation,
             frame,
-            graph: graph.to_string(),
+            graph: graph_name,
             sequence,
             tokens,
             live_tokens,
@@ -1878,11 +2534,7 @@ impl MailboxDelivery {
         Ok(Some(generation))
     }
 
-    /// Own the ticket `begin` armed for this launch.
     ///
-    /// The guard is the launch record's property, so an exit path that drops
-    /// the record without a `finish` aborts the delivery and cannot leave the
-    /// ticket at the FIFO head for the next request.
     pub(crate) fn guard(&self, generation: u32) -> EngramTicketGuard {
         EngramTicketGuard {
             state: std::rc::Rc::clone(&self.state),
@@ -1909,9 +2561,11 @@ impl MailboxDelivery {
             .with_context(|| format!("Engram consumer event {frame}"))?;
         let mut state = self.state.borrow_mut();
         state.last_consumer = Some(frame);
-        let launch_ns = engram_now_ns();
-        if let Some(ticket) = state.tickets.iter_mut().rev().find(|t| t.frame == frame) {
-            ticket.launch_ns = launch_ns;
+        if trace_engram_enabled() {
+            let launch_ns = engram_now_ns();
+            if let Some(ticket) = state.tickets.iter_mut().rev().find(|t| t.frame == frame) {
+                ticket.launch_ns = launch_ns;
+            }
         }
         Ok(())
     }
@@ -1923,15 +2577,24 @@ impl MailboxDelivery {
     /// that never publishes still sets the word on its cancellation path, but a
     /// dead thread must fail the request rather than hang the serving loop.
     fn wait_for_ring_consumed(&self, generation: u32) -> Result<()> {
-        let deadline = Instant::now() + MAILBOX_TIMEOUT;
+        let want = u64::from(generation);
+        let mut deadline: Option<Instant> = None;
         for table in &self.tables {
-            while table.ring_consumed.load(Ordering::Acquire) != u64::from(generation) {
-                if Instant::now() > deadline {
-                    bail!(
-                        "Engram layer {} mailbox did not consume generation {generation} in \
-                         time",
-                        table.layer
-                    );
+            if table.ring_consumed.load(Ordering::Acquire) == want {
+                continue;
+            }
+            let mut spins = 0u32;
+            while table.ring_consumed.load(Ordering::Acquire) != want {
+                spins = spins.wrapping_add(1);
+                if spins & 63 == 0 {
+                    let dl = *deadline.get_or_insert_with(|| Instant::now() + MAILBOX_TIMEOUT);
+                    if Instant::now() > dl {
+                        bail!(
+                            "Engram layer {} mailbox did not consume generation {generation} in \
+                             time",
+                            table.layer
+                        );
+                    }
                 }
                 std::hint::spin_loop();
             }
@@ -1947,6 +2610,7 @@ impl MailboxDelivery {
         let Some(ticket) = self.state.borrow_mut().tickets.pop_front() else {
             return Ok(());
         };
+        let trace = trace_engram_enabled() && ticket.tokens > 0;
         let mut failure = None;
         let mut gather_ns = 0u64;
         let mut wait_ns = 0u64;
@@ -1962,24 +2626,26 @@ impl MailboxDelivery {
                     format!("Engram layer {}: {}", table.layer, Failure::WorkerGone)
                 });
             }
-            gather_ns = gather_ns.max(
-                table.stats[ticket.frame]
-                    .gather_ns
-                    .swap(0, Ordering::Relaxed),
-            );
-            wait_ns = wait_ns.max(table.stats[ticket.frame].wait_ns.swap(0, Ordering::Relaxed));
-            gather_start_ns = gather_start_ns.max(
-                table.stats[ticket.frame]
-                    .gather_start_ns
-                    .swap(0, Ordering::Relaxed),
-            );
-            gather_end_ns = gather_end_ns.max(
-                table.stats[ticket.frame]
-                    .gather_end_ns
-                    .swap(0, Ordering::Relaxed),
-            );
+            if trace {
+                gather_ns = gather_ns.max(
+                    table.stats[ticket.frame]
+                        .gather_ns
+                        .swap(0, Ordering::Relaxed),
+                );
+                wait_ns = wait_ns.max(table.stats[ticket.frame].wait_ns.swap(0, Ordering::Relaxed));
+                gather_start_ns = gather_start_ns.max(
+                    table.stats[ticket.frame]
+                        .gather_start_ns
+                        .swap(0, Ordering::Relaxed),
+                );
+                gather_end_ns = gather_end_ns.max(
+                    table.stats[ticket.frame]
+                        .gather_end_ns
+                        .swap(0, Ordering::Relaxed),
+                );
+            }
         }
-        if std::env::var("EMBER_TRACE_ENGRAM").is_ok() && ticket.tokens > 0 {
+        if trace {
             // `gather_before_launch_us` is the overlap the lookahead bought:
             // positive when the gather had finished this many µs before its own
             // launch, negative when its window started before the gather did
@@ -2017,13 +2683,6 @@ impl MailboxDelivery {
 
     /// Wait for every queued operation on the per-table transfer streams.
     ///
-    /// The acceptance dump reads the compact planes these streams write. The
-    /// prefill lookahead arms the next rung's HtoD while the current graph
-    /// runs, on a `CU_STREAM_NON_BLOCKING` stream; the dump's synchronous
-    /// `cuMemcpyDtoH` on the legacy stream is not ordered against it, so a
-    /// window can mix rung k and rung k+1. The sole caller is
-    /// `Serving::dump_logits`, behind `EMBER_SERVE_LOGITS_DUMP`: the serving
-    /// path never waits here.
     pub(crate) fn sync_transfer_streams(&self) -> Result<()> {
         let Some(cuda) = &self.cuda else {
             return Ok(());
@@ -2039,20 +2698,14 @@ impl MailboxDelivery {
     /// staging plane and publishes the generation, so `cuStreamWaitValue32`
     /// returns and no stream is left waiting on a graph that never ran.
     pub(crate) fn abort(&mut self) {
-        (self.abort)();
+        if crate::serve::shutdown::requested() || self.staging_unproven() {
+            self.abort_at_stop();
+        } else {
+            (self.abort)();
+        }
     }
 
-    /// The stop disposition of [`Self::abort`]: cancel every worker and clear
-    /// the armed tickets, but do not wait on the transfer streams.
     ///
-    /// `abort`'s `cuStreamSynchronize` per table ends when the worker publishes
-    /// its generation, and a worker parked in row-gather I/O can take longer
-    /// than the 10 s drain bound. So the rank takes the ledger-clear half and
-    /// reaches its drain. It frees nothing, and the staging planes it leaves
-    /// with a possibly-live copy are **not** safe to free: the stop form marks
-    /// the delivery [`Self::staging_unproven`], and the owner leaks it instead
-    /// of letting `Drop` free `MailboxTable.staging` / `staging_flag` under a
-    /// queued `cuMemcpyHtoDAsync`.
     pub(crate) fn abort_at_stop(&mut self) {
         (self.abort_stop)();
     }
@@ -2060,11 +2713,6 @@ impl MailboxDelivery {
     /// Whether a stop-form abort ran, i.e. whether a queued H2D may still read
     /// this delivery's staging planes.
     ///
-    /// The owner must then leak the delivery: dropping it frees
-    /// `MailboxTable.staging` / `staging_flag` (`Pinned::drop` ->
-    /// `cuMemFreeHost`) and destroys the consumer events, and the transfer
-    /// streams were never waited on. Monotonic, so a later
-    /// synced abort cannot make an unproven copy safe to free.
     pub(crate) fn staging_unproven(&self) -> bool {
         self.unproven.get()
     }
@@ -2076,18 +2724,15 @@ impl MailboxDelivery {
             .borrow()
             .tickets
             .front()
-            .map(|ticket| ticket.graph.clone())
+            .map(|ticket| ticket.graph.to_string())
     }
 
-    /// Arm one ticket without a package, table or CUDA context.
     ///
-    /// The launch-record tests use this to model a launch that armed a ticket
-    /// and was then abandoned; the ledger and the guard are the production
-    /// ones, only the transfer work is absent.
     #[cfg(test)]
     pub(crate) fn arm_for_test(&mut self, graph: &str) -> EngramTicketGuard {
         let generation = {
             let mut state = self.state.borrow_mut();
+            let graph_name = state.intern_graph(graph);
             state.generation = state.generation.wrapping_add(1);
             if state.generation == 0 {
                 state.generation = 1;
@@ -2098,7 +2743,7 @@ impl MailboxDelivery {
             state.tickets.push_back(Ticket {
                 generation,
                 frame,
-                graph: graph.to_string(),
+                graph: graph_name,
                 sequence: 1,
                 tokens: 1,
                 live_tokens: 1,
@@ -2117,12 +2762,6 @@ impl MailboxDelivery {
         Self::ledger_only_for_test(None)
     }
 
-    /// The same ledger-only delivery, holding a strong reference the test keeps
-    /// a clone of. It survives exactly while the owner **leaked** the delivery
-    /// instead of dropping it, i.e. while the `MailboxTable` staging planes it
-    /// owns were not freed. `Pinned` needs a device, so a CPU test cannot
-    /// allocate a real plane; this witnesses the free those planes depend on
-    /// .
     #[cfg(test)]
     pub(crate) fn witnessed_for_test(witness: std::rc::Rc<()>) -> Self {
         Self::ledger_only_for_test(Some(witness))
@@ -2162,12 +2801,15 @@ impl MailboxDelivery {
                 compressed_vocabulary: 0,
                 tables: Vec::new(),
             },
+            compiled_hashers: Vec::new(),
             state,
             prefetch_generation: 0,
             abort,
             abort_stop,
             unproven,
             leak_row_sources: Arc::new(AtomicBool::new(false)),
+            gather: Arc::default(),
+            graph_rows_cache: std::cell::RefCell::new(Vec::new()),
             consumer: [0u64; STAGING_FRAMES],
             cuda: None,
             drop_witness,
@@ -2222,18 +2864,13 @@ impl MailboxDelivery {
     /// channel at once, and one inside a row gather sees the cancel at its next
     /// `STAGE_CHUNK_BYTES` chunk (`ember_core::engram::RowSource::stage_until`).
     ///
-    /// Joining is not optional at a stop. A worker this delivery leaked but did
-    /// not join stays alive past `main`'s `_exit(0)`, and `exit_group` waits for
-    /// it: a gather inside an uninterruptible read holds the process open after
-    /// the drain bound has already been proven, which is exactly the shape of
-    /// the receipt (exit 0, no forced-130 line, 26.26 s SIGINT→exit).
     fn disarm_workers(&mut self) {
         // A launch guard may outlive this delivery (the launch record is a
         // later field). Clear the ledger first so its Drop has nothing to
         // abort against a context that is going away.
         self.state.borrow_mut().tickets.clear();
         for table in &mut self.tables {
-            table.cancel_generation.fetch_add(1, Ordering::AcqRel);
+            cancel_jobs(&table.cancel_generation, &table.prefetch, true);
             table.sender.take();
             if let Some(worker) = table.worker.take() {
                 let _ = worker.join();
@@ -2250,20 +2887,7 @@ impl MailboxDelivery {
 
     /// The stop form of the worker teardown: join the threads, free nothing.
     ///
-    /// `Drop`'s plane frees are what a stop may not run: the
-    /// stop abort skipped the transfer-stream sync, so a queued H2D may still
-    /// read `MailboxTable.staging`. The owner therefore still `mem::forget`s
-    /// this delivery after this call. What it must not leave behind is the
-    /// thread: `exit_group` waits for a live worker after `_exit(0)`, which is
-    /// where the leak put the mailbox workers.
     ///
-    /// The join also runs the worker's `RowSource` destructor, which unmaps its
-    /// table's read-only Engram weight plane. That unmap is the stop's remaining
-    /// 4.8-9.8 s in the receipt: the mapping is process
-    /// state and `_exit(0)` reclaims it anyway, so this arm sets
-    /// [`Self::leak_row_sources`] first and every worker forgets its source
-    /// instead of dropping it. The join is then bounded by the cancelled 4 MiB
-    /// gather chunk, not by the plane's page count.
     ///
     /// Both callers of this form (`Serving`'s stop arm and its abandoned-launch
     /// arm) drop the delivery only when the rank is leaving, so the leak has no
@@ -2274,27 +2898,130 @@ impl MailboxDelivery {
     }
 }
 
+/// Number of log2 `job.rows` buckets tracked by [`WaitPredictor`].
+const WAIT_BUCKETS: usize = 16;
+/// Rolling sample window per bucket for tracking the device-publication floor.
+const WAIT_HISTORY: usize = 16;
+/// Initial tight spin catching immediate host/test publications.
+const INITIAL_SPIN: Duration = Duration::from_micros(32);
+/// Wake this far ahead of the rolling minimum publication time so normal
+/// round-to-round speedup still lands inside the spin window without oversleeping.
+const SPIN_LEAD: Duration = Duration::from_micros(120);
+/// Minimum and maximum tight-spin window after waking ahead of the predicted
+/// publication before falling back to short slack-free sleeps.
+const MIN_PREDICTED_SPIN: Duration = Duration::from_micros(250);
+const MAX_PREDICTED_SPIN: Duration = Duration::from_micros(600);
+/// Minimum sleep duration worth a kernel timer syscall; shorter waits spin.
+const MIN_SLEEP_THRESHOLD: Duration = Duration::from_micros(15);
+/// Cap any single sleep chunk so cancellation and `ring_timeout` are observed
+/// promptly even during multi-second prefill chunks.
+const MAX_SLEEP_CHUNK: Duration = Duration::from_micros(500);
+/// Slack-free fallback polling interval for cold or outlier waits.
+const FALLBACK_SLEEP: Duration = Duration::from_micros(10);
+/// Coarser fallback interval once a wait exceeds `LONG_WAIT_THRESHOLD`.
+const LONG_WAIT_THRESHOLD: Duration = Duration::from_millis(10);
+const LONG_FALLBACK_SLEEP: Duration = Duration::from_micros(50);
+
+#[derive(Default)]
+struct WaitBucket {
+    samples_ns: [u64; WAIT_HISTORY],
+    next: u8,
+    len: u8,
+}
+
+impl WaitBucket {
+    fn record(&mut self, wait_ns: u64) {
+        self.samples_ns[usize::from(self.next)] = wait_ns;
+        self.next = (self.next + 1) % WAIT_HISTORY as u8;
+        self.len = self.len.saturating_add(1).min(WAIT_HISTORY as u8);
+    }
+
+    /// Returns `(wake_at, spin_until)` for the next round in this bucket.
+    /// Sleeping until `wake_at` and spinning through `spin_until` catches the
+    /// GPU's `ring_flag` release store in sub-microsecond latency while keeping
+    /// CPU usage near zero during the preceding device work.
+    fn spin_window(&self) -> Option<(Duration, Duration)> {
+        let len = usize::from(self.len);
+        if len == 0 {
+            return None;
+        }
+        let mut min_ns = u64::MAX;
+        let mut max_ns = 0u64;
+        for &ns in &self.samples_ns[..len] {
+            min_ns = min_ns.min(ns);
+            max_ns = max_ns.max(ns);
+        }
+        let min_dur = Duration::from_nanos(min_ns);
+        let spread = Duration::from_nanos(max_ns.saturating_sub(min_ns));
+        let wake_at = min_dur.saturating_sub(SPIN_LEAD);
+        let spin_len = (spread + MIN_PREDICTED_SPIN).clamp(MIN_PREDICTED_SPIN, MAX_PREDICTED_SPIN);
+        Some((wake_at, wake_at.saturating_add(spin_len)))
+    }
+}
+
+/// Worker-local rolling-minimum predictor of device-to-host ring publication
+/// time, keyed by log2 bucket of `job.rows` (separating C=1 decode, C=32
+/// decode, and prefill chunks).
+#[derive(Default)]
+struct WaitPredictor {
+    buckets: [WaitBucket; WAIT_BUCKETS],
+}
+
+impl WaitPredictor {
+    #[inline]
+    fn bucket(rows: usize) -> usize {
+        let bits = usize::BITS - rows.max(1).leading_zeros();
+        bits.min((WAIT_BUCKETS - 1) as u32) as usize
+    }
+
+    fn spin_window(&self, rows: usize) -> Option<(Duration, Duration)> {
+        self.buckets[Self::bucket(rows)].spin_window()
+    }
+
+    fn record(&mut self, rows: usize, wait_ns: u64) {
+        self.buckets[Self::bucket(rows)].record(wait_ns);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tighten_worker_timer_slack() {
+    // Lower this mailbox worker thread's kernel timer slack from Linux's 50 us
+    // default to 1 ns so predictive and fallback sleeps do not add 50-100 us of
+    // wakeup stall while the GPU graph waits on this table's readiness event.
+    // SAFETY: `PR_SET_TIMERSLACK` accepts one scalar nanosecond slack value on
+    // the calling thread and takes no pointer arguments.
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong, 0, 0, 0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tighten_worker_timer_slack() {}
+
 /// The worker half: no CUDA calls, only the mapped ring, the source and the
 /// pinned staging frames.
 fn worker_loop(
     mut source: ember_core::engram::RowSource,
     mut setup: WorkerSetup,
-    receiver: std::sync::mpsc::Receiver<Job>,
+    receiver: JobReceiver,
     cancel_generation: Arc<AtomicU64>,
     leak_row_source: Arc<AtomicBool>,
 ) {
+    tighten_worker_timer_slack();
     // A panic outside the per-job guard must still release the device: the
     // graph is waiting on this table's event, so a dead worker that stays
     // silent would hang the serving stream.
     let release = UnwindRelease {
         geometry: setup.geometry,
         staging_flag: setup.staging_flag,
-        staging: setup.staging,
+        staging: Arc::clone(&setup.staging),
         error: Arc::clone(&setup.error),
         ring_consumed: Arc::clone(&setup.ring_consumed),
         current: std::cell::Cell::new(None),
     };
-    while let Ok(job) = receiver.recv() {
+    let mut ring_scratch: Vec<i64> = Vec::new();
+    let mut wait_predictor = WaitPredictor::default();
+    while let Some(job) = receiver.recv() {
         // A host prefetch orders no device work: it fills the table's lookahead
         // buffer and publishes the result on its slot. The unwind guard only
         // knows staged frames, so a prefetch job leaves it unarmed.
@@ -2305,14 +3032,23 @@ fn worker_loop(
             Some((job.frame, job.generation))
         });
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            process_job(&mut source, &mut setup, &job, &cancel_generation)
+            process_job_with_state(
+                &mut source,
+                &mut setup,
+                &job,
+                &cancel_generation,
+                &mut ring_scratch,
+                &mut wait_predictor,
+                true,
+            )
         }));
+        release.current.set(None);
         if let Some(prefetch) = prefetch {
             // `process_job` publishes a successful gather itself (it has the
             // timing); a failure or a panic is published here (or by the
             // unwind guard) with no bytes anyone may read.
             let failure = match outcome {
-                Ok(Ok(())) => None,
+                Ok(Ok(_)) => None,
                 Ok(Err(failure)) => Some(failure),
                 Err(payload) => Some(Failure::Panicked(panic_message(payload.as_ref()))),
             };
@@ -2328,36 +3064,43 @@ fn worker_loop(
             }
             continue;
         }
-        // Publish the ring consumption even on a timeout/cancel: `begin` waits
-        // on this word before it clears the shared sequence word for the next
-        // launch, and a failed launch must not deadlock the next admission.
-        setup
-            .ring_consumed
-            .store(u64::from(job.generation), Ordering::Release);
         match outcome {
-            Ok(Ok(())) => {}
+            Ok(Ok(true)) => {
+                // Both `ring_consumed` and `staging_flag` were already
+                // published on the fast success path inside
+                // `process_job_with_state` before histogram accounting.
+            }
+            Ok(Ok(false)) => {
+                // `ring_consumed` was published before gathering; publish the
+                // staging flag now (trace mode wrote per-frame stats first).
+                signal(setup.staging_flag[job.frame], job.generation);
+            }
             Ok(Err(failure)) => {
+                // Publish the ring consumption even on a timeout/cancel: `begin`
+                // waits on this word before clearing the shared sequence word
+                // for the next launch, and a failed launch must not deadlock
+                // the next admission.
+                setup
+                    .ring_consumed
+                    .store(u64::from(job.generation), Ordering::Release);
                 zero_staging(&setup.geometry, &setup.staging, job.frame, job.rows);
                 record_failure(&setup.error, job.frame, failure);
+                signal(setup.staging_flag[job.frame], job.generation);
             }
             Err(payload) => {
+                setup
+                    .ring_consumed
+                    .store(u64::from(job.generation), Ordering::Release);
                 zero_staging(&setup.geometry, &setup.staging, job.frame, job.rows);
                 record_failure(
                     &setup.error,
                     job.frame,
                     Failure::Panicked(panic_message(payload.as_ref())),
                 );
+                signal(setup.staging_flag[job.frame], job.generation);
             }
         }
-        signal(setup.staging_flag[job.frame], job.generation);
     }
-    // A stop's join must not unmap this table's Engram weight plane: the
-    // mapping is process-wide and `_exit(0)` reclaims it without this thread
-    // walking it, while `munmap` of the 183.11 GiB mapped set was the 4.8-9.8 s
-    // between `[ STOP ] Rank.` and `[ STOP ] Exit.` in the receipt
-    // . The source is the only owner of its `Arc<MappedPlane>`,
-    // so forgetting it here is the whole leak; the resident scales go with it.
-    // A normal close still drops the source and unmaps the plane.
     if leak_row_source.load(Ordering::Acquire) {
         std::mem::forget(source);
     }
@@ -2368,17 +3111,18 @@ fn worker_loop(
 /// `rows * (w + s)` clear would miss the scales' region.
 fn zero_staging(
     geometry: &MailboxGeometry,
-    staging: &[usize; STAGING_FRAMES],
+    staging: &[AtomicUsize; STAGING_FRAMES],
     frame: usize,
     rows: usize,
 ) {
     let rows = rows.min(geometry.row_capacity);
+    let ptr = staging[frame].load(Ordering::Acquire) as *mut u8;
     // SAFETY: both regions are inside the frame's staging plane, whose size is
     // `row_capacity * (weight_row + scale_row)` and whose `rows <= capacity`.
     unsafe {
-        std::ptr::write_bytes(staging[frame] as *mut u8, 0, geometry.weight_bytes(rows));
+        std::ptr::write_bytes(ptr, 0, geometry.weight_bytes(rows));
         std::ptr::write_bytes(
-            (staging[frame] as *mut u8).add(geometry.scale_offset),
+            ptr.add(geometry.scale_offset),
             0,
             geometry.scale_bytes(rows),
         );
@@ -2388,27 +3132,83 @@ fn zero_staging(
 /// Run one job: wait for the device sequence, read its live compact hash ids
 /// and fill the frame. Errors leave the frame to the caller's zero-fill; only
 /// a complete gather copies bytes.
+#[cfg(test)]
 fn process_job(
     source: &mut ember_core::engram::RowSource,
     setup: &mut WorkerSetup,
     job: &Job,
     cancel_generation: &AtomicU64,
 ) -> std::result::Result<(), Failure> {
+    let mut ring_scratch = Vec::new();
+    process_job_with_scratch(source, setup, job, cancel_generation, &mut ring_scratch)
+}
+
+#[cfg(test)]
+fn process_job_with_scratch(
+    source: &mut ember_core::engram::RowSource,
+    setup: &mut WorkerSetup,
+    job: &Job,
+    cancel_generation: &AtomicU64,
+    ring_scratch: &mut Vec<i64>,
+) -> std::result::Result<(), Failure> {
+    let mut wait_predictor = WaitPredictor::default();
+    process_job_with_state(
+        source,
+        setup,
+        job,
+        cancel_generation,
+        ring_scratch,
+        &mut wait_predictor,
+        false,
+    )
+    .map(|_| ())
+}
+
+/// [`process_job`] reusing a worker-owned `ring_scratch` buffer so captured
+/// mailbox launches never allocate or free a per-launch `Vec<i64>` (up to
+/// 1.57 MiB per prefill chunk) and bulk-copy the published ring slice after
+/// synchronizing with the device's Acquire flag.
+///
+/// When `signal_early` is `true` and the job is a non-prefetch, non-trace
+/// captured gather, publishes `setup.staging_flag[job.frame]` immediately after
+/// `stage_ids_parallel_into` finishes writing the staging frame and returns
+/// `Ok(true)`, so histogram accounting overlaps with the GPU transfer instead
+/// of delaying it.
+fn process_job_with_state(
+    source: &mut ember_core::engram::RowSource,
+    setup: &mut WorkerSetup,
+    job: &Job,
+    cancel_generation: &AtomicU64,
+    ring_scratch: &mut Vec<i64>,
+    wait_predictor: &mut WaitPredictor,
+    signal_early: bool,
+) -> std::result::Result<bool, Failure> {
     let staged_frame = job.prefetch.is_none().then_some(job.frame);
-    // A job is cancelled only when the table's generation has moved past the
-    // value it recorded at enqueue. An abort before the enqueue leaves this
-    // job's value equal to the current word, so it is served.
-    let cancelled = || cancel_generation.load(Ordering::Acquire) != job.cancel_generation;
-    if job.prefetch.is_some() && setup.prefetch.is_empty() {
-        return Err(Failure::Gather(
-            "Engram host prefetch job arrived with no lookahead buffer".to_string(),
-        ));
+    // A job is cancelled only when its word has moved past the value it
+    // recorded at enqueue. An abort before the enqueue leaves this job's value
+    // equal to the current word, so it is served. A deferred gather reads its
+    // slot's word, which only a stop moves ([`cancel_jobs`]).
+    let word = job
+        .prefetch
+        .as_ref()
+        .map_or(cancel_generation, |prefetch| &prefetch.slot.cancel);
+    let cancelled = || word.load(Ordering::Acquire) != job.cancel_generation;
+    let prefetch_ptr = job
+        .prefetch
+        .as_ref()
+        .map(|prefetch| prefetch.slot.buffer.load(Ordering::Acquire));
+    if let Some(ptr) = prefetch_ptr {
+        if ptr == 0 && setup.prefetch.is_empty() {
+            return Err(Failure::Gather(
+                "Engram host prefetch job arrived with no lookahead buffer".to_string(),
+            ));
+        }
     }
     // A lookahead carries its own ids; the captured mailbox reads the device's
     // after the graph publishes its sequence. Borrow the host ids where they
-    // exist: a 196,608-row window's ids are 1.5 MiB, and copying them per job
-    // is work the gather does not need.
-    let ids: std::borrow::Cow<'_, [i64]> = if let Some(ids) = &job.ids {
+    // exist, or bulk-copy the mapped ring into the worker's persistent
+    // `ring_scratch` buffer with zero per-launch heap allocation.
+    let ids: &[i64] = if let Some(ids) = &job.ids {
         // The host hashed this window from the chunk's known tokens, so the
         // worker does not wait for the graph to publish a sequence it will
         // never read. The word is still marked consumed: the next mailbox
@@ -2416,12 +3216,20 @@ fn process_job(
         // worker has finished with it, whether that worker read the ring or
         // the host's ids.
         if let Some(frame) = staged_frame {
-            setup.stats[frame].wait_ns.store(0, Ordering::Relaxed);
+            if trace_engram_enabled() {
+                setup.stats[frame].wait_ns.store(0, Ordering::Relaxed);
+            }
             setup
                 .ring_consumed
                 .store(u64::from(job.generation), Ordering::Release);
         }
-        std::borrow::Cow::Borrowed(ids)
+        if job.rows > setup.geometry.row_capacity {
+            return Err(Failure::Gather(format!(
+                "Engram layer {} job has {} compact rows; the staging capacity is {}",
+                setup.layer, job.rows, setup.geometry.row_capacity
+            )));
+        }
+        ids.as_slice()
     } else {
         if job.prefetch.is_some() {
             return Err(Failure::Gather(
@@ -2433,22 +3241,73 @@ fn process_job(
         // the graph stores the ring flag with release semantics and the worker
         // reads it with acquire.
         let flag = unsafe { AtomicI64::from_ptr(setup.ring_flag as *mut i64) };
+        let predicted = wait_predictor.spin_window(job.rows);
         let mut timed_out = false;
+        let mut spins = 0u32;
         while flag.load(Ordering::Acquire) != job.sequence {
+            spins = spins.wrapping_add(1);
+            if spins & 63 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
             if cancelled() {
                 timed_out = true;
                 break;
             }
-            if begin.elapsed() > MAILBOX_TIMEOUT {
+            let elapsed = begin.elapsed();
+            #[cfg(test)]
+            let elapsed = match &setup.expire_ring_generation {
+                Some(expired) if expired.load(Ordering::Acquire) == u64::from(job.generation) => {
+                    Duration::MAX
+                }
+                Some(_) => {
+                    assert!(
+                        elapsed <= setup.ring_timeout,
+                        "test driver neither published nor expired sequence {}",
+                        job.sequence
+                    );
+                    elapsed
+                }
+                None => elapsed,
+            };
+            if elapsed > setup.ring_timeout {
                 timed_out = true;
                 break;
             }
-            std::hint::spin_loop();
+            let sleep_dur = if elapsed < INITIAL_SPIN {
+                None
+            } else if let Some((wake_at, spin_until)) = predicted {
+                if elapsed < wake_at {
+                    let until_wake = wake_at.saturating_sub(elapsed);
+                    (until_wake >= MIN_SLEEP_THRESHOLD).then(|| until_wake.min(MAX_SLEEP_CHUNK))
+                } else if elapsed < spin_until {
+                    None
+                } else if elapsed >= LONG_WAIT_THRESHOLD {
+                    Some(LONG_FALLBACK_SLEEP)
+                } else {
+                    Some(FALLBACK_SLEEP)
+                }
+            } else if elapsed >= LONG_WAIT_THRESHOLD {
+                Some(LONG_FALLBACK_SLEEP)
+            } else {
+                Some(FALLBACK_SLEEP)
+            };
+            if let Some(dur) = sleep_dur {
+                // A device store cannot wake a host futex. Sleep with tight
+                // timer slack until the predicted publication window opens.
+                let rem_timeout = setup.ring_timeout.saturating_sub(elapsed);
+                let bounded = dur.min(rem_timeout.max(Duration::from_micros(1)));
+                std::thread::sleep(bounded);
+            } else {
+                std::hint::spin_loop();
+            }
         }
-        setup.stats[job.frame].wait_ns.store(
-            u64::try_from(begin.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        let wait_ns = u64::try_from(begin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if trace_engram_enabled() {
+            setup.stats[job.frame]
+                .wait_ns
+                .store(wait_ns, Ordering::Relaxed);
+        }
         if timed_out {
             return Err(if cancelled() {
                 Failure::Cancelled
@@ -2458,20 +3317,33 @@ fn process_job(
                 }
             });
         }
-        // SAFETY: `process_job` was called with `job.rows <= row_capacity`
-        // (the caller checks it), and `row_capacity` is at most
-        // `ring_words - 1`, so `index` addresses an in-bounds i64 word of
-        // the mapped-host ring. `resolve` checked the ring's start
-        // alignment; the device wrote these words and the acquire flag
-        // read above orders them.
-        let ring_ids: Vec<i64> = (0..job.rows)
-            .map(|index| {
-                // SAFETY: as above: `index < job.rows <= row_capacity <=
-                // ring_words - 1`, inside the mapped-host ring.
-                unsafe { AtomicI64::from_ptr((setup.ring as *mut i64).add(index)) }
-                    .load(Ordering::Relaxed)
-            })
-            .collect();
+        wait_predictor.record(job.rows, wait_ns);
+        if job.rows > setup.geometry.row_capacity {
+            return Err(Failure::Gather(format!(
+                "Engram layer {} job has {} compact rows; the staging capacity is {}",
+                setup.layer, job.rows, setup.geometry.row_capacity
+            )));
+        }
+        ring_scratch.clear();
+        if job.rows > 0 {
+            ring_scratch.reserve(job.rows);
+            // SAFETY: `job.rows <= setup.geometry.row_capacity <= ring_words - 1`
+            // was just checked above and `resolve` verified `setup.ring`'s
+            // alignment to `i64`. The device finished writing `ring[0..job.rows]`
+            // before its Release store to `ring_flag` synchronized with the
+            // Acquire load above, and no writer may touch `ring` until
+            // `ring_consumed.store(..., Release)` below. `ring_scratch` is
+            // exclusively owned with capacity >= `job.rows` and does not overlap
+            // the mapped-host ring.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    setup.ring as *const i64,
+                    ring_scratch.as_mut_ptr(),
+                    job.rows,
+                );
+                ring_scratch.set_len(job.rows);
+            }
+        }
         // The ids are the only state this launch shares with the next one
         // through the ring; let `begin` clear the sequence word now. A
         // zero-row launch has nothing to copy and still reaches this point
@@ -2479,14 +3351,8 @@ fn process_job(
         setup
             .ring_consumed
             .store(u64::from(job.generation), Ordering::Release);
-        std::borrow::Cow::Owned(ring_ids)
+        ring_scratch.as_slice()
     };
-    if job.rows > setup.geometry.row_capacity {
-        return Err(Failure::Gather(format!(
-            "Engram layer {} job has {} compact rows; the staging capacity is {}",
-            setup.layer, job.rows, setup.geometry.row_capacity
-        )));
-    }
     let expected_weights = setup.geometry.weight_bytes(job.rows);
     let expected_scales = setup.geometry.scale_bytes(job.rows);
     let scale_offset = setup.geometry.scale_offset;
@@ -2496,36 +3362,32 @@ fn process_job(
     // The two regions (`0..weights` and `scale_offset..+scales`) do not overlap
     // because `scale_offset == row_capacity * weight_row >= expected_weights`.
     let (weight_dst, scale_dst) = unsafe {
-        // SAFETY: the prefetch buffer is owned exclusively by this worker
-        // (`&mut WorkerSetup`), and the staging frames are pinned allocations
-        // the serving thread only reads after the staging flag publishes this
-        // generation.
-        let base = if job.prefetch.is_some() {
-            setup.prefetch.as_mut_ptr()
+        // SAFETY: when `prefetch_ptr` is `Some`, it points either to the
+        // table's pinned `prefetch_plane` (exclusive to the worker while this
+        // generation is armed) or to `setup.prefetch` in legacy CPU harnesses;
+        // otherwise `setup.staging[job.frame]` holds the current pinned plane
+        // address for this frame. Both allocations are `staging_bytes` long
+        // and the two regions do not overlap.
+        let base = if let Some(ptr) = prefetch_ptr {
+            if ptr != 0 {
+                ptr as *mut u8
+            } else {
+                setup.prefetch.as_mut_ptr()
+            }
         } else {
-            setup.staging[job.frame] as *mut u8
+            setup.staging[job.frame].load(Ordering::Acquire) as *mut u8
         };
         (
             std::slice::from_raw_parts_mut(base, expected_weights),
             std::slice::from_raw_parts_mut(base.add(scale_offset), expected_scales),
         )
     };
-    let gather_start_ns = engram_now_ns();
+    let trace = trace_engram_enabled();
+    let gather_start_ns = if trace { engram_now_ns() } else { 0 };
     let gather = Instant::now();
-    // The gather is the one step of this worker the SIGINT drain can be held
-    // by. The split stage consults the cancel word before each 4 MiB chunk of
-    // a coalesced run, so a stop lands within a chunk instead of behind a
-    // multi-megabyte cold read — and the drain joins this thread, so the read
-    // must be able to end. A large window is staged straight into
-    // the frame, or the host lookahead buffer, by `GATHER_WORKERS` readers.
+    let faults_before = source.stats.major_faults;
     source
-        .stage_ids_parallel_into(
-            ids.as_ref(),
-            weight_dst,
-            scale_dst,
-            GATHER_WORKERS,
-            &cancelled,
-        )
+        .stage_ids_parallel_into(ids, weight_dst, scale_dst, GATHER_WORKERS, &cancelled)
         .map_err(|failure| {
             if cancelled() {
                 Failure::Cancelled
@@ -2533,8 +3395,24 @@ fn process_job(
                 Failure::Gather(format!("Engram layer {}: {failure:#}", setup.layer))
             }
         })?;
+    // On the non-prefetch, non-trace critical path, every weight and scale byte
+    // is already written and `ring_consumed` was already published before the
+    // gather. Signal the GPU transfer stream *before* `gather.elapsed()` and
+    // shared atomic histogram updates so telemetry runs off the GPU critical
+    // path.
+    let signaled = if signal_early && job.prefetch.is_none() && !trace {
+        signal(setup.staging_flag[job.frame], job.generation);
+        true
+    } else {
+        false
+    };
     let gather_ns = u64::try_from(gather.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    let gather_end_ns = engram_now_ns();
+    setup.gather.observe(
+        gather_ns,
+        ids.len() as u64,
+        source.stats.major_faults.saturating_sub(faults_before),
+    );
+    let gather_end_ns = if trace { engram_now_ns() } else { 0 };
     if let Some(prefetch) = &job.prefetch {
         prefetch.slot.publish(PrearmDone {
             generation: prefetch.generation,
@@ -2544,7 +3422,7 @@ fn process_job(
             gather_start_ns,
             gather_end_ns,
         });
-    } else {
+    } else if trace {
         let stats = &setup.stats[job.frame];
         stats.gather_ns.store(gather_ns, Ordering::Relaxed);
         stats
@@ -2552,7 +3430,7 @@ fn process_job(
             .store(gather_start_ns, Ordering::Relaxed);
         stats.gather_end_ns.store(gather_end_ns, Ordering::Relaxed);
     }
-    Ok(())
+    Ok(signaled)
 }
 
 /// Release the device if the worker itself unwinds outside the per-job guard.
@@ -2563,8 +3441,8 @@ fn process_job(
 struct UnwindRelease {
     geometry: MailboxGeometry,
     staging_flag: [usize; STAGING_FRAMES],
-    staging: [usize; STAGING_FRAMES],
-    error: Arc<Mutex<[Option<Failure>; STAGING_FRAMES]>>,
+    staging: Arc<[AtomicUsize; STAGING_FRAMES]>,
+    error: Arc<ErrorSlots>,
     ring_consumed: Arc<AtomicU64>,
     /// The frame and generation of the job in flight, if any.
     current: std::cell::Cell<Option<(usize, u32)>>,
@@ -2598,26 +3476,17 @@ impl Drop for UnwindRelease {
     }
 }
 
-fn record_failure(
-    error: &Mutex<[Option<Failure>; STAGING_FRAMES]>,
-    frame: usize,
-    failure: Failure,
-) {
+fn record_failure(error: &ErrorSlots, frame: usize, failure: Failure) {
     // One slot per frame: two outstanding launches cannot overwrite each
     // other's failure, and `finish` reads only the frame it armed.
-    error
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)[frame] = Some(failure);
+    error.record(frame, failure);
 }
 
 /// Take the failure of the frame `finish` is reporting. A late error from an
 /// aborted launch stays behind (and the next `begin` clears it), so a later
 /// request cannot inherit it.
-fn take_failure(error: &Mutex<[Option<Failure>; STAGING_FRAMES]>, frame: usize) -> Option<Failure> {
-    error
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)[frame]
-        .take()
+fn take_failure(error: &ErrorSlots, frame: usize) -> Option<Failure> {
+    error.take(frame)
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
@@ -2693,2192 +3562,14 @@ pub(crate) fn zero_compact_planes(
     Ok(())
 }
 
+mod stall_report;
+
 #[cfg(test)]
-mod fuzz885;
+mod prefetch_fuzz;
 
 #[cfg(all(test, not(feature = "cuda")))]
 mod prefetch_guard;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ember_core::engram::{
-        Encoding, EngramCatalog, EngramTable, HashGeometry, HashMethod, PlaneRef, SelectedSpan,
-        TableBuffers,
-    };
-    use ember_core::manifest::{
-        Backing, CudaContext, Device, Footer, Memory, Reservation, SchedulerBuffer, SchedulerLayout,
-    };
-    use ember_core::{Directory, LoadPlan};
-
-    /// The receipted DSV41 geometry: two
-    /// FP8 tables, 24 heads, 256 B weight row + 8 B scale row, a 4,096-token
-    /// mailbox.
-    const DSV41_HEADS: usize = 24;
-    const DSV41_WEIGHT_ROW: usize = 256;
-    const DSV41_SCALE_ROW: usize = 8;
-    const DSV41_TOKENS: usize = 4096;
-    const DSV41_ROWS: usize = DSV41_TOKENS * DSV41_HEADS;
-
-    fn table(layer: u32) -> EngramTable {
-        EngramTable {
-            layer,
-            rows: DSV41_ROWS as u64,
-            width: 256,
-            scale_block: 32,
-            encoding: Encoding::Fp8E4m3E8m0,
-            weights: PlaneRef {
-                offset: 0,
-                bytes: (DSV41_ROWS * DSV41_WEIGHT_ROW) as u64,
-            },
-            scales: PlaneRef {
-                offset: (DSV41_ROWS * DSV41_WEIGHT_ROW) as u64,
-                bytes: (DSV41_ROWS * DSV41_SCALE_ROW) as u64,
-            },
-            hash: HashGeometry {
-                method: HashMethod::XorModulo,
-                orders: vec![2, 3, 4]
-                    .into_iter()
-                    .flat_map(|order| std::iter::repeat_n(order, 8))
-                    .collect(),
-                multipliers: Vec::new(),
-                primes: Vec::new(),
-                offsets: Vec::new(),
-            },
-            buffers: TableBuffers {
-                weight_buffer: format!("engram_{layer}_weights"),
-                scale_buffer: format!("engram_{layer}_scales"),
-                hash_buffer: format!("engram_{layer}_hashes"),
-                request_buffer: format!("engram_{layer}_requests"),
-                ready_event: format!("engram_{layer}_ready"),
-            },
-            selected: SelectedSpan {
-                rank: 0,
-                first_row: 0,
-                rows: DSV41_ROWS as u64,
-            },
-            global_scale: 0.0,
-        }
-    }
-
-    fn device(name: &str, va: u64, size: u64, memory: Memory) -> Device {
-        Device {
-            name: name.to_string(),
-            size,
-            size2: size,
-            storage: String::new(),
-            extents: Vec::new(),
-            va,
-            memory,
-            relocations: 0,
-        }
-    }
-
-    fn buffer(name: &str, backing: Backing, capacity: u64) -> SchedulerBuffer {
-        SchedulerBuffer {
-            name: name.to_string(),
-            capacity,
-            dtype: "u8".to_string(),
-            shape: Vec::new(),
-            layout: Vec::new(),
-            backing,
-        }
-    }
-
-    /// One rank's signed directory: its own `host-0`/`host-1` rings, its own
-    /// weights and scales, and the scheduler buffers that name them. The host
-    /// base carries the 1 TiB rank stride records.
-    fn rank_plan(rank: u64) -> (Directory, LoadPlan) {
-        let host_base = 0xc000_0000_0000 + rank * 0x100_0000_0000;
-        let device_base = 0x1000_0000_0000 + rank * 0x1000_0000_0000;
-        let ring_bytes = ((DSV41_ROWS + 1) * 8) as u64;
-        // A mapped-host allocation is page-granular (`LoadPlan` refuses
-        // anything else); the ring is the buffer inside it, not its size.
-        let host_bytes = ring_bytes.div_ceil(4096) * 4096;
-        let weight_bytes = (DSV41_ROWS * DSV41_WEIGHT_ROW) as u64;
-        let scale_bytes = (DSV41_ROWS * DSV41_SCALE_ROW) as u64;
-        let devices = vec![
-            device("host-0", host_base, host_bytes, Memory::MappedHost),
-            device(
-                "host-1",
-                host_base + host_bytes,
-                host_bytes,
-                Memory::MappedHost,
-            ),
-            device("device-1", device_base, weight_bytes, Memory::Device),
-            device(
-                "device-2",
-                device_base + weight_bytes,
-                scale_bytes,
-                Memory::Device,
-            ),
-            device(
-                "device-14",
-                device_base + weight_bytes + scale_bytes,
-                weight_bytes,
-                Memory::Device,
-            ),
-            device(
-                "device-15",
-                device_base + 2 * weight_bytes + scale_bytes,
-                scale_bytes,
-                Memory::Device,
-            ),
-        ];
-        let scheduler = SchedulerLayout {
-            abi_version: 1,
-            concurrency: 32,
-            state_pool_bytes: 0,
-            buffers: vec![
-                buffer(
-                    "engram_1_requests",
-                    Backing::Device {
-                        device: "host-0".to_string(),
-                        offset: 0,
-                    },
-                    ring_bytes,
-                ),
-                buffer(
-                    "engram_14_requests",
-                    Backing::Device {
-                        device: "host-1".to_string(),
-                        offset: 0,
-                    },
-                    ring_bytes,
-                ),
-                buffer(
-                    "engram_1_weights",
-                    Backing::Device {
-                        device: "device-1".to_string(),
-                        offset: 0,
-                    },
-                    weight_bytes,
-                ),
-                buffer(
-                    "engram_1_scales",
-                    Backing::Device {
-                        device: "device-2".to_string(),
-                        offset: 0,
-                    },
-                    scale_bytes,
-                ),
-                buffer(
-                    "engram_14_weights",
-                    Backing::Device {
-                        device: "device-14".to_string(),
-                        offset: 0,
-                    },
-                    weight_bytes,
-                ),
-                buffer(
-                    "engram_14_scales",
-                    Backing::Device {
-                        device: "device-15".to_string(),
-                        offset: 0,
-                    },
-                    scale_bytes,
-                ),
-            ],
-            graphs: Vec::new(),
-            tuning_graphs: Vec::new(),
-        };
-        let dir = Directory {
-            magic: Vec::new(),
-            reservations: vec![Reservation {
-                base: device_base,
-                size: 0x1000_0000_0000,
-            }],
-            scheduler: Some(scheduler),
-            context: CudaContext::default(),
-            devices,
-            modules: Vec::new(),
-            catalog: Vec::new(),
-            graphs: Vec::new(),
-            files: Vec::new(),
-            table3: Vec::new(),
-            table4: Vec::new(),
-            footer: Footer {
-                total: 0,
-                hash: [0u8; 32],
-                external: 0,
-            },
-            reservations_sha: String::new(),
-        };
-        let plan = LoadPlan::build(&dir).expect("synthetic rank plan");
-        assert!(plan.violations.is_empty(), "{:?}", plan.violations);
-        (dir, plan)
-    }
-
-    /// Deterministic plane bytes: row `r`, byte `b` is `(r * 17 + b) as u8`.
-    fn plane(rows: usize, row_bytes: usize) -> Vec<u8> {
-        (0..rows * row_bytes)
-            .map(|index| (index / row_bytes * 17 + index % row_bytes) as u8)
-            .collect()
-    }
-
-    fn small_geometry(heads: usize, row_capacity: usize) -> MailboxGeometry {
-        MailboxGeometry::checked(
-            heads,
-            8,
-            2,
-            row_capacity * 8,
-            row_capacity * 2,
-            0x2000,
-            0x3000,
-            0x4000,
-            row_capacity + 1,
-        )
-        .expect("geometry")
-    }
-
-    /// The B1 arithmetic in one place: a `prefill4096` launch fits the plane
-    /// and uploads every compact row.
-    #[test]
-    fn a_prefill4096_launch_fits_and_uploads_every_compact_row() {
-        let (dir, plan) = rank_plan(0);
-        let geometry = MailboxGeometry::resolve(&dir, &plan, &table(1)).expect("geometry");
-        assert_eq!(geometry.row_capacity, DSV41_ROWS);
-        assert_eq!(geometry.row_capacity / geometry.heads, DSV41_TOKENS);
-        assert_eq!(
-            geometry.staging_bytes,
-            DSV41_ROWS * (DSV41_WEIGHT_ROW + DSV41_SCALE_ROW)
-        );
-        assert_eq!(geometry.staging_bytes, 25_952_256);
-        assert_eq!(geometry.scale_offset, 25_165_824);
-
-        let rows = geometry.rows_for_tokens(DSV41_TOKENS).expect("fits");
-        assert_eq!(rows, DSV41_ROWS);
-        assert_eq!(geometry.weight_bytes(rows), 25_165_824);
-        assert_eq!(geometry.scale_bytes(rows), 786_432);
-        assert_eq!(
-            geometry.weight_bytes(rows) + geometry.scale_bytes(rows),
-            geometry.staging_bytes
-        );
-        // The plane is sized for the graph's full capacity x heads, not for
-        // `capacity` compact rows.
-        assert_eq!(
-            geometry.staging_bytes / (DSV41_WEIGHT_ROW + DSV41_SCALE_ROW),
-            DSV41_ROWS
-        );
-        assert!(geometry.rows_for_tokens(DSV41_TOKENS + 1).is_err());
-    }
-
-    /// The piped prefill width is one launch: 8,192 prompt tokens = two
-    /// 4,096-row lane groups in one captured graph. A plane signed for that
-    /// width must accept the whole `8192 * 24` compact rows and refuse one
-    /// token more, because the check is per launch, not per lane group.
-    #[test]
-    fn an_8192_token_plane_fits_the_piped_width_and_a_4096_plane_does_not() {
-        let piped_tokens = 8192;
-        let piped_rows = piped_tokens * DSV41_HEADS;
-        assert_eq!(piped_rows, 196_608);
-
-        let geometry = small_geometry(DSV41_HEADS, piped_rows);
-        assert_eq!(
-            geometry
-                .rows_for_tokens(piped_tokens)
-                .expect("piped launch fits"),
-            piped_rows
-        );
-        assert!(geometry.rows_for_tokens(piped_tokens + 1).is_err());
-
-        // The shipped 4,096-token plane must refuse the same launch before a
-        // worker is armed: one 8,192-row gather does not fit a 4,096-token
-        // plane.
-        let current = small_geometry(DSV41_HEADS, DSV41_ROWS);
-        let error = current
-            .rows_for_tokens(piped_tokens)
-            .expect_err("the 4,096-token plane refuses the piped launch");
-        let message = format!("{error:#}");
-        assert!(message.contains("196608"), "{message}");
-        assert!(message.contains("4096"), "{message}");
-    }
-
-    fn frames(
-        geometry: &MailboxGeometry,
-    ) -> (
-        [std::sync::atomic::AtomicU32; STAGING_FRAMES],
-        [Vec<u8>; STAGING_FRAMES],
-    ) {
-        (
-            std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0)),
-            std::array::from_fn(|_| vec![0xAAu8; geometry.staging_bytes]),
-        )
-    }
-
-    /// The worker's owned pointers for one synthetic ring/frames harness.
-    #[allow(clippy::type_complexity)]
-    fn setup_frames(
-        layer: u32,
-        geometry: MailboxGeometry,
-        ring: &mut [i64],
-        rows: usize,
-        flags: &mut [std::sync::atomic::AtomicU32; STAGING_FRAMES],
-        staging: &mut [Vec<u8>; STAGING_FRAMES],
-    ) -> (
-        WorkerSetup,
-        Arc<AtomicU64>,
-        Arc<Mutex<[Option<Failure>; STAGING_FRAMES]>>,
-        Arc<[Stats; STAGING_FRAMES]>,
-    ) {
-        let ring_consumed = Arc::new(AtomicU64::new(0));
-        let error = Arc::new(Mutex::new(std::array::from_fn(|_| None)));
-        let stats: Arc<[Stats; STAGING_FRAMES]> =
-            Arc::new(std::array::from_fn(|_| Stats::default()));
-        let setup = WorkerSetup {
-            layer,
-            geometry,
-            ring: ring.as_mut_ptr() as usize,
-            // SAFETY: `ring` is a `Vec<i64>` of `rows + 1` initialized elements,
-            // so `add(rows)` addresses its last element; the vector lives in the
-            // test's `Rank` for the worker's whole life.
-            ring_flag: unsafe { ring.as_mut_ptr().add(rows) } as usize,
-            staging_flag: [
-                (&mut flags[0] as *mut std::sync::atomic::AtomicU32) as usize,
-                (&mut flags[1] as *mut std::sync::atomic::AtomicU32) as usize,
-            ],
-            staging: [
-                staging[0].as_mut_ptr() as usize,
-                staging[1].as_mut_ptr() as usize,
-            ],
-            ring_consumed: Arc::clone(&ring_consumed),
-            error: Arc::clone(&error),
-            stats: Arc::clone(&stats),
-            prefetch: vec![0u8; geometry.staging_bytes],
-        };
-        (setup, ring_consumed, error, stats)
-    }
-
-    /// Records the transfer-stream call order instead of issuing CUDA work.
-    #[derive(Default)]
-    struct RecordingTransfer {
-        calls: std::cell::RefCell<Vec<&'static str>>,
-    }
-
-    impl FrameTransfer for RecordingTransfer {
-        fn wait_consumer(&self, _event: u64) -> Result<()> {
-            self.calls.borrow_mut().push("consumer");
-            Ok(())
-        }
-
-        fn wait_staging(&self, _addr: u64, _generation: u32) -> Result<()> {
-            self.calls.borrow_mut().push("staging");
-            Ok(())
-        }
-
-        fn upload(
-            &self,
-            _dst: u64,
-            _src: *const u8,
-            bytes: usize,
-            what: &'static str,
-        ) -> Result<()> {
-            assert!(bytes > 0, "a zero-byte upload is not enqueued");
-            self.calls.borrow_mut().push(what);
-            Ok(())
-        }
-
-        fn record_ready(&self) -> Result<()> {
-            self.calls.borrow_mut().push("ready");
-            Ok(())
-        }
-    }
-
-    /// The race the two host frames did not close: a successor's HtoD must be
-    /// ordered after the previous graph's consumer-completed event. The
-    /// enqueue order is the safety property, so it is pinned without CUDA.
-    #[test]
-    fn a_successor_copy_waits_for_the_previous_consumer_event_before_the_htod() {
-        let geometry = small_geometry(4, 8);
-        let frame = vec![0u8; geometry.staging_bytes];
-        let transfer = RecordingTransfer::default();
-        enqueue_frame_copy(
-            &transfer,
-            0x1000,
-            7,
-            Some(0x9000),
-            &geometry,
-            frame.as_ptr(),
-            3,
-            true,
-        )
-        .expect("enqueue");
-        assert_eq!(
-            *transfer.calls.borrow(),
-            ["consumer", "staging", "weight", "scale", "ready"],
-            "the consumer wait precedes both HtoD copies"
-        );
-
-        // The first launch has no previous consumer and keeps the old chain.
-        let first = RecordingTransfer::default();
-        enqueue_frame_copy(&first, 0x1000, 7, None, &geometry, frame.as_ptr(), 3, true)
-            .expect("first enqueue");
-        assert_eq!(
-            *first.calls.borrow(),
-            ["staging", "weight", "scale", "ready"]
-        );
-
-        // The deferred form's frame was filled on the serving thread, so it
-        // queues no staging wait; the consumer edge still comes first.
-        let deferred = RecordingTransfer::default();
-        enqueue_frame_copy(
-            &deferred,
-            0x1000,
-            7,
-            Some(0x9000),
-            &geometry,
-            frame.as_ptr(),
-            3,
-            false,
-        )
-        .expect("deferred enqueue");
-        assert_eq!(
-            *deferred.calls.borrow(),
-            ["consumer", "weight", "scale", "ready"],
-            "a deferred frame waits for the previous consumer but not for a worker"
-        );
-    }
-
-    /// A launch with no live rows records the readiness event without a copy,
-    /// but still waits for the previous consumer: the zero-row launch must not
-    /// race the previous graph either.
-    #[test]
-    fn a_zero_row_launch_still_waits_for_the_previous_consumer() {
-        let geometry = small_geometry(4, 8);
-        let frame = vec![0u8; geometry.staging_bytes];
-        let transfer = RecordingTransfer::default();
-        enqueue_frame_copy(
-            &transfer,
-            0x1000,
-            7,
-            Some(0x9000),
-            &geometry,
-            frame.as_ptr(),
-            0,
-            true,
-        )
-        .expect("enqueue");
-        assert_eq!(*transfer.calls.borrow(), ["consumer", "staging", "ready"]);
-    }
-
-    /// A launch guard owns exactly one of `finish` and `abort`: after its
-    /// ticket was finished, dropping the guard must not abort the next
-    /// request's still-armed ticket; when its ticket is still armed, drop must
-    /// abort it.
-    #[test]
-    fn a_launch_guard_finishes_or_aborts_exactly_once() {
-        let mut delivery = MailboxDelivery::empty_for_test();
-        let first = delivery.arm_for_test("first");
-        let second = delivery.arm_for_test("second");
-        assert_eq!(delivery.pending_graph_for_test().as_deref(), Some("first"));
-
-        delivery.finish().expect("first finishes");
-        drop(first);
-        assert_eq!(
-            delivery.pending_graph_for_test().as_deref(),
-            Some("second"),
-            "a finished launch's guard does not abort its successor"
-        );
-
-        drop(second);
-        assert_eq!(
-            delivery.pending_graph_for_test(),
-            None,
-            "an abandoned launch's guard clears the armed ticket"
-        );
-    }
-
-    /// A 51-token prompt in the 4,096-token mailbox uploads its live prefix,
-    /// not the chunk: 1,224 rows/table, 323,136 B/table, 646,272 B both. The
-    /// capacity still validates against the signed bound.
-    #[test]
-    fn a_short_prefill_uploads_only_its_live_prefix() {
-        let (dir, plan) = rank_plan(0);
-        let geometry = MailboxGeometry::resolve(&dir, &plan, &table(1)).expect("geometry");
-        let rows = geometry.rows_for_tokens(51).expect("51 live tokens fit");
-        assert_eq!(rows, 51 * DSV41_HEADS);
-        assert_eq!(geometry.weight_bytes(rows), 313_344);
-        assert_eq!(geometry.scale_bytes(rows), 9_792);
-        assert_eq!(
-            geometry.weight_bytes(rows) + geometry.scale_bytes(rows),
-            323_136
-        );
-        assert_eq!(2 * (313_344 + 9_792), 646_272);
-        // The capacity check still uses the graph's packed extent.
-        assert_eq!(
-            geometry.rows_for_tokens(DSV41_TOKENS).expect("capacity"),
-            DSV41_ROWS
-        );
-        assert!(geometry.rows_for_tokens(DSV41_TOKENS + 1).is_err());
-        assert!(geometry.rows_for_tokens(0).is_err());
-    }
-
-    /// The worker copies all 24 rows of every token it is told to deliver, not
-    /// position 0's share. A decode launch's whole cohort is one job: the 32
-    /// lanes' rows arrive in one gather, not one job per lane.
-    #[test]
-    fn a_32_token_decode_job_delivers_every_positions_rows() {
-        let heads = 24;
-        let tokens = 32;
-        let rows = tokens * heads;
-        let geometry = small_geometry(heads, rows);
-        let source_rows = 800;
-        let weights = plane(source_rows, 8);
-        let scales = plane(source_rows, 2);
-        let source = ember_core::engram::RowSource::ram(
-            1,
-            source_rows as u64,
-            8,
-            2,
-            weights.clone(),
-            scales.clone(),
-        )
-        .expect("source");
-        // Distinct rows per (position, head): row = 1 + packed index.
-        let ids: Vec<i64> = (0..rows).map(|index| 1 + index as i64).collect();
-        let reference_weights = reference_rows(&weights, 8, &ids);
-        let reference_scales = reference_rows(&scales, 2, &ids);
-
-        let mut ring = vec![0i64; rows + 1];
-        ring[..rows].copy_from_slice(&ids);
-        let (mut flags, mut staging) = frames(&geometry);
-        let (setup, consumed, error, _stats) =
-            setup_frames(1, geometry, &mut ring, rows, &mut flags, &mut staging);
-        let ring_flag = setup.ring_flag as *mut i64;
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(1);
-        let cancel_generation = Arc::new(AtomicU64::new(0));
-        let worker = {
-            let cancel_generation = Arc::clone(&cancel_generation);
-            thread::spawn(move || {
-                worker_loop(
-                    source,
-                    setup,
-                    receiver,
-                    cancel_generation,
-                    Arc::new(AtomicBool::new(false)),
-                )
-            })
-        };
-        sender
-            .send(Job {
-                sequence: 7,
-                rows,
-                generation: 1,
-                frame: 0,
-
-                cancel_generation: 0,
-                ids: None,
-                prefetch: None,
-            })
-            .expect("job");
-        // Publish the device sequence after the worker is waiting.
-        // SAFETY: `setup.ring_flag` is `&ring[rows]` of the live `Vec<i64>`
-        // above, and the worker only reads that word atomically.
-        unsafe { AtomicI64::from_ptr(ring_flag) }.store(7, Ordering::Release);
-        wait_for_flag(&flags[0], 1);
-        assert_eq!(consumed.load(Ordering::Acquire), 1);
-        assert!(error.lock().unwrap()[0].is_none());
-        assert_eq!(
-            &staging[0][..geometry.weight_bytes(rows)],
-            reference_weights.as_slice()
-        );
-        assert_eq!(
-            &staging[0][geometry.scale_offset..geometry.scale_offset + geometry.scale_bytes(rows)],
-            reference_scales.as_slice()
-        );
-        assert_eq!(reference_weights.len(), rows * 8);
-        assert_eq!(reference_scales.len(), rows * 2);
-        drop(sender);
-        worker.join().expect("worker");
-    }
-
-    /// A piped prefill launch stages 8,192 prompt tokens as one job and one
-    /// mailbox generation. The two 4,096-row lane groups share that gather, so
-    /// the frame must hold all `8192 * 24` compact rows before the successor's
-    /// `wait_for_ring_consumed` edge can clear the shared sequence word.
-    #[test]
-    fn an_8192_token_job_gathers_every_compact_row() {
-        let heads = DSV41_HEADS;
-        let tokens = 8192;
-        let rows = tokens * heads;
-        assert_eq!(rows, 196_608);
-        let geometry = small_geometry(heads, rows);
-        // The source is the plane itself: every compact row exists exactly
-        // once, and a source shorter than the gather would fail the job.
-        let weights = plane(rows, 8);
-        let scales = plane(rows, 2);
-        let source = ember_core::engram::RowSource::ram(
-            1,
-            rows as u64,
-            8,
-            2,
-            weights.clone(),
-            scales.clone(),
-        )
-        .expect("source");
-        // Reversed ids name every compact row exactly once, so a gather that
-        // ignored the ring and copied the plane in order cannot pass.
-        let ids: Vec<i64> = (0..rows).map(|index| (rows - 1 - index) as i64).collect();
-        let reference_weights = reference_rows(&weights, 8, &ids);
-        let reference_scales = reference_rows(&scales, 2, &ids);
-
-        let mut ring = vec![0i64; rows + 1];
-        ring[..rows].copy_from_slice(&ids);
-        let (mut flags, mut staging) = frames(&geometry);
-        let (setup, consumed, error, _stats) =
-            setup_frames(1, geometry, &mut ring, rows, &mut flags, &mut staging);
-        let ring_flag = setup.ring_flag as *mut i64;
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(1);
-        let cancel_generation = Arc::new(AtomicU64::new(0));
-        let worker = {
-            let cancel_generation = Arc::clone(&cancel_generation);
-            thread::spawn(move || {
-                worker_loop(
-                    source,
-                    setup,
-                    receiver,
-                    cancel_generation,
-                    Arc::new(AtomicBool::new(false)),
-                )
-            })
-        };
-        sender
-            .send(Job {
-                sequence: 7,
-                rows,
-                generation: 1,
-                frame: 0,
-
-                cancel_generation: 0,
-                ids: None,
-                prefetch: None,
-            })
-            .expect("piped job");
-        // Publish the device sequence after the worker is waiting.
-        // SAFETY: `setup.ring_flag` is `&ring[rows]` of the live `Vec<i64>`
-        // above, and the worker only reads that word atomically.
-        unsafe { AtomicI64::from_ptr(ring_flag) }.store(7, Ordering::Release);
-        wait_for_flag(&flags[0], 1);
-        assert_eq!(consumed.load(Ordering::Acquire), 1);
-        assert!(error.lock().unwrap()[0].is_none());
-        assert_eq!(
-            &staging[0][..geometry.weight_bytes(rows)],
-            reference_weights.as_slice()
-        );
-        assert_eq!(
-            &staging[0][geometry.scale_offset..geometry.scale_offset + geometry.scale_bytes(rows)],
-            reference_scales.as_slice()
-        );
-        assert_eq!(reference_weights.len(), rows * 8);
-        assert_eq!(reference_scales.len(), rows * 2);
-        drop(sender);
-        worker.join().expect("worker");
-    }
-
-    // A second schedule oracle includes the other consumers, not just background
-    // progress: two 3-window joined lanes, a captured decode, alternating host
-    // frames, and one shared compact device plane per physical table. CUDA
-    // copy/readiness/consumer edges execute atomically at simulated launch.
-    #[test]
-    fn ef885_million_join_decode_consumers() {
-        const N: usize = 3;
-        fn bytes(req: usize, win: usize, pos: usize, table: usize) -> (u32, u32) {
-            let tag = (1 + pos + 4 * (win + 4 * (req + 4 * table))) as u32;
-            (tag, tag ^ 0xe411_9abc)
-        }
-        let slot = [PrefetchSlot::new(0), PrefetchSlot::new(0)];
-        let mut pref = [[(0, 0); N]; 2];
-        let mut frames = [[[(0, 0); N]; 2]; 2];
-        let mut compact = [[(0, 0); N]; 2];
-        let mut state = 0x885c_d32a_66f8_123bu64;
-        let mut rand = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let (mut deliveries, mut decodes, mut busy, mut cancelled, mut aborts, mut partial) =
-            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-        for schedule in 0..1_000_000u64 {
-            let mut next = [0, 0];
-            let mut delivered = [0u8; 2];
-            let mut owner: Option<(usize, usize, u64)> = None;
-            let mut written = [false; 2];
-            let mut turn = 0usize;
-            let mut seq = schedule * 16;
-            let mut decode_index = 0;
-            while next != [3, 3] {
-                let r = rand();
-                let who = if next[0] == 3 {
-                    1
-                } else if next[1] == 3 {
-                    0
-                } else {
-                    (r & 1) as usize
-                };
-                let win = next[who];
-                if owner.is_none() {
-                    seq += 1;
-                    for s in &slot {
-                        assert!(s.arm(seq));
-                    }
-                    owner = Some((who, win, seq));
-                    written = [false; 2];
-                }
-                let (req, w, stamp) = owner.unwrap();
-                let extent = if w == 2 { 1 } else { N };
-                let mut fill = |t: usize| {
-                    if !written[t] {
-                        for (p, cell) in pref[t][..extent].iter_mut().enumerate() {
-                            *cell = bytes(req, w, p, t);
-                        }
-                        slot[t].publish(PrearmDone {
-                            generation: stamp,
-                            rows: extent,
-                            failure: None,
-                            gather_ns: 0,
-                            gather_start_ns: 0,
-                            gather_end_ns: 0,
-                        });
-                        written[t] = true;
-                    }
-                };
-                if r & 2 != 0 {
-                    fill(0);
-                }
-                if r & 4 != 0 {
-                    fill(1);
-                }
-                // Cancel/abort may follow an early completion on just one table.
-                if r % 97 == 0 || r % 41 == 0 {
-                    for s in &slot {
-                        s.abandon(stamp);
-                    }
-                    owner = None;
-                    if r % 97 == 0 {
-                        aborts += 1;
-                        break;
-                    }
-                    cancelled += 1;
-                    next[req] = 3;
-                    continue;
-                }
-                let decode = (r >> 4) % 5 == 0;
-                let (consumer, cwin, rows) = if decode {
-                    (2, decode_index % 4, 1)
-                } else {
-                    (who, win, if win == 2 { 1 } else { N })
-                };
-                let use_pref = !decode && who == req;
-                if use_pref {
-                    fill(0);
-                    fill(1);
-                } else if !decode {
-                    busy += 1;
-                    for s in &slot {
-                        assert!(!s.arm(stamp + 1));
-                    }
-                }
-                let frame = turn % 2;
-                for t in 0..2 {
-                    if use_pref {
-                        assert_eq!(slot[t].wait(stamp).unwrap().rows, rows);
-                        frames[t][frame][..rows].copy_from_slice(&pref[t][..rows]);
-                    } else {
-                        // Captured mailbox publication for this consumer. Frame
-                        // and compact plane may change while `pref` stays armed.
-                        for (p, cell) in frames[t][frame][..rows].iter_mut().enumerate() {
-                            *cell = bytes(consumer, cwin, p, t);
-                        }
-                    }
-                    compact[t][..rows].copy_from_slice(&frames[t][frame][..rows]);
-                    for (p, cell) in compact[t][..rows].iter().enumerate() {
-                        assert_eq!(*cell, bytes(consumer, cwin, p, t),
-                            "schedule={schedule} turn={turn} consumer={consumer} window={cwin} row={p} table={t}");
-                    }
-                }
-                turn += 1;
-                if decode {
-                    decode_index += 1;
-                    decodes += 1;
-                    continue;
-                }
-                if use_pref {
-                    owner = None;
-                }
-                assert_eq!(
-                    delivered[who] & (1 << win),
-                    0,
-                    "duplicate schedule={schedule} lane={who} window={win}"
-                );
-                delivered[who] |= 1 << win;
-                next[who] += 1;
-                deliveries += 1;
-                if rows < N {
-                    partial += 1;
-                }
-            }
-            assert!(slot.iter().all(|s| !s.is_armed()));
-        }
-        eprintln!("join-model seed=0x885cd32a66f8123b schedules=1000000 deliveries={deliveries} decodes={decodes} busy_fallbacks={busy} cancellations={cancelled} terminal_aborts={aborts} partial_windows={partial}");
-    }
-
-    #[test]
-    fn ef885_window_ids_vs_pinned_graph_equation() {
-        let mut catalog = lookahead_catalog();
-        let mut other = catalog.tables[0].clone();
-        other.layer = 14;
-        other.hash.multipliers = vec![5, 9, 13, 17];
-        catalog.tables.push(other);
-        let mut prompt: Vec<u32> = (0..16_389).map(|i| (i * 23 % 64) as u32).collect();
-        for pos in [0, 8191, 8193, 16384] {
-            prompt[pos] = 64;
-        }
-        let mut text = 0;
-        let mut image = 0;
-        for t in &catalog.tables {
-            let mut history = [2i64; 3];
-            for (start, end) in [(0, 8192), (8192, 16384), (16384, 16389)] {
-                let actual = host_prefill_rows(&catalog, t, &prompt, start, end).unwrap();
-                // CPU scalar transcription of pinned flashinfer's _compress +
-                // _hash. Carry committed history between launches, rather than
-                // recomputing a slice of the prompt via Ember's own hasher.
-                for (idx, &raw) in prompt[start..end].iter().enumerate() {
-                    let current = catalog
-                        .token_map
-                        .get(raw as usize)
-                        .map(|&v| i64::from(v))
-                        .unwrap_or(-1);
-                    for head in 0..24 {
-                        let mut blocked = false;
-                        let mut mixed = 0u64;
-                        for (lag, v) in [current, history[2], history[1], history[0]]
-                            .into_iter()
-                            .take(2 + head / 8)
-                            .enumerate()
-                        {
-                            blocked |= v == -1;
-                            let v = if blocked {
-                                catalog.token_map[2] as u64
-                            } else {
-                                v as u64
-                            };
-                            mixed ^= v * t.hash.multipliers[lag];
-                        }
-                        let graph = (t.hash.offsets[head] + mixed % t.hash.primes[head]) as i64;
-                        let host = actual[idx * 24 + head];
-                        if current >= 0 {
-                            assert_eq!(
-                                host,
-                                graph,
-                                "text pos {} layer {} head {head}",
-                                start + idx,
-                                t.layer
-                            );
-                            text += 1;
-                        } else {
-                            assert_eq!(host, -1);
-                            assert!(graph >= 0);
-                            if image == 0 {
-                                eprintln!("first OOV pos={} layer={} head={head} host={host} graph={graph}",start+idx,t.layer);
-                            }
-                            image += 1;
-                        }
-                    }
-                    history = [history[1], history[2], current];
-                }
-            }
-        }
-        assert_eq!(text, (prompt.len() - 4) * 48);
-        assert_eq!(image, 4 * 48);
-        eprintln!("text head IDs equal={text}; live OOV head IDs different={image}");
-    }
-
-    #[test]
-    fn ef885_real_mailbox_interleaves_two_joins_and_decode() {
-        let mut catalog = lookahead_catalog();
-        let mut other = catalog.tables[0].clone();
-        other.layer = 14;
-        other.hash.multipliers = vec![5, 9, 13, 17];
-        catalog.tables.push(other);
-        // Table-specific, disjoint head buckets; independent consumer expectation
-        // uses the whole prompt. An out-of-map position must zero both planes.
-        for table in &mut catalog.tables {
-            table.hash.primes.fill(61);
-            table.hash.offsets = (0..24).map(|h| 61 * h).collect();
-            table.rows = 24 * 61;
-            table.selected.rows = table.rows;
-        }
-        let oracle = |table: &EngramTable, prompt: &[u32], pos: usize, head: usize| {
-            if prompt[pos] >= 64 {
-                return -1;
-            }
-            let mut value = 0u64;
-            let mut blocked = false;
-            for shift in 0..(2 + head / 8) {
-                let raw = pos.checked_sub(shift).map(|i| prompt[i]).unwrap_or(64);
-                blocked |= raw >= 64;
-                value ^= u64::from(if blocked { 2 } else { raw }) * table.hash.multipliers[shift];
-            }
-            (head as u64 * 61 + value % 61) as i64
-        };
-        const H: usize = 24;
-        const N: usize = 4 * H;
-        let a = [3, 15, 19, 22, 73, 34, 61];
-        let b = [19, 11, 26, 29, 7, 54, 22, 33];
-        let decode = [4, 9, 13, 26, 17];
-        for table in &catalog.tables {
-            let g = small_geometry(H, N);
-            let label = |row: usize| table.layer as u16 * 2048 + row as u16 + 1;
-            let weights = (0..table.rows as usize)
-                .flat_map(|row| (0x0fed_cbaa_0000_0000u64 | u64::from(label(row))).to_le_bytes())
-                .collect();
-            let scales = (0..table.rows as usize)
-                .flat_map(|row| label(row).to_le_bytes())
-                .collect();
-            let mut source =
-                ember_core::engram::RowSource::ram(table.layer, table.rows, 8, 2, weights, scales)
-                    .unwrap();
-            let mut ring = vec![0i64; N + 1];
-            let (mut flags, mut staging) = frames(&g);
-            let (mut setup, consumed, _, _) =
-                setup_frames(table.layer, g, &mut ring, N, &mut flags, &mut staging);
-            let slot = Arc::new(PrefetchSlot::new(setup.prefetch.as_ptr() as usize));
-            let cancel = AtomicU64::new(0);
-            let check = |buf: &[u8], prompt: &[u32], start: usize, end: usize| {
-                for pos in start..end {
-                    for head in 0..H {
-                        let i = (pos - start) * H + head;
-                        let row = oracle(table, prompt, pos, head);
-                        let (w, s) = if row < 0 {
-                            (0, 0)
-                        } else {
-                            let s = label(row as usize);
-                            (0x0fed_cbaa_0000_0000 | u64::from(s), s)
-                        };
-                        assert_eq!(
-                            &buf[i * 8..i * 8 + 8],
-                            &w.to_le_bytes(),
-                            "weight L{} pos={pos} h={head}",
-                            table.layer
-                        );
-                        let k = g.scale_offset + i * 2;
-                        assert_eq!(
-                            &buf[k..k + 2],
-                            &s.to_le_bytes(),
-                            "scale L{} pos={pos} h={head}",
-                            table.layer
-                        );
-                    }
-                }
-            };
-            for (window, (start, end)) in [(0, 4), (4, 7)].into_iter().enumerate() {
-                let stamp = window as u64 + 1;
-                assert!(slot.arm(stamp));
-                let ids = host_prefill_rows(&catalog, table, &a, start, end).unwrap();
-                process_job(
-                    &mut source,
-                    &mut setup,
-                    &Job {
-                        generation: 0,
-                        sequence: 0,
-                        rows: ids.len(),
-                        frame: 0,
-
-                        cancel_generation: 0,
-                        ids: Some(ids),
-                        prefetch: Some(PrefetchJob {
-                            generation: stamp,
-                            slot: Arc::clone(&slot),
-                        }),
-                    },
-                    &cancel,
-                )
-                .unwrap();
-                // B's join cannot acquire A's finished-but-unconsumed slot;
-                // B and decode therefore both publish their own mailbox rows.
-                assert!(!slot.arm(100 + stamp));
-                for (frame, (prompt, from, to)) in
-                    [(&b[..], window * 4, window * 4 + 4), (&decode[..], 4, 5)]
-                        .into_iter()
-                        .enumerate()
-                {
-                    let count = (to - from) * H;
-                    for (i, cell) in ring[..count].iter_mut().enumerate() {
-                        *cell = oracle(table, prompt, from + i / H, i % H);
-                    }
-                    ring[N] = 1; // Publish identical sequence, different IDs.
-                    let generation = (1 + window * 2 + frame) as u32;
-                    process_job(
-                        &mut source,
-                        &mut setup,
-                        &Job {
-                            generation,
-                            sequence: 1,
-                            rows: count,
-                            frame,
-                            cancel_generation: 0,
-                            ids: None,
-                            prefetch: None,
-                        },
-                        &cancel,
-                    )
-                    .unwrap();
-                    assert_eq!(consumed.load(Ordering::Acquire), u64::from(generation));
-                    check(&staging[frame], prompt, from, to);
-                    ring[N] = 0;
-                }
-                let done = slot.wait(stamp).unwrap();
-                assert!(done.failure.is_none());
-                assert_eq!(done.rows, (end - start) * H);
-                check(&setup.prefetch, &a, start, end);
-            }
-        }
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    #[test]
-    fn ef885_first_deferred_job_after_normal_abort() {
-        let mut delivery = MailboxDelivery::empty_for_test();
-        delivery.catalog = lookahead_catalog();
-        let geometry = small_geometry(DSV41_HEADS, DSV41_HEADS);
-        let mut ring = vec![0; DSV41_HEADS + 1];
-        let (mut flags, mut frames) = frames(&geometry);
-        let (setup, consumed, errors, stats) =
-            setup_frames(1, geometry, &mut ring, DSV41_HEADS, &mut flags, &mut frames);
-        let slot = Arc::new(PrefetchSlot::new(setup.prefetch.as_ptr() as usize));
-        let cancel_generation = Arc::new(AtomicU64::new(0));
-        let (tx, rx) = std::sync::mpsc::sync_channel(STAGING_FRAMES);
-        let worker_cancel_generation = Arc::clone(&cancel_generation);
-        let source =
-            ember_core::engram::RowSource::ram(1, 1000, 8, 2, plane(1000, 8), plane(1000, 2))
-                .unwrap();
-        let worker = thread::spawn(move || {
-            worker_loop(
-                source,
-                setup,
-                rx,
-                worker_cancel_generation,
-                Arc::new(AtomicBool::new(false)),
-            )
-        });
-        delivery.tables.push(MailboxTable {
-            layer: 1,
-            geometry,
-            ring: ring.as_ptr() as u64,
-            stream: 0,
-            event: 0,
-            staging_flag: std::array::from_fn(|_| ember_cuda::Pinned::new_mapped(4).unwrap()),
-            staging: std::array::from_fn(|_| {
-                ember_cuda::Pinned::new(geometry.staging_bytes).unwrap()
-            }),
-            sender: Some(tx),
-            worker: Some(worker),
-            cancel_generation: Arc::clone(&cancel_generation),
-            error: errors,
-            stats,
-            ring_consumed: consumed,
-            prefetch: Arc::clone(&slot),
-        });
-        let run = |delivery: &mut MailboxDelivery, token: u32| {
-            let pending = delivery
-                .prefetch_prefill_rows_deferred(1, 1, &[token], 0, 1)
-                .unwrap()
-                .unwrap();
-            slot.wait(pending.generation).unwrap().failure
-        };
-        assert_eq!(run(&mut delivery, 5), None);
-        // The state abort_action leaves after a normal transfer drain: the
-        // generation has moved and the ticket ledger is clear. No ordinary
-        // consuming arm runs between that drain and this new request.
-        cancel_generation.fetch_add(1, Ordering::AcqRel);
-        let failure = run(&mut delivery, 6);
-        drop(delivery);
-        assert_eq!(
-            failure, None,
-            "a new request inherited the previous wave's cancellation"
-        );
-    }
-
-    /// A deferred host prefetch fills the slot's buffer, publishes its timing
-    /// and touches no device-visible word: the staging flag stays clear and
-    /// the ring-consumed publication stays zero. That is what makes it safe
-    /// across the decode launches a chunk-stepped join interleaves.
-    #[test]
-    fn a_host_prefetch_job_fills_its_slot_without_touching_the_device() {
-        let heads = 24;
-        let tokens = 8;
-        let rows = tokens * heads;
-        let geometry = small_geometry(heads, rows);
-        let source_rows = 800;
-        let weights = plane(source_rows, 8);
-        let scales = plane(source_rows, 2);
-        let source = ember_core::engram::RowSource::ram(
-            1,
-            source_rows as u64,
-            8,
-            2,
-            weights.clone(),
-            scales.clone(),
-        )
-        .expect("source");
-        let ids: Vec<i64> = (0..rows).map(|index| 1 + index as i64).collect();
-        let reference_weights = reference_rows(&weights, 8, &ids);
-        let reference_scales = reference_rows(&scales, 2, &ids);
-        let mut ring = vec![0i64; rows + 1];
-        let (mut flags, mut staging) = frames(&geometry);
-        let (setup, consumed, error, _stats) =
-            setup_frames(1, geometry, &mut ring, rows, &mut flags, &mut staging);
-        let slot_generation = 11;
-        let buffer_ptr = setup.prefetch.as_ptr();
-        let slot = Arc::new(PrefetchSlot::new(buffer_ptr as usize));
-        assert!(slot.arm(slot_generation), "an idle slot arms");
-        assert!(
-            !slot.arm(slot_generation + 1),
-            "a slot with a gather in flight must refuse a second arm"
-        );
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(1);
-        let cancel_generation = Arc::new(AtomicU64::new(0));
-        let worker = {
-            let cancel_generation = Arc::clone(&cancel_generation);
-            thread::spawn(move || {
-                worker_loop(
-                    source,
-                    setup,
-                    receiver,
-                    cancel_generation,
-                    Arc::new(AtomicBool::new(false)),
-                )
-            })
-        };
-        sender
-            .send(Job {
-                sequence: 0,
-                rows,
-                generation: 0,
-                frame: 0,
-
-                cancel_generation: 0,
-                ids: Some(ids),
-                prefetch: Some(PrefetchJob {
-                    slot: Arc::clone(&slot),
-                    generation: slot_generation,
-                }),
-            })
-            .expect("host prefetch job");
-        let done = slot.wait(slot_generation).expect("the gather completes");
-        assert!(done.failure.is_none(), "{:?}", done.failure);
-        assert_eq!(done.rows, rows);
-        assert!(
-            done.gather_end_ns >= done.gather_start_ns,
-            "the completion carries its host interval"
-        );
-        // SAFETY: the worker owns `setup.prefetch` until the join below and has
-        // finished writing it (`wait` returned this generation's completion).
-        let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, geometry.staging_bytes) };
-        assert_eq!(
-            &buffer[..geometry.weight_bytes(rows)],
-            reference_weights.as_slice()
-        );
-        assert_eq!(
-            &buffer[geometry.scale_offset..geometry.scale_offset + geometry.scale_bytes(rows)],
-            reference_scales.as_slice()
-        );
-        assert_eq!(flags[0].load(Ordering::Acquire), 0, "no staging flag");
-        assert_eq!(consumed.load(Ordering::Acquire), 0, "no ring publication");
-        assert!(error.lock().unwrap()[0].is_none());
-        drop(sender);
-        worker.join().expect("worker");
-    }
-
-    /// An abandoned arm's late completion is discarded: the next lane's arm
-    /// must not read the previous lane's rows, and a waiter for the abandoned
-    /// stamp must fail instead of hanging.
-    #[test]
-    fn an_abandoned_prefetch_discards_its_completion() {
-        let slot = PrefetchSlot::new(0);
-        assert!(slot.arm(5));
-        slot.abandon(5);
-        slot.publish(PrearmDone {
-            generation: 5,
-            rows: 1,
-            failure: None,
-            gather_ns: 1,
-            gather_start_ns: 1,
-            gather_end_ns: 2,
-        });
-        assert!(
-            slot.wait(5).is_err(),
-            "an abandoned generation must not be delivered"
-        );
-        assert!(slot.arm(6), "the slot is free after an abandonment");
-        assert!(slot.is_armed());
-    }
-
-    /// Every successful deferred window owns two vectors and one slot ref per
-    /// table. The old success path forgot the whole pending and leaked both
-    /// windows' vectors; this runs the real completion 1,000 times and counts
-    /// the live slot allocations back to their baseline each time.
-    #[cfg(not(feature = "cuda"))]
-    #[test]
-    fn a_thousand_completed_prefetch_windows_release_their_pending_allocations() {
-        fn table(layer: u32) -> (MailboxTable, Arc<PrefetchSlot>, Vec<u8>) {
-            let geometry = small_geometry(1, 1);
-            let mut buffer = vec![0u8; geometry.staging_bytes];
-            let slot = Arc::new(PrefetchSlot::new(buffer.as_mut_ptr() as usize));
-            let table = MailboxTable {
-                layer,
-                geometry,
-                ring: 0,
-                stream: 0,
-                event: 0,
-                staging_flag: std::array::from_fn(|_| {
-                    ember_cuda::Pinned::new_mapped(4).expect("staging flag")
-                }),
-                staging: std::array::from_fn(|_| {
-                    ember_cuda::Pinned::new(geometry.staging_bytes).expect("staging plane")
-                }),
-                sender: None,
-                worker: None,
-                cancel_generation: Arc::new(AtomicU64::new(0)),
-                error: Arc::new(Mutex::new(std::array::from_fn(|_| None))),
-                stats: Arc::new(std::array::from_fn(|_| Stats::default())),
-                ring_consumed: Arc::new(AtomicU64::new(0)),
-                prefetch: Arc::clone(&slot),
-            };
-            (table, slot, buffer)
-        }
-
-        let mut delivery = MailboxDelivery::empty_for_test();
-        let mut buffers = Vec::new();
-        let mut slots = Vec::new();
-        for layer in 1..=2 {
-            let (table, slot, buffer) = table(layer);
-            buffers.push(buffer);
-            slots.push(slot);
-            delivery.tables.push(table);
-        }
-        let baseline: Vec<usize> = slots.iter().map(Arc::strong_count).collect();
-        for window in 0..1_000u64 {
-            let generation = window + 1;
-            for slot in &slots {
-                assert!(slot.arm(generation), "window {window} arm");
-            }
-            let pending = PendingPrefetch {
-                generation,
-                tokens: 1,
-                live_tokens: 1,
-                rows: vec![1; slots.len()],
-                tables: slots
-                    .iter()
-                    .enumerate()
-                    .map(|(index, slot)| (index as u32 + 1, Arc::clone(slot)))
-                    .collect(),
-            };
-            for slot in &slots {
-                slot.publish(PrearmDone {
-                    generation,
-                    rows: 1,
-                    failure: None,
-                    gather_ns: 1,
-                    gather_start_ns: 1,
-                    gather_end_ns: 2,
-                });
-            }
-            let mut enqueued = 0;
-            delivery
-                .complete_prefetch_with(
-                    "prefill",
-                    1,
-                    pending,
-                    |_table, _generation, _frame, _consumer, rows| {
-                        assert_eq!(rows, 1);
-                        enqueued += 1;
-                        Ok(())
-                    },
-                )
-                .expect("completion");
-            assert_eq!(enqueued, slots.len());
-            // The caller's `finish` consumes the ticket; the test does not
-            // launch a graph, so clear the arm it leaves here.
-            delivery.state.borrow_mut().tickets.clear();
-            for (index, slot) in slots.iter().enumerate() {
-                assert_eq!(
-                    Arc::strong_count(slot),
-                    baseline[index],
-                    "window {window} retained layer {index}'s pending slot ref"
-                );
-            }
-        }
-        drop(buffers);
-    }
-
-    /// A lookahead job carries its own row ids. It must not wait for the
-    /// graph's mailbox publication, and it must still publish the generation
-    /// word the next mailbox launch's `begin` clears the ring after.
-    #[test]
-    fn a_host_lookahead_job_never_waits_for_the_mailbox() {
-        let heads = 24;
-        let tokens = 4;
-        let rows = tokens * heads;
-        let geometry = small_geometry(heads, rows);
-        let source_rows = 800;
-        let weights = plane(source_rows, 8);
-        let scales = plane(source_rows, 2);
-        let source = ember_core::engram::RowSource::ram(
-            1,
-            source_rows as u64,
-            8,
-            2,
-            weights.clone(),
-            scales.clone(),
-        )
-        .expect("source");
-        let ids: Vec<i64> = (0..rows).map(|index| 1 + index as i64).collect();
-        let reference_weights = reference_rows(&weights, 8, &ids);
-        let reference_scales = reference_rows(&scales, 2, &ids);
-
-        // Deliberately leave the ring sequence at zero: a host job does not
-        // read it, so the worker must release the staging flag anyway.
-        let mut ring = vec![0i64; rows + 1];
-        let (mut flags, mut staging) = frames(&geometry);
-        let (setup, consumed, error, _stats) =
-            setup_frames(1, geometry, &mut ring, rows, &mut flags, &mut staging);
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(1);
-        let cancel_generation = Arc::new(AtomicU64::new(0));
-        let worker = {
-            let cancel_generation = Arc::clone(&cancel_generation);
-            thread::spawn(move || {
-                worker_loop(
-                    source,
-                    setup,
-                    receiver,
-                    cancel_generation,
-                    Arc::new(AtomicBool::new(false)),
-                )
-            })
-        };
-        sender
-            .send(Job {
-                sequence: 7,
-                rows,
-                generation: 1,
-                frame: 0,
-
-                cancel_generation: 0,
-                ids: Some(ids),
-                prefetch: None,
-            })
-            .expect("host job");
-        wait_for_flag(&flags[0], 1);
-        assert_eq!(consumed.load(Ordering::Acquire), 1);
-        assert!(error.lock().unwrap()[0].is_none());
-        assert_eq!(
-            &staging[0][..geometry.weight_bytes(rows)],
-            reference_weights.as_slice()
-        );
-        assert_eq!(
-            &staging[0][geometry.scale_offset..geometry.scale_offset + geometry.scale_bytes(rows)],
-            reference_scales.as_slice()
-        );
-        drop(sender);
-        worker.join().expect("worker");
-    }
-
-    /// A padded cover launch (`decode16` for five live rows) hashes all 16
-    /// positions, but this launch consumes only the five-position live prefix.
-    /// The worker gathers `5 x heads` rows and never writes the dead tail:
-    /// positions 5..16 keep whatever the frame held (the harness's 0xAA shows
-    /// the bytes are untouched), and their `-1` hashes / `clear_tail` rule make
-    /// the lookup mask them. In production that tail may hold a wider earlier
-    /// launch's stale rows.
-    #[test]
-    fn a_padded_cover_job_uploads_only_the_live_prefix_and_leaves_the_dead_tail() {
-        let heads = 24;
-        let width = 16;
-        let live = 5;
-        let capacity_rows = width * heads;
-        let rows = live * heads;
-        let geometry = small_geometry(heads, capacity_rows);
-        assert_eq!(
-            geometry
-                .rows_for_tokens(width)
-                .expect("the launched width fits"),
-            capacity_rows,
-            "the capacity check is the graph's hash extent"
-        );
-        assert_eq!(
-            geometry.rows_for_tokens(live).expect("live rows fit"),
-            rows,
-            "the upload is the live prefix x heads"
-        );
-        assert_eq!(geometry.weight_bytes(rows), 960);
-        assert_eq!(geometry.scale_bytes(rows), 240);
-
-        let source_rows = 400;
-        let weights = plane(source_rows, 8);
-        let scales = plane(source_rows, 2);
-        let source = ember_core::engram::RowSource::ram(
-            1,
-            source_rows as u64,
-            8,
-            2,
-            weights.clone(),
-            scales.clone(),
-        )
-        .expect("source");
-        let ids: Vec<i64> = (0..capacity_rows)
-            .map(|index| if index < rows { 1 + index as i64 } else { -1 })
-            .collect();
-        let reference_weights = reference_rows(&weights, 8, &ids[..rows]);
-        let reference_scales = reference_rows(&scales, 2, &ids[..rows]);
-
-        let mut ring = vec![0i64; capacity_rows + 1];
-        ring[..capacity_rows].copy_from_slice(&ids);
-        let (mut flags, mut staging) = frames(&geometry);
-        let (setup, _consumed, error, _stats) = setup_frames(
-            1,
-            geometry,
-            &mut ring,
-            capacity_rows,
-            &mut flags,
-            &mut staging,
-        );
-        let ring_flag = setup.ring_flag as *mut i64;
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(1);
-        let cancel_generation = Arc::new(AtomicU64::new(0));
-        let worker = {
-            let cancel_generation = Arc::clone(&cancel_generation);
-            thread::spawn(move || {
-                worker_loop(
-                    source,
-                    setup,
-                    receiver,
-                    cancel_generation,
-                    Arc::new(AtomicBool::new(false)),
-                )
-            })
-        };
-        sender
-            .send(Job {
-                sequence: 7,
-                rows,
-                generation: 1,
-                frame: 0,
-
-                cancel_generation: 0,
-                ids: None,
-                prefetch: None,
-            })
-            .expect("job");
-        // SAFETY: `setup.ring_flag` is `&ring[rows]` of the live `Vec<i64>`
-        // above, and the worker only reads that word atomically.
-        unsafe { AtomicI64::from_ptr(ring_flag) }.store(7, Ordering::Release);
-        wait_for_flag(&flags[0], 1);
-        assert!(error.lock().unwrap()[0].is_none());
-        assert_eq!(
-            &staging[0][..geometry.weight_bytes(rows)],
-            reference_weights.as_slice()
-        );
-        assert_eq!(
-            &staging[0][geometry.scale_offset..geometry.scale_offset + geometry.scale_bytes(rows)],
-            reference_scales.as_slice()
-        );
-        // The dead tail is not this launch's upload: the harness pattern shows
-        // the bytes are untouched. In production it may hold a wider earlier
-        // launch's stale rows, which the package's -1/clear_tail rule masks.
-        assert!(staging[0][rows * 8..capacity_rows * 8]
-            .iter()
-            .all(|byte| *byte == 0xAA));
-        assert!(staging[0]
-            [geometry.scale_offset + rows * 2..geometry.scale_offset + capacity_rows * 2]
-            .iter()
-            .all(|byte| *byte == 0xAA));
-        drop(sender);
-        worker.join().expect("worker");
-    }
-
-    /// Two frames are what compose with the dense successor: a second job may
-    /// be armed and delivered before the first `finish`. Each job fills its
-    /// own frame and publishes its own staging flag; the ring word is consumed
-    /// in launch order.
-    #[test]
-    fn two_frames_deliver_a_successor_before_the_first_finish() {
-        let heads = 4;
-        let tokens = 2;
-        let rows = tokens * heads;
-        let geometry = small_geometry(heads, tokens * heads);
-        let source_rows = 64;
-        let weights = plane(source_rows, 8);
-        let scales = plane(source_rows, 2);
-        let source = ember_core::engram::RowSource::ram(
-            1,
-            source_rows as u64,
-            8,
-            2,
-            weights.clone(),
-            scales.clone(),
-        )
-        .expect("source");
-        // The first launch's ids then the second launch's ids share one ring.
-        let ids: Vec<i64> = (0..rows as i64).map(|index| 1 + index).collect();
-        let ids2: Vec<i64> = (0..rows as i64)
-            .map(|index| 1 + index + rows as i64)
-            .collect();
-        let mut ring = vec![0i64; rows * 2 + 1];
-        ring[..rows].copy_from_slice(&ids);
-        ring[rows..rows * 2].copy_from_slice(&ids2);
-        let (mut flags, mut staging) = frames(&geometry);
-        let (setup, consumed, error, _stats) =
-            setup_frames(1, geometry, &mut ring, rows, &mut flags, &mut staging);
-        let ring_flag = setup.ring_flag as *mut i64;
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(2);
-        let cancel_generation = Arc::new(AtomicU64::new(0));
-        let worker = {
-            let cancel_generation = Arc::clone(&cancel_generation);
-            thread::spawn(move || {
-                worker_loop(
-                    source,
-                    setup,
-                    receiver,
-                    cancel_generation,
-                    Arc::new(AtomicBool::new(false)),
-                )
-            })
-        };
-        sender
-            .send(Job {
-                sequence: 3,
-                rows,
-                generation: 1,
-                frame: 0,
-
-                cancel_generation: 0,
-                ids: None,
-                prefetch: None,
-            })
-            .expect("first job");
-        // SAFETY: `setup.ring_flag` is `&ring[rows]` of the live `Vec<i64>`
-        // above; the worker reads that word atomically.
-        unsafe { AtomicI64::from_ptr(ring_flag) }.store(3, Ordering::Release);
-        wait_for_flag(&flags[0], 1);
-        assert_eq!(consumed.load(Ordering::Acquire), 1);
-        // The caller may now clear the ring word, write the successor's ids at
-        // the ring start (one launch's ids always start at 0) and publish.
-        // SAFETY: `ring_flag` is `&ring[rows]` of the live `Vec<i64>`; the
-        // first worker has consumed its sequence (the wait above), so the
-        // successor cannot observe a stale publication.
-        unsafe { AtomicI64::from_ptr(ring_flag).store(0, Ordering::Release) };
-        ring[..rows].copy_from_slice(&ids2);
-        sender
-            .send(Job {
-                sequence: 4,
-                rows,
-                generation: 2,
-                frame: 1,
-
-                cancel_generation: 0,
-                ids: None,
-                prefetch: None,
-            })
-            .expect("successor job");
-        // SAFETY: `setup.ring_flag` is `&ring[rows]` of the live `Vec<i64>`
-        // above; the worker reads that word atomically.
-        unsafe { AtomicI64::from_ptr(ring_flag) }.store(4, Ordering::Release);
-        wait_for_flag(&flags[1], 2);
-        assert_eq!(consumed.load(Ordering::Acquire), 2);
-        assert!(error.lock().unwrap().iter().all(Option::is_none));
-        let want = reference_rows(&weights, 8, &ids);
-        let want2 = reference_rows(&weights, 8, &ids2);
-        assert_eq!(&staging[0][..geometry.weight_bytes(rows)], want.as_slice());
-        assert_eq!(&staging[1][..geometry.weight_bytes(rows)], want2.as_slice());
-        drop(sender);
-        worker.join().expect("worker");
-    }
-
-    fn reference_rows(plane: &[u8], row_bytes: usize, ids: &[i64]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(ids.len() * row_bytes);
-        for &id in ids {
-            let row = if id < 0 { 0 } else { id as usize };
-            out.extend_from_slice(&plane[row * row_bytes..(row + 1) * row_bytes]);
-            if id < 0 {
-                let start = out.len() - row_bytes;
-                out[start..].fill(0);
-            }
-        }
-        out
-    }
-
-    fn wait_for_flag(flag: &std::sync::atomic::AtomicU32, generation: u32) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while flag.load(Ordering::Acquire) != generation {
-            assert!(
-                Instant::now() < deadline,
-                "staging flag was never published"
-            );
-            std::thread::yield_now();
-        }
-    }
-
-    /// A gather error (a bad id is the I/O-error shape) releases the stream
-    /// with a typed failure and leaves no stale bytes.
-    #[test]
-    fn a_failed_gather_zeroes_the_plane_and_publishes_a_failure() {
-        let heads = 4;
-        let rows = 4 * heads;
-        let geometry = small_geometry(heads, rows);
-        let weights = plane(8, 8);
-        let scales = plane(8, 2);
-        let source =
-            ember_core::engram::RowSource::ram(1, 8, 8, 2, weights, scales).expect("source");
-        // 100 is outside the 8-row source: `stage_ids` must fail.
-        let ids = vec![100i64; rows];
-        let mut ring = vec![0i64; rows + 1];
-        ring[..rows].copy_from_slice(&ids);
-        let (mut flags, mut staging) = frames(&geometry);
-        let (setup, consumed, error, _stats) =
-            setup_frames(1, geometry, &mut ring, rows, &mut flags, &mut staging);
-        let ring_flag = setup.ring_flag as *mut i64;
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(1);
-        let cancel_generation = Arc::new(AtomicU64::new(0));
-        let worker = {
-            let cancel_generation = Arc::clone(&cancel_generation);
-            thread::spawn(move || {
-                worker_loop(
-                    source,
-                    setup,
-                    receiver,
-                    cancel_generation,
-                    Arc::new(AtomicBool::new(false)),
-                )
-            })
-        };
-        sender
-            .send(Job {
-                sequence: 9,
-                rows,
-                generation: 3,
-                frame: 0,
-
-                cancel_generation: 0,
-                ids: None,
-                prefetch: None,
-            })
-            .expect("job");
-        // SAFETY: `setup.ring_flag` is `&ring[rows]` of the live `Vec<i64>`
-        // above; the worker reads that word atomically.
-        unsafe { AtomicI64::from_ptr(ring_flag) }.store(9, Ordering::Release);
-        wait_for_flag(&flags[0], 3);
-        assert_eq!(consumed.load(Ordering::Acquire), 3);
-        let recorded = error.lock().unwrap()[0]
-            .clone()
-            .expect("typed failure recorded");
-        assert!(matches!(recorded, Failure::Gather(_)));
-        assert!(staging[0].iter().all(|byte| *byte == 0));
-        drop(sender);
-        worker.join().expect("worker");
-    }
-
-    /// A panicking worker must still publish its generation and record a
-    /// failure; otherwise the graph waits on an event nobody will record.
-    #[test]
-    fn a_panicking_worker_releases_the_device_with_a_typed_failure() {
-        let geometry = small_geometry(4, 8);
-        let mut staging = vec![0xAAu8; geometry.staging_bytes];
-        let mut flag = std::sync::atomic::AtomicU32::new(0);
-        let ring_consumed = Arc::new(AtomicU64::new(0));
-        let error = Arc::new(Mutex::new(std::array::from_fn(|_| None)));
-        let setup = WorkerSetup {
-            layer: 1,
-            geometry,
-            ring: 0x1000,
-            ring_flag: 0x1008,
-            staging_flag: [(&mut flag as *mut std::sync::atomic::AtomicU32) as usize, 0],
-            staging: [staging.as_mut_ptr() as usize, 0],
-            ring_consumed: Arc::clone(&ring_consumed),
-            error: Arc::clone(&error),
-            stats: Arc::new(std::array::from_fn(|_| Stats::default())),
-            prefetch: vec![0u8; geometry.staging_bytes],
-        };
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            panic!("synthetic worker panic");
-        }));
-        if let Err(payload) = outcome {
-            zero_staging(&setup.geometry, &setup.staging, 0, geometry.row_capacity);
-            record_failure(
-                &error,
-                0,
-                Failure::Panicked(panic_message(payload.as_ref())),
-            );
-            signal(setup.staging_flag[0], 4);
-        }
-        assert_eq!(flag.load(Ordering::Acquire), 4);
-        assert!(staging.iter().all(|byte| *byte == 0));
-        let recorded = error.lock().unwrap()[0].clone().expect("failure");
-        assert!(recorded.to_string().contains("panicked"));
-    }
-
-    /// Failures are per frame: an aborted launch's error cannot fail the
-    /// successor armed in the other frame.
-    #[test]
-    fn a_failed_frame_does_not_fail_its_successors_frame() {
-        let error: Mutex<[Option<Failure>; STAGING_FRAMES]> =
-            Mutex::new(std::array::from_fn(|_| None));
-        record_failure(&error, 0, Failure::Cancelled);
-        assert_eq!(take_failure(&error, 1), None);
-        assert_eq!(take_failure(&error, 0), Some(Failure::Cancelled));
-        assert_eq!(take_failure(&error, 0), None);
-    }
-
-    /// Four ranks, each with its own signed `host-0`/`host-1` rings: every
-    /// rank resolves its own ring, and no rank's flag releases another rank's
-    /// launch. The DSV41 package is not mounted in this cell, so each rank
-    /// view is built from the signed-directory shape with the 1 TiB host
-    /// stride records; `MailboxGeometry::resolve` receives only
-    /// this rank's `Directory`/`LoadPlan`, the same inputs `Session` gets from
-    /// `plan_rank`/`directory_for_rank`.
-    #[test]
-    fn four_ranks_deliver_independently_and_never_release_a_peers_launch() {
-        let heads = 4;
-        let tokens = 2;
-        let rows = tokens * heads;
-        let geometry = small_geometry(heads, rows);
-        let mut resolutions = Vec::new();
-        for rank in 0..4u64 {
-            let (dir, plan) = rank_plan(rank);
-            let layer_1 = MailboxGeometry::resolve(&dir, &plan, &table(1)).expect("layer 1");
-            let layer_14 = MailboxGeometry::resolve(&dir, &plan, &table(14)).expect("layer 14");
-            let host_base = 0xc000_0000_0000 + rank * 0x100_0000_0000;
-            let ring_bytes = ((DSV41_ROWS + 1) * 8) as u64;
-            let host_bytes = ring_bytes.div_ceil(4096) * 4096;
-            let (device, offset) =
-                ember_core::RequestFrame::address(&dir, "engram_1_requests").expect("ring buffer");
-            assert_eq!(device, "host-0", "rank {rank} layer 1 ring allocation");
-            let allocation = plan
-                .allocations
-                .iter()
-                .find(|allocation| allocation.name == device)
-                .expect("host-0 allocation");
-            assert_eq!(
-                allocation.va + offset,
-                host_base,
-                "rank {rank} resolves host-0 in its own plan"
-            );
-            assert_eq!(allocation.memory, Memory::MappedHost);
-            assert_eq!(layer_1.ring_va, host_base, "rank {rank} host-0");
-            assert_eq!(
-                layer_14.ring_va,
-                host_base + host_bytes,
-                "rank {rank} host-1"
-            );
-            resolutions.push((layer_1.ring_va, layer_14.ring_va));
-        }
-        let mut distinct = std::collections::BTreeSet::new();
-        for (rank, (ring_1, ring_14)) in resolutions.iter().enumerate() {
-            assert_ne!(ring_1, ring_14, "rank {rank} tables must not share a ring");
-            assert!(distinct.insert(*ring_1));
-            assert!(distinct.insert(*ring_14));
-        }
-        assert_eq!(distinct.len(), 8, "four ranks x two tables are rank-local");
-
-        // Four independent workers, one per rank, with distinct inputs. Only
-        // rank 0's ring is published first.
-        struct Rank {
-            sender: std::sync::mpsc::SyncSender<Job>,
-            worker: JoinHandle<()>,
-            flags: Box<[std::sync::atomic::AtomicU32; STAGING_FRAMES]>,
-            staging: Box<[Vec<u8>; STAGING_FRAMES]>,
-            ring: Vec<i64>,
-            ids: Vec<i64>,
-            ring_flag: usize,
-            weights: Vec<u8>,
-            scales: Vec<u8>,
-            error: Arc<Mutex<[Option<Failure>; STAGING_FRAMES]>>,
-        }
-        let mut ranks = Vec::new();
-        for rank in 0..4usize {
-            let source_rows = 128;
-            let weights = plane(source_rows, 8);
-            let scales = plane(source_rows, 2);
-            let source = ember_core::engram::RowSource::ram(
-                rank as u32,
-                source_rows as u64,
-                8,
-                2,
-                weights.clone(),
-                scales.clone(),
-            )
-            .expect("source");
-            let ids: Vec<i64> = (0..rows)
-                .map(|index| 1 + rank as i64 * 16 + index as i64)
-                .collect();
-            let mut ring = vec![0i64; rows + 1];
-            ring[..rows].copy_from_slice(&ids);
-            let mut flags: Box<[std::sync::atomic::AtomicU32; STAGING_FRAMES]> =
-                Box::new(std::array::from_fn(|_| {
-                    std::sync::atomic::AtomicU32::new(0)
-                }));
-            let mut staging: Box<[Vec<u8>; STAGING_FRAMES]> =
-                Box::new(std::array::from_fn(|_| vec![0u8; geometry.staging_bytes]));
-            let (setup, _consumed, error, _stats) = setup_frames(
-                rank as u32,
-                geometry,
-                &mut ring,
-                rows,
-                &mut flags,
-                &mut staging,
-            );
-            let ring_flag = setup.ring_flag;
-            let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(2);
-            let cancel_generation = Arc::new(AtomicU64::new(0));
-            let worker = {
-                let cancel_generation = Arc::clone(&cancel_generation);
-                thread::spawn(move || {
-                    worker_loop(
-                        source,
-                        setup,
-                        receiver,
-                        cancel_generation,
-                        Arc::new(AtomicBool::new(false)),
-                    )
-                })
-            };
-            ranks.push(Rank {
-                sender,
-                worker,
-                flags,
-                staging,
-                ring,
-                ids,
-                ring_flag,
-                weights,
-                scales,
-                error,
-            });
-        }
-        // Arm every rank's launch.
-        for (rank, slot) in ranks.iter().enumerate() {
-            slot.sender
-                .send(Job {
-                    sequence: 40 + rank as i64,
-                    rows,
-                    generation: 1,
-                    frame: 0,
-
-                    cancel_generation: 0,
-                    ids: None,
-                    prefetch: None,
-                })
-                .expect("job");
-        }
-        // Publish only rank 0. Its flag must release; the other three must
-        // stay unsignalled, so no rank's event can release a peer's launch.
-        // SAFETY: rank 0's `setup.ring_flag` is `&ring[rows]` of that rank's
-        // live `Vec<i64>`; only its worker reads the word.
-        unsafe { AtomicI64::from_ptr(ranks[0].ring_flag as *mut i64) }.store(40, Ordering::Release);
-        wait_for_flag(&ranks[0].flags[0], 1);
-        for (rank, slot) in ranks.iter().enumerate().skip(1) {
-            assert_eq!(
-                slot.flags[0].load(Ordering::Acquire),
-                0,
-                "rank {rank}'s staging flag was released by rank 0's mailbox"
-            );
-        }
-        // Publish the rest; every rank delivers its own rows.
-        for (rank, slot) in ranks.iter().enumerate().skip(1) {
-            // SAFETY: `slot.setup.ring_flag` is `&ring[rows]` of that rank's
-            // live `Vec<i64>`; only its worker reads the word.
-            unsafe { AtomicI64::from_ptr(slot.ring_flag as *mut i64) }
-                .store(40 + rank as i64, Ordering::Release);
-        }
-        for slot in &ranks {
-            wait_for_flag(&slot.flags[0], 1);
-        }
-        for slot in &ranks {
-            let want_weights = reference_rows(&slot.weights, 8, &slot.ids);
-            let want_scales = reference_rows(&slot.scales, 2, &slot.ids);
-            assert_eq!(
-                &slot.staging[0][..geometry.weight_bytes(rows)],
-                want_weights
-            );
-            assert_eq!(
-                &slot.staging[0]
-                    [geometry.scale_offset..geometry.scale_offset + geometry.scale_bytes(rows)],
-                want_scales
-            );
-            assert!(slot.error.lock().unwrap().iter().all(Option::is_none));
-        }
-        for slot in ranks {
-            let Rank {
-                sender,
-                worker,
-                ring,
-                ..
-            } = slot;
-            drop(sender);
-            worker.join().expect("worker");
-            drop(ring);
-        }
-    }
-
-    fn lookahead_catalog() -> EngramCatalog {
-        let mut table = table(1);
-        table.hash.multipliers = vec![1, 3, 7, 11];
-        table.hash.primes = vec![101; DSV41_HEADS];
-        table.hash.offsets = vec![0; DSV41_HEADS];
-        table.selected.rows = 1000;
-        table.rows = 1000;
-        EngramCatalog {
-            token_map: (0..64).collect(),
-            pad_token_id: 2,
-            compressed_vocabulary: 64,
-            tables: vec![table],
-        }
-    }
-
-    #[test]
-    fn the_prefill_lookahead_hashes_the_same_window_as_the_reference() {
-        let catalog = lookahead_catalog();
-        let table = &catalog.tables[0];
-        let prompt = [4, 5, 6, 7, 8, 9, 10];
-        let (start, end) = (5, 7);
-        let context = start - ENGRAM_LOOKBACK;
-        let whole: Vec<i64> = prompt[context..end].iter().map(|&t| i64::from(t)).collect();
-        let expected = table
-            .hasher(&catalog)
-            .expect("host hasher")
-            .row_ids(&whole)
-            .expect("rows");
-        let from = (start - context) * table.heads();
-        let to = (end - context) * table.heads();
-        let got = host_prefill_rows(&catalog, table, &prompt, start, end).expect("lookahead");
-        let want: Vec<i64> = expected[from..to].iter().map(|&row| row as i64).collect();
-        assert_eq!(got, want);
-        assert_eq!(got.len(), (end - start) * table.heads());
-    }
-
-    /// Window 0 is the first whole prefill window: the admission prefetch
-    /// hashes it from token 0 with no look-back context, and it must name the
-    /// same rows the device `_hash` node produces for that packed window. This
-    /// is the 8,192-token piped width at the DSV41 head count, the shape the
-    /// tier's receipt measures.
-    #[test]
-    fn the_admission_prefetch_hashes_window_zero_like_the_reference() {
-        let catalog = lookahead_catalog();
-        let table = &catalog.tables[0];
-        let prompt: Vec<u32> = (0..8192).map(|index| (index % 64) as u32).collect();
-        let whole: Vec<i64> = prompt.iter().map(|&token| i64::from(token)).collect();
-        let expected = table
-            .hasher(&catalog)
-            .expect("host hasher")
-            .row_ids(&whole)
-            .expect("rows");
-        let got = host_prefill_rows(&catalog, table, &prompt, 0, prompt.len()).expect("window 0");
-        let want: Vec<i64> = expected.iter().map(|&row| row as i64).collect();
-        assert_eq!(got.len(), 8192 * table.heads());
-        assert_eq!(got, want);
-    }
-
-    #[test]
-    fn a_dead_lookahead_position_is_zero_filled() {
-        let catalog = lookahead_catalog();
-        let table = &catalog.tables[0];
-        let prompt = [4, 200, 6, 7];
-        let got = host_prefill_rows(&catalog, table, &prompt, 1, 4).expect("lookahead");
-        let heads = table.heads();
-        assert_eq!(&got[..heads], vec![-1; heads]);
-        assert_ne!(&got[heads..2 * heads], vec![-1; heads]);
-    }
-
-    #[test]
-    fn only_full_opens_the_row_sources() {
-        assert!(boots_row_sources(EngramMode::Full));
-        assert!(!boots_row_sources(EngramMode::Skip));
-    }
-
-    #[test]
-    fn full_is_the_default_and_skip_is_the_labelled_nonconformant_arm() {
-        assert_eq!(EngramMode::default(), EngramMode::Full);
-        assert!(EngramMode::Full.full());
-        assert!(!EngramMode::Full.skip());
-        assert!(EngramMode::Full.conformant());
-        assert_eq!(EngramMode::Full.as_str(), "full");
-        assert!(EngramMode::Full.receipt().contains("official model"));
-        assert!(EngramMode::Skip.skip());
-        assert!(!EngramMode::Skip.full());
-        assert!(!EngramMode::Skip.conformant());
-        assert_eq!(EngramMode::Skip.as_str(), "skip");
-        assert!(EngramMode::Skip.receipt().contains("NON-CONFORMANT"));
-    }
-
-    /// The lookahead is on by default. Only the negative
-    /// `EMBER_NO_PREFILL_ENGRAM_PREFETCH` opt-out withholds it, and that
-    /// opt-out selects the captured mailbox for every rung.
-    #[test]
-    fn the_prefill_lookahead_is_on_by_default_and_its_opt_out_wins() {
-        assert!(
-            prefill_lookahead_switch(false),
-            "an unset opt-out must arm the lookahead"
-        );
-        assert!(
-            !prefill_lookahead_switch(true),
-            "the opt-out must withhold the lookahead"
-        );
-    }
-
-    /// The arm a rung's tail takes: a whole ladder stages the successor's
-    /// frame and queues its HtoD early; a chunk-stepped continuous join
-    /// interleaves decode steps between rungs, so it only gathers the rows
-    /// into the host buffer and copies them at the rung's own launch. The
-    /// opt-out withholds both.
-    #[test]
-    fn the_arm_form_follows_the_ladder_shape_and_the_opt_out() {
-        assert_eq!(
-            prefill_lookahead_arm(prefill_lookahead_switch(false), true),
-            PrefillLookahead::Staged
-        );
-        assert_eq!(
-            prefill_lookahead_arm(prefill_lookahead_switch(false), false),
-            PrefillLookahead::Deferred
-        );
-        assert_eq!(
-            prefill_lookahead_arm(prefill_lookahead_switch(true), true),
-            PrefillLookahead::Off
-        );
-        assert_eq!(
-            prefill_lookahead_arm(prefill_lookahead_switch(true), false),
-            PrefillLookahead::Off
-        );
-    }
-
-    /// The off switch must restore the pre-lookahead host footprint too: a
-    /// withheld lookahead allocates no per-table host buffer.
-    #[test]
-    fn the_opt_out_allocates_no_lookahead_buffer() {
-        assert_eq!(prefetch_buffer_bytes(false, 51_904_512), 0);
-        assert_eq!(prefetch_buffer_bytes(true, 51_904_512), 51_904_512);
-    }
-
-    /// The stop's join must set the disposition every worker reads before it
-    /// drops its table's `RowSource`.
-    ///
-    /// Without the store the workers take the normal close and unmap their
-    /// 183.11 GiB of weight planes inside `join_at_stop`, which is the
-    /// receipt's 4.8-9.8 s between the rank STOP lines and `Exit.`
-    /// follow-up). The mapping needs a device-free witness, so the store is
-    /// asserted here and the unmapped/leaked plane in
-    /// `a_stop_join_leaks_the_row_source_mapping`.
-    #[test]
-    fn the_stop_join_sets_the_row_source_disposition() {
-        let mut delivery = MailboxDelivery::empty_for_test();
-        assert!(!delivery.leak_row_sources.load(Ordering::Acquire));
-        delivery.join_at_stop();
-        assert!(
-            delivery.leak_row_sources.load(Ordering::Acquire),
-            "a stop's join must tell every mailbox worker to leak its row source: \
-             the process is about to _exit(0), and the unmap of the Engram weight plane \
-             is seconds of the stop's own path"
-        );
-    }
-
-    /// A stop's join must leave the row source's weight-plane mapping in the
-    /// process; a normal close must unmap it.
-    ///
-    /// `worker_loop` owns its table's `RowSource`, whose `weights` backing is a
-    /// real `mmap` of the engine plane: dropping the source runs
-    /// `MappedPlane::drop` -> `munmap`. A joined stop worker
-    /// therefore used to pay that unmap before `[ STOP ] Exit.`; the receipt
-    /// that named the cost saw the mailbox workers in `__vm_munmap` at the
-    /// join, and the four rank threads waited 4.8 s (`--mtp`) and 9.8 s
-    /// (dense) for it. `/proc/self/maps` is the witness: the mapping is a real
-    /// mapping of the temp file, so its line exists exactly while it is live.
-    #[test]
-    fn a_stop_join_leaks_the_row_source_mapping() {
-        let (stopped, stopped_path) = mapped_source("stop");
-        assert!(
-            mapped_file_present(&stopped_path),
-            "a mapped RowSource must map its plane file"
-        );
-        run_worker_once(stopped, true);
-        assert!(
-            mapped_file_present(&stopped_path),
-            "a stop's join must forget the row source instead of unmapping its plane: \
-             the mapping is process state and _exit(0) reclaims it anyway"
-        );
-
-        // The control: the same source on a normal close is unmapped, so the
-        // assertion above is about the disposition, not about /proc.
-        let (closed, closed_path) = mapped_source("close");
-        assert!(mapped_file_present(&closed_path));
-        run_worker_once(closed, false);
-        assert!(
-            !mapped_file_present(&closed_path),
-            "a normal close must drop the row source and unmap its plane"
-        );
-
-        let _ = std::fs::remove_file(&stopped_path);
-        let _ = std::fs::remove_file(&closed_path);
-    }
-
-    /// Run one mailbox worker with no jobs and the given stop disposition.
-    ///
-    /// The channel's sender is dropped before the call, so `recv` ends the
-    /// loop at once; no job means `setup`'s raw pointers are never read.
-    fn run_worker_once(source: ember_core::engram::RowSource, leak_row_source: bool) {
-        let geometry = small_geometry(1, 4);
-        let mut ring = vec![0i64; 1];
-        let (mut flags, mut staging) = frames(&geometry);
-        let (setup, _consumed, _error, _stats) =
-            setup_frames(1, geometry, &mut ring, 0, &mut flags, &mut staging);
-        let (sender, receiver) = std::sync::mpsc::channel::<Job>();
-        drop(sender);
-        worker_loop(
-            source,
-            setup,
-            receiver,
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicBool::new(leak_row_source)),
-        );
-    }
-
-    /// A mapped `RowSource` over a small temp file, plus the path its mapping
-    /// shows in `/proc/self/maps`.
-    fn mapped_source(tag: &str) -> (ember_core::engram::RowSource, std::path::PathBuf) {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "ember-engram-stop-signal-{tag}-{}-{stamp}.bin",
-            std::process::id()
-        ));
-        let rows = 4u64;
-        // 8 KiB holds both planes: weights at 0 (4 x 8 B), scales on the next
-        // page at 4096 (4 x 2 B).
-        std::fs::write(&path, vec![0u8; 8 * 1024]).expect("temp plane file");
-        let file = std::fs::File::open(&path).expect("open temp plane file");
-        let source = ember_core::engram::RowSource::mapped(
-            1,
-            rows,
-            8,
-            2,
-            PlaneRef {
-                offset: 0,
-                bytes: rows * 8,
-            },
-            PlaneRef {
-                offset: 4096,
-                bytes: rows * 2,
-            },
-            file,
-        )
-        .expect("mapped source");
-        (source, path)
-    }
-
-    /// Whether `/proc/self/maps` still lists a mapping of `path`.
-    fn mapped_file_present(path: &std::path::Path) -> bool {
-        let maps = std::fs::read_to_string("/proc/self/maps").expect("/proc/self/maps");
-        maps.contains(path.to_str().expect("utf-8 temp path"))
-    }
-}
+#[rustfmt::skip]
+mod tests;

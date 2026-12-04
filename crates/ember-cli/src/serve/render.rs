@@ -7,15 +7,25 @@ pub(crate) fn answer_content_state(
     tokenizer: &ember_core::Tokenizer,
     out: &[u32],
 ) -> Result<(usize, bool)> {
+    let (start, marker_seen, _) = answer_content_state_with_close(tokenizer, out)?;
+    Ok((start, marker_seen))
+}
+
+/// [`answer_content_state`] with the text close it found. The native view needs
+/// the marker's byte range, not just the answer start, so its reasoning region
+/// and its parser start name the same boundary as the buffered body.
+pub(crate) fn answer_content_state_with_close(
+    tokenizer: &ember_core::Tokenizer,
+    out: &[u32],
+) -> Result<(usize, bool, Option<ember_core::reasoning::ReasoningClose>)> {
     let full = tokenizer.decode_visible(out)?;
-    let (_, answer) = split_answer(tokenizer, out)?;
-    let channel_open = tokenizer.special_id("<|channel>");
-    let channel_close = tokenizer.special_id("<channel|>");
-    // Only a close marker ends reasoning. `split_answer` also reports a
+    let (close, _, answer) = split_answer_close(tokenizer, out)?;
+    let channel_open = tokenizer.channel_open_id();
+    let channel_close = tokenizer.channel_close_id();
+    // Only a close event ends reasoning. `split_answer_close` also reports a
     // reasoning value for an open channel whose close has not arrived yet,
     // which must not release the answer gate.
-    let marker_seen = full.contains("</think>")
-        || full.contains("<｜end▁of▁thinking｜>")
+    let marker_seen = close.is_some()
         || channel_open.is_some_and(|open| {
             out.contains(&open) && channel_close.is_some_and(|close| out.contains(&close))
         });
@@ -30,7 +40,7 @@ pub(crate) fn answer_content_state(
         )
         .into());
     }
-    Ok((start, marker_seen))
+    Ok((start, marker_seen, close))
 }
 
 /// The channel family's visible preamble starts with the channel name.
@@ -57,11 +67,20 @@ pub(crate) struct ReasoningRegion {
 /// prefix) and the whitespace the buffered split trims are withheld, so the
 /// first token is published instead of being held until thinking ends. `tail`
 /// is the last publication's bound when no marker ever completed.
+#[inline]
+fn trim_end_len(text: &str, end: usize) -> usize {
+    let mut end = end.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].trim_end().len()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reasoning_region(
     text: &str,
     answer: AnswerState,
-    trimmed: &TrimmedText,
+    _trimmed: &TrimmedText,
     channel_seen: bool,
     finalizing: bool,
     hold: usize,
@@ -78,15 +97,15 @@ pub(crate) fn reasoning_region(
         // after it). The channel family has no text marker; its boundary is the
         // answer start.
         match answer.marker {
-            Some((at, _)) => trimmed.before(at),
-            None => trimmed.before(answer_start),
+            Some((at, _)) => trim_end_len(text, at),
+            None => trim_end_len(text, answer_start),
         }
     } else if finalizing {
         // Release the suffix the marker holdback and `trim_end` withheld, so
         // the stream ends at the bytes the buffered split reports.
         tail.min(text.len())
     } else {
-        trimmed.before(text.len().saturating_sub(hold))
+        trim_end_len(text, text.len().saturating_sub(hold))
     };
     // The channel family renders its channel name before the content; the
     // buffered `reasoning_content` excludes it. Hold a partial name until it
@@ -128,28 +147,9 @@ pub(crate) fn reasoning_region(
 /// marker as `delta.content`, with the buffered body's stop cut and the stream's
 /// UTF-8 holdback. The native tool lane publishes its prompt-opened preamble
 /// through the same [`reasoning_region`] rule, so the two sinks cannot drift.
-///
-/// While the marker has not arrived the projection is optimistic: publishing
-/// reasoning as it is produced is what keeps the first token from being held
-/// until the thinking block ends. A suffix that could still become a close
-/// marker is withheld (`held_marker_prefix`), as is trailing whitespace that
-/// `split_reasoning` trims. Finalisation releases the withheld suffix, so the
-/// stream ends at the buffered bytes when no client stop string cuts the turn.
-/// A turn that never closes is projected differently in the buffered body: the
-/// text-marker families report the whole text as `content` (no reasoning
-/// region), and the channel family reports the channel body as
-/// `reasoning_content`; the stream has already published it as reasoning.
-///  records that region assignment as the deliberate divergence,
-/// forced by "flush the first token" and "never retract a byte". A native lane
-/// whose first marker is a tool marker is the same divergence: its preamble is
-/// already on the wire as reasoning while the buffered body reports it as
-/// `content`. A client stop string breaks the byte equality: the optimistic
-/// publication does not withhold stops, so the stop string (and later text) may
-/// already be on the wire when finalisation learns the cut, and those bytes
-/// cannot be retracted.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn publish_chat_reasoning(
-    writer: &mut dyn std::io::Write,
+pub(crate) fn publish_chat_reasoning_into(
+    out: &mut Vec<u8>,
     visible: &str,
     chunk: &ChunkMeta,
     stops: &[String],
@@ -161,10 +161,15 @@ pub(crate) fn publish_chat_reasoning(
     reasoning_sent: &mut usize,
     sent: &mut usize,
     role_sent: &mut bool,
+    usage: Option<ChatUsage>,
 ) -> Result<()> {
     let marker_seen = answer.marker_seen;
     let answer_start = answer.start.min(visible.len());
-    let hold = held_marker_prefix(visible).map_or(0, |at| visible.len() - at);
+    let hold = if !marker_seen && !finalizing {
+        held_marker_prefix(visible).map_or(0, |at| visible.len() - at)
+    } else {
+        0
+    };
     // The last publication's bound when no marker ever completed. A
     // whitespace-only channel body is not buffered reasoning either, and a
     // text-marker turn is cut by a client stop exactly as the body cuts it.
@@ -197,12 +202,10 @@ pub(crate) fn publish_chat_reasoning(
     if region.end > *reasoning_sent + region.skip {
         let piece = visible[region.skip..region.end]
             .get(*reasoning_sent..)
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
         *reasoning_sent = region.end - region.skip;
         if !piece.is_empty() {
-            write_sse_reasoning_delta(writer, chunk, &piece, !*role_sent)
-                .map_err(|_| client_gone())?;
+            write_sse_reasoning_delta_into(out, chunk, piece, !*role_sent, usage);
             *role_sent = true;
         }
     }
@@ -219,20 +222,60 @@ pub(crate) fn publish_chat_reasoning(
     }
     let delta = visible
         .get((*sent).max(answer_start)..safe_end)
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
     *sent = safe_end;
     if delta.is_empty() {
         return Ok(());
     }
-    write_sse_delta(writer, &delta, chunk, !*role_sent, None).map_err(|_| client_gone())?;
+    write_sse_delta_into(out, delta, chunk, !*role_sent, None, usage)?;
     *role_sent = true;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_chat_reasoning(
+    writer: &mut dyn std::io::Write,
+    visible: &str,
+    chunk: &ChunkMeta,
+    stops: &[String],
+    finalizing: bool,
+    answer: AnswerState,
+    trimmed: &TrimmedText,
+    channel_seen: bool,
+    stop: &mut StopCursor,
+    reasoning_sent: &mut usize,
+    sent: &mut usize,
+    role_sent: &mut bool,
+    usage: Option<ChatUsage>,
+) -> Result<()> {
+    let mut frame = Vec::with_capacity(256);
+    publish_chat_reasoning_into(
+        &mut frame,
+        visible,
+        chunk,
+        stops,
+        finalizing,
+        answer,
+        trimmed,
+        channel_seen,
+        stop,
+        reasoning_sent,
+        sent,
+        role_sent,
+        usage,
+    )?;
+    if !frame.is_empty() {
+        writer
+            .write_all(&frame)
+            .and_then(|()| writer.flush())
+            .map_err(|_| client_gone())?;
+    }
+    Ok(())
+}
+
 /// [`publish_chat_reasoning`] for a caller that has the whole visible prefix
-/// and no publication cursors (the single-request sink). The cursors are
-/// built from the prefix, so the bytes published are the same.
+/// and no publication cursors (retained as the whole-prefix test oracle).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_chat_reasoning_full(
     writer: &mut dyn std::io::Write,
@@ -245,13 +288,14 @@ pub(crate) fn publish_chat_reasoning_full(
     reasoning_sent: &mut usize,
     sent: &mut usize,
     role_sent: &mut bool,
+    usage: Option<ChatUsage>,
 ) -> Result<()> {
-    let (start, marker_seen) = answer_content_state(tokenizer, ids)?;
+    let (start, marker_seen, close) = answer_content_state_with_close(tokenizer, ids)?;
     let channel_seen = tokenizer
-        .special_id("<|channel>")
+        .channel_open_id()
         .is_some_and(|open| ids.contains(&open));
-    let mut trimmed = TrimmedText::default();
-    trimmed.update(visible);
+    let trimmed = TrimmedText::default();
+    let marker = close.map(|close| (close.at, close.len));
     let mut stop = StopCursor::default();
     publish_chat_reasoning(
         writer,
@@ -262,7 +306,7 @@ pub(crate) fn publish_chat_reasoning_full(
         AnswerState {
             start,
             marker_seen,
-            marker: earliest_text_marker(visible),
+            marker,
         },
         &trimmed,
         channel_seen,
@@ -270,6 +314,7 @@ pub(crate) fn publish_chat_reasoning_full(
         reasoning_sent,
         sent,
         role_sent,
+        usage,
     )
 }
 
@@ -295,6 +340,7 @@ pub(crate) struct IncrementalVisibleText {
 }
 
 impl IncrementalVisibleText {
+    #[cfg(test)]
     pub(crate) fn update<'a>(
         &'a mut self,
         tokenizer: &ember_core::Tokenizer,
@@ -318,15 +364,30 @@ impl IncrementalVisibleText {
         // a malformed caller from panicking the rank body if that contract is
         // ever broken; the already-emitted text is not withdrawn.
         for &id in &ids[self.seen.min(ids.len())..] {
+            if self.pending.is_empty() {
+                if let Some(valid) = tokenizer.visible_plain_utf8(id) {
+                    self.decoded_bytes += valid.len();
+                    self.text.push_str(valid);
+                    self.ends.push(self.text.len());
+                    continue;
+                }
+            }
             if tokenizer.is_special(id) {
                 self.ends.push(self.held_len());
                 continue;
             }
             let bytes = tokenizer
-                .token_bytes(id)
+                .token_bytes_slice(id)
                 .ok_or_else(|| anyhow::anyhow!("no token for id {id}"))?;
             self.decoded_bytes += bytes.len();
-            self.pending.extend_from_slice(&bytes);
+            if self.pending.is_empty() {
+                if let Ok(valid) = std::str::from_utf8(bytes) {
+                    self.text.push_str(valid);
+                    self.ends.push(self.held_len());
+                    continue;
+                }
+            }
+            self.pending.extend_from_slice(bytes);
             let mut consumed = 0;
             loop {
                 match std::str::from_utf8(&self.pending[consumed..]) {
@@ -508,10 +569,13 @@ impl StopCursor {
 /// marker-relative trim cheap without rescanning the prefix.
 #[derive(Default)]
 pub(crate) struct TrimmedText {
+    #[cfg(test)]
     pub(crate) scanned: usize,
+    #[cfg(test)]
     pub(crate) ends: Vec<usize>,
 }
 
+#[cfg(test)]
 impl TrimmedText {
     pub(crate) fn update(&mut self, text: &str) {
         if self.scanned > text.len() {
@@ -549,7 +613,15 @@ pub(crate) struct AnswerState {
 
 #[derive(Default)]
 pub(crate) struct AnswerTrack {
-    pub(crate) marker: GrowingNeedles,
+    /// The reasoning close, shared with the buffered split and the replay.
+    pub(crate) close: ember_core::reasoning::CloseScan,
+    /// Visible byte offsets of added-vocabulary close tokens in `ids_seen`.
+    pub(crate) close_offsets: Vec<usize>,
+    /// Visible bytes consumed from `ids_seen`.
+    pub(crate) visible_bytes: usize,
+    /// Whether this tokenizer carries a close marker as an added token.
+    pub(crate) close_provenance: bool,
+    pub(crate) provenance_known: bool,
     pub(crate) ids_seen: usize,
     pub(crate) channel_open: bool,
     pub(crate) channel_close: Option<usize>,
@@ -577,7 +649,7 @@ pub(crate) enum AnswerSource {
 }
 
 impl AnswerTrack {
-    /// Consume the new ids and return the earliest complete text marker in
+    /// Consume the new ids and return the first real reasoning close in
     /// `text`. The channel suffix is decoded into its own stream.
     pub(crate) fn scan(
         &mut self,
@@ -586,22 +658,43 @@ impl AnswerTrack {
         text: &str,
         finalizing: bool,
     ) -> Result<Option<(usize, usize)>> {
-        let open = tokenizer.special_id("<|channel>");
-        let close = tokenizer.special_id("<channel|>");
+        let open = tokenizer.channel_open_id();
+        let close = tokenizer.channel_close_id();
+        if let Some(found) = self.close.result() {
+            if open.is_none() && close.is_none() {
+                self.ids_seen = ids.len();
+                return Ok(Some((found.at, found.len)));
+            }
+        }
         let scan_from = self.ids_seen.min(ids.len());
-        for (index, &id) in ids[scan_from..].iter().enumerate() {
-            if Some(id) == open {
-                self.channel_open = true;
-            }
-            if Some(id) == close {
-                self.channel_close_present = true;
-            }
-            // `split_answer` only honours a close that follows an open channel
-            // token; a stray `<channel|>` does not start the answer.
-            if Some(id) == close && self.channel_open && self.channel_close.is_none() {
-                let at = scan_from + index;
-                self.channel_close = Some(at);
-                self.channel_fed = at + 1;
+        if !self.provenance_known {
+            self.close_provenance = tokenizer.has_close_provenance();
+            self.provenance_known = true;
+        }
+        let need_channels = open.is_some() || close.is_some();
+        if need_channels || self.close_provenance {
+            for (index, &id) in ids[scan_from..].iter().enumerate() {
+                if need_channels {
+                    if Some(id) == open {
+                        self.channel_open = true;
+                    }
+                    if Some(id) == close {
+                        self.channel_close_present = true;
+                    }
+                    // `split_answer` only honours a close that follows an open channel
+                    // token; a stray `<channel|>` does not start the answer.
+                    if Some(id) == close && self.channel_open && self.channel_close.is_none() {
+                        let at = scan_from + index;
+                        self.channel_close = Some(at);
+                        self.channel_fed = at + 1;
+                    }
+                }
+                if self.close_provenance && !tokenizer.is_special(id) {
+                    if tokenizer.is_close_marker_token(id) {
+                        self.close_offsets.push(self.visible_bytes);
+                    }
+                    self.visible_bytes += tokenizer.token_bytes_slice(id).map_or(0, <[u8]>::len);
+                }
             }
         }
         self.ids_seen = ids.len();
@@ -609,7 +702,13 @@ impl AnswerTrack {
             let rest = ids.get(self.channel_fed..).unwrap_or(&[]);
             self.channel_suffix.ingest(tokenizer, rest, finalizing)?;
         }
-        Ok(self.marker.update(text, &RESPONSES_TEXT_MARKERS))
+        // A held incomplete UTF-8 tail is a suffix; the offsets of completed
+        // tokens before it are exact, and no marker can complete inside it.
+        let added = self.close_provenance.then_some(&self.close_offsets[..]);
+        Ok(self
+            .close
+            .update(text, finalizing, added)
+            .map(|close| (close.at, close.len)))
     }
 
     /// The chat projection (`split_answer`): the answer start for one visible
@@ -620,11 +719,13 @@ impl AnswerTrack {
         tokenizer: &ember_core::Tokenizer,
         ids: &[u32],
         text: &str,
-        trimmed: &TrimmedText,
+        finalizing: bool,
     ) -> Result<AnswerState> {
-        let marker = self.scan(tokenizer, ids, text, false)?;
-        let marker_mode =
-            marker.is_some_and(|(at, _)| !self.channel_open || trimmed.before(at) > 0);
+        let marker = self.scan(tokenizer, ids, text, finalizing)?;
+        // A text close is the boundary whenever it completed, exactly as
+        // `split_answer_close` returns it; the channel family is the fallback
+        // only when no text close exists.
+        let marker_mode = marker.is_some();
         let start = if marker_mode {
             let marker = marker.expect("a marker mode has a marker");
             self.marker_start(text, marker)
@@ -697,31 +798,7 @@ impl AnswerTrack {
 
 /// The longest suffix of `text` that is a proper prefix of a close marker.
 pub(crate) fn partial_marker_prefix_len(text: &str) -> usize {
-    let Some(longest) = RESPONSES_TEXT_MARKERS
-        .iter()
-        .map(|marker| marker.len())
-        .max()
-    else {
-        return 0;
-    };
-    let mut start = text.len().saturating_sub(longest - 1);
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    for at in start..text.len() {
-        if !text.is_char_boundary(at) {
-            continue;
-        }
-        let suffix = &text[at..];
-        if suffix.len() < longest
-            && RESPONSES_TEXT_MARKERS
-                .iter()
-                .any(|marker| suffix.len() < marker.len() && marker.starts_with(suffix))
-        {
-            return text.len() - at;
-        }
-    }
-    0
+    held_marker_prefix(text).map_or(0, |at| text.len() - at)
 }
 
 /// The thinking-disabled Responses projection: every complete close marker and
@@ -824,8 +901,129 @@ pub(crate) struct PublicationState {
     /// than a visible-text offset. The stop cursor is reset when the source or
     /// its base moves.
     pub(crate) protocol_channel: bool,
-    pub(crate) think: GrowingNeedles,
     pub(crate) tool: GrowingNeedles,
+    pub(crate) host_stop: Option<super::host_stop::HostStopScanner>,
+    /// Per-lane cached `stop_strings(&live.req)` so batch/MTP streaming lanes
+    /// parse `req["stop"]` once per request instead of allocating a fresh
+    /// `Vec<String>` on every published token.
+    pub(crate) cached_stops: Option<Vec<String>>,
+    /// Per-lane cached `responses_stop_strings(&live.req)` for `/v1/responses`
+    /// and `/v1/messages` lanes.
+    pub(crate) cached_responses_stops: Option<Vec<String>>,
+}
+
+impl PublicationState {
+    /// Zero-allocation form of [`Self::protocol_stream_delta`] returning a
+    /// slice borrowed from `self`'s incremental buffers.
+    pub(crate) fn protocol_stream_delta_str(
+        &mut self,
+        tokenizer: &ember_core::Tokenizer,
+        ids: &[u32],
+        stops: &[String],
+        reasoning_expected: bool,
+        finalizing: bool,
+        sent: &mut usize,
+    ) -> Result<&str> {
+        self.visible.ingest(tokenizer, ids, finalizing)?;
+        let text = self.visible.text();
+        let ends = self.visible.ends();
+        let stops: std::borrow::Cow<'_, [String]> = if stops.iter().any(String::is_empty) {
+            std::borrow::Cow::Owned(
+                stops
+                    .iter()
+                    .filter(|stop| !stop.is_empty())
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(stops)
+        };
+        let (delta, next, _) = protocol_delta_str(
+            &mut self.answer,
+            &mut self.stripper,
+            &mut self.protocol_stops,
+            &mut self.protocol_base,
+            &mut self.protocol_channel,
+            tokenizer,
+            ids,
+            text,
+            ends,
+            reasoning_expected,
+            &stops,
+            finalizing,
+            *sent,
+        )?;
+        *sent = next;
+        Ok(delta)
+    }
+
+    /// Advance the incremental Responses / Messages / Ollama projection over
+    /// append-only `ids` and return the new answer suffix, updating `sent`.
+    ///
+    /// Empty stop strings are ignored on these routes (matching the buffered
+    /// reply and `responses_stream_delta`), while non-empty stops cut and hold
+    /// partial prefixes in O(1) amortized time per token.
+    #[allow(dead_code)]
+    pub(crate) fn protocol_stream_delta(
+        &mut self,
+        tokenizer: &ember_core::Tokenizer,
+        ids: &[u32],
+        stops: &[String],
+        reasoning_expected: bool,
+        finalizing: bool,
+        sent: &mut usize,
+    ) -> Result<String> {
+        self.protocol_stream_delta_str(tokenizer, ids, stops, reasoning_expected, finalizing, sent)
+            .map(str::to_owned)
+    }
+}
+
+/// Zero-allocation form of [`protocol_delta`] returning a `&str` slice
+/// borrowed from `text`, `answer_track`, or `stripper`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn protocol_delta_str<'a>(
+    answer_track: &'a mut AnswerTrack,
+    stripper: &'a mut MarkerStripper,
+    protocol_stops: &mut StopCursor,
+    protocol_base: &mut usize,
+    protocol_channel: &mut bool,
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+    text: &'a str,
+    ends: &[usize],
+    reasoning_expected: bool,
+    stops: &[String],
+    finalizing: bool,
+    sent: usize,
+) -> Result<(&'a str, usize, bool)> {
+    let (answer, base, channel, close_seen) = if reasoning_expected {
+        let (source, close) =
+            answer_track.update_responses(tokenizer, ids, text, ends, finalizing)?;
+        match source {
+            AnswerSource::Visible(start) => (text.get(start..).unwrap_or(""), start, false, close),
+            AnswerSource::Channel => (answer_track.channel_suffix.text(), 0, true, close),
+        }
+    } else {
+        (stripper.update(text, finalizing), 0, false, true)
+    };
+    if reasoning_expected && !finalizing && !close_seen {
+        // The whole visible text is still reasoning; nothing is answer.
+        return Ok(("", sent, false));
+    }
+    if channel != *protocol_channel || base != *protocol_base {
+        *protocol_channel = channel;
+        *protocol_base = base;
+        *protocol_stops = StopCursor::default();
+    }
+    let cut = protocol_stops.cut(answer, stops, 0);
+    let safe_end = stream_safe_end(answer, stops, cut, finalizing, 0);
+    let next = sent.max(safe_end);
+    let delta = if safe_end > sent {
+        answer.get(sent..safe_end).unwrap_or("")
+    } else {
+        ""
+    };
+    Ok((delta, next, close_seen))
 }
 
 /// The next `/v1/messages` or `/v1/responses` answer delta from the
@@ -833,7 +1031,7 @@ pub(crate) struct PublicationState {
 /// holdback. Returns `(delta, next sent, close seen)`. Free rather than a
 /// `PublicationState` method so the caller can hold `visible.text()` while the
 /// projection cursors are borrowed mutably.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn protocol_delta(
     answer_track: &mut AnswerTrack,
     stripper: &mut MarkerStripper,
@@ -849,34 +1047,22 @@ pub(crate) fn protocol_delta(
     finalizing: bool,
     sent: usize,
 ) -> Result<(String, usize, bool)> {
-    let (answer, base, channel, close_seen) = if reasoning_expected {
-        let (source, close) =
-            answer_track.update_responses(tokenizer, ids, text, ends, finalizing)?;
-        match source {
-            AnswerSource::Visible(start) => (text.get(start..).unwrap_or(""), start, false, close),
-            AnswerSource::Channel => (answer_track.channel_suffix.text(), 0, true, close),
-        }
-    } else {
-        (stripper.update(text, finalizing), 0, false, true)
-    };
-    if reasoning_expected && !finalizing && !close_seen {
-        // The whole visible text is still reasoning; nothing is answer.
-        return Ok((String::new(), sent, false));
-    }
-    if channel != *protocol_channel || base != *protocol_base {
-        *protocol_channel = channel;
-        *protocol_base = base;
-        *protocol_stops = StopCursor::default();
-    }
-    let cut = protocol_stops.cut(answer, stops, 0);
-    let safe_end = stream_safe_end(answer, stops, cut, finalizing, 0);
-    let next = sent.max(safe_end);
-    let delta = if safe_end > sent {
-        answer.get(sent..safe_end).unwrap_or("").to_string()
-    } else {
-        String::new()
-    };
-    Ok((delta, next, close_seen))
+    let (delta, next, close_seen) = protocol_delta_str(
+        answer_track,
+        stripper,
+        protocol_stops,
+        protocol_base,
+        protocol_channel,
+        tokenizer,
+        ids,
+        text,
+        ends,
+        reasoning_expected,
+        stops,
+        finalizing,
+        sent,
+    )?;
+    Ok((delta.to_owned(), next, close_seen))
 }
 
 /// The bytes a publication may put on the wire from `text[base..]`: a complete

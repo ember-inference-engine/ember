@@ -1,23 +1,49 @@
 //! The boot/dispatch loop, its process-state types and the prefill-free helpers; moved out of `serve.rs` unchanged (wave 2).
+use super::plan::ExactCacheFacts;
 use super::*;
+
+/// A deterministic boot-time configuration refusal (exit 2).
+///
+/// Only use this for a value that is wrong by construction: a flag conflict, a
+/// range check, a malformed `EMBER_*` switch, a bad package declaration, an
+/// occupied requested port. A transient device/CUDA/IO failure must stay a
+/// plain error (exit 1) so a supervisor retries the boot.
+macro_rules! config_bail {
+    ($($arg:tt)*) => {
+        return Err(crate::serve::config_refusal_message(format!($($arg)*)))
+    };
+}
 
 /// A generation request's presence in `ember_active_requests`. Held for the
 /// whole request (or batch lane) and dropped on every path, including a client
 /// disconnect, so the gauge is the leak witness.
-pub(crate) struct ActiveRequests(pub(crate) std::sync::Arc<std::sync::atomic::AtomicU64>);
+///
+/// The same guard registers the request's start instant in the drain's
+/// in-flight registry ([`crate::serve::drain::Drain::request`]): `/health`'s
+/// `oldest_request_age_ms` therefore keeps growing while the request is
+/// parked, unlike `ember_active_requests`, which `/metrics` renders from the
+/// dispatch thread's last published snapshot.
+pub(crate) struct ActiveRequests {
+    gauge: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    _ticket: crate::serve::drain::RequestTicket,
+}
 
 impl ActiveRequests {
     pub(crate) fn enter(metrics: &Metrics) -> Self {
         metrics
             .active_requests
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self(std::sync::Arc::clone(&metrics.active_requests))
+        Self {
+            gauge: std::sync::Arc::clone(&metrics.active_requests),
+            _ticket: crate::serve::drain::GLOBAL.request(),
+        }
     }
 }
 
 impl Drop for ActiveRequests {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.gauge
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -35,29 +61,47 @@ impl std::fmt::Display for ClientGone {
 
 impl std::error::Error for ClientGone {}
 
-pub(crate) fn client_gone() -> anyhow::Error {
-    anyhow::Error::new(ClientGone)
+/// The prefill facts a single run carries when an orderly client cut stops it.
+///
+/// The boundary is the accepted prompt snapshot (`0` when the run never
+/// accepted one), and `resume`/`hit_refused` are the effective admission the
+/// run actually executed (a refused restore re-plans with a zero prefix).
+/// The handler settles these exactly as a finish would and publishes no reply.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CutCheckpoint {
+    pub(crate) cache_boundary: usize,
+    pub(crate) resume: crate::contract_stage::Resume,
+    pub(crate) hit_refused: bool,
 }
 
-/// Only an explicit online-wide boot may extend sidecar admission beyond
-/// the stock cap. A measured profile keeps its own sparse width set.
-pub(crate) fn online_wide_for_boot(
-    costs: &mut crate::mtp_serve::DenseFallbackPolicy,
-    policy: &crate::mtp_serve::VerificationPolicy,
-    catalog: Option<&crate::mtp_serve::SpeculativeCatalog>,
-    profile_active: bool,
-    online_switch: Option<&str>,
-) -> Option<crate::mtp_cohort::round::online::OnlineWide> {
-    if online_switch != Some("1")
-        || profile_active
-        || costs.cohort_mask_limit == 0
-        || costs.force_dense
-    {
-        return None;
+impl CutCheckpoint {
+    /// Attach these facts to a failed sink write.
+    ///
+    /// `anyhow::Error::context` keeps the original error downcastable, so a
+    /// caller that only knows [`ClientGone`] (every existing sink arm and
+    /// test) still sees it, while the serving handler downcasts this context
+    /// to settle the prompt checkpoint. Any other error is returned unchanged.
+    pub(crate) fn on_write_error(self, error: anyhow::Error) -> anyhow::Error {
+        if error.is::<ClientGone>() {
+            error.context(self)
+        } else {
+            error
+        }
     }
-    let online = crate::mtp_cohort::round::online::OnlineWide::new(catalog?, policy)?;
-    costs.cohort_mask_limit = online.max_lanes();
-    Some(online)
+}
+
+impl std::fmt::Display for CutCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "client disconnected after prefill boundary {}",
+            self.cache_boundary
+        )
+    }
+}
+
+pub(crate) fn client_gone() -> anyhow::Error {
+    anyhow::Error::new(ClientGone)
 }
 
 /// Drop host writes the operator asked the runtime to skip.
@@ -79,6 +123,23 @@ pub(crate) fn unskipped<'a>(
         .collect()
 }
 
+/// Populate `out` with unskipped frame writes, reusing `out`'s buffer and
+/// taking a pre-checked `skip_enabled` flag so hot launch loops avoid repeated
+/// `EMBER_SKIP_STAGING` environment lookups and `Vec` allocations.
+pub(crate) fn unskipped_into<'a>(
+    writes: impl IntoIterator<Item = &'a ember_core::frame::FrameWrite>,
+    dir: &ember_core::Directory,
+    skip_enabled: bool,
+    out: &mut Vec<&'a ember_core::frame::FrameWrite>,
+) {
+    out.clear();
+    if !skip_enabled {
+        out.extend(writes);
+    } else {
+        out.extend(writes.into_iter().filter(|w| !crate::skip_staging(w, dir)));
+    }
+}
+
 /// Whether a prepared first rung's write must be copied at its launch instead
 /// of at prebuild.
 ///
@@ -98,7 +159,7 @@ pub(crate) fn unskipped<'a>(
 ///   publish into the frame a *later* launch selected, while the host reads the
 ///   frame `Report::frame` staged for this one. The row this request never
 ///   wrote is then read as `BadGeneration(0)` at the state-transfer seam
-///   .
+///
 ///
 /// A lane-indexed write (page table, per-row buffer) is a partial block at
 /// this lane's slot. The slot is not reserved, so another lane can be admitted
@@ -119,11 +180,6 @@ pub(crate) fn prebuild_defers(
     if write.buffer.starts_with("state_") || write.buffer.contains("grammar") {
         return true;
     }
-    // The two executor-reserved words select this launch's completion frame and
-    // sequence. They are deferred by name as well as by shape: a package that
-    // declares either as a multi-element buffer still stages one selector at
-    // offset 0, and a later launch replacing it is the abort regardless of
-    // how the buffer is sized.
     if matches!(write.buffer.as_str(), "frame_index" | "submission_sequence") {
         return true;
     }
@@ -146,13 +202,34 @@ pub(crate) fn note_offline_completion(metrics: &mut Metrics, id: &str, tokens: u
 /// a non-blocking probe is restored immediately. An unreadable probe is not
 /// evidence of a close, so only `Ok(0)` counts.
 pub(crate) fn peer_closed(stream: &std::net::TcpStream) -> bool {
-    if stream.set_nonblocking(true).is_err() {
-        return false;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut byte = 0u8;
+        // SAFETY: `stream` owns an open socket fd for the duration of this
+        // borrow and `&mut byte` is a valid 1-byte writable buffer.
+        // `MSG_PEEK | MSG_DONTWAIT` probes EOF in one syscall without mutating
+        // `O_NONBLOCK` on the shared open file description.
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&mut byte as *mut u8).cast::<libc::c_void>(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        n == 0
     }
-    let mut byte = [0u8; 1];
-    let closed = matches!(stream.peek(&mut byte), Ok(0));
-    let _ = stream.set_nonblocking(false);
-    closed
+    #[cfg(not(target_os = "linux"))]
+    {
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut byte = [0u8; 1];
+        let closed = matches!(stream.peek(&mut byte), Ok(0));
+        let _ = stream.set_nonblocking(false);
+        closed
+    }
 }
 
 /// Per-server request defaults, so the handler needs no captured environment.
@@ -264,6 +341,10 @@ impl crate::logprobs_live::LogprobRead for SessionSlot {
     fn table(&self, bytes: usize) -> Result<Vec<u8>> {
         crate::logprobs_live::LogprobRead::table(&**self, bytes)
     }
+
+    fn frame_table(&self, geometry: &LogprobGeometry, frame: usize) -> Result<Vec<u8>> {
+        crate::logprobs_live::LogprobRead::frame_table(&**self, geometry, frame)
+    }
 }
 
 /// The opt-in cache-preserving restart store: the directory, bound and the
@@ -281,12 +362,27 @@ pub(crate) struct WarmRestartState {
 /// second stream and its ordering proof.
 pub(crate) struct CudaParkIo<'a> {
     pub(crate) cuda: &'a ember_cuda::Cuda,
+    pub(crate) readback: &'a crate::session::readback::Staging,
     pub(crate) planes: &'a [crate::session::KvPlane],
     pub(crate) state_base: u64,
     pub(crate) state_bytes: u64,
+    /// The automatic overflow tier: a cache entry demoted out of the package
+    /// ring holds a virtual row whose bytes live in the tier's buffer; the
+    /// park reads it there. `None` when the tier is off.
+    pub(crate) overflow: Option<&'a SnapshotOverflow>,
+    /// Optional reusable double-buffered pinned staging window. When `Some`,
+    /// `read_record_planes_and_row` and `write_record_planes_and_row` run
+    /// batched async DMA on the serving stream instead of per-plane synchronous
+    /// null-stream copies.
+    pub(crate) staging:
+        Option<&'a std::cell::RefCell<crate::warm_restart::transfer::ParkTransferStaging>>,
 }
 
 impl CudaParkIo<'_> {
+    fn device(&self) -> crate::session::readback::Device<'_> {
+        crate::session::readback::Device::new(self.cuda, self.readback)
+    }
+
     pub(crate) fn page_va(&self, plane: usize, page: u32) -> Result<u64> {
         let plane = self
             .planes
@@ -325,6 +421,11 @@ impl CudaParkIo<'_> {
     }
 
     pub(crate) fn row_va(&self, slot: i64) -> Result<u64> {
+        if let Some(tier) = self.overflow.filter(|tier| tier.is_virtual(slot)) {
+            return tier
+                .row_va(slot)
+                .ok_or_else(|| anyhow::anyhow!("virtual state row {slot} has no overflow row"));
+        }
         let slot = u64::try_from(slot).map_err(|_| anyhow::anyhow!("negative state row {slot}"))?;
         let offset = slot
             .checked_mul(crate::warm_restart::STATE_ROW_BYTES)
@@ -346,7 +447,11 @@ impl CudaParkIo<'_> {
 
 impl crate::warm_restart::ParkIo for CudaParkIo<'_> {
     fn read_plane_page(&self, plane: usize, page: u32, out: &mut [u8]) -> Result<()> {
-        self.cuda.copy_dtoh(out, self.page_va(plane, page)?)
+        self.device().read(
+            crate::session::readback::Site::ParkPlane,
+            out,
+            self.page_va(plane, page)?,
+        )
     }
 
     fn write_plane_page(&self, plane: usize, page: u32, src: &[u8]) -> Result<()> {
@@ -364,7 +469,11 @@ impl crate::warm_restart::ParkIo for CudaParkIo<'_> {
             anyhow::bail!("a plane run is not a whole number of pages");
         }
         self.run_va(plane, first_page, out.len())?;
-        self.cuda.copy_dtoh(out, self.page_va(plane, first_page)?)
+        self.device().read(
+            crate::session::readback::Site::ParkPlane,
+            out,
+            self.page_va(plane, first_page)?,
+        )
     }
 
     fn write_plane_run(
@@ -382,12 +491,142 @@ impl crate::warm_restart::ParkIo for CudaParkIo<'_> {
     }
 
     fn read_state_row(&self, slot: i64, out: &mut [u8]) -> Result<()> {
-        self.cuda.copy_dtoh(out, self.row_va(slot)?)
+        self.device().read(
+            crate::session::readback::Site::ParkStateRow,
+            out,
+            self.row_va(slot)?,
+        )
     }
 
     fn write_state_row(&self, slot: i64, src: &[u8]) -> Result<()> {
         self.cuda.copy_htod(self.row_va(slot)?, src)
     }
+
+    fn read_record_planes_and_row(
+        &self,
+        page_ids: &[u32],
+        plane_widths: &[u64],
+        row_slot: i64,
+        row_bytes: usize,
+        planes: &mut Vec<Vec<u8>>,
+        row: &mut Vec<u8>,
+    ) -> Result<()> {
+        if let Some(cell) = self.staging {
+            let mut ops = self.cuda;
+            return cell.borrow_mut().capture_record_with(
+                &mut ops,
+                page_ids,
+                plane_widths,
+                row_slot,
+                row_bytes,
+                planes,
+                row,
+                |plane, first_page, bytes| {
+                    self.run_va(plane, first_page, bytes)?;
+                    self.page_va(plane, first_page)
+                },
+                |slot| self.row_va(slot),
+            );
+        }
+        crate::warm_restart::default_read_record_planes_and_row(
+            self,
+            page_ids,
+            plane_widths,
+            row_slot,
+            row_bytes,
+            planes,
+            row,
+        )
+    }
+
+    fn write_record_planes_and_row(
+        &self,
+        page_ids: &[u32],
+        plane_widths: &[u64],
+        row_slot: i64,
+        planes: &[Vec<u8>],
+        row: &[u8],
+    ) -> Result<()> {
+        if let Some(cell) = self.staging {
+            let mut ops = self.cuda;
+            return cell.borrow_mut().restore_record_with(
+                &mut ops,
+                page_ids,
+                plane_widths,
+                row_slot,
+                planes,
+                row,
+                |plane, first_page, bytes| {
+                    self.run_va(plane, first_page, bytes)?;
+                    self.page_va(plane, first_page)
+                },
+                |slot| self.row_va(slot),
+            );
+        }
+        crate::warm_restart::default_write_record_planes_and_row(
+            self,
+            page_ids,
+            plane_widths,
+            row_slot,
+            planes,
+            row,
+        )
+    }
+}
+
+/// Resolve the sampler shared by the reachable speculative frames. All ranks
+/// use the signed rank-0 directory so routing cannot diverge across devices.
+fn spec_sampler_from_rank_zero(
+    pkg: &mut ember_core::Package,
+    metadata: &ember_core::Metadata<'_>,
+    publisher_key: &[u8; 32],
+    namespace: &str,
+    directory: &ember_core::Directory,
+    catalog: &crate::mtp_serve::SpeculativeCatalog,
+) -> Result<crate::mtp_serve::SpecSampler> {
+    use crate::mtp_serve::{SpecSampler, VOCABULARY_FILTER_CUTOFF, VOCABULARY_PARALLEL_COMPLETE};
+
+    // Without either target marker no frame can launch the sharded verifier
+    // or an orphan cutoff. Gathered-only packages need no decryption here.
+    let inspect_frames = directory.catalog.iter().any(|row| {
+        matches!(
+            row.function.as_str(),
+            VOCABULARY_PARALLEL_COMPLETE | VOCABULARY_FILTER_CUTOFF
+        )
+    });
+    catalog.classify_sampler(|graph_name| {
+        let row = directory.graph(graph_name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the verified rank-0 directory has no speculative graph {graph_name} to classify"
+            )
+        })?;
+        if !inspect_frames {
+            return Ok(SpecSampler::GatheredLogits);
+        }
+        let mut check = || {
+            let graph = pkg
+                .graph(metadata, publisher_key, namespace, graph_name)
+                .with_context(|| {
+                    format!("reading the verified rank-0 speculative graph {graph_name} for its sampler")
+                })?;
+            let declared = row.non_edge_records.saturating_add(row.edge_records);
+            if declared != 0 && graph.records.len() as u64 != declared {
+                anyhow::bail!(
+                    "the verified rank-0 frame {graph_name} has {} record(s) but its signed row \
+                     declares {declared}; the frame and catalogue cannot be matched",
+                    graph.records.len()
+                );
+            }
+            crate::mtp_serve::spec_sampler_from_frame(&graph, &directory.catalog).with_context(|| {
+                format!("resolving the verified rank-0 frame {graph_name} against its catalogue")
+            })
+        };
+        if let Some(world) = crate::rank_group::installed_ref() {
+            world.boot_spec_verifier(namespace, graph_name, check)
+        } else {
+            check()
+        }
+    })
 }
 
 /// `ember serve`: load once, then answer requests over HTTP.
@@ -397,43 +636,31 @@ pub(crate) fn serve(
     publisher: &Path,
     gpu: i32,
     rank: Option<usize>,
-    skip_upload: bool,
     vmm: Option<&Path>,
-    graphs: &str,
-    patches: Option<&std::path::PathBuf>,
-    no_cache: bool,
     hygiene: KvHygiene,
     template_path: Option<&Path>,
     contract_mode: bool,
     engram_choice: crate::engram_delivery::EngramMode,
     no_thinking: bool,
-    api_key: Option<&str>,
+    api_keys: Option<&std::sync::Arc<super::api_keys::ApiKeys>>,
+    request_log: Option<&Path>,
+    capture_dir: Option<&Path>,
     cors_origins: &[String],
     prefix_cache: bool,
     allow_ignore_eos: bool,
     allow_test_requests: bool,
     greedy: bool,
-    session_cache: bool,
-    mtp: bool,
+    // Run the boot self-test before any client is served. `Off` leaves the
+    // boot byte-identical to the pre-self-test path.
+    self_test: crate::serve::self_test::Handle,
     prefill_split: usize,
-    mtp_draft_tokens: Option<usize>,
-    mtp_adaptive_verification: bool,
-    no_mtp_adaptive_verification: bool,
-    mtp_max_verification_token_budget: Option<usize>,
-    mtp_adaptive_verification_alpha: Option<f32>,
     prefill_chunk: Option<usize>,
     prefill_policy: PrefillPolicy,
     prefill_avoid_prefill256: bool,
-    prefill_attn: PrefillAttn,
     prefill_batch: PrefillBatch,
     decode_attn: DecodeAttn,
     decode_step: DecodeStep,
-    decode_state_base: DecodeStateBase,
     max_batch: usize,
-    // Dense wave scheduler. `serial` is the one-request-per-wave path;
-    // `batched` is the failing multi-row arm; `per-lane` keeps the
-    // wide wave and launches one `decode1` per lane. The staged-input probe's
-    // EMBER_WAVE_MAX can widen the wave independently.
     decode_wave: DecodeWave,
     // Captured widths the batched exact-width ladder must not select. Empty by
     // default on every wave; an explicit list is a diagnostic for `batched`.
@@ -468,7 +695,6 @@ pub(crate) fn serve(
     cache_gib: u64,
     kv_pool_pages: usize,
     warm_restart: Option<crate::warm_restart::Config>,
-    checkpoint_dir: Option<std::path::PathBuf>,
     bind: &str,
     namespace: &str,
     port: u16,
@@ -484,17 +710,7 @@ pub(crate) fn serve(
     gpus: Option<&str>,
     admission: ember_core::payload2::AdmissionOptions,
 ) -> Result<()> {
-    // Install the SIGINT disposition before any listener or rank thread starts.
-    // A server launched as a background job inherits SIGINT ignored; without
-    // this call `kill -INT` never reached Ember.
     shutdown::install()?;
-    if let Some(cap) = max_new_tokens {
-        anyhow::ensure!(
-            cap > 0,
-            "--max-new-tokens must be a positive integer (got {cap}); omit it to serve \
-             the remaining window this boot backs"
-        );
-    }
     // Deterministic diagnostic mode: every scheduling input below is forced to
     // the value that makes the boot a function of the request sequence. The
     // default path shadows nothing and stays byte-identical.
@@ -503,37 +719,27 @@ pub(crate) fn serve(
     let deterministic_full = deterministic_level.is_some_and(crate::deterministic::Level::is_full);
     if deterministic {
         if vmm.is_some() {
-            anyhow::bail!(
+            config_bail!(
                 "--deterministic cannot combine with --vmm: the trace maps weights and cache \
                  as one allocation set, so the boot pass cannot zero it"
             );
         }
-        if prefill_batch == PrefillBatch::Require {
-            anyhow::bail!(
-                "--deterministic cannot combine with --prefill-batch require: one prefill at \
-                 a time is the point of the deterministic run"
-            );
-        }
         if deterministic_full && crate::logits_gather::verify_enabled() {
-            anyhow::bail!(
+            config_bail!(
                 "Determinism. full cannot combine with EMBER_LOGITS_VERIFY=1: the verify arm \
                  inserts a second package AllGatherHeadsLaunch after the departure-fence plan \
                  is built, so that collective would run outside the plan; unset it or use \
                  --deterministic host"
             );
         }
-        if mtp {
-            serve_err!(
-                "[  warn  ] Determinism. speculation -> off (speculative drafts are not a \
-                 deterministic control)"
-            );
-        }
-        if prefix_cache || session_cache {
-            serve_err!(
-                "[  warn  ] Determinism. prefix/session cache -> off (a restore changes the \
-                 prefill boundary)"
-            );
-        }
+        serve_err!(
+            "[  warn  ] Determinism. speculation -> off (speculative drafts are not a \
+             deterministic control)"
+        );
+        serve_err!(
+            "[  warn  ] Determinism. prefix/session cache -> off (a restore changes the \
+             prefill boundary)"
+        );
         if kv_pool_pages != 0 {
             serve_err!(
                 "[  warn  ] Determinism. --kv-pool-pages {kv_pool_pages} -> 0 (static windows \
@@ -570,9 +776,17 @@ pub(crate) fn serve(
     } else {
         hygiene
     };
-    let mtp = mtp && !deterministic;
-    let prefix_cache = prefix_cache && !deterministic;
-    let session_cache = session_cache && !deterministic;
+    // The speculative ladder is how a capable package is served; the boot
+    // falls back to the dense ladder when the package has no signed
+    // speculative graph. `--deterministic` is the only retained dense control.
+    let mtp = !deterministic;
+    // `--prefix-cache` is the operator's legacy single-entry control. Keep
+    // that raw choice for the per-rank recursion below; the effective resident
+    // reuse used by this boot is the legacy entry OR the default block-chain
+    // session cache. `--deterministic` keeps its uncached diagnostic boot.
+    let legacy_prefix_cache = prefix_cache && !deterministic;
+    let mut session_cache_enabled = !deterministic && !legacy_prefix_cache;
+    let mut prefix_cache = legacy_prefix_cache || session_cache_enabled;
     let prefill_batch = if deterministic {
         PrefillBatch::Off
     } else {
@@ -606,16 +820,14 @@ pub(crate) fn serve(
     // whatever is queued.
     let wave_quiet_gap_us = if deterministic { 0 } else { wave_quiet_gap_us };
     let wave_gather_cap_us = if deterministic { 0 } else { wave_gather_cap_us };
-    // `--session-cache on` is the block-chain front for the same resident
-    // cache: it must turn the existing prefix page/state machinery on, while
-    // the legacy `--prefix-cache` spelling keeps working unchanged.
-    let session_cache_enabled = session_cache;
-    let prefix_cache = prefix_cache || session_cache;
+    // The effective reuse above turns the existing prefix page/state machinery
+    // on for the block-chain session cache; the legacy --prefix-cache spelling
+    // keeps its single-entry control.
     // The warm restart is a store over the resident session cache. It is
     // deliberately single-rank in this slice: the record layout names a rank,
     // and the SIGINT park has no step-0 admission plan to agree its shards
     // (the checkpoint tier below does).
-    let warm_restart = if deterministic {
+    let mut warm_restart = if deterministic {
         if warm_restart.is_some() {
             serve_err!(
                 "[  NOTE  ] Warm restart. disabled: --deterministic forces the cache and pool off"
@@ -626,12 +838,12 @@ pub(crate) fn serve(
         warm_restart
     };
     if warm_restart.is_some() && !session_cache_enabled {
-        anyhow::bail!(
-            "--warm-restart-dir requires --session-cache on: there is no resident \
-             session-cache record to park"
+        config_bail!(
+            "--warm-restart-dir requires the resident session cache; --prefix-cache selects \
+             the legacy single-entry path, which keeps no record to park"
         );
     }
-    let warm_restart = if warm_restart.is_some()
+    warm_restart = if warm_restart.is_some()
         && (gpus.is_some()
             || rank.is_some()
             || !peer.is_empty()
@@ -644,41 +856,11 @@ pub(crate) fn serve(
     } else {
         warm_restart
     };
-    // The persistent checkpoint tier is the resident session cache's disk
-    // sibling, so it takes the same product gates: off with `--deterministic`
-    // (which already forces the cache off) and a typed refusal without
-    // `--session-cache on`. Every rank of a same-process `--gpus` world owns
-    // its own shard directory (the layout digest names the rank and the world),
-    // and the step-0 admission plan applies a restore only when every rank
-    // reserved the same span. An external `--rank`/`--peer` world has no such
-    // in-process plan, so it stays refused.
-    let checkpoint_dir = if deterministic {
-        if checkpoint_dir.is_some() {
-            serve_err!(
-                "[  NOTE  ] Checkpoint. disabled: --deterministic forces the cache and pool off"
-            );
-        }
-        None
-    } else {
-        checkpoint_dir
-    };
-    if checkpoint_dir.is_some() && !session_cache_enabled {
-        anyhow::bail!(
-            "--checkpoint-dir requires --session-cache on: there is no resident \
-             checkpoint to persist or restore"
-        );
-    }
     // An external rank child or peer world runs one process per rank, where
-    // this process cannot see the peers' reservations. Keep the tier off there;
-    // a same-process `--gpus` world is the shape the step-0 admission plan
-    // covers.
+    // this process cannot see the peers' reservations. The host tier publishes
+    // only into the step-0 admission plan, so keep it off there; a same-process
+    // `--gpus` world is the shape that plan covers.
     let external_rank = rank.is_some() && crate::rank_group::installed().is_none();
-    let checkpoint_dir = if checkpoint_dir.is_some() && (external_rank || !peer.is_empty()) {
-        serve_err!("[  NOTE  ] Checkpoint. no same-process rank world on this boot; disabled");
-        None
-    } else {
-        checkpoint_dir
-    };
     // A raw signed export carries no capture template: without one, template
     // replay has no writes to synthesize a request frame from, so the empty
     // frame serves nothing. Contract staging is then the only request-frame
@@ -708,14 +890,14 @@ pub(crate) fn serve(
         // front is the only surface a client sees, and it publishes nothing
         // until every rank agreed.
         if rank.is_some() {
-            anyhow::bail!("--gpus runs every rank in this process; do not also pass --rank");
+            config_bail!("--gpus runs every rank in this process; do not also pass --rank");
         }
         if !peer.is_empty() {
-            anyhow::bail!(
+            config_bail!(
                 "--gpus is a same-process world and uses its own lockstep gate; --peer is the                  separate-process rendezvous and cannot be combined with it"
             );
         }
-        let devices = parse_gpu_list(list)?;
+        let devices = parse_gpu_list(list).map_err(crate::serve::config_refusal)?;
         // A one-device world is a valid front: it is how the seconds-scale
         // single-5090 continuous A/B reaches the same `world_proxy` admission
         // path as a four-rank boot. It adds one loopback hop, not a second
@@ -723,7 +905,11 @@ pub(crate) fn serve(
         let world = crate::rank_group::install(
             devices.clone(),
             std::time::Duration::from_millis(launch_gate_timeout_ms),
-        )?;
+        )
+        .map_err(crate::serve::config_refusal)?;
+        if let Some(state) = self_test.state() {
+            world.install_self_test(std::sync::Arc::clone(state));
+        }
         let internal: Vec<u16> = (0..devices.len())
             .map(|rank| {
                 port.checked_add(1 + rank as u16).ok_or_else(|| {
@@ -733,7 +919,8 @@ pub(crate) fn serve(
                     )
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+            .map_err(crate::serve::config_refusal)?;
         serve_out!(
             "[    OK    ] World.  {} ranks on devices {:?}; internal ports {:?}; launch gate {} ms",
             devices.len(),
@@ -741,53 +928,74 @@ pub(crate) fn serve(
             internal,
             launch_gate_timeout_ms
         );
+        // Before any rank thread exists: `process` moves every current thread
+        // onto the cards' nodes, and each rank pins itself below before it
+        // opens its context.
+        let placement = crate::serve::placement::WorldPlacement::from_env(&devices)
+            .map_err(crate::serve::config_refusal)?;
+        if let Some(detail) = placement.summary() {
+            if placement.degraded() {
+                serve_err!("[  warn  ] Placement.  {detail}");
+            } else {
+                serve_out!("[    OK    ] Placement.  {detail}");
+            }
+        }
+        if let Err(error) = placement.apply_process() {
+            serve_err!("[  warn  ] Placement.  process left unpinned: {error}");
+        }
+        // Before any rank calls `engram_resident::start`: the warm thread a
+        // rank spawns reads this to pin itself to the cards' node.
+        crate::serve::placement::install_engram_placement(&devices)
+            .map_err(crate::serve::config_refusal)?;
+        let placement = &placement;
         return std::thread::scope(|scope| -> Result<()> {
+            // Keep every rank handle: a rank's late configuration refusal
+            // (a bad package, an occupied internal port) must reach `main` as
+            // the typed marker, not only as the world abort it causes.
+            let mut ranks = Vec::with_capacity(devices.len());
             for (rank, gpu) in devices.iter().enumerate() {
                 let internal_port = internal[rank];
                 let world = std::sync::Arc::clone(&world);
                 let admission = admission.clone();
                 let decode_exclude = decode_exclude.clone();
                 let warm_restart = warm_restart.clone();
-                let checkpoint_dir = checkpoint_dir.clone();
-                crate::serve::spawn_rank(scope, rank, move || {
+                let self_test = self_test.clone();
+                let handle = crate::serve::spawn_rank(scope, rank, move || {
+                    if let Some(warning) = placement.pin_rank(rank) {
+                        serve_err!("[  warn  ] Placement.  {warning}");
+                    }
                     run_rank_body(rank, &world, || {
                         serve(
                             package,
                             publisher,
                             *gpu,
                             Some(rank),
-                            skip_upload,
                             vmm,
-                            graphs,
-                            patches,
-                            no_cache,
                             hygiene,
                             template_path,
                             contract_mode,
                             engram_choice,
                             no_thinking,
-                            api_key,
+                            api_keys,
+                            // One collector per process: rank 0 owns the log
+                            // and capture; a sibling rank's records would
+                            // interleave without adding a rank-local fact the
+                            // log already carries.
+                            (rank == 0).then_some(request_log).flatten(),
+                            (rank == 0).then_some(capture_dir).flatten(),
                             cors_origins,
-                            prefix_cache,
+                            legacy_prefix_cache,
                             allow_ignore_eos,
                             allow_test_requests,
                             greedy,
-                            session_cache,
-                            mtp,
+                            self_test.clone(),
                             prefill_split,
-                            mtp_draft_tokens,
-                            mtp_adaptive_verification,
-                            no_mtp_adaptive_verification,
-                            mtp_max_verification_token_budget,
-                            mtp_adaptive_verification_alpha,
                             prefill_chunk,
                             prefill_policy,
                             prefill_avoid_prefill256,
-                            prefill_attn,
                             prefill_batch,
                             decode_attn,
                             decode_step,
-                            decode_state_base,
                             max_batch,
                             decode_wave,
                             decode_exclude.clone(),
@@ -805,7 +1013,7 @@ pub(crate) fn serve(
                             max_queue,
                             // Pass the operator's option unchanged: an omitted
                             // --max-connections stays derived on every rank,
-                            // so the receipt keeps its `(derived:...)` marker
+                            // so the receipt keeps its `(derived: ...)` marker
                             // and every rank computes the same value.
                             connections_requested,
                             http_read_timeout,
@@ -814,7 +1022,6 @@ pub(crate) fn serve(
                             cache_gib,
                             kv_pool_pages,
                             warm_restart.clone(),
-                            checkpoint_dir.clone(),
                             "127.0.0.1",
                             namespace,
                             internal_port,
@@ -833,6 +1040,7 @@ pub(crate) fn serve(
                     })
                 })
                 .expect("spawning the rank thread");
+                ranks.push(handle);
             }
             let outcome = crate::world_proxy::run(
                 bind,
@@ -867,8 +1075,26 @@ pub(crate) fn serve(
                     serve_err!("[  FAIL  ] Serve.  {error:#}");
                 }
             }
+            // The front returns only after every rank stopped, so the joins
+            // are complete here (the scope would join them anyway). A typed
+            // configuration refusal from any rank outranks the world-abort
+            // error it caused; a device/IO refusal stays exit 1.
+            let mut config_error = None;
+            for handle in ranks {
+                if let Ok(Err(error)) = handle.join() {
+                    if error
+                        .downcast_ref::<crate::serve::ConfigRefusal>()
+                        .is_some()
+                        && config_error.is_none()
+                    {
+                        config_error = Some(error);
+                    }
+                }
+            }
             if shutdown::requested() {
                 Ok(())
+            } else if let Some(error) = config_error {
+                Err(error)
             } else {
                 outcome
             }
@@ -877,54 +1103,50 @@ pub(crate) fn serve(
     if let Some(reason) =
         continuous_world_refusal(admission_mode, crate::rank_group::installed().is_some())
     {
-        anyhow::bail!(reason);
+        config_bail!("{reason}");
     }
-    if !audio_silence_rms.is_finite() || audio_silence_rms < 0.0 {
-        anyhow::bail!("--audio-silence-rms must be finite and nonnegative (0 disables the gate)");
+    // A direct boot owns its one card; a `--gpus` rank resolved the world's
+    // Engram placement above, before any rank existed.
+    if crate::rank_group::installed().is_none() {
+        crate::serve::placement::install_engram_placement(&[gpu])
+            .map_err(crate::serve::config_refusal)?;
     }
+    // This is a direct boot: the handle's one state is this process's whole
+    // self-test. A `--gpus` world returns above and carries the same handle
+    // into every rank and its front.
+    let self_test = self_test.into_state();
     // Parse the peer table before any package read or listener bind. An empty
     // list is the typed "no peer was named" refusal; malformed entries stop
     // here instead of reaching `boot_rank`.
     let boot = if peer.is_empty() {
         crate::session::RankBootMode::Required(None)
     } else {
-        crate::session::RankBootMode::Required(Some(parse_peer_options(
-            peer,
-            rendezvous_bind,
-            rendezvous_timeout_ms,
-        )?))
+        crate::session::RankBootMode::Required(Some(
+            parse_peer_options(peer, rendezvous_bind, rendezvous_timeout_ms)
+                .map_err(crate::serve::config_refusal)?,
+        ))
     };
     let vmm = match vmm {
         Some(path) => {
-            let text = std::fs::read_to_string(path)?;
-            Some(ember_core::vmm::parse_vmm(&text)?)
+            let text = std::fs::read_to_string(path).map_err(|error| match error.kind() {
+                // A named file that is absent or unreadable is configuration;
+                // any other IO failure is transient and stays exit 1.
+                std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::InvalidInput => crate::serve::config_refusal(format!(
+                    "reading --vmm {}: {error}",
+                    path.display()
+                )),
+                _ => anyhow::Error::new(error).context(format!("reading --vmm {}", path.display())),
+            })?;
+            Some(ember_core::vmm::parse_vmm(&text).map_err(crate::serve::config_refusal)?)
         }
         None => None,
     };
-    // The policy flags are validated before the package is read. A flag that
-    // could never apply (a --no-mtp boot), a zero-draft conflict, or a budget on the
-    // fixed-width arm is a typed refusal, not a silently ignored setting.
-    let verification_request = crate::mtp_serve::VerificationRequest {
-        draft_tokens: mtp_draft_tokens,
-        adaptive: if no_mtp_adaptive_verification {
-            Some(false)
-        } else if mtp_adaptive_verification {
-            Some(true)
-        } else {
-            None
-        },
-        max_verification_tokens: mtp_max_verification_token_budget,
-        alpha: mtp_adaptive_verification_alpha,
-    };
-    verification_request
-        .validate(mtp)
-        .context("refusing the MTP verification policy")?;
-    // Package validation, not device work. An incompatible --mtp package is
+    // Package validation, not device work. An incompatible package is
     // refused before the CUDA context exists or a cache page is mapped.
-    // `--mtp-draft-tokens 0` is the ordinary graph path: the package is not
-    // preflighted as a speculative package and no speculative graph is used.
-    let mtp_preflight = if mtp && !verification_request.is_dense() {
-        Some(preflight_mtp(package, publisher, &admission)?)
+    let mtp_preflight = if mtp {
+        Some(preflight_mtp(package, publisher, &admission).map_err(crate::serve::config_refusal)?)
     } else {
         None
     };
@@ -937,7 +1159,8 @@ pub(crate) fn serve(
         publisher,
         namespace,
         gpu,
-        skip_upload,
+        // Serve always uploads the payload; the loader verbs keep --skip-upload.
+        false,
         vmm.as_ref(),
         &["tokenizer"],
         rank,
@@ -960,16 +1183,51 @@ pub(crate) fn serve(
     // the signed envelope: the old tail scan could be shadowed by bytes
     // appended after `flare.metadata`.
     let man_raw = s.man_raw.clone();
-    let meta = s.pkg.metadata_of(&man_raw)?;
-    let contracts = crate::contract_stage::PackageContracts::load_signed(package, &meta)?;
+    let meta = s
+        .pkg
+        .metadata_of(&man_raw)
+        .map_err(crate::serve::config_refusal)?;
+    let contracts = crate::contract_stage::PackageContracts::load_signed(package, &meta)
+        .map_err(crate::serve::config_refusal)?;
+    if let Some(payload2) = meta.as_payload2() {
+        for graph in payload2.unserved_graphs() {
+            serve_out!(
+                "[    NOTE  ] Graphs.   {} present, not used ({})",
+                graph.name,
+                graph.reason
+            );
+        }
+    }
+    // Decided from the package's graph contracts, not its name: an
+    // `--mtp-only` export declares no `decode`/`decodeN` graph at all.
+    let dense_decode = crate::serve::decode_graph_for(&contracts.model, 1).is_some();
+    if !dense_decode {
+        let speculative = matches!(
+            crate::mtp_serve::SpeculativeCatalog::classify(&contracts.model),
+            crate::mtp_serve::PackageEligibility::Eligible(_)
+        );
+        if let Some(refusal) =
+            super::speculative_only::boot_refusal(super::speculative_only::BootFacts {
+                dense_decode,
+                deterministic,
+                speculative,
+            })
+        {
+            config_bail!("refusing the boot: {refusal}");
+        }
+        serve_out!(
+            "[    NOTE  ] MTP.     package declares no dense decode graph; every step runs on \
+             the speculative catalog (width one where a dense step would run)"
+        );
+    }
     let model_id = contracts.serving_model_id.clone();
     let max_tokens = contracts.max_sequence_tokens;
     let snapshots = contracts.serving_snapshots;
     let serving_page_tokens = contracts.serving_page_tokens;
-    require_declared_window(contract_mode, max_tokens)?;
+    require_declared_window(contract_mode, max_tokens).map_err(crate::serve::config_refusal)?;
     let serving_concurrency = s.plan.concurrency.max(1);
     if contracts.serving_concurrency != 0 && contracts.serving_concurrency != s.plan.concurrency {
-        anyhow::bail!(
+        config_bail!(
             "the serving contract declares max_active {} but the execution block declares {}; \
              a package must not be served at a concurrency it did not sign",
             contracts.serving_concurrency,
@@ -1024,40 +1282,31 @@ pub(crate) fn serve(
             }
             _ => None,
         });
-    // `EMBER_STATE_BLOCK_ROWS=1` is the same numbering and boot geometry without
-    // `--mtp`, for the investigation: the official runtime spaces every
-    // dense launch by `execution_rows` too (`ignition/direct/packing.py`,
-    // `helios/src/scheduler.rs`). Only an ABI-6 catalogue has an execution block,
-    // so the switch is a disclosed no-op on ABI-4 and on a package with no
-    // usable speculative catalogue.
-    let block_rows_request = std::env::var("EMBER_STATE_BLOCK_ROWS").ok();
-    let env_execution_block = if mtp_execution_block.is_none() {
-        let rows = state_block_rows_opt_in(block_rows_request.as_deref(), &contracts.model);
-        if rows.is_none() && block_rows_request.as_deref() == Some("1") {
-            serve_out!(
-                "[    NOTE  ] State.  EMBER_STATE_BLOCK_ROWS=1 needs an eligible ABI-6 package; \
-                 this boot keeps the one-row number"
+    // The automatic session cache must not make a package unbootable that the
+    // previous no-reuse default served: a declared shared ring with fewer than
+    // two rows above the live block cannot hold resident checkpoint entries.
+    // Fall back to the no-reuse path for the automatic arm only; an explicit
+    // --prefix-cache keeps its typed geometry refusal, and a page-size
+    // disagreement between the signed contracts still refuses below.
+    if session_cache_enabled
+        && snapshots <= i64::MAX as u64
+        && snapshot_ring_for_boot(true, snapshots, batch_cap, mtp_execution_block).is_err()
+    {
+        serve_err!(
+            "[  NOTE  ] Cache.  this package's declared snapshot ring cannot hold the resident \
+             cache; the plain boot keeps the no-reuse path"
+        );
+        session_cache_enabled = false;
+        prefix_cache = false;
+        if warm_restart.is_some() {
+            serve_err!(
+                "[  NOTE  ] Warm restart. disabled: this package's declared snapshot ring \
+                 cannot hold the resident cache"
             );
+            warm_restart = None;
         }
-        rows
-    } else {
-        None
-    };
-    let execution_block = mtp_execution_block.or(env_execution_block);
-    // A small ring is allowed for testing the wrap, but it selects the
-    // dedicated state-pool geometry instead of a smaller shared ring: a
-    // shrunken ring invalidates the full-ring static-window certificate, so
-    // this diagnostic configuration keeps the original dedicated geometry (see
-    // `cache_state_rows` below and `snapshot_ring_for_boot`, which still never
-    // widens a declaration).
-    let slots_override = if deterministic {
-        None
-    } else {
-        std::env::var("EMBER_CACHE_SLOTS")
-            .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-    };
-    // `--session-cache on` leases through the fixed KV pool by default. The
+    }
+    // The session cache leases through the fixed KV pool by default. The
     // pool is the only allocator that can hand a request's suffix pages to the
     // resident entry, so without it a hit can restore but never grow. This is
     // an allocator choice over the pages the package already maps, not a
@@ -1070,7 +1319,7 @@ pub(crate) fn serve(
         serving_page_tokens,
         s.plan.buffers.iter().any(|b| b.name == "page_tables"),
     );
-    // `--session-cache on` with no explicit capacity must never keep the static
+    // The session cache with no explicit capacity must never keep the static
     // path silently: the note below names the package fact that stopped the
     // auto arm. Only the missing-prerequisite arm has no `kv_pool_boot` error
     // to borrow, so this is computed here and printed with the other two.
@@ -1084,39 +1333,31 @@ pub(crate) fn serve(
     } else {
         None
     };
-    // A shrunken ring invalidates the full-ring static-window certificate.
-    // Keep this diagnostic configuration on the original dedicated geometry.
-    let cache_state_rows = if slots_override.is_some() {
-        None
-    } else {
-        cache_state_rows_for(
-            contract_mode,
-            batch_cap,
-            snapshots,
-            if kv_pool_pages != 0 || auto_pool_possible {
-                1
-            } else {
-                0
-            },
-            prefix_cache,
-            execution_block,
-        )
-        .map_err(|e| anyhow::anyhow!(e))?
-    };
+    let cache_state_rows = cache_state_rows_for(
+        contract_mode,
+        batch_cap,
+        snapshots,
+        if kv_pool_pages != 0 || auto_pool_possible {
+            1
+        } else {
+            0
+        },
+        prefix_cache,
+        mtp_execution_block,
+    )
+    .map_err(crate::serve::config_refusal)?;
 
     let (declared, mut hygiene_boot) = map_cache_and_patch(
         &mut s,
         vmm.as_ref(),
-        patches.map(|p| p.as_path()),
-        no_cache,
+        // No operator patch table: a reference-layout package auto-selects the
+        // gb202 table, and every other package maps its own declared planes.
+        None,
+        false,
         cache_gib << 30,
         cache_state_rows,
         hygiene,
     )?;
-    // Diagnostic parity with the replay path: a raw mask row (or another
-    // device-produced buffer) can be supplied before the listener exists. Unset
-    // by default.
-    crate::apply_poke_file(&s)?;
     // One page count bounds every request: the narrowest plane the declared-plane mapper
     // mapped, or - on a boot that mapper did not run - the region the runtime places.
     let mut backed = declared.as_ref().and_then(Declared::backed);
@@ -1130,13 +1371,6 @@ pub(crate) fn serve(
     // runtime maps the region and tells the scheduler how many pages it got.
     crate::session::apply_state_writes(&mut s)?;
     if cache_gib > 0 {
-        // a package that declares its planes has already had this budget split
-        // across them by `map_declared_planes`, which also wrote `memory_capacity` for
-        // the pages it mapped. Mapping a region at the same VAs afterwards maps them a
-        // second time - `cuMemMap` refuses it with `CUDA_ERROR_INVALID_VALUE` - and the
-        // region's page arithmetic is not the declared planes' arithmetic, so its
-        // `memory_capacity` would not describe the mapping either. The region mapper
-        // therefore runs only where the declared-plane mapper did not.
         if let Some(declared) = declared.as_ref() {
             serve_out!(
                 "[    OK    ] Cache.  --cache-gib {cache_gib} GiB applied to the package's \
@@ -1178,21 +1412,16 @@ pub(crate) fn serve(
                 // whether a command is valid, so they are the runtime's to write. Left
                 // uninitialised they are device garbage and every init is refused with
                 // 64 + INVALID_COMMAND = 72.
-                // `EMBER_NO_EXTRA_STATE=1` leaves every word the reference does not stage
-                // alone, so a package can be compared against the reference without ember's
-                // own additions in the way.
-                if std::env::var("EMBER_NO_EXTRA_STATE").is_err() {
-                    let concurrency = s.plan.concurrency.max(1) as usize;
-                    let slots: Vec<i32> = (0..concurrency as i32).collect();
-                    if crate::session::write_buffer_i32s(&mut s, "row_slot_ids", &slots).is_err() {
-                        serve_err!("[  warn  ] Schedule. no row_slot_ids in this package");
-                    }
-                    let generations: Vec<i64> = vec![1; concurrency];
-                    if crate::session::write_buffer_i64s(&mut s, "row_generations", &generations)
-                        .is_err()
-                    {
-                        serve_err!("[  warn  ] Schedule. no row_generations in this package");
-                    }
+                let concurrency = s.plan.concurrency.max(1) as usize;
+                let slots: Vec<i32> = (0..concurrency as i32).collect();
+                if crate::session::write_buffer_i32s(&mut s, "row_slot_ids", &slots).is_err() {
+                    serve_err!("[  warn  ] Schedule. no row_slot_ids in this package");
+                }
+                let generations: Vec<i64> = vec![1; concurrency];
+                if crate::session::write_buffer_i64s(&mut s, "row_generations", &generations)
+                    .is_err()
+                {
+                    serve_err!("[  warn  ] Schedule. no row_generations in this package");
                 }
             }
         }
@@ -1268,7 +1497,10 @@ pub(crate) fn serve(
         }
     }
 
-    let names: Vec<String> = graphs.split(',').map(|g| g.trim().to_string()).collect();
+    let names: Vec<String> = crate::DEFAULT_SEQUENCE
+        .split(',')
+        .map(|g| g.trim().to_string())
+        .collect();
     let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     // A contract server derives each request's ladder, so it cannot know the graph
     // list up front and must not instantiate the reference package's default
@@ -1317,8 +1549,12 @@ pub(crate) fn serve(
     // shape and are staged together; the one-table `PleTable` below remains
     // the Qwen mailbox reader and the format-4 path.
     let engram = match metadata.as_ref().map_or(Ok(None), |m| match m {
+        // Each rank stages its own span of a partitioned table: rank 1's
+        // device ids run past rank 0's row count, so a catalog built from rank
+        // 0's staging refuses them and hashes rank 0's heads on the host.
         ember_core::Metadata::P2(p2) => {
-            ember_core::engram::EngramCatalog::from_payload2(p2.as_ref()).map(Some)
+            ember_core::engram::EngramCatalog::from_payload2(p2.as_ref(), rank.unwrap_or(0) as u32)
+                .map(Some)
         }
         ember_core::Metadata::V6(f6) => ember_core::engram::EngramCatalog::from_format6_index(
             f6.index,
@@ -1328,7 +1564,7 @@ pub(crate) fn serve(
         ember_core::Metadata::V4(_) => Ok(None),
     }) {
         Ok(catalog) => catalog,
-        Err(error) => anyhow::bail!("Engram catalog: {error}"),
+        Err(error) => config_bail!("Engram catalog: {error}"),
     };
     let engram_mode = engram_choice;
     if engram_mode.full() && !contract_mode {
@@ -1336,7 +1572,7 @@ pub(crate) fn serve(
         // catalog is parsed, so the captured readiness waits would be lowered
         // as empty nodes. Full delivery is defined on the contract ladder,
         // which builds each graph after the delivery is armed.
-        anyhow::bail!(
+        config_bail!(
             "--engram full (the default) requires --contract: the non-contract boot builds \
              its graphs before the Engram mailbox is armed; pass --engram skip for a \
              non-conformant diagnostic boot"
@@ -1370,8 +1606,10 @@ pub(crate) fn serve(
         (Some(catalog), Some(ember_core::Metadata::P2(p2)))
             if crate::engram_delivery::boots_row_sources(engram_mode) =>
         {
+            let shared = crate::rank_group::installed()
+                .map(|world| std::sync::Arc::clone(world.engram_planes()));
             Some(
-                ember_core::engram::EngramBootSources::open(p2, catalog)
+                ember_core::engram::EngramBootSources::open_shared(p2, catalog, shared.as_deref())
                     .with_context(|| "opening the resident Engram scale planes")?,
             )
         }
@@ -1415,17 +1653,14 @@ pub(crate) fn serve(
     // The catalog and PLE table are copied out; release the manifest borrow so
     // the mailbox construction can take `&mut s` for streams and events.
     drop(metadata);
-    // Start the residency pass here, before the catalogue seed and before the
-    // front answers `/health`: the page-table population is boot work, and
-    // starting it at `start_front` only shortened the window a boot has to
-    // finish it. `/health` still answers while it runs (`engram_warm.state` is
-    // `warming`); a request waits for no pass.
-    let mut engram_sources = match engram_boot {
-        Some(boot) => {
-            crate::engram_resident::start(boot.resident);
-            boot.sources
-        }
-        None => Vec::new(),
+    // Hold the residency plan until `MailboxDelivery` and `SnapshotOverflow`
+    // finish their `cuMemHostAlloc(DEVICEMAP)` host pinnings: starting
+    // `mlock(196.6 GB)` before those allocations contended on Linux
+    // `mm->mmap_lock` write locks. The pass still launches before listener
+    // bind, catalogue seed, and `/health` 200.
+    let (mut engram_resident_pass, mut engram_sources) = match engram_boot {
+        Some(boot) => (Some(boot.resident), boot.sources),
+        None => (None, Vec::new()),
     };
     // Full delivery owns the row sources in its mailbox workers. Off stages no
     // rows at all and zeroes the compact planes, so a dense decode cannot read
@@ -1434,7 +1669,7 @@ pub(crate) fn serve(
     if let Some(catalog) = &engram {
         if engram_mode.full() {
             if engram_sources.len() != catalog.tables.len() {
-                anyhow::bail!(
+                config_bail!(
                     "--engram full needs one opened Engram row source per table ({} of {}); \
                      this package's catalog has no payload-2 planes",
                     engram_sources.len(),
@@ -1453,8 +1688,15 @@ pub(crate) fn serve(
                 .iter()
                 // Prefill (4), Decode (5), Speculative (8), Mixed (9) and
                 // ScoredPrefill (12): the official runtime's consuming kinds
-                // (`helios/src/engram.rs:723-731`).
-                .filter(|graph| matches!(graph.kind, 4 | 5 | 8 | 9 | 12))
+                //; plus TerminalPrefill (14),
+                // the full prefill a terminal export launches. A graph outside
+                // every served family is present/not used and never launches,
+                // so it gets no readiness mailbox.
+                .filter(|graph| {
+                    ember_core::is_served_graph_name(&graph.name)
+                        && !graph.name.starts_with("packed-proposal")
+                        && matches!(graph.kind, 4 | 5 | 8 | 9 | 12 | 14)
+                })
                 .map(|graph| graph.name.clone())
                 .collect();
             crate::engram_delivery::zero_compact_planes(&s, catalog)?;
@@ -1474,10 +1716,20 @@ pub(crate) fn serve(
     }
 
     let (tokenizer, tokenizer_digest) = {
-        let blob = s.pkg.read_blob("tokenizer")?;
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&Sha256::digest(&blob));
-        (ember_core::Tokenizer::from_json(&blob)?, digest)
+        let mut load_tokenizer = || -> Result<(std::sync::Arc<ember_core::Tokenizer>, [u8; 32])> {
+            let blob = s.pkg.read_blob("tokenizer")?;
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(&Sha256::digest(&blob));
+            let tok = ember_core::Tokenizer::from_json(&blob)?;
+            Ok((std::sync::Arc::new(tok), digest))
+        };
+        if let Some(world) = crate::rank_group::installed() {
+            world
+                .boot_tokenizer(load_tokenizer)
+                .map_err(crate::serve::config_refusal)?
+        } else {
+            load_tokenizer().map_err(crate::serve::config_refusal)?
+        }
     };
     // `mtp_preflight` refused an incompatible package before any device work.
     // The session then verified the signature and built the plan it actually
@@ -1503,25 +1755,65 @@ pub(crate) fn serve(
             ) {
                 Ok(crate::mtp_serve::PackageEligibility::Eligible(catalog)) => {
                     crate::mtp_serve::require_abi4_records(&s.plan)?;
-                    serve_out!(
-                        "[    OK    ] MTP.     {} speculative graph(s), max batch {}, max width {}",
-                        catalog.graphs().len(),
-                        catalog.max_batch(),
-                        catalog.max_width()
-                    );
-                    Some(catalog.with_host_staged_engram(host_staged_engram))
+                    if catalog.has_split() {
+                        serve_out!(
+                            "[    OK    ] MTP.     {} speculative graph(s) (+{} split proposal, {} split verify), max batch {}, max width {}",
+                            catalog.graphs().len(),
+                            catalog.split_proposals().len(),
+                            catalog.split_verifiers().len(),
+                            catalog.max_batch(),
+                            catalog.max_width()
+                        );
+                    } else {
+                        serve_out!(
+                            "[    OK    ] MTP.     {} speculative graph(s), max batch {}, max width {}",
+                            catalog.graphs().len(),
+                            catalog.max_batch(),
+                            catalog.max_width()
+                        );
+                    }
+                    use crate::mtp_serve::SpecSampler;
+                    let legacy_directory;
+                    let rank_zero = match meta.as_payload2() {
+                        Some(p2) => &p2.directory,
+                        None => {
+                            legacy_directory = meta.directory()?;
+                            &legacy_directory
+                        }
+                    };
+                    let sampler = spec_sampler_from_rank_zero(
+                        &mut s.pkg, &meta, &s.pk, namespace, rank_zero, &catalog,
+                    )
+                    .map_err(crate::serve::config_refusal)?;
+                    match sampler {
+                        SpecSampler::GatheredLogits => {}
+                        SpecSampler::VocabularyUnfiltered => serve_out!(
+                            "[    NOTE  ] MTP.     vocabulary-parallel verifier: unfiltered \
+                             sampling only; 0 < top_k < V, top_p != 1 or min_p != 0 requires a \
+                             dense decode graph"
+                        ),
+                        SpecSampler::VocabularyFiltered => serve_out!(
+                            "[    NOTE  ] MTP.     vocabulary-parallel verifier: top_k, top_p \
+                             and min_p supported on every speculative rung"
+                        ),
+                    }
+                    Some(
+                        catalog
+                            .with_host_staged_engram(host_staged_engram)
+                            .with_sampler(sampler),
+                    )
                 }
                 Ok(crate::mtp_serve::PackageEligibility::NoSpeculativeGraphs) => {
-                    anyhow::bail!(
+                    config_bail!(
                         "refusing the speculative boot: the verified package declares no \
                          speculative graph although preflight saw one",
                     )
                 }
                 Ok(crate::mtp_serve::PackageEligibility::Unusable(refusal)) => {
-                    anyhow::bail!("refusing the speculative boot after verification: {refusal}")
+                    config_bail!("refusing the speculative boot after verification: {refusal}")
                 }
                 Err(refusal) => {
-                    anyhow::bail!("refusing the speculative boot after verification: {refusal}")
+                    config_bail!("refusing the speculative boot after verification: {refusal}")
                 }
             }
         }
@@ -1535,10 +1827,10 @@ pub(crate) fn serve(
                     None
                 }
                 crate::mtp_serve::PackageEligibility::Unusable(refusal) => {
-                    anyhow::bail!("refusing the speculative boot after verification: {refusal}")
+                    config_bail!("refusing the speculative boot after verification: {refusal}")
                 }
                 crate::mtp_serve::PackageEligibility::Eligible(_) => {
-                    anyhow::bail!(
+                    config_bail!(
                         "refusing the speculative boot: the verified package declares \
                          speculative graphs that preflight did not see; no silent dense fallback",
                     )
@@ -1546,18 +1838,18 @@ pub(crate) fn serve(
             }
         }
         Some(crate::mtp_serve::PackageEligibility::Unusable(refusal)) => {
-            anyhow::bail!("refusing the speculative boot: {refusal}")
+            config_bail!("refusing the speculative boot: {refusal}")
         }
         None => None,
     };
     // A zero-graph package is served dense in every respect. The field
     // controls cache reuse, prefix publication and the ladder branch, so
     // leaving it true would make the fallback differ from the same package
-    // under `--no-mtp` (no cached prefix, `cached_tokens = 0`).
+    // booted as a dense fallback (no cached prefix, `cached_tokens = 0`).
     let mtp_serving = mtp && mtp_catalog.is_some();
     // The cache's state mode. A speculation-capable boot writes and reads the
     // continuation namespace; a zero-graph package is dense in every respect
-    // and must key exactly like the same package booted `--no-mtp`.
+    // and must key exactly like the same package on the dense fallback.
     let continuation_mode = if mtp_serving {
         ContinuationMode::Mtp
     } else {
@@ -1570,9 +1862,7 @@ pub(crate) fn serve(
     // cannot open is a warning, not a boot failure: the round falls back to
     // the sequential staging it used before.
     let mtp_policy = if let Some(catalog) = &mtp_catalog {
-        let policy = verification_request
-            .resolve(catalog)
-            .context("resolving the MTP verification policy against the catalog")?;
+        let policy = crate::mtp_serve::VerificationPolicy::for_catalog(catalog);
         serve_out!(
             "[    OK    ] MTP.     policy {} · {} draft token(s) · budget {} · alpha {}",
             if policy.adaptive { "adaptive" } else { "fixed" },
@@ -1586,17 +1876,15 @@ pub(crate) fn serve(
         );
         policy
     } else {
-        if mtp && verification_request.is_dense() {
-            serve_out!(
-                "[    NOTE  ] MTP.     --mtp-draft-tokens 0 selects the ordinary graphs; \
-                 no speculative round runs"
-            );
-        }
         crate::mtp_serve::VerificationPolicy::default()
     };
-    let image_bounds = crate::contract_stage::image_bounds(&contracts)?;
-    let image_geometry = crate::contract_stage::image_geometry(&contracts)?;
-    let page_tokens = contracts.require_agreeing_page_tokens()?;
+    let image_bounds =
+        crate::contract_stage::image_bounds(&contracts).map_err(crate::serve::config_refusal)?;
+    let image_geometry =
+        crate::contract_stage::image_geometry(&contracts).map_err(crate::serve::config_refusal)?;
+    let page_tokens = contracts
+        .require_agreeing_page_tokens()
+        .map_err(crate::serve::config_refusal)?;
     // The row bound an addressable sequence gets from `page_tables` applies
     // only when the plan has the buffer. `page_table_reach` answers 1 for an
     // absent buffer - a real row width, not a "no bound" sentinel - and a
@@ -1670,14 +1958,8 @@ pub(crate) fn serve(
                 context_tokens: addressable_tokens.min(u32::MAX as u64) as u32,
                 page_tokens: page_tokens as u32,
             },
-            // This build has no adapter/LoRA identity to prove. A patched boot
-            // is explicitly unsupported, which makes every comparison `Unknown`
-            // and refuses restore and store; it is never treated as base.
-            adapter: if patches.is_some() {
-                AdapterIdentity::Unsupported
-            } else {
-                AdapterIdentity::Base
-            },
+            // This build has no adapter/LoRA identity to prove.
+            adapter: AdapterIdentity::Base,
             engram: match engram_mode {
                 crate::engram_delivery::EngramMode::Full => EngramIdentity::Full,
                 crate::engram_delivery::EngramMode::Skip => EngramIdentity::Off,
@@ -1711,7 +1993,8 @@ pub(crate) fn serve(
     // boot replaces it. A boot with no receipt path has no record, and a
     // missing, foreign, corrupt or out-of-bounds record is cold. The load
     // prints this boot's one `calibration:` line.
-    let mut mtp_costs = crate::mtp_serve::seeded_dense_fallback(&mtp_policy);
+    let (mut mtp_costs, cohort_reason) =
+        crate::mtp_serve::seeded_dense_fallback(&mtp_policy, mtp_catalog.as_ref());
     // The package and card identities are computed once and only on an MTP
     // boot: the calibration sidecar and the measured-wide profile must prove
     // the same boot, and a dense boot keeps exactly its old work and I/O. A
@@ -1728,12 +2011,7 @@ pub(crate) fn serve(
         None
     };
     let mut measured_round_costs = crate::mtp_serve::RoundCosts::new();
-    if rank.unwrap_or(0) == 0
-        && mtp_policy.adaptive
-        && mtp_policy.draft_tokens == 7
-        && measured_round_costs.width_controller()
-        && crate::mtp_serve::prior_override().is_none()
-    {
+    if rank.unwrap_or(0) == 0 && mtp_policy.adaptive && mtp_policy.draft_tokens == 7 {
         if let (Some(package), Some(card)) = (meta.as_payload2(), mtp_card_key.as_deref()) {
             let ranks = crate::rank_group::installed().map_or(1, |world| world.degree());
             measured_round_costs.calibrate_one_lane(package, card, ranks, &s.pk)?;
@@ -1751,82 +2029,6 @@ pub(crate) fn serve(
     } else {
         None
     };
-    // The opt-in measured-wide template profile. It is read only by a
-    // mask-enabled adaptive MTP boot with drafts: every other boot keeps the
-    // shipped mask/dense behavior, including `--deterministic` (which has no
-    // MTP at all). A profile that cannot prove this boot's package, card and
-    // actual dense staging policy refuses boot; it is never repaired from a
-    // graph median or a cold sample. The tag is reported by every rank, so a
-    // world whose ranks read different files fails its first board instead of
-    // pairing two price tables.
-    let mtp_wide_profile = match std::env::var_os(WIDE_PROFILE_ENV) {
-        Some(path) if !path.is_empty() => {
-            if mtp_serving
-                && mtp_policy.adaptive
-                && mtp_policy.draft_tokens != 0
-                && crate::mtp_cohort::cohort_mask_enabled()
-            {
-                let catalog = mtp_catalog
-                    .as_ref()
-                    .expect("an MTP-serving boot carries its catalog");
-                let graph_names: Vec<String> = catalog
-                    .graphs()
-                    .iter()
-                    .map(|named| named.name.clone())
-                    .collect();
-                let card_key = mtp_card_key.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "{} {}: this boot cannot read the card identity the profile was \
-                         measured under",
-                        WIDE_PROFILE_ENV,
-                        Path::new(&path).display()
-                    )
-                })?;
-                let dense_policy = crate::serve::dense_policy_key(decode_wave, &decode_exclude);
-                let package_key = mtp_package_key
-                    .as_deref()
-                    .expect("an active profile implies an MTP-serving boot");
-                let profile = crate::serve::ActiveWideProfile::load(
-                    Path::new(&path),
-                    package_key,
-                    card_key,
-                    &dense_policy,
-                    &graph_names,
-                )?;
-                serve_out!(
-                    "[    OK    ] MTP.     wide profile {} · identity {} · widths {:?} · \
-                     dense policy {} · decisions only at the explicit widths",
-                    profile.path().display(),
-                    &profile.fingerprint_hex()[..16],
-                    profile.priced_widths(),
-                    dense_policy
-                );
-                Some(profile)
-            } else {
-                serve_err!(
-                    "[  NOTE  ] MTP.     wide profile {} ignored: the measured-wide path needs \
-                     EMBER_MTP_COHORT_MASK on, adaptive verification and drafts on an MTP boot",
-                    Path::new(&path).display()
-                );
-                None
-            }
-        }
-        _ => None,
-    };
-    // The sidecar-prefill/admission mask includes exactly the profile's
-    // explicit measured widths. It is a *separate* bitset from the shipped
-    // one-to-four cap: an unpriced width keeps the stock dense admission rule,
-    // and a profile never activates the legacy mask above its cap.
-    if let Some(profile) = mtp_wide_profile.as_ref() {
-        mtp_costs.mask_widths = profile.widths();
-    }
-    let online_wide = online_wide_for_boot(
-        &mut mtp_costs,
-        &mtp_policy,
-        mtp_catalog.as_ref(),
-        mtp_wide_profile.is_some(),
-        std::env::var("EMBER_MTP_ONLINE_WIDE").ok().as_deref(),
-    );
     // Every init/restore/snapshot row is validated against the launch's own
     // attribution (helios/src/scheduler.rs:2381-2397). A refused restore is a
     // refused hit that costs the full prefill it was meant to avoid; a refused
@@ -1859,28 +2061,16 @@ pub(crate) fn serve(
         widest_prefill,
         prefill_chunk_explicit,
     );
-    // A continuous boot keeps the package/CLI chunk for a cold prompt and the
-    // initial wave: instantiation is lazy and the boot's own ladder is the
-    // package's shape. Only a lane admitted from a continuous join boundary is
-    // capped, at --admission-prefill-chunk, so a join stalls the running lanes
-    // by at most one launch (plus the decode share's steps when set). Wave
-    // mode keeps the package/CLI chunk everywhere.
     if admission_mode.is_continuous() {
         if admission_prefill_chunk == 0 {
-            anyhow::bail!("--admission-prefill-chunk must be at least 1 token");
+            config_bail!("--admission-prefill-chunk must be at least 1 token");
         }
-        // The opt-in share is a continuous-join policy: it raises the decode
-        // steps between two join rungs. Unset keeps the one-step sequence.
-        let decode_share = crate::decode_share::decode_share_from_env()
-            .map_err(|reason| anyhow::anyhow!(reason))?;
-        crate::decode_share::set_decode_share_ppm(decode_share);
         serve_out!(
             "[    OK    ] Admission.  continuous: joiner prefill chunk {}, boot chunk {}, \
-             width {}, decode share {}",
+             width {}",
             admission_prefill_chunk,
             prefill_chunk,
-            max_batch,
-            decode_share.map_or_else(|| "off".to_string(), crate::decode_share::share_text)
+            max_batch
         );
     }
     crate::contract_stage::set_prefill_chunk(prefill_chunk);
@@ -1905,7 +2095,7 @@ pub(crate) fn serve(
     let eos = contracts.eos_ids();
     // Selection reads the package's own authenticated declarations, and for a
     // raw official DeepSeek V4.1 export, the package tokenizer that must carry
-    // the family's built-in markers. A package's Qwen/GLM template is executed by
+    // the family's built-in markers. A shipped Qwen/GLM template is executed by
     // the embedded Jinja engine; an unknown or absent declaration is stored as
     // a typed refusal, never rendered ImStart.
     let chat = crate::chat_frontend::load(&mut s.pkg, &contracts, &tokenizer)?;
@@ -1922,6 +2112,18 @@ pub(crate) fn serve(
     let decode_shared_sampling =
         contract_mode && crate::contract_stage::decode_binds_shared_sampling(&contracts);
     let (logprob_geometry, logprob_surface_error) = match crate::logprobs_claim::classify(&s.plan) {
+        Ok(Some(_)) if !dense_decode => {
+            // The proven writer rides the dense launches; this package has
+            // none, and `run_mtp` reads no logprob rows
+            //
+            let error = crate::logprobs_claim::SurfaceError::speculative_only();
+            serve_err!(
+                "[  warn  ] Logprobs disabled ({}): {}",
+                error.code,
+                error.detail
+            );
+            (None, Some(error))
+        }
         Ok(Some(geometry)) => {
             match crate::logprobs_claim::prove(&mut s, namespace, &geometry, &contracts.model) {
                 Ok(()) => {
@@ -1973,20 +2175,24 @@ pub(crate) fn serve(
         }
         PromptLogprobSurface::Absent => {}
     }
-    let logits_dump = crate::logprobs_live::LogitsDump::detect()?;
-    let grammar = crate::grammar_serve::detect(&mut s, &contracts, namespace)
-        .context("validating the package's grammar capability")?;
+    let logits_dump =
+        crate::logprobs_live::LogitsDump::detect().map_err(crate::serve::config_refusal)?;
+    let grammar = crate::grammar_serve::detect(&mut s, &contracts, namespace).map_err(|error| {
+        crate::serve::config_refusal(format!(
+            "validating the package's grammar capability: {error:#}"
+        ))
+    })?;
 
     // I9: live state rows and snapshot rows are one pool index space. Validate
     // the ring, and the two page-size declarations reuse depends on, before the
     // listener exists, so a boot that would alias roles or restore physical
     // pages at the wrong stride refuses instead of serving. With reuse on the
-    // ring also needs the two rows I8 assumes; `EMBER_CACHE_SLOTS` may shrink
-    // the declared ring but never widen it.
+    // ring also needs the two rows I8 assumes; the declared ring is never
+    // widened.
     let shared = declared.as_ref().is_some_and(|d| d.snapshot_row_lo > 0);
     if contract_mode && !shared {
         let (va, rows, bytes) =
-            crate::session::scratch_state_requirement(&s.plan, batch_cap, execution_block)?;
+            crate::session::scratch_state_requirement(&s.plan, batch_cap, mtp_execution_block)?;
         let end = va
             .checked_add(bytes)
             .ok_or_else(|| anyhow::anyhow!("scratch state range address overflows"))?;
@@ -1998,16 +2204,14 @@ pub(crate) fn serve(
             || reference_snapshot_pool_covers(
                 crate::session::plan_is_reference_layout(&s.plan),
                 vmm.is_some(),
-                !no_cache,
+                // Serve always maps the cache; --no-cache is gone.
+                true,
                 va,
                 bytes,
-                std::env::var("EMBER_POOL_BYTES")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .unwrap_or(ember_core::cache::SNAPSHOT_BYTES),
+                ember_core::cache::SNAPSHOT_BYTES,
             );
         if !mapped {
-            anyhow::bail!(
+            config_bail!(
                 "dedicated snapshot fallback does not map null/live/scratch state through row {}",
                 rows - 1
             );
@@ -2022,7 +2226,7 @@ pub(crate) fn serve(
         }
         let effective = crate::session::read_i64s(&s, "memory_capacity", 2)?;
         if effective.first().copied().unwrap_or(0) < rows as i64 {
-            anyhow::bail!(
+            config_bail!(
                 "memory_capacity covers {} state rows, but scratch snapshots require {rows}",
                 effective.first().copied().unwrap_or(0)
             );
@@ -2034,13 +2238,12 @@ pub(crate) fn serve(
             page_tokens,
             serving_page_tokens,
             snapshots,
-            slots_override,
             batch_cap,
-            execution_block,
+            mtp_execution_block,
         )
-        .map_err(|e| anyhow::anyhow!(e))?
+        .map_err(crate::serve::config_refusal)?
     } else {
-        let per_request = execution_block.unwrap_or(2);
+        let per_request = mtp_execution_block.unwrap_or(2);
         let slot_lo = (batch_cap as i64)
             .saturating_mul(i64::try_from(per_request).unwrap_or(i64::MAX))
             .saturating_add(1);
@@ -2063,8 +2266,8 @@ pub(crate) fn serve(
 
     // The paged path is opt-in and fails closed: an unknown page size, a plan
     // without page tables, an unmapped cache, or a combination the slice does
-    // not support is refused by name before the port opens. An explicit
-    // `--kv-pool-pages 0` under `--session-cache on` is the auto arm: the
+    // not support is refused by name before the port opens. The automatic
+    // session cache with `--kv-pool-pages 0` is the auto arm: the
     // capacity is every page the boot mapped in its narrowest KV plane. The
     // pool allocates from that existing mapping, so it adds no device KV
     // memory; the auto decision is disclosed on the boot line.
@@ -2091,19 +2294,18 @@ pub(crate) fn serve(
     ) {
         Ok(boot) => (boot, None),
         Err(error) if auto_pool_possible && kv_pool_pages == 0 => (None, Some(error)),
-        Err(error) => return Err(anyhow::anyhow!(error)),
+        Err(error) => return Err(crate::serve::config_refusal(error)),
     };
     if let Some(error) = auto_pool_fallback {
         serve_err!(
-            "[  NOTE  ] KV pool. --session-cache on could not auto-page this package \
-             ({error}); the session cache stays on the legacy static slices and its hits \
-             will restore but not grow"
+            "[  NOTE  ] KV pool. the session cache could not auto-page this package \
+             ({error}); it stays on the legacy static slices and its hits will restore \
+             but not grow"
         );
     } else if auto_pool_possible && auto_pool_capacity == 0 {
         serve_err!(
-            "[  NOTE  ] KV pool. --session-cache on found no mapped KV pages to auto-page; \
-             the session cache stays on the legacy static slices and its hits will restore \
-             but not grow"
+            "[  NOTE  ] KV pool. the session cache found no mapped KV pages to auto-page; \
+             it stays on the legacy static slices and its hits will restore but not grow"
         );
     } else if let Some(missing) = auto_pool_blocker {
         serve_err!("{}", session_cache_auto_pool_note(missing));
@@ -2147,8 +2349,160 @@ pub(crate) fn serve(
         );
     }
 
-    let listener = std::net::TcpListener::bind((bind, port))
-        .with_context(|| format!("binding 127.0.0.1:{port}"))?;
+    // Enable the exact-end chain only where this boot can actually keep and
+    // restore the checkpoint: the resident session cache, the paged pool, and
+    // both signed graphs. `--prefix-cache` is the legacy single-entry control
+    // and stays outside the chain; `--deterministic` is the uncached control.
+    let restore_graph = contracts
+        .model
+        .graphs
+        .iter()
+        .any(|graph| graph.kind == crate::contract_stage::kind::RESTORE);
+    let resume_graph = crate::contract_stage::resume_graph_name(&contracts.model).is_some();
+    let exact_capable =
+        prefix_cache && session_cache_enabled && kv_pool.is_some() && restore_graph && resume_graph;
+    let exact_resume = !deterministic && exact_capable;
+    let exact_continue = exact_resume;
+    // The reply row needs an eligible speculative continuation and the one
+    // transfer row a reply store writes before the tier copy.
+    let reply_continue = exact_continue && mtp_serving && snapshot_rows > TRANSFER_ROWS;
+    let reply_rows = ExactCacheFacts {
+        exact_resume,
+        exact_continue,
+        prefix_cache,
+        session_cache: session_cache_enabled,
+        kv_pool: kv_pool.is_some(),
+        restore_graph,
+        resume_graph,
+    }
+    .reply_continue_allowed(reply_continue, mtp_serving);
+    let snapshot_overflow = snapshot_overflow_rows(reply_rows, snapshot_rows);
+    // Key the overflow tier's virtual ids above the pre-carve top, so no
+    // virtual id ever names a package row. When reply rows are kept, carve
+    // the transfer row a reply store's snapshot graph writes off the top of
+    // the declared ring; it stays reserved for the boot's life. Exact
+    // demotions and restores copy between settled rows and need no carve.
+    let transfer_rows: Vec<i64> = if snapshot_overflow > 0 && reply_rows {
+        anyhow::ensure!(
+            snapshot_rows > TRANSFER_ROWS,
+            "the declared {snapshot_rows}-row ring is too small to carve a transfer row \
+             for the reply store"
+        );
+        ((slot_hi - TRANSFER_ROWS + 1)..=slot_hi).collect()
+    } else {
+        Vec::new()
+    };
+    let overflow_base = slot_hi;
+    let slot_hi = slot_hi - transfer_rows.len() as i64;
+    let snapshot_rows = snapshot_rows.saturating_sub(transfer_rows.len() as i64);
+    // The state pool's row stride is one virtual row's bytes; a package
+    // without the declared buffer cannot back the tier.
+    let overflow_row_bytes = s
+        .plan
+        .buffers
+        .iter()
+        .find(|buffer| buffer.name == "state_pool")
+        .and_then(|buffer| buffer.shape.get(1).copied())
+        .filter(|stride| *stride > 0);
+    // The overflow host rows a rank pins after the Engram warm instead of at
+    // boot (`EMBER_ENGRAM_PLACEMENT=cards`); started once the `Serving` exists.
+    let mut deferred_host_rows = None;
+    let mut overflow_state = match (snapshot_overflow, overflow_row_bytes) {
+        (0, _) => None,
+        (_, Some(stride)) => {
+            // Budget the tier out of the memory the plane margin leaves,
+            // after the package mapping: a card short on free memory keeps a
+            // smaller tier rather than refusing the boot. The clamp compares
+            // the checked product, so a count whose bytes overflow `u64`
+            // clamps instead of wrapping past the check; with no free-memory
+            // reading, `SnapshotOverflow::new` refuses a count that overflows.
+            let room = s
+                .cuda
+                .mem_info()
+                .ok()
+                .map(|(free, _)| free.saturating_sub(crate::session::PLANE_FREE_MARGIN));
+            let rows = overflow_rows(snapshot_overflow, stride, room);
+            if rows < snapshot_overflow {
+                serve_err!(
+                    "[  NOTE  ] Overflow. clamped to {rows} of the declared {snapshot_overflow} \
+                     row(s): {:.1} GiB free after the plane margin",
+                    room.unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+            }
+            let mut tier = SnapshotOverflow::new(
+                i64::try_from(snapshot_overflow).unwrap_or(i64::MAX),
+                i64::try_from(rows)
+                    .with_context(|| format!("the overflow tier's {rows} rows overflow the ids"))?,
+                overflow_base,
+                &transfer_rows,
+                stride,
+            )?;
+            // The device buffer allocates after every package mapping; an
+            // allocation failure refuses the boot (fail closed, like the
+            // other admission flags).
+            let buf = ember_cuda::DeviceBuffer::new(tier.bytes() as usize)?;
+            tier.attach(buf);
+            let degree = crate::rank_group::installed().map_or(1, |world| world.degree());
+            let host_rows = boot_host_overflow_rows(stride, degree);
+            if host_rows > 0 && crate::engram_resident::placement_active() {
+                // Pinned pages cannot move: pinned now, the rows would take
+                // the cards' node's room the Engram warm re-homes the weight
+                // planes into. Register them, so the host
+                // session tier's budget already counts them, and pin them
+                // after the warm; the rows only keep idle checkpoints, so
+                // until then the tier serves on its device rows alone.
+                deferred_host_rows = Some(super::snapshot_overflow::DeferredHostRows::register(
+                    &tier,
+                    i64::try_from(host_rows).with_context(|| {
+                        format!("the overflow tier's {host_rows} host rows overflow the ids")
+                    })?,
+                )?);
+            } else if host_rows > 0 {
+                match ember_cuda::Pinned::new_mapped((host_rows * stride) as usize) {
+                    Ok(pinned) => {
+                        tier =
+                            tier.with_host_rows(i64::try_from(host_rows).with_context(|| {
+                                format!(
+                                    "the overflow tier's {host_rows} host rows overflow the ids"
+                                )
+                            })?)?;
+                        tier.attach_host(pinned)?;
+                    }
+                    Err(error) => serve_err!(
+                        "[  warn  ] Overflow. could not pin {host_rows} host row(s): {error:#}; \
+                         the tier keeps its device rows alone"
+                    ),
+                }
+            } else if DEFAULT_HOST_OVERFLOW_ROWS > 0 {
+                serve_err!(
+                    "[  NOTE  ] Overflow. no pinned host rows: usable host memory is unknown \
+                     or below one row per rank"
+                );
+            }
+            Some(tier)
+        }
+        (_, None) => {
+            anyhow::bail!(
+                "the automatic overflow tier needs the package's declared state_pool row stride"
+            )
+        }
+    };
+
+    if let Some(resident) = engram_resident_pass.take() {
+        crate::engram_resident::start(resident);
+    }
+    // Every rank passes here once, with a pass or without: a deferred
+    // overflow pin trusts `wait_warm_end` only once the whole world has
+    // installed its passes.
+    super::snapshot_overflow::note_engram_started();
+
+    let listener = bind_serving_listener(bind, port)?;
+    // The driver dials the bound listener: port 0 (a test or an ephemeral
+    // boot) needs the kernel's real port, and a bind to one interface accepts
+    // only on that interface.
+    let self_test_bound = listener
+        .local_addr()
+        .map_err(|error| anyhow::anyhow!("reading the serving listener's address: {error}"))?;
     serve_out!(
         "[    OK    ] Cache.  page_tokens {page_tokens}, {snapshot_rows} snapshot rows \
          ({slot_lo}..={slot_hi}), prefill chunk {prefill_chunk}, prefix cache {}",
@@ -2158,6 +2512,31 @@ pub(crate) fn serve(
             "off (scratch recompute)"
         }
     );
+    if let Some(tier) = overflow_state.as_ref() {
+        let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        if let Some(deferred) = deferred_host_rows.as_ref() {
+            serve_out!(
+                "[    OK    ] Overflow. {} Ember rows ({:.2} GiB/rank) + {} host row(s) \
+                 pending the Engram warm ({:.2} GiB/rank) + {} transfer row(s); \
+                 hot tier {slot_lo}..={slot_hi}",
+                tier.rows() - tier.host_rows(),
+                gib(tier.bytes()),
+                deferred.rows(),
+                gib(deferred.bytes()),
+                transfer_rows.len()
+            );
+        } else {
+            serve_out!(
+                "[    OK    ] Overflow. {} Ember rows ({:.2} GiB/rank) + {} host row(s) \
+                 ({:.2} GiB/rank pinned) + {} transfer row(s); hot tier {slot_lo}..={slot_hi}",
+                tier.rows() - tier.host_rows(),
+                gib(tier.bytes()),
+                tier.host_rows(),
+                gib(tier.host_bytes()),
+                transfer_rows.len()
+            );
+        }
+    }
     // A ring smaller than the widest wave can legitimately refuse a fresh
     // admission once every row is reserved: make that mode visible at boot
     // instead of surfacing only as a 503 under load. The condition is the ring
@@ -2189,7 +2568,7 @@ pub(crate) fn serve(
             cors_origins.join(", ")
         );
     }
-    // Every packager cubin carries the whole kernel module; a package built
+    // Every package exporter cubin carries the whole kernel module; a package built
     // from a different packaging line may not. Decide once, not per build.
     let lane_attn_available = {
         let modules: Vec<ember_cuda::Module> = s.modules.values().copied().collect();
@@ -2197,23 +2576,18 @@ pub(crate) fn serve(
             .iter()
             .any(|module| s.cuda.function(module, "attn_prefill_kernel").is_ok())
     };
-    if prefill_attn.uses_lane() && !lane_attn_available {
+    if !lane_attn_available {
         serve_err!(
             "[  warn  ] Attention. this package exports no attn_prefill_kernel; \
-             --prefill-attn falls back to the catalog's paged kernel"
+             prefill uses the catalog's paged kernel"
         );
     }
     serve_out!(
-        "[    OK    ] Attention. prefill lane kernel {}; policy {}",
+        "[    OK    ] Attention. prefill lane kernel {}",
         if lane_attn_available {
             "available"
         } else {
             "absent"
-        },
-        match prefill_attn {
-            PrefillAttn::Auto => "auto",
-            PrefillAttn::Paged => "paged",
-            PrefillAttn::Lane => "lane",
         }
     );
     serve_out!(
@@ -2304,26 +2678,7 @@ pub(crate) fn serve(
         ) {
             serve_err!(
                 "[  warn  ] Decode step.  decode wave is {}: the world front does not run \
-                 a multi-row launch, so the owned step has no multi-row work (the \
-                 probe-only EMBER_WAVE_MAX can force a wider wave)",
-                decode_wave.as_str()
-            );
-        }
-    }
-    if decode_state_base.shift() {
-        serve_out!(
-            "[    OK    ] State base.  policy {}: every decodeN (N >= 2) \
-             UnifiedDecodeKernel state base moves by one row stride ({:#x})",
-            decode_state_base.as_str(),
-            crate::decode_state::STATE_ROW_STRIDE
-        );
-        if !matches!(
-            decode_wave,
-            DecodeWave::Cover | DecodeWave::Batched | DecodeWave::Padded
-        ) {
-            serve_err!(
-                "[  warn  ] State base.  decode wave is {}: no multi-row wave reaches \
-                 the shift",
+                 a multi-row launch, so the owned step has no multi-row work",
                 decode_wave.as_str()
             );
         }
@@ -2337,12 +2692,6 @@ pub(crate) fn serve(
         .as_ref()
         .map(|scheduler| BatchGraph::from_execution(&scheduler.graphs))
         .unwrap_or_default();
-    if prefill_batches.is_empty() && prefill_batch == PrefillBatch::Require {
-        anyhow::bail!(
-            "--prefill-batch require: {}",
-            crate::prefill_batch::Refusal::NoWidePrefill.reason()
-        );
-    }
     if prefill_batch != PrefillBatch::Off {
         if let Some(graph) = prefill_batches.first() {
             serve_out!(
@@ -2365,6 +2714,49 @@ pub(crate) fn serve(
         .buffers
         .iter()
         .any(|buffer| buffer.name == "proposal_confidence");
+    let mtp_split_enabled =
+        if let Some(catalog) = mtp_catalog.as_ref().filter(|catalog| catalog.has_split()) {
+            if !mtp_confidence {
+                if !catalog.has_fused_draft() {
+                    config_bail!(
+                        "refusing the speculative boot: split speculative graphs require the \
+                     proposal_confidence buffer"
+                    );
+                }
+                serve_out!(
+                    "[  NOTE  ] MTP.     split depth-by-confidence inactive: proposal_confidence \
+                 absent; using fused packed graphs"
+                );
+                false
+            } else if crate::mtp_serve::split_depth::split_disabled_by_env() {
+                if !catalog.has_fused_draft() {
+                    config_bail!(
+                        "refusing EMBER_MTP_SPLIT=0: this package declares only split speculative \
+                     graphs and has no fused draft-bearing graphs to fall back to"
+                    );
+                }
+                serve_out!(
+                    "[  NOTE  ] MTP.     split depth-by-confidence disabled by EMBER_MTP_SPLIT=0; \
+                 using fused packed graphs"
+                );
+                false
+            } else {
+                serve_out!(
+                "[    OK    ] MTP.     split depth-by-confidence active: {} proposal graph(s), \
+                 {} verify graph(s)",
+                catalog.split_proposals().len(),
+                catalog.split_verifiers().len()
+            );
+                true
+            }
+        } else {
+            false
+        };
+    let crowded_pricing = crate::mtp_serve::crowded::Pricing::for_boot(
+        rank.unwrap_or(0) == 0,
+        mtp_confidence,
+        mtp_catalog.as_ref(),
+    );
     // Build the store identity once. A package or layout this boot cannot
     // prove disables the store rather than writing a record a later boot would
     // accept on a name match alone.
@@ -2447,76 +2839,149 @@ pub(crate) fn serve(
         }
         None => None,
     };
-    // Build the persistent tier's identity once. The path names the running
-    // binary and the mapped KV layout, and the checkpoint's own namespace names
-    // the package domain, so a different binary, layout or package can never
-    // read these files. A boot that cannot prove one of those facts serves
-    // cold rather than writing a file a later boot might trust by name.
-    let checkpoint_store = match checkpoint_dir {
-        Some(dir) => {
-            let built = (|| -> Result<crate::checkpoint_store::Store> {
-                if kv_pool.is_none() {
-                    anyhow::bail!("no pooled KV mapping");
-                }
-                let Some(boot) = prefix_boot.as_ref() else {
-                    anyhow::bail!("the prefix identity is incomplete");
-                };
-                if !boot.complete() {
-                    anyhow::bail!(
-                        "the prefix identity is incomplete ({})",
-                        boot.unknown_reason().unwrap_or("unknown")
-                    );
-                }
-                let widths: Vec<u64> = kv_planes.iter().map(|plane| plane.page_bytes).collect();
-                if widths.is_empty() {
-                    anyhow::bail!("no KV plane is mapped");
-                }
-                let state_row_bytes = crate::warm_restart::store_row_bytes(
-                    s.plan
-                        .buffers
-                        .iter()
-                        .find(|buffer| buffer.name == "state_pool")
-                        .and_then(|buffer| buffer.shape.get(1).copied()),
-                )?;
-                let world = crate::rank_group::installed().map_or(1, |world| world.degree());
-                let layout = crate::warm_restart::layout_digest(
-                    page_tokens as u32,
-                    state_row_bytes,
-                    rank.unwrap_or(0) as u16,
-                    world as u16,
-                    &widths,
-                );
-                let binary = crate::warm_restart::binary_digest()?;
-                crate::checkpoint_store::Store::open(
-                    dir,
-                    binary,
-                    layout,
-                    crate::checkpoint_store::DEFAULT_LIMIT_BYTES,
-                )
-            })();
-            match built {
-                Ok(store) => {
-                    serve_out!(
-                        "[    OK    ] Checkpoint. disk tier under {} · {} B budget · {} day TTL \
-                         · dense arm only",
-                        store.root().display(),
-                        store.limit_bytes(),
-                        crate::checkpoint_store::TTL.as_secs() / (24 * 60 * 60)
-                    );
-                    Some(store)
-                }
-                Err(error) => {
-                    serve_err!(
-                        "[  NOTE  ] Checkpoint. disabled: {error:#}; every request boots cold"
-                    );
-                    None
-                }
-            }
+    // The boot's accepted tokens, shared by every rank of this process through
+    // one `Arc`: `Serving` owns its clone, and later seams (the HTTP fronts)
+    // can take this same local without rebuilding from the files.
+    let api_keys = api_keys.cloned();
+    // One archive per served world; follower loopback copies are not clients.
+    let journal = if rank.unwrap_or(0) == 0 {
+        let journal = std::sync::Arc::new(journal::Journal::open()?);
+        journal.submit("boot", serde_json::json!({
+            "host": crate::request_capture::hostname(), "model": model_id,
+            "package_content_id": prefix_boot.as_ref().and_then(|b| b.content_id).map(|d| hex::encode(d.as_bytes())),
+            "world_size": crate::rank_group::installed().map_or(1, |w| w.degree()),
+            "continuous": admission_mode.is_continuous(), "max_batch": batch_cap,
+            "mtp": mtp_serving, "greedy": greedy, "max_tokens": max_new_tokens,
+            "temperature": temperature, "top_p": top_p, "top_k": top_k,
+            "no_thinking": no_thinking,
+        }));
+        if let Some(world) = crate::rank_group::installed() {
+            world.install_request_auth(api_keys.clone());
+            world.install_request_journal(std::sync::Arc::clone(&journal));
         }
-        None => None,
+        Some(journal)
+    } else {
+        None
     };
+    let journal_enabled = journal.is_some();
+    // The request collectors are opened before the serving state so a bad
+    // path refuses boot rather than silently dropping every record. Both are
+    // `None` on the default boot: no file, no directory, no reader.
+    let request_log_path = request_log;
+    let request_log = request_log_path
+        .map(|path| {
+            crate::request_capture::RequestLog::open(path, crate::request_capture::REQUEST_LOG_ROTATE_BYTES)
+        })
+        .transpose()?
+        .map(std::sync::Arc::new);
+    // With no general capture directory, `--request-log` still creates the
+    // failure-only collector beside the log: a native tool parse failure must
+    // leave a replayable body and completion (bounded by its own budget).
+    let capture = match capture_dir {
+        Some(dir) => Some(crate::request_capture::RequestCapture::open(
+            dir,
+            crate::request_capture::CAPTURE_DEFAULT_BYTES,
+        )?),
+        None => request_log_path
+            .and_then(Path::parent)
+            .map(|parent| {
+                crate::request_capture::RequestCapture::failures_only(&parent.join("request-failures"))
+            })
+            .transpose()?,
+    };
+    let full_ledger = std::env::var_os("EMBER_MTP_PLANNER_LEDGER");
+    let fleet_ledger = std::env::var_os("EMBER_MTP_PLANNER_FLEET");
+    anyhow::ensure!(
+        !(full_ledger.is_some() && fleet_ledger.is_some()),
+        "EMBER_MTP_PLANNER_LEDGER and EMBER_MTP_PLANNER_FLEET are mutually exclusive"
+    );
+    let ledger = if full_ledger.is_some() || fleet_ledger.is_some() {
+        if let Some(dir) = full_ledger.as_ref() {
+            anyhow::ensure!(
+                !dir.is_empty(),
+                "EMBER_MTP_PLANNER_LEDGER needs a boot directory"
+            );
+        }
+        if let Some(dir) = fleet_ledger.as_ref() {
+            anyhow::ensure!(
+                !dir.is_empty(),
+                "EMBER_MTP_PLANNER_FLEET needs a boot directory"
+            );
+        }
+        let content = match prefix_boot.as_ref().and_then(|boot| boot.content_id) {
+            Some(digest) => hex::encode(digest.as_bytes()),
+            None => match meta.content()? {
+                Some(content) => hex::encode(content.digest),
+                None => {
+                    let verified = ember_core::content::derive(&mut s.pkg, &meta, &s.pk)?;
+                    hex::encode(verified.identity.digest)
+                }
+            },
+        };
+        let header = serde_json::json!({
+            "package_content_id":content, "world_size":crate::rank_group::installed().map_or(1, |w| w.degree()),
+            "catalogue":crate::planner_ledger::catalogue(mtp_catalog.as_ref()),
+            "decode_widths":usable_widths(&contracts.model, &decode_exclude),
+            "decode_wave":decode_wave.as_str(), "mtp":mtp_serving, "max_batch":batch_cap,
+            "adaptive":mtp_policy.adaptive, "draft_tokens":mtp_policy.draft_tokens,
+            "max_verification_tokens":mtp_policy.max_verification_tokens, "alpha_bits":mtp_policy.alpha.to_bits(),
+            "wide":mtp_costs.wide_cohort, "c4":mtp_costs.c4_policy, "mask_limit":mtp_costs.cohort_mask_limit,
+            "confidence":mtp_confidence,"crowded_pricing":crowded_pricing.is_some(),
+            "host_staged_engram":mtp_catalog.as_ref().is_some_and(|c| c.host_staged_engram()),
+            "dense_margin_bits":mtp_costs.margin.to_bits(),"probe_interval":mtp_costs.probe_interval,
+            "dense_seeded":mtp_costs.dense_seeded,"max_queue":max_queue,"greedy":greedy,
+            "continuous":admission_mode.is_continuous(), "context_limit":addressable_tokens
+        });
+        let binary_sha = hex::encode(crate::warm_restart::binary_digest()?);
+        if let Some(dir) = full_ledger {
+            Some(crate::planner_ledger::Recorder::Full(
+                crate::planner_ledger::open_at(
+                    Path::new(&dir),
+                    rank.unwrap_or(0),
+                    header,
+                    &binary_sha,
+                )?,
+            ))
+        } else {
+            let dir = fleet_ledger.expect("fleet directory checked above");
+            let cap = std::env::var_os("EMBER_MTP_PLANNER_FLEET_BYTES")
+                .map(|value| -> Result<u64> {
+                    value
+                        .to_string_lossy()
+                        .parse()
+                        .context("EMBER_MTP_PLANNER_FLEET_BYTES must be an unsigned byte count")
+                })
+                .transpose()?
+                .unwrap_or(256 * 1024 * 1024);
+            let sample = std::env::var_os("EMBER_MTP_PLANNER_FLEET_SAMPLE")
+                .map(|value| -> Result<u32> {
+                    value
+                        .to_string_lossy()
+                        .parse()
+                        .context("EMBER_MTP_PLANNER_FLEET_SAMPLE must be a positive wave interval")
+                })
+                .transpose()?
+                .unwrap_or(64);
+            Some(crate::planner_ledger::Recorder::Fleet(
+                crate::planner_ledger::fleet::open(
+                    Path::new(&dir),
+                    rank.unwrap_or(0),
+                    header,
+                    &binary_sha,
+                    cap,
+                    sample,
+                )?,
+            ))
+        }
+    } else {
+        None
+    };
+    let vmm_aliased_staging = vmm
+        .as_ref()
+        .is_some_and(|v| dense::vmm_has_aliased_staging(v, &s.plan, &s.dir));
     let mut serving = Serving {
         s: SessionSlot::loaded(s),
+        capture,
         lane_attn_available,
         logprob_geometry,
         logprob_surface_error,
@@ -2536,13 +3001,11 @@ pub(crate) fn serve(
             sse_keepalive,
         ),
         prefill_chunk: prefill_chunk as u64,
-        prefill_attn,
         prefill_batch,
         prefill_batches,
         cohort_logged: false,
         decode_attn,
         decode_step,
-        decode_state_base,
         decode_wave,
         decode_exclude,
         decode_step_refusals: std::collections::BTreeSet::new(),
@@ -2550,8 +3013,10 @@ pub(crate) fn serve(
         image_geometry,
         audio_silence_rms,
         feature_slots: FeatureSlotPool::new(1),
-        tokenizer: std::sync::Arc::new(tokenizer),
-        prompt_tokens: std::cell::RefCell::new(Default::default()),
+        tokenizer,
+        prompt_tokens: crate::rank_group::installed()
+            .map(|w| w.prompt_tokens())
+            .unwrap_or_else(|| std::sync::Arc::new(std::sync::Mutex::new(Default::default()))),
         lane_witness: LaneWitnessTable::default(),
         model_defaults: read_model_defaults(package)?,
         cached: std::collections::VecDeque::new(),
@@ -2563,21 +3028,30 @@ pub(crate) fn serve(
             .as_ref()
             .map(|d| d.snapshot_pages.clone())
             .unwrap_or_default(),
-        reserved_snapshots: std::collections::BTreeSet::new(),
+        reserved_snapshots: transfer_rows.iter().copied().collect(),
         generations: std::collections::HashMap::new(),
         last_admitted_epoch: std::collections::HashMap::new(),
         prefix_boot,
         prefix_hook: ServingPrefixHook::new(),
+        cache_events: cache_events::CacheEvents::new(journal_enabled, journal.clone()),
         prefix_seq: 0,
         cache_epoch: std::time::Instant::now(),
         #[cfg(test)]
         cache_now_override: None,
+        ring_alloc_clock: 0,
+        turn_clock: 0,
+        reply_row_displacements: 0,
         page_tokens,
         eos,
         allow_ignore_eos,
+        exact_resume,
+        exact_continue,
+        reply_continue,
+        overflow: overflow_state.take(),
+        host_tier: host_tier::HostTier::new(!external_rank && peer.is_empty()),
         allow_test_requests,
         greedy,
-        api_key: api_key.map(str::to_string),
+        api_keys,
         cors_origins: cors_origins.to_vec(),
         files: files::FileStore::default(),
         prefix_cache,
@@ -2588,8 +3062,6 @@ pub(crate) fn serve(
         // The boot's calibration seed; built before `mtp_policy` was moved and
         // carried here instead of re-derived, so the loaded prior is kept.
         mtp_costs,
-        mtp_wide_profile,
-        online_wide,
         // The official scheduler's cold-start acceptance profile
         // (`speculation.rs:102-106`): without it the one-lane arm abstains
         // until a speculative round has already committed, which is the
@@ -2602,19 +3074,48 @@ pub(crate) fn serve(
         wide_round: None,
         legacy_round: None,
         fallback_round: false,
-        stretch_step: 0,
-        stretch_steps: 1,
         projected_wide: None,
         graph_builds: 0,
-        mtp_forecast_prior: (0..7).map(|depth| 0.5f32.powi(depth + 1)).collect(),
+        mtp_forecast_prior: (0..crate::mtp_serve::MAX_SPECULATIVE_DRAFTS)
+            .map(|depth| 0.5f32.powi(depth as i32 + 1))
+            .collect(),
         mtp_forecast_observed: false,
         mtp_confidence,
+        mtp_split_enabled,
+        mtp_split_depth: crate::mtp_serve::split_depth::SplitDepthController::new(),
+        last_split_round: None,
+        crowded_pricing,
         spec_stage_us: 0,
+        wave_upload: Default::default(),
+        prefill_upload: Default::default(),
+        wave_resident: mtp::wave_upload::WaveResident::from_boot(deterministic),
+        spec_upload_us: 0,
+        spec_upload_counts: Default::default(),
         spec_sync_us: 0,
         spec_read_us: 0,
+        spec_build_us: 0,
+        spec_launch_us: 0,
+        spec_gate_us: 0,
+        spec_wake_us: None,
+        plan_board_wait_us: 0,
+        plan_board_wake_us: 0,
+        boundary_plan_us: 0,
+        window_plan_us: 0,
+        window_discards: 0,
+        wide_stage: Default::default(),
         spec_ready_at: None,
         spec_idle: IdleWindow::default(),
+        round_publisher: Default::default(),
         round_trace: WorldRoundTrace::from_env(),
+        // Filled right below from the leader's journal handle. The handle is
+        // cloned out of `Metrics` because continuous decode moves the metrics
+        // out of `Serving` while a world round closes.
+        round_journal: RoundJournal::default(),
+        census: RoundCensus::from_env(rank.unwrap_or(0)),
+        round_lanes: 0,
+        round_spec: false,
+        round_prepared: None,
+        planner_summary: PlannerSummary::for_rank(rank.unwrap_or(0)),
         dense_launch_graphs: std::collections::BTreeMap::new(),
         prepared_step_plan: None,
         spec_staged: None,
@@ -2623,6 +3124,8 @@ pub(crate) fn serve(
         spec_inflight: false,
         spec_inflight_round: None,
         spec_queue: Default::default(),
+        pending_page: None,
+        wave_ahead: Default::default(),
         spec_upload_stream: None,
         spec_consumer_event: None,
         spec_upload_event: None,
@@ -2646,15 +3149,32 @@ pub(crate) fn serve(
         decode_costs: crate::decode_cover::CoverCosts::new(),
         deterministic,
         diagnostic_forced_decode,
-        state_block_rows: execution_block.map_or(1, |rows| i64::try_from(rows).unwrap_or(i64::MAX)),
+        state_block_rows: mtp_execution_block
+            .map_or(1, |rows| i64::try_from(rows).unwrap_or(i64::MAX)),
         step_log: crate::profile::StepLog::detect(rank.unwrap_or(0)),
-        step_timeline: crate::step_timeline::StepTimeline::detect(rank.unwrap_or(0)),
+        step_timeline: crate::step_timeline::StepTimeline::detect(),
         timeline_launch: std::cell::Cell::new(None),
         timeline_gate_ns: std::cell::Cell::new(0),
         timeline_events_ok: std::cell::Cell::new(false),
         retired_timeline_end: None,
+        spec_timeline_event_pool: None,
+        perf: DevicePerf::default(),
+        pending_perf: None,
+        event_pool: Vec::new(),
+        dense_upload_arenas: Vec::new(),
+        dense_upload_arena_failed: false,
+        dense_resident: dense::DenseResident::from_boot(deterministic, vmm_aliased_staging),
+        dense_zero_buf: Vec::new(),
+        dense_disabled_grammar_mask: Vec::new(),
+        mtp_upload_arena: None,
+        mtp_upload_arena_failed: false,
+        contract_stage: staging::PrefillStage::default(),
+        trace_tokens: std::env::var_os("EMBER_TRACE_TOKENS").is_some(),
+        trace_batch: std::env::var_os("EMBER_TRACE_BATCH").is_some(),
+        dense_launch_started: Vec::new(),
         decode_graph: None,
         dense_inflight: None,
+        pending_page_scratch: None,
         retired_launches: Vec::new(),
         abandoned_launch: false,
         stop_disposition: false,
@@ -2670,6 +3190,10 @@ pub(crate) fn serve(
             && crate::rank_group::installed().is_some_and(|world| world.degree() > 1),
         pre_admitting: false,
         generation: crate::launch_plan::UNTAGGED_GENERATION,
+        gate_skew: super::gate_skew::from_boot(rank.unwrap_or(0))?,
+        #[cfg(test)]
+        forced_admission_refusal: None,
+        gate_entries: std::cell::Cell::new(0),
         rank: rank.unwrap_or(0),
         world: crate::rank_group::installed().is_some(),
         #[cfg(test)]
@@ -2694,19 +3218,32 @@ pub(crate) fn serve(
         admission_mode,
         admission_prefill_chunk,
         admission_join_active: false,
+        world_join_pending: false,
+        host_pacing_armed: false,
+        host_restore_defer: false,
+        suppress_host_candidate: false,
         decode_shared_sampling,
+        dense_decode,
         submission: 0,
         backed,
         kv_pool,
         hygiene,
         kv_planes,
         warm_restart: warm_restart_state,
-        checkpoint_store,
         pages_cleared_on_reuse: 0,
         alias_pages_cleared: 0,
         context_dead: false,
         ple: None,
-        metrics: Metrics::default(),
+        metrics: Metrics {
+            request_log,
+            journal,
+            engram_gather: engram_delivery
+                .as_ref()
+                .map(crate::engram_delivery::MailboxDelivery::gather_counters),
+            ..Metrics::default()
+        },
+        self_test: self_test.clone(),
+        self_test_window: crate::serve::self_test::Window::default(),
         metrics_snapshot: None,
         prefill_launches: 0,
         graph_uploads: 0,
@@ -2740,12 +3277,68 @@ pub(crate) fn serve(
         chat,
         profile_seq: 0,
         #[cfg(test)]
+        pending_snapshot_probe: None,
+        #[cfg(test)]
         scripted: None,
         #[cfg(test)]
         plan_override: None,
         #[cfg(test)]
         clear_probe: None,
+        #[cfg(test)]
+        row_copy_probe: None,
     };
+    serving.round_journal = RoundJournal::new(serving.metrics.journal.clone(), serving.rank);
+    // SAFETY: the guard is declared after `serving`, so it drops first on
+    // every exit — return, `?`, unwind — and `serving` is never moved out of
+    // this function. A guard held in the tier would not do: `Serving`'s
+    // fields drop in declaration order, and its session (whose `Cuda`
+    // destroys the rank's context) drops before its overflow tier. A SIGINT
+    // stop leaks the session, and the context with it, so the guard is then
+    // merely early.
+    let _host_pin_guard = deferred_host_rows
+        .take()
+        .and_then(|deferred| unsafe { serving.spawn_deferred_host_pin(deferred) });
+    // The digest repeats the resolved boot once, so its numbers can be read
+    // against the flags that produced them. This is a boot-time render, not a
+    // per-request one; `GET /v1/ember/digest` only serialises the counters.
+    let deterministic_flag =
+        deterministic_level.map(|level| if level.is_full() { "full" } else { "host" });
+    serving.metrics.digest.set_boot(crate::serve::DigestBoot {
+        model: serving.model_id.clone(),
+        rank: serving.rank,
+        degree: crate::rank_group::installed().map_or(1, |world| world.degree()),
+        build_commit: crate::serve::digest::build_commit(),
+        flags: serde_json::json!({
+            "admission": if admission_mode.is_continuous() { "continuous" } else { "wave" },
+            "max_batch": serving.max_batch,
+            "max_queue": max_queue.max(1),
+            "session_cache": session_cache_enabled,
+            "prefix_cache": prefix_cache,
+            "mtp": mtp_serving,
+            "exact_resume": exact_resume,
+            "exact_continue": exact_continue,
+            "deterministic": deterministic_flag,
+            "decode_wave": decode_wave.as_str(),
+            "greedy": greedy,
+            "no_thinking": no_thinking,
+            "prefill_chunk": serving.prefill_chunk,
+            "kv_pool_pages": kv_pool_pages,
+            "cache_gib": cache_gib,
+        }),
+    });
+    // The self-test's optional shapes are a package property: report whether
+    // this boot can stage a tiny image and a function tool. Each rank reports
+    // the same package; the world front's driver reads the process value.
+    let capabilities = crate::serve::ollama_discovery(&serving);
+    crate::serve::self_test::report_capabilities(
+        self_test.as_deref(),
+        capabilities.vision,
+        capabilities.tools,
+    );
+    // The startup producers write the persistent buffers serving graphs read
+    // through `tuned_bindings`, so they run before any other launch, on every
+    // rank, and a failure ends the boot (Flare's startup order).
+    serving.run_startup_tuning()?;
     // Pre-instantiate the captured decode widths before the listener accepts a
     // request. The gate keeps the existing allocator margin; a refusal rolls
     // the ladder back and leaves the lazy path in place.
@@ -2759,21 +3352,62 @@ pub(crate) fn serve(
     // its build inside the request path (see the method's comment for the
     // measured cost). Same gates and same rollback-to-lazy rule as the ladder.
     serving.preinstantiate_restore_graph();
+    // The exact-end chain is enabled only where its prerequisites held, so
+    // each line reports the automatic path rather than a missing flag.
+    if exact_resume {
+        serve_out!(
+            "[    OK    ] Exact resume.  on: aligned prompt ends are checkpointed and a \
+             whole-prompt hit samples with restore + resume"
+        );
+    }
+    if exact_continue {
+        serve_out!(
+            "[    OK    ] Exact continue.  on: a turn whose reply re-renders with its \
+             prompt's last marker checkpoints its exact prompt end, inside a page too"
+        );
+    }
+    if reply_continue {
+        serve_out!(
+            "[    OK    ] Reply continue.  on: a speculative turn keeps its decode end \
+             under its exact prompt end, and replayed tool-call replies render as \
+             generated"
+        );
+    }
     // The joiner-capped prefill rungs are the other executable family a cached
     // turn reaches that the boot's own cold ladder never names: seed them here
     // too, or the boot's first join pays each rung's build inside the restore
     // launch's tail (see the method's comment for the measured cost). Same
     // gates and same rollback-to-lazy rule as the ladders above.
     serving.preinstantiate_joiner_prefill_ladder();
-    // The packed-speculative graphs are the executable family only an `--mtp`
-    // round reaches: no cold turn names one, so the first speculative request
-    // after boot paid each captured width's one-time build inside the round
+    // The packed-speculative graphs are the executable family only a
+    // speculative round reaches: no cold turn names one, so the first
+    // speculative request after boot paid each captured width's one-time build
+    // inside the round
     // (see the method's comment for the measured cost). Same gates and same
     // rollback-to-lazy rule as the ladders above.
     serving.preinstantiate_speculative_ladder();
-    // A round launched behind the running one needs a second executable of its
-    // graph: launched the executable in flight and waited a round for it.
     serving.preinstantiate_speculative_twins();
+    if mtp_serving {
+        let costs = &serving.mtp_costs;
+        let early = if !serving.spec_queue.twins_complete
+            || serving.logits_dump.is_some()
+            || serving.gathers_repeat_logits()
+        {
+            "off (boot ineligible)"
+        } else {
+            "on when eligible"
+        };
+        serve_out!(
+            "[    OK    ] MTP.     wide cohort cap {} ({cohort_reason}); four-request policy {}; \
+             one-request early launch {early}",
+            costs.cohort_mask_limit,
+            if costs.c4_policy {
+                "on when eligible"
+            } else {
+                "off"
+            }
+        );
+    }
     // The four ladders above seed the families a first turn reaches on this
     // boot; this pass adds the state family and the 4k rung a first request
     // names, under the exact keys its launches read. It runs before the
@@ -2816,7 +3450,7 @@ pub(crate) fn serve(
     }
 
     // One profile note at boot, under the same opt-in flag: what one call of the
-    // per-request package-tail read+parse costs `contracts()` in
+    // per-request package-tail read+parse costs (`contracts()` in
     // contract_stage.rs). It is paid per request today; the number here is what
     // the request lines' `plan_ladder`/`ladder_build` stages are made of.
     if crate::profile::Profile::detect().enabled() {
@@ -2837,28 +3471,12 @@ pub(crate) fn serve(
     // rejection pool, at the same points and with the same bodies the
     // per-connection readers used.
     let max_queue = max_queue.max(1);
-    if max_queue < serving.max_batch {
-        anyhow::bail!(
-            "--max-queue ({max_queue}) must be >= --max-batch ({})",
-            serving.max_batch
-        );
-    }
-    if http_read_timeout == 0 {
-        anyhow::bail!("--http-read-timeout must be at least 1 second");
-    }
-    // A gate deadline is a liveness backstop, not a policy threshold: a
-    // sub-second value would trip on a legitimate first-use graph
-    // instantiation, and a zero would never expire.
-    if !(100..=3_600_000).contains(&launch_gate_timeout_ms) {
-        anyhow::bail!(
-            "--launch-gate-timeout-ms ({launch_gate_timeout_ms}) must be between 100 and 3600000"
-        );
-    }
+    validate_serving_limits(max_queue, serving.max_batch, launch_gate_timeout_ms)?;
     let limit = if max_connections == 0 {
         serve_err!("[  warn  ] accept: --max-connections 0 is the diagnostics-only unbounded mode");
         crate::accept::Limit::unbounded_diagnostics()
     } else {
-        crate::accept::Limit::bounded(max_connections).map_err(|error| anyhow::anyhow!(error))?
+        crate::accept::Limit::bounded(max_connections).map_err(crate::serve::config_refusal)?
     };
     if !limit.is_unbounded() && max_connections < max_queue.saturating_add(serving.max_batch) {
         serve_err!(
@@ -2884,8 +3502,11 @@ pub(crate) fn serve(
     let metrics_snapshot = std::sync::Arc::new(front::MetricsSnapshot::default());
     serving.metrics_snapshot = Some(std::sync::Arc::clone(&metrics_snapshot));
     serving.publish_metrics_snapshot();
+    // The drain waits for this loop's requests to finish (`serve/drain.rs`).
+    super::drain::GLOBAL.register_gauge(std::sync::Arc::clone(&serving.metrics.active_requests));
     let front_config = front::FrontConfig {
         lane_witness: serving.lane_witness.clone(),
+        drain: &super::drain::GLOBAL,
         limit: std::sync::Arc::new(limit),
         read_timeout: std::time::Duration::from_secs(http_read_timeout),
         // One process may own the whole rank world; the pending counter is
@@ -2902,9 +3523,17 @@ pub(crate) fn serve(
         // boot's browser allow-list so those answers carry the same grant as
         // dispatch's.
         cors_origins: serving.cors_origins.clone(),
+        self_test: self_test.clone(),
     };
     let epoch = std::time::Instant::now();
     start_front(listener, jobs, front_config, epoch);
+    // One driver per process. A rank of a same-process world has the world
+    // front's driver; a direct boot drives its own public front.
+    if crate::rank_group::installed().is_none() {
+        if let Some(state) = self_test.as_ref() {
+            crate::serve::self_test::start_driver(state, self_test_bound, 1);
+        }
+    }
     // The front answers `/health` from here on; the tier-two seed is the one
     // boot cost large enough to matter to that 200 (the other prefill rungs,
     // vision/audio and the reference catalogue's 70 speculative shapes). Seed
@@ -2937,7 +3566,15 @@ pub(crate) fn serve(
                 break 'dispatch;
             }
         }
+        // The boot self-test's window: snapshot before the first internal
+        // request, restore after the driver has every answer, and fail the
+        // rank (exit 2) when the driver named a step.
+        crate::serve::self_test::dispatch_step(&mut serving)?;
         front_context_dead.store(serving.context_dead, std::sync::atomic::Ordering::Release);
+        // The deferred overflow host rows (`EMBER_ENGRAM_PLACEMENT=cards`)
+        // are adopted here once pinned; the loop also turns when idle. No
+        // host row exists before they land, so no copy in flight names one.
+        serving.adopt_deferred_host_rows();
         // Ingest everything currently in the bounded channel, preserving each
         // job's stamped arrival. This is also what makes the wave trace's
         // `queued` count include the backlog, not only what an earlier settle
@@ -2954,7 +3591,17 @@ pub(crate) fn serve(
         // ranks stage the same lane set in the same order, which the world
         // launch gate requires.
         // A direct client has no tag and keeps the ordinary settle policy below.
-        if let Some(wave) = take_queued_wave(&mut queue) {
+        // A continuous world first takes the coordinator's announced initial
+        // wave: after a failed wave promoted its unadopted join cohorts, every
+        // rank must start that exact wave next even when an older tagged group
+        // is queued in front of it.
+        let installed_admission = crate::rank_group::installed()
+            .map(|world| world.admission())
+            .filter(|_| serving.admission_mode.is_continuous());
+        let preferred_initial = installed_admission
+            .as_ref()
+            .and_then(|admission| admission.next_initial());
+        if let Some(wave) = take_queued_wave_preferred(&mut queue, preferred_initial) {
             let tag = match &wave {
                 QueuedWave::Complete { tag, .. } | QueuedWave::Short { tag, .. } => *tag,
             };
@@ -2977,9 +3624,6 @@ pub(crate) fn serve(
                     // A continuous world enters the initial wave on every rank
                     // before any prefill launch. Wave mode has no context and
                     // takes the unchanged path.
-                    let installed_admission = crate::rank_group::installed()
-                        .map(|world| world.admission())
-                        .filter(|_| serving.admission_mode.is_continuous());
                     let continuous =
                         installed_admission
                             .as_ref()
@@ -2988,7 +3632,7 @@ pub(crate) fn serve(
                                 rank: rank.unwrap_or(0),
                                 wave: tag.id,
                             });
-                    if std::env::var("EMBER_TRACE_BATCH").is_ok() {
+                    if serving.trace_batch {
                         serve_out!(
                             "[ batch ] wave {} lanes {} waited_us {}",
                             tag.id,
@@ -2996,7 +3640,14 @@ pub(crate) fn serve(
                             waited.as_micros()
                         );
                     }
-                    record_admission_wave(jobs.len(), waited);
+                    record_admission_wave(
+                        serving
+                            .self_test
+                            .as_ref()
+                            .is_some_and(|state| state.armed()),
+                        jobs.len(),
+                        waited,
+                    );
                     // The wave's live set is dispatched as one batch. `decode_step`
                     // partitions it into exact declared decode widths per step
                     // (32 -> decode32; 10 -> decode8+decode2; a shrinking wave ->
@@ -3050,8 +3701,12 @@ pub(crate) fn serve(
                         // is the announced initial wave, whose announcement only
                         // `enter_wave` clears; every rank filters the same empty
                         // set, so entering and leaving is the no-launch release.
+                        // The exception covers any announced initial wave, not
+                        // only the queue's front: a promoted cohort behind an
+                        // explicit next initial must still clear its
+                        // announcement when every lane was canceled.
                         if let Some(ctx) = &continuous {
-                            if ctx.admission.outstanding_initial() == Some(tag.id) {
+                            if ctx.admission.is_initial_pending(tag.id) {
                                 if let Err(error) = ctx.admission.enter_wave(ctx.rank, ctx.wave) {
                                     // A stop released this wait; it is the
                                     // operator's stop, not a wave failure.
@@ -3091,17 +3746,19 @@ pub(crate) fn serve(
                     serving.begin_wave(tag.id);
                     let outcome =
                         serving.handle_batch(batch, &work, &mut queue, continuous.as_ref());
+                    let wave_ok = outcome.is_ok();
                     if let Err(failure) = outcome {
                         let abort_world = wave_failure_aborts_world(&failure);
+                        // A PlanTimeout / wave-scoped gate error is detected at
+                        // a shared lockstep point: every rank failed the same
+                        // wave before launching the failed entry. Record it so
+                        // the front answers this wave typed instead of aborting
+                        // on a rank-local body difference. `abort_world` leaves
+                        // it unrecorded for every terminal cause.
+                        let record = crate::serve::wave_failure_record(&failure);
                         let e = match failure {
                             BatchFailure::Lane(e) | BatchFailure::Wave(e) => e,
                         };
-                        // SIGINT released the boundary/plan wait or the wave's
-                        // own stop check. The wave error is the stop, not a new
-                        // failure to report or abort: every rank takes the same
-                        // clean stop at the drain, and the stop itself already
-                        // logged its cause NOTE: the warning must
-                        // not read as a second, unrelated failure).
                         if shutdown::requested() {
                             break 'dispatch;
                         }
@@ -3114,24 +3771,29 @@ pub(crate) fn serve(
                         serving.context_dead = dead;
                         if abort_world {
                             if let Some(world) = crate::rank_group::installed() {
-                                world.abort(
+                                world.abort_in_wave(
                                     rank.unwrap_or(0),
+                                    tag.id,
                                     format!("wave {} failed: {e:#}", tag.id),
                                 );
                             }
-                        } else if let Some(ctx) = &continuous {
-                            // The wave is ending without a boundary that could
-                            // adopt an announced join. Refuse those lanes so
-                            // `leave_wave` does not wait the leave grace and
-                            // abort the world. The front answers a buffered
-                            // lane, and a stream before its 200 header, with
-                            // one typed 500; a stream that already started is
-                            // closed (truncated, not a hang). This is the
-                            // difference between "this wave failed" and
-                            // "the continuous front stopped".
-                            ctx.admission.fail_pending_joins(
-                                "the running wave ended before this join could be admitted",
-                            );
+                        } else {
+                            if let (Some(world), Some(reason)) =
+                                (crate::rank_group::installed(), record)
+                            {
+                                world.fail_wave(tag.id, reason);
+                            }
+                            if let Some(ctx) = &continuous {
+                                // The wave is ending without a boundary that could
+                                // adopt an announced join. A cohort no rank adopted
+                                // becomes the next initial wave (same wave id, same
+                                // requests); only a partially adopted one is
+                                // refused so `leave_wave` does not wait the leave
+                                // grace and abort the world. This is the difference
+                                // between "this wave failed" and "the continuous
+                                // front stopped".
+                                ctx.admission.promote_pending_joins(WAVE_ENDED_JOIN_REASON);
+                            }
                         }
                     }
                     if let Some(ctx) = &continuous {
@@ -3145,8 +3807,10 @@ pub(crate) fn serve(
                             anyhow::bail!("wave {} could not leave: {error}", tag.id);
                         }
                     }
-                    // The wave is over: publish the counters it moved so the
-                    // next front-answered scrape names them.
+                    // The wave is over: close the fleet sample (seal only when
+                    // the whole wave is clean and attempt-closed), then publish
+                    // the counters it moved for the next scrape.
+                    crate::planner_ledger::fleet::end_wave(wave_ok);
                     serving.publish_metrics_snapshot();
                     continue 'dispatch;
                 }
@@ -3155,16 +3819,7 @@ pub(crate) fn serve(
                     arrived,
                     present,
                 } => {
-                    // The wave is short. The world front writes every lane of
-                    // a wave to every rank before it reads any response; the
-                    // admission hold is a *batching* window, not a lane
-                    // delivery deadline. A rank that read `oldest + hold` as
-                    // proof of loss aborted the world on a handoff spread of
-                    // a few milliseconds
-                    // . Wait for the announced set instead, and only
-                    // call a lane lost once this rank's own front has handled
-                    // every lane the front announced.
-                    if std::env::var("EMBER_TRACE_BATCH").is_ok() {
+                    if serving.trace_batch {
                         serve_out!(
                             "[ batch ] wave {} short {} of {} lanes waited_us {}; waiting for \
                              the front's write set, not the hold",
@@ -3247,7 +3902,21 @@ pub(crate) fn serve(
                     }
                 }
                 crate::admission::Launch::Idle => {
-                    match wait_for_idle_job(&work, &wave_delivery, WAVE_LANE_DEADLINE) {
+                    // A landed overflow pin wakes an idle rank too, so its
+                    // rows (and their boot line) do not wait for a request.
+                    let idle_wake = || {
+                        serving
+                            .self_test
+                            .as_ref()
+                            .is_some_and(|state| state.needs_dispatch_poll())
+                            || serving.deferred_host_rows_landed()
+                    };
+                    match wait_for_idle_job_wake(
+                        &work,
+                        &wave_delivery,
+                        WAVE_LANE_DEADLINE,
+                        &idle_wake,
+                    ) {
                         IdleWake::Job(job) => {
                             ingest_job(&mut queue, &mut serving.metrics, job);
                             continue;
@@ -3263,6 +3932,7 @@ pub(crate) fn serve(
                             }
                             anyhow::bail!(reason);
                         }
+                        IdleWake::Poll => continue,
                         IdleWake::Shutdown => break 'dispatch,
                         IdleWake::Disconnected => break,
                     }
@@ -3299,17 +3969,11 @@ pub(crate) fn serve(
                 enqueued_at,
             });
         }
-        // Count what is queued **at wave start**: the wave's dispatched (valid)
-        // lanes plus everything already in the queue and the channel backlog.
-        // Pulling the backlog into the queue here does not join this wave (its
-        // launch was already decided); it makes the R2.5 witness complete.
         for job in work.try_iter() {
             ingest_job(&mut queue, &mut serving.metrics, job);
         }
         let queued_at_wave_start = jobs.len() + queue.len();
-        // Docs/62 R2.5 witness: post-filter dispatched lanes, jobs queued at
-        // wave start, and the oldest job's real wait.
-        if std::env::var("EMBER_TRACE_BATCH").is_ok() {
+        if serving.trace_batch {
             serve_out!(
                 "[ batch ] wave lanes {} queued {} waited_us {}",
                 jobs.len(),
@@ -3340,7 +4004,14 @@ pub(crate) fn serve(
         serving.begin_wave(UNTAGGED_WAVE);
         // Count the wave only once it has lanes: an all-malformed take is not a
         // dispatch and would inflate the wave count.
-        record_admission_wave(jobs.len(), waited);
+        record_admission_wave(
+            serving
+                .self_test
+                .as_ref()
+                .is_some_and(|state| state.armed()),
+            jobs.len(),
+            waited,
+        );
         let outcome: std::result::Result<(), BatchFailure> = if jobs.len() == 1 {
             let row = jobs.pop().expect("one job");
             serving
@@ -3356,6 +4027,7 @@ pub(crate) fn serve(
         } else {
             serving.handle_batch(jobs, &work, &mut queue, None)
         };
+        let wave_ok = outcome.is_ok();
         if let Err(failure) = outcome {
             // The dispatch layer counted the failed request(s) and wrote a public
             // error where it still could; here we keep the detailed server log and
@@ -3372,8 +4044,10 @@ pub(crate) fn serve(
             note_cuda_error(&mut dead, &e);
             serving.context_dead = dead;
         }
-        // The dispatch wave ended: refresh the front's `/metrics` snapshot now,
-        // including the error counters. The next scrape costs no queue slot.
+        // The dispatch wave ended: close the fleet sample, then refresh the
+        // front's `/metrics` snapshot now, including the error counters. The
+        // next scrape costs no queue slot.
+        crate::planner_ledger::fleet::end_wave(wave_ok);
         serving.publish_metrics_snapshot();
     }
     // The signal asked for the stop, so this is a clean exit: every lane the
@@ -3391,17 +4065,12 @@ pub(crate) fn serve(
             &mut serving.metrics,
             &serving.cors_origins,
         );
+        serving.flush_round_journal();
+        serving.flush_census();
         serve_err!(
             "[  STOP  ] Rank.  rank {} stopped on SIGINT; drained {answered} queued lane(s)",
             rank.unwrap_or(0)
         );
-        // The rank is about to leave through the field drops. Mark the stop
-        // before the park: after this line every remaining device-touching
-        // destructor (`cuCtxDestroy_v2`, the mailbox worker joins, the pinned
-        // plane frees is an unbounded wait the exit does not need
-        // follow-up). The park below is the last producer that may use the
-        // session; it keeps its own `abandoned_launch` guard, which is a
-        // different question (whether the stream may still hold a launch).
         serving.stop_disposition = true;
         // The drain has stopped admission and the wave is aborted; the model
         // stream is fenced inside the park. This is the only trigger in this
@@ -3410,6 +4079,15 @@ pub(crate) fn serve(
         // that launch may still own the stream, so fencing it would be the
         // unbounded wait this drain exists to avoid.
         serving.park_warm_restart();
+        // A queued launch still retained when the ledger seals has no read or
+        // commit coming. Record its factual retirement on this rank; this does
+        // not wait on or free the device owner.
+        serving.retire_queued_for_ledger("stop");
+        if let Some(recorder) = ledger {
+            if let Some(stats) = recorder.finish()? {
+                crate::serve::log_planner_fleet_stats(rank.unwrap_or(0), stats);
+            }
+        }
         return Ok(());
     }
     // A rank stops serving because its peers aborted the world, not because
@@ -3420,7 +4098,16 @@ pub(crate) fn serve(
         if let Some(reason) = world.abort_reason() {
             let rank = rank.unwrap_or(0);
             serve_err!("[  FAIL  ] Rank.  rank {rank} stopped: {reason}");
+            serving.flush_round_journal();
+            serving.flush_census();
             anyhow::bail!("rank {rank} stopped: {reason}");
+        }
+    }
+    serving.flush_round_journal();
+    serving.retire_queued_for_ledger("end");
+    if let Some(recorder) = ledger {
+        if let Some(stats) = recorder.finish()? {
+            crate::serve::log_planner_fleet_stats(rank.unwrap_or(0), stats);
         }
     }
     Ok(())

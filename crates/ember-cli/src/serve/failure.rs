@@ -5,6 +5,9 @@ use super::*;
 /// seam a no-op, so a delegated batch request cannot be counted twice.
 pub(crate) fn record_error(conn: &mut NetConn, metrics: &mut Metrics) {
     if !conn.counted {
+        if let Some(trace) = &conn.direct {
+            trace.failed();
+        }
         conn.counted = true;
         metrics.errors += 1;
     }
@@ -44,11 +47,6 @@ pub(crate) fn note_lane_failure(
     note_failure(conn, metrics, err, *context_dead);
 }
 
-/// A streamed lane that fails after its 200/SSE header must name the failure in
-/// a terminal data frame. Closing the socket after a partial role or tool frame
-/// is indistinguishable from a truncated success. The OpenAI routes (chat and
-/// legacy completions share this `data: {error}` shape: one typed
-/// error frame, no `[DONE]`.
 pub(crate) fn stream_failure_frame(
     protocol: WireProtocol,
     err: &anyhow::Error,
@@ -340,6 +338,7 @@ pub(crate) fn finish_single_request_chat_stream(
     chunk: &ChunkMeta,
     role_sent: bool,
     include_usage: bool,
+    continuous_usage_stats: bool,
     native_saw_tool: bool,
 ) -> Result<serde_json::Value> {
     match reply {
@@ -348,14 +347,15 @@ pub(crate) fn finish_single_request_chat_stream(
                 conn.reply("200 OK", &resp.to_string());
             } else if !gone {
                 write_sse_tail(
-                    &mut conn.stream,
+                    conn,
                     &resp,
                     chunk,
                     role_sent,
                     include_usage,
+                    continuous_usage_stats,
                     native_saw_tool,
                 );
-                reply_done(&mut conn.stream);
+                reply_done(conn);
             }
             Ok(resp)
         }

@@ -3,10 +3,6 @@
 use super::*;
 /// A request whose page window runs past the cache pages this boot mapped.
 ///
-/// `page_window` is where a request's pages become physical ids, so it is the seam
-/// that has to refuse a request that would name a page nobody backed. The HTTP seam
-/// reports this as `400` / `context_limit` and
-///  records why the bound exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextLimit {
     /// First page id the request would own.
@@ -80,15 +76,6 @@ pub fn check_page_window(
     Ok(())
 }
 
-/// A request whose prompt plus requested answer exceeds the sequence window
-/// this boot can address. Ember refuses it with a typed `400`; the route's wire
-/// code is `context_limit` on chat and `context_length_exceeded` on the
-/// non-chat routes. The value is the
-/// declared context bounded by the `page_tables` row when the package declares
-/// one (`Serving::context_limit_tokens`), so the message names the request
-/// window rather than claiming the package declared a smaller context. Ember's
-/// page bound is physical cache memory, not the model contract, so
-/// both checks are needed: pages can fit while the request window does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextWindow {
     pub prompt: u64,
@@ -243,4 +230,3 @@ pub fn validated_page_window(
     }
     Ok(leased.to_vec())
 }
-

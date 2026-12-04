@@ -1,5 +1,24 @@
 //! `Serving::handle`/`handle_request`: answer one already-read request; moved out of `serve.rs` unchanged (wave 2).
 use super::*;
+
+/// Write the Prometheus text answer: status, content type, the exact
+/// `Content-Length` and connection framing. A `HEAD` request keeps the
+/// headers, the connection's CORS block included, and suppresses only the
+/// body.
+pub(super) fn write_metrics_text(conn: &mut NetConn, body: &str) {
+    let cors = conn.cors_block();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\
+         Content-Length: {}\r\nConnection: close\r\n{cors}\r\n{}",
+        body.len(),
+        if conn.head { "" } else { body }
+    );
+    conn.started = true;
+    if let Err(e) = std::io::Write::write_all(conn, response.as_bytes()) {
+        serve_err!("[  warn  ] metrics: {e}");
+    }
+}
+
 impl Serving {
     /// Answer one already-read request.
     ///
@@ -21,6 +40,12 @@ impl Serving {
         // fingerprint. Clearing here also covers towers and deferred rows run
         // from inside a wave.
         self.launch_fingerprint = None;
+        // This path answers deferred rows, towers and untagged single rows. A
+        // row admitted as a wave or join lane never reaches it: the cohort is
+        // offered by `handle_batch_inner`, a mid-wave `admit_one` lane by its
+        // boundary loop, and a continuous join lane by `continuous_boundary`.
+        // Only these single-path rows are captured here.
+        self.capture_request(&method, &path, &body, &headers);
         let mut conn = NetConn::new(stream);
         let protocol = WireProtocol::from_path(path.split('?').next().unwrap_or(&path));
         let outcome = self.handle_request(&mut conn, method, path, body, headers, enqueued_at);
@@ -31,6 +56,33 @@ impl Serving {
             self.context_dead,
             outcome,
         )
+    }
+
+    /// Offer one served request to the opt-in capture collector.
+    ///
+    /// Called once at each admission that serves a request: this file for the
+    /// single-path rows above, `handle_batch_inner` for a wave's initial cohort,
+    /// the mid-wave boundary loop for an `admit_one` lane, and
+    /// `continuous_boundary` for a continuous join. The collector filters to
+    /// `POST /v1/chat/completions` with a replayable body, so a non-chat route
+    /// is one `Option` check and one string compare on an off boot.
+    pub(crate) fn capture_request(&self, method: &str, path: &str, body: &[u8], headers: &str) {
+        // The boot self-test's warm-up requests are not client traffic; a
+        // capture directory must not gain traces of them.
+        if crate::serve::self_test::internal_request(self.self_test.as_deref(), headers) {
+            return;
+        }
+        let Some(capture) = self.capture.as_ref() else {
+            return;
+        };
+        capture.capture(crate::request_capture::CaptureRequest {
+            method,
+            path,
+            body,
+            headers,
+            model: &self.model_id,
+            fallback_max_tokens: self.max_tokens,
+        });
     }
 
     /// The request itself, with the connection still owned by the caller so a
@@ -99,7 +151,7 @@ impl Serving {
         }
         // A known path with a method it does not serve is `405 Method Not
         // Allowed`, as axum's router answers before auth and before a handler
-        // (`helios/src/server.rs:417-423`). The body is empty and `Allow` names
+        //. The body is empty and `Allow` names
         // the methods the route does define.
         if let Some(allow) = allowed_methods(&path) {
             if !method_allowed(allow, &method) {
@@ -156,18 +208,16 @@ impl Serving {
         // disconnect; a server at rest must report zero.
         let generation = generation_route(&method, &path);
         let _active = generation.then(|| ActiveRequests::enter(&serving.metrics));
-        // Opt-in request profile: inert unless the env
+        // Opt-in request profile (`EMBER_PROFILE`): inert unless the env
         // var is set; the contract path below records into it and emits one JSON
         // line per request on stderr.
         let mut prof = crate::profile::Profile::detect();
         let tokenizer = std::sync::Arc::clone(&serving.tokenizer);
-        // One bearer token, if the operator asked for one. `open_route` names
-        // the four answers that stay open (`/health`, `/metrics` and the two
-        // witness routes), so a supervisor can probe without the secret.
+        // The boot's accepted bearer tokens, if the operator configured any.
+        // `open_route` names the four answers that stay open (`/health`,
+        // `/metrics` and the two witness routes), so a supervisor can probe
+        // without a secret.
         let open_page = open_route(&path);
-        // The newly wired routes use Flare's auth envelope (`authentication_error`
-        // for OpenAI/Responses/Messages, and OpenAI's shape even under `/api/*`);
-        // the existing OpenAI routes keep their exact body.
         let protocol_route = matches!(
             path.as_str(),
             "/v1/responses"
@@ -179,8 +229,15 @@ impl Serving {
                 | "/api/generate"
         ) || path == "/v1/files"
             || path.starts_with("/v1/files/");
-        if let Some(key) = serving.api_key.as_deref() {
-            if !open_page {
+        if let Some(keys) = serving.api_keys.as_deref() {
+            // The self-test driver cannot know an operator's bearer token; its
+            // per-boot nonce is what proves it is the one internal client.
+            if !open_page
+                && !crate::serve::self_test::internal_request(
+                    serving.self_test.as_deref(),
+                    &headers,
+                )
+            {
                 let header = |name: &str| {
                     headers.lines().find_map(|line| {
                         let (field, value) = line.split_once(':')?;
@@ -193,31 +250,60 @@ impl Serving {
                 let authorization = header("authorization");
                 if protocol_route {
                     let x_api_key = header("x-api-key");
-                    if let Err(body) = protocols::authorize(
+                    match protocols::authorize(
                         WireProtocol::from_path(&path),
-                        Some(key),
+                        Some(keys),
                         authorization,
                         x_api_key,
                     ) {
-                        record_error(conn, &mut serving.metrics);
-                        conn.write_error("401 Unauthorized", &body.to_string());
-                        return Ok(());
+                        // The matched name rides the connection, so every
+                        // later `record_answer` of this request attributes
+                        // its usage to the token that authenticated it.
+                        Ok(name) => conn.token = name,
+                        Err(body) => {
+                            record_error(conn, &mut serving.metrics);
+                            record_unauthorized(&mut serving.metrics);
+                            conn.write_error("401 Unauthorized", &body.to_string());
+                            return Ok(());
+                        }
                     }
                 } else {
                     let presented =
                         authorization.and_then(|v| v.strip_prefix("Bearer ").map(str::trim));
-                    if presented != Some(key) {
-                        reply_error(
-                            conn,
-                            &mut serving.metrics,
-                            "401 Unauthorized",
-                            "missing or wrong bearer token",
-                            "invalid_request_error",
-                            "unauthorized",
-                        );
-                        return Ok(());
+                    match presented.and_then(|token| keys.check(token)) {
+                        Some(name) => conn.token = Some(name),
+                        None => {
+                            record_unauthorized(&mut serving.metrics);
+                            reply_error(
+                                conn,
+                                &mut serving.metrics,
+                                "401 Unauthorized",
+                                "missing or wrong bearer token",
+                                "invalid_request_error",
+                                "unauthorized",
+                            );
+                            return Ok(());
+                        }
                     }
                 }
+            }
+        }
+        if generation
+            && crate::rank_group::installed().is_none()
+            && !self_test::internal_request(serving.self_test.as_deref(), &headers)
+        {
+            if let Some(journal) = &serving.metrics.journal {
+                let original_path = if deepseek_surface {
+                    format!("/anthropic{path}")
+                } else {
+                    path.clone()
+                };
+                conn.direct = Some(journal::direct::Direct::new(
+                    journal,
+                    &original_path,
+                    &headers,
+                    std::mem::take(&mut body),
+                ));
             }
         }
         // Anthropic's version gate: the route is only defined for
@@ -281,7 +367,7 @@ impl Serving {
         // `Content-Encoding` is decoded before the route sees the body. The
         // official table and its three refusals are in
         // `helios/src/server/http.rs:70-107`; the decoded bound is the same
-        // 32 MiB encoded bound (`helios/src/server.rs:427`).
+        // 32 MiB encoded bound.
         let decodes_body = method == "POST"
             && matches!(
                 path.as_str(),
@@ -293,22 +379,45 @@ impl Serving {
                     | "/api/chat"
                     | "/api/generate"
             );
+        let mut body_in_direct = false;
         if decodes_body {
-            match crate::http_body::decode(&body, &headers, MAX_REQUEST_BODY_BYTES) {
-                Ok(decoded) => body = decoded,
-                Err(error) => {
-                    let protocol = WireProtocol::from_path(&path);
-                    reply_protocol_error(
-                        conn,
-                        &mut serving.metrics,
-                        protocol,
-                        error.status(),
-                        status_line(error.status()),
-                        &error.message(),
-                        None,
-                    );
-                    return Ok(());
+            let decoded = if let Some(direct) = conn.direct.as_ref() {
+                match crate::http_body::decode_cow(&direct.body, &headers, MAX_REQUEST_BODY_BYTES) {
+                    Ok(std::borrow::Cow::Borrowed(_)) => {
+                        body_in_direct = true;
+                        Ok(())
+                    }
+                    Ok(std::borrow::Cow::Owned(decoded)) => {
+                        body = decoded;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
                 }
+            } else {
+                match crate::http_body::decode_owned(
+                    std::mem::take(&mut body),
+                    &headers,
+                    MAX_REQUEST_BODY_BYTES,
+                ) {
+                    Ok(decoded) => {
+                        body = decoded;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            if let Err(error) = decoded {
+                let protocol = WireProtocol::from_path(&path);
+                reply_protocol_error(
+                    conn,
+                    &mut serving.metrics,
+                    protocol,
+                    error.status(),
+                    status_line(error.status()),
+                    &error.message(),
+                    None,
+                );
+                return Ok(());
             }
         }
         if generation {
@@ -419,20 +528,42 @@ impl Serving {
                 }
             }
             ("GET", "/health") => {
-                if shutdown::requested() {
+                if serving.context_dead && !shutdown::requested() {
+                    record_error(conn, &mut serving.metrics);
+                }
+                if crate::rank_group::installed().is_none() {
+                    // The public contract (`serve/drain.rs`): the same answer
+                    // the front writes for a one-shot probe.
+                    let answer = super::drain::GLOBAL.health(serving.context_dead, || {
+                        health_ok_body_self_test(
+                            serving.graphs_ready.report(),
+                            serving.self_test.as_deref(),
+                        )
+                    });
+                    if answer.retry_after.is_some() {
+                        conn.write_error_retry(answer.status, &answer.body, answer.retry_after);
+                    } else {
+                        conn.reply(answer.status, &answer.body);
+                    }
+                } else if shutdown::requested() {
                     // Checked first, as the front's intercepted probe does: a
                     // probe during the drain is a stop, not an unhealthy model,
                     // even if the context died at the same moment. A fail-fast
                     // client must not mistake it for a capacity error.
                     conn.reply("503 Service Unavailable", &shutdown::health_body());
                 } else if serving.context_dead {
-                    record_error(conn, &mut serving.metrics);
                     conn.reply(
                         "503 Service Unavailable",
                         &health_unavailable_body().to_string(),
                     );
                 } else {
-                    conn.reply("200 OK", &health_ok_body(serving.graphs_ready.report()));
+                    conn.reply(
+                        "200 OK",
+                        &health_ok_body_self_test(
+                            serving.graphs_ready.report(),
+                            serving.self_test.as_deref(),
+                        ),
+                    );
                 }
             }
             ("GET", "/metrics") => {
@@ -456,39 +587,38 @@ impl Serving {
                 };
                 let prefix = serving.prefix_metrics_view();
                 let hygiene = serving.hygiene_counters();
+                let perf = serving.perf_summary();
                 if json {
-                    let body = metrics_json_serving(
+                    let body = metrics_json_serving_with_summaries(
                         &serving.metrics,
                         serving.kv_pool.as_ref(),
                         prefix.as_ref(),
                         hygiene,
                         crate::engram_resident::counters(),
+                        serving.planner_summary.as_ref(),
+                        Some(&perf),
                     )
                     .to_string();
                     conn.reply("200 OK", &body);
                 } else {
-                    let body = metrics_body_serving(
+                    let body = metrics_body_serving_with_summaries(
                         &serving.metrics,
                         serving.kv_pool.as_ref(),
                         prefix.as_ref(),
                         hygiene,
                         crate::engram_resident::counters(),
+                        serving.planner_summary.as_ref(),
+                        Some(&perf),
                     );
-                    // A `HEAD` request keeps this document's exact headers and
-                    // writes no body.
-                    let cors = conn.cors_block();
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n{cors}\r\n{}",
-                        body.len(),
-                        if conn.head { "" } else { body.as_str() }
-                    );
-                    conn.started = true;
-                    if let Err(e) = std::io::Write::write_all(&mut conn.stream, response.as_bytes())
-                    {
-                        serve_err!("[  warn  ] metrics: {e}");
-                    }
+                    write_metrics_text(conn, &body);
                 }
+            }
+            ("GET", "/v1/ember/digest") => {
+                // Counts only: every number comes from the in-memory digest
+                // (bounded minutes, sessions and class alphabet). No log file
+                // is read and no prompt or completion text is carried.
+                let body = digest_json(&serving.metrics).to_string();
+                conn.reply("200 OK", &body);
             }
             ("GET", "/api/tags") | ("POST", "/api/show") => {
                 let discovery = ollama_discovery(serving);
@@ -518,7 +648,12 @@ impl Serving {
                 // Token counting is a pure tokenizer operation: no staging, no
                 // GPU, no output budget. It still renders the package's template
                 // so the number matches what a generation request would prefill.
-                let mut req: serde_json::Value = match serde_json::from_slice(&body) {
+                let raw_body: &[u8] = if body_in_direct {
+                    conn.direct.as_ref().map_or(&body[..], |d| &d.body[..])
+                } else {
+                    &body[..]
+                };
+                let mut req: serde_json::Value = match serde_json::from_slice(raw_body) {
                     Ok(v) => v,
                     Err(e) => {
                         reply_protocol_error(
@@ -643,7 +778,12 @@ impl Serving {
                 // wall-clock below is minted from it, so all ranks render the
                 // same bytes; a direct client falls back to the arrival mint.
                 let stamp = RequestStamp::from_headers(&headers);
-                let mut req: serde_json::Value = match serde_json::from_slice(&body) {
+                let raw_body: &[u8] = if body_in_direct {
+                    conn.direct.as_ref().map_or(&body[..], |d| &d.body[..])
+                } else {
+                    &body[..]
+                };
+                let mut req: serde_json::Value = match serde_json::from_slice(raw_body) {
                     Ok(v) => v,
                     Err(e) => {
                         if responses_route || completions_route || messages_route || ollama_route {
@@ -695,7 +835,6 @@ impl Serving {
                         &req,
                         true,
                         serving.contract,
-                        serving.mtp,
                         serving.logprob_geometry.as_ref(),
                         serving.logprob_surface_error.as_ref(),
                         serving.allow_ignore_eos,
@@ -719,6 +858,7 @@ impl Serving {
                     None
                 };
                 if let Some(plan) = completion_plan.as_mut() {
+                    conn.bind_direct(&plan.id);
                     // The vocabulary is needed only to bound forced token ids.
                     // A closure keeps an ordinary completions request off the
                     // signed-vocabulary check (and its 500 for a declaration
@@ -727,7 +867,7 @@ impl Serving {
                     match forced_decode_plan(
                         plan,
                         serving.diagnostic_forced_decode,
-                        serving.mtp,
+                        serving.speculation(serving.mtp),
                         serving.logprob_geometry.as_ref(),
                         serving.logprob_surface_error.as_ref(),
                         || signed_vocabulary(&serving.contracts),
@@ -863,9 +1003,16 @@ impl Serving {
                     .as_ref()
                     .map_or(path.as_str(), |plan| plan.chat_input_path());
                 let t_input = std::time::Instant::now();
+                #[cfg(test)]
+                let t_input = sample_clock::stamp(t_input);
+                // Keep the normalized chat body: rendering, native parser replay
+                // and request accounting all consume the same admitted controls.
                 let (input, responses_plan) = if responses_route {
                     match responses_input(serving, &tokenizer, &req, &stamp) {
-                        Ok((_, input, plan)) => (input, Some(plan)),
+                        Ok((body, input, plan)) => {
+                            req = body;
+                            (input, Some(plan))
+                        }
                         Err(error) => {
                             prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
                             reply_protocol_error(
@@ -904,11 +1051,14 @@ impl Serving {
                     native,
                     reasoning_expected,
                     session_boundary,
+                    exact_end_ok,
+                    shared_head,
                     images,
                     audio,
                     media,
                     streaming,
                     include_usage,
+                    continuous_usage_stats,
                     test,
                 } = input;
                 // `/v1/completions` validated its legacy integer control before
@@ -931,7 +1081,7 @@ impl Serving {
                                 return Ok(());
                             }
                             if write_zero_completion_stream(
-                                &mut conn.stream,
+                                conn,
                                 plan,
                                 &serving.model_id,
                                 ids.len() as u64,
@@ -941,11 +1091,25 @@ impl Serving {
                                 note_offline_completion(&mut serving.metrics, &plan.id, 0);
                                 return Ok(());
                             }
-                            record_answer(&mut serving.metrics, ids.len(), 0, 0, 0);
+                            record_answer(
+                                &mut serving.metrics,
+                                ids.len(),
+                                0,
+                                0,
+                                0,
+                                conn.token.as_ref(),
+                            );
                         } else {
                             let body =
                                 completion_zero_reply(plan, &serving.model_id, ids.len() as u64);
-                            record_answer(&mut serving.metrics, ids.len(), 0, 0, 0);
+                            record_answer(
+                                &mut serving.metrics,
+                                ids.len(),
+                                0,
+                                0,
+                                0,
+                                conn.token.as_ref(),
+                            );
                             conn.reply("200 OK", &body.to_string());
                         }
                         // A zero-budget answer is still an answered request:
@@ -964,6 +1128,31 @@ impl Serving {
                                 ..RequestTiming::default()
                             },
                             "length",
+                            crate::serve_log::RequestExtras {
+                                model: &serving.model_id,
+                                session: crate::serve_log::session_header(&headers),
+                                reasoning: 0,
+                                lanes_at_admission: 1,
+                                lanes_at_finish: active_lanes(&serving.metrics),
+                                tool_calls: 0,
+                                tool_calls_parsed: 0,
+                                status: 200,
+                                error_class: None,
+                                stream_cut: false,
+                                failure_bundle: None,
+                                frame_outcome: None,
+                                frame_markers: 0,
+                                shape: crate::serve_log::RequestShape::from_body(
+                                    crate::serve_log::api_name(&path),
+                                    &req,
+                                    plan.request.max_tokens,
+                                ),
+                                reply_continue_hit: false,
+                            },
+                            serving
+                                .self_test
+                                .as_ref()
+                                .is_some_and(|state| state.window_active()),
                         );
                         finish_request(&mut serving.metrics, &record);
                         return Ok(());
@@ -1086,7 +1275,7 @@ impl Serving {
                             &mut released,
                         ) {
                             Ok(invalidated) => {
-                                serving.clear_released_entries(released);
+                                serving.clear_released_entries_caused(released, "media");
                                 if invalidated > 0 {
                                     serving.prefix_hook.invalidated(invalidated as u64);
                                 }
@@ -1116,6 +1305,10 @@ impl Serving {
                         reasoning_expected,
                         &images,
                         audio.is_some(),
+                        // A generation-logprob request prefills on the dense
+                        // ladder (`mtp_request_eligible`), so a dense
+                        // checkpoint is its own arm under the cohort mask.
+                        logprobs.is_some(),
                         PrefixOwnership::Single,
                         // A single request has no wave admission plan. Under a
                         // world every rank would otherwise restore whatever its
@@ -1125,6 +1318,7 @@ impl Serving {
                         // is planned.
                         !serving.world,
                         test,
+                        &sampling,
                     ) {
                         Ok(admission) => admission,
                         Err(PrefixNoRow) => {
@@ -1139,9 +1333,17 @@ impl Serving {
                         }
                     };
                     let mut resume = admission.resume;
+                    let exact_end_ok = serving.keeps_exact_end(
+                        exact_end_ok,
+                        shared_head,
+                        session_boundary,
+                        resume.prefix_len,
+                    );
                     let prefix_ticket = admission.ticket;
                     let prefix_view = admission.view;
                     let checkpoint_arm = admission.checkpoint_arm;
+                    let admitted_origin = admission.host_origin;
+                    let cache_owner = admission.cache_owner;
                     // Lease after the cache decision: a hit needs only its
                     // suffix (the entry owns the prefix ids), a miss its whole
                     // window. A refusal here releases the pin and row first.
@@ -1290,8 +1492,19 @@ impl Serving {
                     // decision entirely: it runs the dense ladder the boot
                     // already has, so it takes no probe and leaves no
                     // calibration sample (`run_contract`'s dense observation is
-                    // suppressed for it).
-                    let mtp_eligible = serving.mtp_request_eligible(images.len(), test);
+                    // suppressed for it). The same gate covers sampling words
+                    // the catalog's captured speculative sampler cannot run and
+                    // a generation-logprob request: the dense ladder's launches
+                    // are the ones whose logprob rows this boot has proven, and
+                    // `run_mtp` reads none, so the request is routed dense
+                    // before its prefill is staged, with no speculative attempt
+                    // or retry.
+                    let mtp_eligible = serving.mtp_request_eligible(
+                        images.len(),
+                        logprobs.is_some(),
+                        test,
+                        &sampling,
+                    );
                     let (mtp_arm, mtp_arm_reason) = if mtp_eligible {
                         serving.mtp_speculation_arm(1, 0)
                     } else {
@@ -1302,6 +1515,22 @@ impl Serving {
                     };
                     let mtp_served =
                         mtp_eligible && mtp_arm == crate::mtp_serve::SpecArm::Speculative;
+                    // A package with no dense decode graphs has no ladder for
+                    // the request this path would route dense; admission
+                    // already refused every other such request.
+                    if serving.speculative_only() && !mtp_served {
+                        if feature_slot >= 0 {
+                            let _ = serving.feature_slots.release(feature_slot);
+                        }
+                        serving.prefix_abandon(
+                            prefix_ticket,
+                            resume.prefix_slot,
+                            resume.snapshot_slot,
+                        );
+                        return Err(anyhow::Error::new(crate::serve::SamplingRefusal::new(
+                            super::speculative_only::SINGLE_PATH_REFUSAL,
+                        )));
+                    }
                     // The hit's destination row is settled here because the
                     // one-lane arm was chosen after its admission: a row staged
                     // by the other arm keeps its checkpoint and this request
@@ -1357,6 +1586,7 @@ impl Serving {
                             pooled_pages,
                             &mut prof,
                             session_boundary,
+                            exact_end_ok,
                             test,
                         ) {
                             Ok(staged) => staged_contract = Some(staged),
@@ -1391,11 +1621,12 @@ impl Serving {
                     }
                     let mut responses_stream = responses_plan
                         .as_ref()
+                        .filter(|_| streaming)
                         .map(|plan| plan.stream(&serving.model_id));
                     if let Some(state) = responses_stream.as_mut() {
                         if streaming && !gone {
                             for frame in state.start() {
-                                if write_sse_frame(&mut conn.stream, &frame).is_err() {
+                                if write_sse_frame(conn, &frame).is_err() {
                                     if feature_slot >= 0 {
                                         let _ = serving.feature_slots.release(feature_slot);
                                     }
@@ -1432,7 +1663,7 @@ impl Serving {
                     if let Some(state) = messages_stream.as_mut() {
                         if streaming && !gone && !defer_messages_start {
                             for frame in state.start() {
-                                if write_sse_frame(&mut conn.stream, &frame).is_err() {
+                                if write_sse_frame(conn, &frame).is_err() {
                                     if feature_slot >= 0 {
                                         let _ = serving.feature_slots.release(feature_slot);
                                     }
@@ -1449,6 +1680,7 @@ impl Serving {
                     }
                     let mut sent = 0usize;
                     let mut reasoning_sent = 0usize;
+                    let mut stream_usage_sent = 0u64;
                     let mut timing = LaneTiming::default();
                     let chunk = if let Some(plan) = completion_plan.as_ref() {
                         ChunkMeta {
@@ -1459,11 +1691,13 @@ impl Serving {
                     } else {
                         ChunkMeta::stamped(&serving.model_id, &stamp)
                     };
+                    conn.bind_direct(&chunk.id);
                     // The single-request path owns the same incremental native
                     // parser as a batch lane. Without this, `handle()` would
                     // publish the raw `<tool_call>` bytes as content and then
                     // repeat the call in one terminal blob.
                     let native_present = native.is_some();
+                    let native_config = native.clone();
                     let native_saw_tool = std::cell::Cell::new(false);
                     let mut single_native_saw_tool = false;
                     let mut native_stream =
@@ -1477,6 +1711,7 @@ impl Serving {
                         sent: 0,
                         reasoning: plan.route == protocols::OllamaGenerationRoute::Chat
                             && reasoning_expected,
+                        publication: PublicationState::default(),
                     });
                     let ollama_streamed = ollama_stream.is_some();
                     let mut ollama_first_token: Option<std::time::Instant> = None;
@@ -1496,7 +1731,7 @@ impl Serving {
                     {
                         let plan = completion_plan.as_ref().expect("checked above");
                         if write_completions_delta(
-                            &mut conn.stream,
+                            conn,
                             &chunk,
                             0,
                             &plan.prompt_text,
@@ -1526,8 +1761,8 @@ impl Serving {
                     // `pause` runs before the first data frame, so the timer
                     // and the publisher never write at the same time.
                     let keepalive = if streaming && !gone {
-                        match conn.stream.try_clone() {
-                            Ok(socket) => StreamKeepAlive::spawn(
+                        match conn.clone_writer() {
+                            Ok(socket) => StreamKeepAlive::spawn_writer(
                                 socket,
                                 serving.sse_keepalive,
                                 if ollama_mode {
@@ -1551,7 +1786,8 @@ impl Serving {
                     let mut logprob_answer_started = !reasoning_expected;
                     let mut responses_sent = 0usize;
                     let mut messages_sent = 0usize;
-                    let mut visible = IncrementalVisibleText::default();
+                    let mut publication = PublicationState::default();
+                    let mut protocol_publication = PublicationState::default();
                     // Byte offset of the next completions entry in the generated
                     // text. Chat uses the entry list directly; this running value
                     // is what makes legacy `text_offset` absolute across chunks.
@@ -1579,28 +1815,43 @@ impl Serving {
                             // unit test can exercise it without a Serving.
                             return Ok(());
                         }
+                        let native_content_started = native_stream
+                            .as_ref()
+                            .is_some_and(|native| native.content_started);
                         if stream_single_request_native(
-                            &mut conn.stream,
+                            conn,
                             &req,
                             ids,
                             tool,
                             &mut native_stream,
                             reasoning_expected,
                             &mut role_sent,
-                            &chunk,
+                            responses_stream
+                                .as_mut()
+                                .map_or(NativeWire::Chat(&chunk), NativeWire::Responses),
                             &tokenizer,
                             stop_final.get().is_some(),
+                            ids.len() as i64 >= budget,
                             &mut single_native_saw_tool,
+                            continuous_usage_stats
+                                .then(|| ChatUsage::new(prompt_len as u64, ids.len() as u64)),
                         )? {
                             // Native Qwen/GLM/DSML output is never content: the
                             // parser owns role/reasoning/tool frames and
                             // publish-as-decidable argument fragments, exactly
                             // as the batch lane does.
+                            if !native_content_started
+                                && native_stream
+                                    .as_ref()
+                                    .is_some_and(|native| native.content_started)
+                            {
+                                timing.note_content(std::time::Instant::now());
+                            }
                             native_saw_tool.set(single_native_saw_tool);
                             return Ok(());
                         }
                         if let Some(state) = ollama_stream.as_mut() {
-                            let delta = responses_stream_delta(
+                            let delta = state.publication.protocol_stream_delta_str(
                                 &tokenizer,
                                 ids,
                                 &stops,
@@ -1611,18 +1862,19 @@ impl Serving {
                             if delta.is_empty() {
                                 return Ok(());
                             }
-                            stream_ollama_chunk(&mut conn.stream, state.plan, &delta)?;
+                            stream_ollama_chunk(conn, state.plan, delta)?;
                             return Ok(());
                         }
                         if logprobs.is_none() {
                             let mut publish = SingleRequestNonLogprobSink {
-                                stream: &mut conn.stream,
+                                stream: conn,
                                 tokenizer: &tokenizer,
                                 chunk: &chunk,
                                 stops: &stops,
                                 stop_final: &stop_final,
-                                visible: &mut visible,
+                                publication: &mut publication,
                                 sent: &mut sent,
+                                first_content: &mut timing.first_content,
                                 role_sent: &mut role_sent,
                                 reasoning_sent: &mut reasoning_sent,
                                 reasoning_expected,
@@ -1632,24 +1884,27 @@ impl Serving {
                                 responses_sent: &mut responses_sent,
                                 messages_sent: &mut messages_sent,
                                 prompt_len,
+                                continuous_usage_stats,
+                                usage_sent: &mut stream_usage_sent,
                             };
                             return publish.publish(ids);
                         }
-                        let mut text = visible_stream_text(
-                            &mut visible,
-                            &tokenizer,
-                            ids,
-                            true,
-                            responses_stream.is_some(),
-                            stop_final.get().is_some(),
-                        )?;
-                        let (mut content_start, marker_seen) =
-                            answer_content_state(&tokenizer, ids)?;
+                        publication.visible.ingest(&tokenizer, ids, false)?;
+                        let text = publication.visible.text();
+                        let answer = publication.answer.update(&tokenizer, ids, text, false)?;
+                        let (mut content_start, marker_seen) = (answer.start, answer.marker_seen);
                         if logprobs.is_some() && reasoning_expected && !marker_seen {
                             // No reasoning close marker yet: accumulate entries and
                             // send no text. At finish without a marker all of it is
                             // answer content.
-                            log_stream.offer(&tokenizer, ids, entries, 0, None)?;
+                            log_stream.offer_ends(
+                                &tokenizer,
+                                ids,
+                                entries,
+                                0,
+                                None,
+                                publication.visible.ends(),
+                            )?;
                             return Ok(());
                         }
                         if logprobs.is_some() && reasoning_expected && !logprob_answer_started {
@@ -1664,24 +1919,28 @@ impl Serving {
                             sent = content_start;
                         }
                         let stop_char = if logprobs.is_some() {
-                            let answer = text.get(content_start..).unwrap_or("");
-                            cut_at_stop(&stops, answer).map(|cut| content_start + cut.len())
+                            publication.stops.cut(text, &stops, content_start)
                         } else {
                             None
                         };
                         if logprobs.is_some() {
-                            log_stream.offer(&tokenizer, ids, entries, content_start, stop_char)?;
+                            log_stream.offer_ends(
+                                &tokenizer,
+                                ids,
+                                entries,
+                                content_start,
+                                stop_char,
+                                publication.visible.ends(),
+                            )?;
                         }
                         // A logprob stream cuts in the answer only. The
                         // non-logprob branches project and publish through
                         // `SingleRequestNonLogprobSink` above, so a complete
                         // stop (including `""`) is cut before the holdback and
                         // an incomplete prefix waits for the final flush.
-                        if let Some(cut) = stop_char {
-                            text.to_mut().truncate(cut);
-                        }
-                        let delta = if responses_stream.is_some() {
-                            responses_stream_delta(
+                        let limit = stop_char.map_or(text.len(), |cut| cut.min(text.len()));
+                        let delta: &str = if responses_stream.is_some() {
+                            protocol_publication.protocol_stream_delta_str(
                                 &tokenizer,
                                 ids,
                                 &stops,
@@ -1690,7 +1949,7 @@ impl Serving {
                                 &mut responses_sent,
                             )?
                         } else if messages_stream.is_some() {
-                            responses_stream_delta(
+                            protocol_publication.protocol_stream_delta_str(
                                 &tokenizer,
                                 ids,
                                 &stops,
@@ -1699,17 +1958,20 @@ impl Serving {
                                 &mut messages_sent,
                             )?
                         } else {
-                            let delta = text.get(sent..).unwrap_or("").to_string();
-                            sent = text.len();
-                            delta
+                            let slice = text.get(sent..limit).unwrap_or("");
+                            sent = limit;
+                            slice
                         };
+                        if !delta.is_empty() {
+                            timing.note_content(std::time::Instant::now());
+                        }
                         let entries_for_delta = if logprobs.is_some() && !delta.is_empty() {
                             log_stream.take_for_delta(true)
                         } else {
                             Vec::new()
                         };
-                        let value = if let Some(plan) = completion_plan.as_ref() {
-                            if entries_for_delta.is_empty() {
+                        if let Some(plan) = completion_plan.as_ref() {
+                            let value = if entries_for_delta.is_empty() {
                                 None
                             } else if let Some(request) = plan.logprobs.as_ref() {
                                 let (value, used) = crate::logprobs_serve::legacy_logprobs_value(
@@ -1722,58 +1984,26 @@ impl Serving {
                                 Some(value)
                             } else {
                                 None
+                            };
+                            if delta.is_empty() && value.is_none() {
+                                return Ok(());
                             }
-                        } else if !entries_for_delta.is_empty() {
-                            match logprobs.as_ref() {
-                                Some(request) => Some(projected_logprobs_value(
-                                    &entries_for_delta,
-                                    request,
-                                    &tokenizer,
-                                )?),
-                                None => None,
-                            }
-                        } else {
-                            None
-                        };
-                        if delta.is_empty() && value.is_none() {
-                            return Ok(());
-                        }
-                        let value = match (logprobs.as_ref(), value) {
-                            (Some(_), Some(value)) => Some(value),
-                            (Some(_), None) if !delta.is_empty() && text.len() > content_start => {
-                                return Err(LogprobHttpError::invalid_output(
-                                    "an answer-content SSE delta has no matching published \
-                                     logprob entry",
-                                )
-                                .into());
-                            }
-                            (Some(_), None) => {
-                                if completion_plan.is_some() {
-                                    None
-                                } else {
-                                    Some(serde_json::json!({"content": []}))
+                            let value = match (logprobs.as_ref(), value) {
+                                (Some(_), Some(value)) => Some(value),
+                                (Some(_), None) if !delta.is_empty() && limit > content_start => {
+                                    return Err(LogprobHttpError::invalid_output(
+                                        "an answer-content SSE delta has no matching published \
+                                         logprob entry",
+                                    )
+                                    .into());
                                 }
-                            }
-                            _ => None,
-                        };
-                        if let Some(state) = responses_stream.as_mut() {
-                            for frame in state.delta(&delta) {
-                                if write_sse_frame(&mut conn.stream, &frame).is_err() {
-                                    return Err(client_gone());
-                                }
-                            }
-                        } else if let Some(state) = messages_stream.as_mut() {
-                            for frame in state.delta(&delta) {
-                                if write_sse_frame(&mut conn.stream, &frame).is_err() {
-                                    return Err(client_gone());
-                                }
-                            }
-                        } else if let Some(plan) = completion_plan.as_ref() {
+                                _ => None,
+                            };
                             if write_completions_delta_with_logprobs(
-                                &mut conn.stream,
+                                conn,
                                 &chunk,
                                 0,
-                                &delta,
+                                delta,
                                 value.as_ref(),
                                 plan.request.include_usage,
                                 (plan.request.include_usage && plan.request.continuous_usage_stats)
@@ -1791,16 +2021,73 @@ impl Serving {
                             {
                                 return Err(client_gone());
                             }
-                        } else if write_sse_delta(
-                            &mut conn.stream,
-                            &delta,
-                            &chunk,
-                            !role_sent,
-                            value,
-                        )
-                        .is_err()
-                        {
-                            return Err(client_gone());
+                        } else {
+                            let wire_lp = if !entries_for_delta.is_empty() {
+                                match logprobs.as_ref() {
+                                    Some(request) => Some(projected_logprobs_wire(
+                                        &entries_for_delta,
+                                        request,
+                                        &tokenizer,
+                                    )?),
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if delta.is_empty() && wire_lp.is_none() {
+                                return Ok(());
+                            }
+                            let empty_lp =
+                                ember_core::logprobs::ChatContentWire::empty(|_: u32| None);
+                            let send_empty = match (logprobs.as_ref(), wire_lp.as_ref()) {
+                                (Some(_), None) if !delta.is_empty() && limit > content_start => {
+                                    return Err(LogprobHttpError::invalid_output(
+                                        "an answer-content SSE delta has no matching published \
+                                         logprob entry",
+                                    )
+                                    .into());
+                                }
+                                (Some(_), None) => true,
+                                _ => false,
+                            };
+                            if let Some(state) = responses_stream.as_mut() {
+                                if write_responses_delta(conn, state, delta).is_err() {
+                                    return Err(client_gone());
+                                }
+                            } else if let Some(state) = messages_stream.as_mut() {
+                                if write_messages_delta(conn, state, delta).is_err() {
+                                    return Err(client_gone());
+                                }
+                            } else {
+                                let usage = continuous_usage_stats
+                                    .then(|| ChatUsage::new(prompt_len as u64, ids.len() as u64));
+                                let sent = if let Some(lp) = wire_lp.as_ref() {
+                                    write_sse_delta_with_logprobs(
+                                        conn,
+                                        delta,
+                                        &chunk,
+                                        !role_sent,
+                                        Some(lp),
+                                        usage,
+                                    )
+                                } else if send_empty {
+                                    write_sse_delta_with_logprobs(
+                                        conn,
+                                        delta,
+                                        &chunk,
+                                        !role_sent,
+                                        Some(&empty_lp),
+                                        usage,
+                                    )
+                                } else {
+                                    write_sse_delta_with_logprobs::<serde_json::Value>(
+                                        conn, delta, &chunk, !role_sent, None, usage,
+                                    )
+                                };
+                                if sent.is_err() {
+                                    return Err(client_gone());
+                                }
+                            }
                         }
                         role_sent = true;
                         Ok(())
@@ -1810,8 +2097,57 @@ impl Serving {
                     // ladder. Time it from here to the first published token.
                     let generation_began = std::time::Instant::now();
                     let run = if mtp_served {
+                        let host_stop_scan = if completion_plan.is_some() {
+                            super::host_stop::HostStopScanner::for_single(
+                                stops.clone(),
+                                false,
+                                super::host_stop::HostStopMode::Raw,
+                            )
+                        } else if let Some(plan) = ollama_plan.as_ref() {
+                            let reasoning = plan.route == protocols::OllamaGenerationRoute::Chat
+                                && reasoning_expected;
+                            super::host_stop::HostStopScanner::for_single(
+                                ollama_cut_stops(&req),
+                                reasoning,
+                                super::host_stop::HostStopMode::Protocol,
+                            )
+                        } else if responses_plan.is_some() && !native_present {
+                            super::host_stop::HostStopScanner::for_single(
+                                responses_stop_strings(&req),
+                                reasoning_expected,
+                                super::host_stop::HostStopMode::Protocol,
+                            )
+                        } else if let Some(plan) = messages_plan.as_ref() {
+                            let mut msg_stops =
+                                without_empty_stops(plan.request.stop_sequences.clone());
+                            if msg_stops.is_empty() {
+                                msg_stops = responses_stop_strings(&req);
+                            }
+                            super::host_stop::HostStopScanner::for_single(
+                                msg_stops,
+                                reasoning_expected,
+                                super::host_stop::HostStopMode::Protocol,
+                            )
+                        } else if let Some(config) = native_config.clone() {
+                            super::host_stop::HostStopScanner::for_single(
+                                stops.clone(),
+                                reasoning_expected,
+                                super::host_stop::HostStopMode::ChatNative(config),
+                            )
+                        } else {
+                            super::host_stop::HostStopScanner::for_single(
+                                stops.clone(),
+                                reasoning_expected,
+                                super::host_stop::HostStopMode::Chat,
+                            )
+                        };
                         serving
                             .run_mtp(
+                                &chunk.id,
+                                crate::serve::mtp::MtpMedia {
+                                    images: &images,
+                                    feature_slot,
+                                },
                                 &ids,
                                 budget,
                                 eos,
@@ -1819,7 +2155,8 @@ impl Serving {
                                 resume,
                                 pooled_pages,
                                 session_boundary,
-                                !stops.is_empty(),
+                                exact_end_ok,
+                                host_stop_scan,
                                 test,
                                 |ids: &[u32]| sink(ids, &[]),
                                 &mut prof,
@@ -1844,6 +2181,7 @@ impl Serving {
                             )
                     } else {
                         serving.run_contract(
+                            &chunk.id,
                             &ids,
                             budget,
                             eos,
@@ -1861,6 +2199,7 @@ impl Serving {
                             &mut sink,
                             messages_cached.as_deref(),
                             session_boundary,
+                            exact_end_ok,
                             test,
                             &mut prof,
                         )
@@ -1873,20 +2212,28 @@ impl Serving {
                             "[  warn  ] released an unowned vision feature slot {feature_slot}"
                         );
                     }
-                    // Every exit below releases both leases: a pinned source
-                    // entry and a reserved row outlive this request otherwise.
-                    let ContractRun {
-                        out,
-                        stopped: stopped_by_id,
-                        logprob_entries,
-                        generated,
-                        cache_boundary,
-                        forced_steps,
-                        resume: effective,
-                        hit_refused,
-                    } = match run {
-                        Ok(done) => done,
-                        Err(e) => {
+                    // Both a finish and a cut use the resume the prefill actually
+                    // ran: a refused hit may have replanned as a full prefill.
+                    let cut = run
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<CutCheckpoint>())
+                        .copied();
+                    let (cache_boundary, hit_refused, answer) = match (run, cut) {
+                        (Ok(done), _) => {
+                            resume = done.resume;
+                            (done.cache_boundary, done.hit_refused, Some(done))
+                        }
+                        (Err(_), Some(cut))
+                            if cut.cache_boundary > 0 && serving.can_keep_cut_checkpoint() =>
+                        {
+                            resume = cut.resume;
+                            (cut.cache_boundary, cut.hit_refused, None)
+                        }
+                        (Err(e), cut) => {
+                            if let Some(cut) = cut {
+                                resume = cut.resume;
+                            }
                             serving.prefix_abandon(
                                 prefix_ticket,
                                 resume.prefix_slot,
@@ -1900,6 +2247,19 @@ impl Serving {
                                 );
                                 return Ok(());
                             }
+                            // A forced-choice frame refusal is raised inside the
+                            // streaming sink, so it never reaches the reply
+                            // builder's terminal seam. This run arm is the exit
+                            // that owns it: capture before the typed frame goes
+                            // out, like every other native terminal seam.
+                            serving.capture_native_terminal(
+                                &req,
+                                &[],
+                                budget.max(0) as u64,
+                                &e,
+                                &chunk.id,
+                                crate::serve_log::session_header(&headers),
+                            );
                             if streaming && !gone {
                                 if ollama_streamed {
                                     write_ollama_failure(conn, &e, serving.context_dead);
@@ -1918,7 +2278,7 @@ impl Serving {
                                     let _ =
                                         write_completions_failure(conn, &e, serving.context_dead);
                                 }
-                                if native_stream.is_some() {
+                                if native_stream.is_some() && !responses_streamed {
                                     let _ =
                                         write_chat_stream_failure(conn, &e, serving.context_dead);
                                 }
@@ -1926,20 +2286,8 @@ impl Serving {
                             return Err(e);
                         }
                     };
-                    // A refused restore hit ran as a full prefill: every later
-                    // use - usage (`cached`), the finalizer, the prefix counters -
-                    // must see the resume the request actually executed, or a
-                    // 120-token hit that re-prefilled its whole prompt reports
-                    // 120 cached tokens.
-                    resume = effective;
-                    // The run completed this request's prefill, so publish its
-                    // prompt-boundary checkpoint now, before any tail can end
-                    // the request without one. Everything below (the final
-                    // flush, the incomplete-native-call terminal, the logprob
-                    // and reply builders) runs after the same prefill. A run
-                    // that returns `Err` keeps its abandon arm: it carries no
-                    // accepted boundary, whether it failed before or after the
-                    // prefill.
+                    // Settle the prompt before rendering any tail. A cut has
+                    // the same eligible checkpoint, but no answer to publish.
                     let page_count =
                         page_count_for(serving.page_tokens, ids.len(), budget.max(1) as u32);
                     serving.publish_request_prefix(
@@ -1957,12 +2305,25 @@ impl Serving {
                         StateArm::staged(mtp_served),
                         hit_refused,
                         test,
+                        cache_owner,
                     );
                     // The store took the prefix pages; the answer tail's pages
                     // are not read again, so return them before the tail.
                     if let Some(lease) = pool_lease.take() {
                         serving.release_leased_pages(lease);
                     }
+                    let Some(ContractRun {
+                        out,
+                        stopped: stopped_by_id,
+                        logprob_entries,
+                        generated,
+                        forced_steps,
+                        ..
+                    }) = answer
+                    else {
+                        note_offline_completion(&mut serving.metrics, &chunk.id, offline_tokens);
+                        return Ok(());
+                    };
                     // Finalise the transform: MTP flushes a held stop prefix and
                     // a Responses stream releases answer text the reasoning gate
                     // or a stop prefix withheld, so SSE ends where the buffered
@@ -1989,6 +2350,14 @@ impl Serving {
                                 );
                                 return Ok(());
                             }
+                            serving.capture_native_terminal(
+                                &req,
+                                &out,
+                                budget.max(0) as u64,
+                                &e,
+                                &chunk.id,
+                                crate::serve_log::session_header(&headers),
+                            );
                             if !gone {
                                 if ollama_streamed {
                                     write_ollama_failure(conn, &e, serving.context_dead);
@@ -2007,37 +2376,13 @@ impl Serving {
                                     let _ =
                                         write_completions_failure(conn, &e, serving.context_dead);
                                 }
-                                if native_stream.is_some() {
+                                if native_stream.is_some() && !responses_streamed {
                                     let _ =
                                         write_chat_stream_failure(conn, &e, serving.context_dead);
                                 }
                             }
                             return Err(e);
                         }
-                    }
-                    // An emitted native call that a stop/EOS closed mid-frame
-                    // must fail this request the same way a batch lane does,
-                    // with the typed terminal error and no success finish. A
-                    // token cap is not a failure: the body keeps the partial
-                    // call the stream published and the tail reports `length`.
-                    // Its checkpoint is already published above: the prefill
-                    // completed, so the cut tail does not own it.
-                    if streaming
-                        && native_stop_inside_emitted_call(
-                            native_stream.as_ref(),
-                            stopped_by_id,
-                            &tokenizer,
-                            &out,
-                            &req,
-                        )
-                    {
-                        let e = anyhow::Error::new(NativeStreamFailure(
-                            "incomplete emitted tool call".to_owned(),
-                        ));
-                        if streaming && !gone {
-                            let _ = write_chat_stream_failure(conn, &e, serving.context_dead);
-                        }
-                        return Err(e);
                     }
                     if logprobs.is_some() && logprob_entries.len() != out.len() {
                         let e = anyhow::Error::from(LogprobHttpError::invalid_output(
@@ -2074,7 +2419,7 @@ impl Serving {
                             )
                         } else {
                             flush_logprob_stream(
-                                &mut conn.stream,
+                                conn,
                                 &tokenizer,
                                 &out,
                                 &logprob_entries,
@@ -2086,6 +2431,11 @@ impl Serving {
                                 &mut log_stream,
                                 reasoning_expected,
                                 &stops,
+                                continuous_usage_stats.then(|| {
+                                    let completion =
+                                        chat_completion_tokens(eos, out.len(), generated);
+                                    ChatUsage::new(prompt_len as u64, completion as u64)
+                                }),
                             )
                         };
                         if let Err(e) = flushed {
@@ -2147,23 +2497,33 @@ impl Serving {
                     } else {
                         None
                     };
-                    let responses_result = if let Some(plan) = responses_plan.as_ref() {
-                        let usage = responses_usage_for(
+                    let mut responses_result = if let Some(plan) = responses_plan.as_ref() {
+                        match finish_responses_turn(
+                            serving,
                             &tokenizer,
+                            plan,
+                            &chunk,
+                            &stamp,
+                            &req,
                             &ids,
                             &out,
                             resume.prefix_len as u64,
-                            reasoning_expected,
-                        );
-                        let (answer, incomplete) = match responses_answer(
-                            &tokenizer,
-                            &req,
-                            &out,
                             stopped_by_id,
                             reasoning_expected,
+                            tool,
+                            native_present,
+                            responses_stream.as_mut(),
                         ) {
-                            Ok(done) => done,
+                            Ok(done) => Some(done),
                             Err(e) => {
+                                serving.capture_native_terminal(
+                                    &req,
+                                    &out,
+                                    budget.max(0) as u64,
+                                    &e,
+                                    &chunk.id,
+                                    crate::serve_log::session_header(&headers),
+                                );
                                 if streaming && !gone {
                                     if let Some(state) = responses_stream.as_mut() {
                                         let _ = write_responses_failure(state, conn, &e);
@@ -2171,15 +2531,17 @@ impl Serving {
                                 }
                                 return Err(e);
                             }
-                        };
-                        let resp =
-                            responses_reply(plan, &serving.model_id, &answer, incomplete, &usage);
-                        Some((resp, answer, incomplete, usage))
+                        }
                     } else {
                         None
                     };
-                    let mut resp = match responses_result.as_ref() {
-                        Some((resp, _, _, _)) => resp.clone(),
+                    let mut native_anomaly = None;
+                    let mut deferred_prompt_token_ids = false;
+                    let mut resp = match responses_result.as_mut() {
+                        Some(done) => {
+                            native_anomaly = done.anomaly;
+                            std::mem::take(&mut done.body)
+                        }
                         None => {
                             if let Some(reply) = ollama_result.as_ref() {
                                 match reply.plan.route {
@@ -2226,7 +2588,7 @@ impl Serving {
                                     &forced_steps,
                                 )?
                             } else {
-                                match chat_reply(
+                                match chat_reply_wire(
                                     serving,
                                     &tokenizer,
                                     &req,
@@ -2243,7 +2605,11 @@ impl Serving {
                                     elapsed,
                                     &media,
                                 ) {
-                                    Ok(reply) => reply,
+                                    Ok(reply) => {
+                                        native_anomaly = reply.anomaly;
+                                        deferred_prompt_token_ids = reply.deferred_prompt_token_ids;
+                                        reply.body
+                                    }
                                     Err(e) => {
                                         // The required/selected tool contract is
                                         // enforced by the reply builder at finish
@@ -2252,6 +2618,14 @@ impl Serving {
                                         // the same one typed terminal frame a batch
                                         // lane uses, and never a success tail. The
                                         // checkpoint is already published.
+                                        serving.capture_native_terminal(
+                                            &req,
+                                            &out,
+                                            budget.max(0) as u64,
+                                            &e,
+                                            &chunk.id,
+                                            crate::serve_log::session_header(&headers),
+                                        );
                                         return finish_single_request_chat_stream(
                                             conn,
                                             &mut serving.metrics,
@@ -2262,6 +2636,7 @@ impl Serving {
                                             &chunk,
                                             role_sent,
                                             include_usage,
+                                            continuous_usage_stats,
                                             native_saw_tool.get(),
                                         )
                                         .map(|_| ());
@@ -2277,7 +2652,7 @@ impl Serving {
                     // chat reply (buffered body or the streaming usage chunk).
                     // Ollama bodies keep their documented field set, so the
                     // extension is not added to them.
-                    if ollama_plan.is_none() {
+                    if ollama_plan.is_none() && responses_plan.is_none() {
                         if let Some(view) = prefix_view {
                             attach_prefix_decision(&mut resp, view);
                         }
@@ -2288,6 +2663,7 @@ impl Serving {
                         out.len(),
                         resume.prefix_len,
                         usize::from(!images.is_empty()),
+                        conn.token.as_ref(),
                     );
                     record_timing(&mut serving.metrics, &timing, t_input);
                     // The single path publishes the same record the batch
@@ -2298,6 +2674,7 @@ impl Serving {
                     // and reports 0-0.
                     let mut per_request = RequestTiming {
                         enqueued_at,
+                        cache_owner,
                         ..RequestTiming::default()
                     };
                     per_request.prefill_us = timing.first.map_or(0, |first| {
@@ -2308,8 +2685,36 @@ impl Serving {
                         )
                         .unwrap_or(u64::MAX)
                     });
+                    // The standalone ladder has no staged rung boundary to
+                    // borrow: the run starts the ladder and the first published
+                    // token closes it. Presence is the first-token clock, not a
+                    // nonzero duration; a fully cached/zero-token turn never
+                    // stamps it.
+                    per_request.prefill_started = timing.first.map(|_| generation_began);
+                    per_request.prefill_measured = timing.first.is_some();
                     if !mtp_served && out.len() > 1 {
                         per_request.note_width(1);
+                    }
+                    // A passthrough tool-call mistake is a normal 200 whose
+                    // request-log class and replay bundle name the case.
+                    let anomaly_class = native_anomaly.map(native_anomaly_class);
+                    let tool_calls = crate::serve_log::reply_tool_calls(&resp);
+                    let frame_markers = reply_frame_markers(&resp);
+                    let mut failure_bundle = None;
+                    let mut frame_outcome = None;
+                    if let Some(class) = anomaly_class {
+                        let outcome = native_frame_outcome(tool_calls, frame_markers);
+                        failure_bundle = serving.capture_native_failure(
+                            &req,
+                            &out,
+                            &serving.model_id,
+                            budget.max(0) as u64,
+                            class,
+                            &chunk.id,
+                            crate::serve_log::session_header(&headers),
+                            outcome,
+                        );
+                        frame_outcome = Some(outcome);
                     }
                     let record = request_record(
                         serving.rank,
@@ -2321,24 +2726,68 @@ impl Serving {
                         t_input,
                         &per_request,
                         reply_finish(&resp),
+                        {
+                            crate::serve_log::RequestExtras {
+                                model: &serving.model_id,
+                                session: crate::serve_log::session_header(&headers),
+                                reasoning: crate::serve_log::reply_reasoning_tokens(&resp),
+                                lanes_at_admission: 1,
+                                lanes_at_finish: active_lanes(&serving.metrics),
+                                tool_calls,
+                                tool_calls_parsed: tool_calls,
+                                status: 200,
+                                error_class: anomaly_class,
+                                stream_cut: false,
+                                failure_bundle: failure_bundle.as_deref(),
+                                frame_outcome,
+                                frame_markers,
+                                shape: crate::serve_log::RequestShape::from_body(
+                                    crate::serve_log::api_name(&path),
+                                    &req,
+                                    None,
+                                ),
+                                // A direct boot can restore an exact-end
+                                // checkpoint: count the hit from this path's
+                                // own admission, like the batch record does.
+                                reply_continue_hit: serving.continue_allowed()
+                                    && exact_end_ok
+                                    && resume.prefix_len > 0,
+                            }
+                        },
+                        serving
+                            .self_test
+                            .as_ref()
+                            .is_some_and(|state| state.window_active()),
+                    );
+                    let cache_admission = crate::serve::cache_events::admission_facts(
+                        prefix_view,
+                        prefix_ticket,
+                        resume.prefix_slot,
+                        resume.snapshot_slot,
+                        resume.prefix_len,
+                        checkpoint_arm,
+                        admitted_origin,
+                        serving.page_tokens,
                     );
                     finish_request(&mut serving.metrics, &record);
+                    // After the summary, so the borrow of `serving.model_id`
+                    // the record holds is gone; the id is the same one.
+                    serving.record_cache_event(
+                        &chunk.id,
+                        crate::serve_log::session_header(&headers).map(str::to_owned),
+                        cache_admission,
+                        cache_owner,
+                    );
                     if !streaming {
-                        conn.reply("200 OK", &resp.to_string());
+                        let wire = serialize_chat_reply_body(
+                            &resp,
+                            deferred_prompt_token_ids.then_some(ids.as_slice()),
+                        );
+                        conn.reply("200 OK", &wire);
                     } else if !gone {
-                        if let (Some(state), Some((_, answer, incomplete, usage))) =
-                            (responses_stream.as_mut(), responses_result.as_ref())
-                        {
-                            let status = if *incomplete {
-                                ResponsesStatus::Incomplete
-                            } else {
-                                ResponsesStatus::Completed
-                            };
-                            // The terminal item is the buffered answer, not
-                            // whatever the deltas happened to accumulate.
-                            state.set_text(answer.clone());
-                            for frame in state.finish(status, Some(usage), None) {
-                                if write_sse_frame(&mut conn.stream, &frame).is_err() {
+                        if let Some(frames) = responses_result.and_then(|done| done.tail) {
+                            for frame in frames {
+                                if write_sse_frame(conn, &frame).is_err() {
                                     break;
                                 }
                             }
@@ -2353,7 +2802,7 @@ impl Serving {
                             );
                             for frame in state.finish(stop_reason, stop_sequence.as_deref(), &usage)
                             {
-                                if write_sse_frame(&mut conn.stream, &frame).is_err() {
+                                if write_sse_frame(conn, &frame).is_err() {
                                     break;
                                 }
                             }
@@ -2363,7 +2812,7 @@ impl Serving {
                                 .unwrap_or("length");
                             let usage = resp["usage"].clone();
                             write_completions_tail(
-                                &mut conn.stream,
+                                conn,
                                 &chunk,
                                 &[0],
                                 finish,
@@ -2372,7 +2821,7 @@ impl Serving {
                                 plan.request.continuous_usage_stats,
                             );
                         } else if let Some(reply) = ollama_result.as_ref() {
-                            write_ollama_done(&mut conn.stream, reply);
+                            write_ollama_done(conn, reply);
                         } else {
                             finish_single_request_chat_stream(
                                 conn,
@@ -2384,6 +2833,7 @@ impl Serving {
                                 &chunk,
                                 role_sent,
                                 include_usage,
+                                continuous_usage_stats,
                                 native_saw_tool.get(),
                             )?;
                         }
@@ -2405,11 +2855,12 @@ impl Serving {
                 }
                 let mut responses_stream = responses_plan
                     .as_ref()
+                    .filter(|_| streaming)
                     .map(|plan| plan.stream(&serving.model_id));
                 if let Some(state) = responses_stream.as_mut() {
                     if streaming && !gone {
                         for frame in state.start() {
-                            if write_sse_frame(&mut conn.stream, &frame).is_err() {
+                            if write_sse_frame(conn, &frame).is_err() {
                                 note_offline_completion(&mut serving.metrics, "", 0);
                                 return Ok(());
                             }
@@ -2427,7 +2878,7 @@ impl Serving {
                 if let Some(state) = messages_stream.as_mut() {
                     if streaming && !gone {
                         for frame in state.start() {
-                            if write_sse_frame(&mut conn.stream, &frame).is_err() {
+                            if write_sse_frame(conn, &frame).is_err() {
                                 note_offline_completion(&mut serving.metrics, "", 0);
                                 return Ok(());
                             }
@@ -2447,6 +2898,7 @@ impl Serving {
                 } else {
                     ChunkMeta::stamped(&serving.model_id, &stamp)
                 };
+                conn.bind_direct(&chunk.id);
                 let mut role_sent = false;
                 let mut offline_tokens = 0usize;
                 let responses_streamed = responses_stream.is_some();
@@ -2456,6 +2908,7 @@ impl Serving {
                     sent: 0,
                     reasoning: plan.route == protocols::OllamaGenerationRoute::Chat
                         && reasoning_expected,
+                    publication: PublicationState::default(),
                 });
                 let ollama_streamed = ollama_stream.is_some();
                 let mut ollama_first_token: Option<std::time::Instant> = None;
@@ -2468,7 +2921,7 @@ impl Serving {
                 {
                     let plan = completion_plan.as_ref().expect("checked above");
                     if write_completions_delta(
-                        &mut conn.stream,
+                        conn,
                         &chunk,
                         0,
                         &plan.prompt_text,
@@ -2484,8 +2937,8 @@ impl Serving {
                     }
                 }
                 let keepalive = if streaming && !gone {
-                    match conn.stream.try_clone() {
-                        Ok(socket) => StreamKeepAlive::spawn(
+                    match conn.clone_writer() {
+                        Ok(socket) => StreamKeepAlive::spawn_writer(
                             socket,
                             serving.sse_keepalive,
                             if ollama_mode {
@@ -2510,6 +2963,7 @@ impl Serving {
                     // half-written.
                     let mut sent = 0usize;
                     let mut reasoning_sent = 0usize;
+                    let mut stream_usage_sent = 0u64;
                     let stops = if ollama_plan.is_some() {
                         ollama_cut_stops(&req)
                     } else {
@@ -2519,7 +2973,8 @@ impl Serving {
                     let mut logprob_answer_started = !reasoning_expected;
                     let mut responses_sent = 0usize;
                     let mut messages_sent = 0usize;
-                    let mut visible = IncrementalVisibleText::default();
+                    let mut publication = PublicationState::default();
+                    let mut protocol_publication = PublicationState::default();
                     // The template ladder cuts at a complete stop only, so the
                     // finalising pass releases a suffix held as a possible stop
                     // prefix once the turn is over.
@@ -2543,7 +2998,7 @@ impl Serving {
                             return Ok(());
                         }
                         if let Some(state) = ollama_stream.as_mut() {
-                            let delta = responses_stream_delta(
+                            let delta = state.publication.protocol_stream_delta_str(
                                 &tokenizer,
                                 ids,
                                 &stops,
@@ -2554,140 +3009,188 @@ impl Serving {
                             if delta.is_empty() {
                                 return Ok(());
                             }
-                            stream_ollama_chunk(&mut conn.stream, state.plan, &delta)?;
+                            stream_ollama_chunk(conn, state.plan, delta)?;
                             return Ok(());
                         }
-                        let mut text = visible_stream_text(
-                            &mut visible,
-                            &tokenizer,
-                            ids,
-                            logprobs.is_some(),
-                            responses_stream.is_some(),
-                            stop_final.get().is_some(),
-                        )?;
+                        let finalizing = stop_final.get().is_some();
+                        let usage = continuous_usage_stats
+                            .then(|| ChatUsage::new(prompt_len as u64, ids.len() as u64))
+                            .filter(|usage| usage.completion_tokens > stream_usage_sent);
                         if reasoning_expected
                             && logprobs.is_none()
                             && responses_stream.is_none()
                             && messages_stream.is_none()
                             && completion_plan.is_none()
                         {
-                            return publish_chat_reasoning_full(
-                                &mut conn.stream,
-                                &tokenizer,
-                                ids,
-                                &text,
+                            publication.visible.ingest(&tokenizer, ids, finalizing)?;
+                            let text = publication.visible.text();
+                            let answer = publication
+                                .answer
+                                .update(&tokenizer, ids, text, finalizing)?;
+                            let channel_seen = publication.answer.channel_open;
+                            let before = (sent, reasoning_sent);
+                            let result = publish_chat_reasoning(
+                                conn,
+                                text,
                                 &chunk,
                                 &stops,
-                                stop_final.get().is_some(),
+                                finalizing,
+                                answer,
+                                &publication.trimmed,
+                                channel_seen,
+                                &mut publication.stops,
                                 &mut reasoning_sent,
                                 &mut sent,
                                 &mut role_sent,
+                                usage,
                             );
-                        }
-                        let (mut content_start, marker_seen) = if logprobs.is_some() {
-                            answer_content_state(&tokenizer, ids)?
-                        } else {
-                            (0, false)
-                        };
-                        if logprobs.is_some() && reasoning_expected && !marker_seen {
-                            // No reasoning close marker yet: accumulate entries and
-                            // send no text. At finish without a marker all of it is
-                            // answer content.
-                            log_stream.offer(&tokenizer, ids, entries, 0, None)?;
-                            return Ok(());
-                        }
-                        if logprobs.is_some() && reasoning_expected && !logprob_answer_started {
-                            log_stream.discard_before_answer();
-                            logprob_answer_started = true;
-                            sent = content_start;
-                        }
-                        if !reasoning_expected && !marker_seen {
-                            content_start = 0;
-                        }
-                        if logprobs.is_some() && marker_seen && content_start > sent {
-                            sent = content_start;
-                        }
-                        let stop_char = if logprobs.is_some() {
-                            let answer = text.get(content_start..).unwrap_or("");
-                            cut_at_stop(&stops, answer).map(|cut| content_start + cut.len())
-                        } else {
-                            None
-                        };
-                        if logprobs.is_some() {
-                            log_stream.offer(&tokenizer, ids, entries, content_start, stop_char)?;
-                        }
-                        // Same cut as the JSON reply and the contract sink: the
-                        // first stop string ends the visible stream. A logprob
-                        // stream cuts in the answer only.
-                        if logprobs.is_some() {
-                            if let Some(cut) = stop_char {
-                                text.to_mut().truncate(cut);
+                            if sent > before.0 {
+                                // The answer cursor advanced: the reasoning
+                                // preamble publishes on its own channel.
+                                timing.note_content(std::time::Instant::now());
                             }
-                        } else if let Some(cut) = cut_at_stop(&stops, &text) {
-                            text = cut.to_string().into();
+                            if result.is_ok() && (sent, reasoning_sent) != before {
+                                if let Some(usage) = usage {
+                                    stream_usage_sent = usage.completion_tokens;
+                                }
+                            }
+                            return result;
                         }
-                        let delta = if responses_stream.is_some() {
-                            responses_stream_delta(
+                        let (content_start, marker_seen, limit) = if logprobs.is_some() {
+                            publication.visible.ingest(&tokenizer, ids, false)?;
+                            let text = publication.visible.text();
+                            let answer = publication.answer.update(&tokenizer, ids, text, false)?;
+                            let (mut content_start, marker_seen) =
+                                (answer.start, answer.marker_seen);
+                            if reasoning_expected && !marker_seen {
+                                // No reasoning close marker yet: accumulate entries and
+                                // send no text. At finish without a marker all of it is
+                                // answer content.
+                                log_stream.offer_ends(
+                                    &tokenizer,
+                                    ids,
+                                    entries,
+                                    0,
+                                    None,
+                                    publication.visible.ends(),
+                                )?;
+                                return Ok(());
+                            }
+                            if reasoning_expected && !logprob_answer_started {
+                                log_stream.discard_before_answer();
+                                logprob_answer_started = true;
+                                sent = content_start;
+                            }
+                            if !reasoning_expected && !marker_seen {
+                                content_start = 0;
+                            }
+                            if marker_seen && content_start > sent {
+                                sent = content_start;
+                            }
+                            let stop_char = publication.stops.cut(text, &stops, content_start);
+                            log_stream.offer_ends(
+                                &tokenizer,
+                                ids,
+                                entries,
+                                content_start,
+                                stop_char,
+                                publication.visible.ends(),
+                            )?;
+                            let limit = stop_char.map_or(text.len(), |cut| cut.min(text.len()));
+                            (content_start, marker_seen, limit)
+                        } else if responses_stream.is_some() || messages_stream.is_some() {
+                            (0, false, 0)
+                        } else {
+                            publication.visible.ingest(&tokenizer, ids, finalizing)?;
+                            let text = publication.visible.text();
+                            let limit = publication
+                                .stops
+                                .cut(text, &stops, 0)
+                                .map_or(text.len(), |cut| cut.min(text.len()));
+                            (0, false, limit)
+                        };
+                        let _ = marker_seen;
+                        let delta: &str = if responses_stream.is_some() {
+                            protocol_publication.protocol_stream_delta_str(
                                 &tokenizer,
                                 ids,
                                 &stops,
                                 reasoning_expected,
-                                stop_final.get().is_some(),
+                                finalizing,
                                 &mut responses_sent,
                             )?
                         } else if messages_stream.is_some() {
-                            responses_stream_delta(
+                            protocol_publication.protocol_stream_delta_str(
                                 &tokenizer,
                                 ids,
                                 &stops,
                                 reasoning_expected,
-                                stop_final.get().is_some(),
+                                finalizing,
                                 &mut messages_sent,
                             )?
                         } else {
-                            let delta = text.get(sent..).unwrap_or("").to_string();
-                            sent = text.len();
-                            delta
+                            let text = publication.visible.text();
+                            let slice = text.get(sent..limit).unwrap_or("");
+                            sent = limit;
+                            slice
                         };
-                        let value = drained_logprobs(
+                        if !delta.is_empty() {
+                            timing.note_content(std::time::Instant::now());
+                        }
+                        let drained_entries = drain_logprob_entries(
                             logprobs.as_ref(),
                             &mut log_stream,
-                            &tokenizer,
                             !delta.is_empty(),
-                        )?;
+                        );
+                        let value = if let (Some(request), false) =
+                            (logprobs.as_ref(), drained_entries.is_empty())
+                        {
+                            Some(projected_logprobs_wire(
+                                &drained_entries,
+                                request,
+                                &tokenizer,
+                            )?)
+                        } else {
+                            None
+                        };
                         if delta.is_empty() && value.is_none() {
+                            if responses_stream.is_none()
+                                && messages_stream.is_none()
+                                && completion_plan.is_none()
+                            {
+                                if let Some(usage) = usage {
+                                    write_sse_usage(conn, &chunk, usage)?;
+                                    stream_usage_sent = usage.completion_tokens;
+                                }
+                            }
                             return Ok(());
                         }
-                        let value = match (logprobs.as_ref(), value) {
-                            (Some(_), Some(value)) => Some(value),
-                            (Some(_), None) if !delta.is_empty() && text.len() > content_start => {
+                        let empty_lp = ember_core::logprobs::ChatContentWire::empty(|_: u32| None);
+                        let send_empty = match (logprobs.as_ref(), value.as_ref()) {
+                            (Some(_), None) if !delta.is_empty() && limit > content_start => {
                                 return Err(LogprobHttpError::invalid_output(
                                     "an answer-content SSE delta has no matching published \
                                      logprob entry",
                                 )
                                 .into());
                             }
-                            (Some(_), None) => Some(serde_json::json!({"content": []})),
-                            _ => None,
+                            (Some(_), None) => true,
+                            _ => false,
                         };
                         if let Some(state) = responses_stream.as_mut() {
-                            for frame in state.delta(&delta) {
-                                if write_sse_frame(&mut conn.stream, &frame).is_err() {
-                                    return Err(client_gone());
-                                }
+                            if write_responses_delta(conn, state, delta).is_err() {
+                                return Err(client_gone());
                             }
                         } else if let Some(state) = messages_stream.as_mut() {
-                            for frame in state.delta(&delta) {
-                                if write_sse_frame(&mut conn.stream, &frame).is_err() {
-                                    return Err(client_gone());
-                                }
+                            if write_messages_delta(conn, state, delta).is_err() {
+                                return Err(client_gone());
                             }
                         } else if let Some(plan) = completion_plan.as_ref() {
                             if write_completions_delta(
-                                &mut conn.stream,
+                                conn,
                                 &chunk,
                                 0,
-                                &delta,
+                                delta,
                                 plan.request.include_usage,
                                 (plan.request.include_usage && plan.request.continuous_usage_stats)
                                     .then(|| {
@@ -2704,16 +3207,36 @@ impl Serving {
                             {
                                 return Err(client_gone());
                             }
-                        } else if write_sse_delta(
-                            &mut conn.stream,
-                            &delta,
-                            &chunk,
-                            !role_sent,
-                            value,
-                        )
-                        .is_err()
-                        {
-                            return Err(client_gone());
+                        } else {
+                            let sent = if let Some(lp) = value.as_ref() {
+                                write_sse_delta_with_logprobs(
+                                    conn,
+                                    delta,
+                                    &chunk,
+                                    !role_sent,
+                                    Some(lp),
+                                    usage,
+                                )
+                            } else if send_empty {
+                                write_sse_delta_with_logprobs(
+                                    conn,
+                                    delta,
+                                    &chunk,
+                                    !role_sent,
+                                    Some(&empty_lp),
+                                    usage,
+                                )
+                            } else {
+                                write_sse_delta_with_logprobs::<serde_json::Value>(
+                                    conn, delta, &chunk, !role_sent, None, usage,
+                                )
+                            };
+                            if sent.is_err() {
+                                return Err(client_gone());
+                            }
+                            if let Some(usage) = usage {
+                                stream_usage_sent = usage.completion_tokens;
+                            }
                         }
                         role_sent = true;
                         Ok(())
@@ -2732,7 +3255,7 @@ impl Serving {
                     // The prefill is over (or failed): no keep-alive may follow
                     // the first data frame or a terminal error frame.
                     keepalive.pause();
-                    let (o, stopped, entries, sampled) = match run {
+                    let (o, stopped, entries, raw_generated) = match run {
                         Ok(done) => done,
                         Err(e) => {
                             if e.downcast_ref::<ClientGone>().is_some() {
@@ -2761,6 +3284,8 @@ impl Serving {
                             return Err(e);
                         }
                     };
+                    // Use the same EOS count for the final flush and the reply.
+                    let completion_tokens = chat_completion_tokens(eos, o.len(), raw_generated);
                     // Flush what the streaming transform withheld (a stop prefix,
                     // reasoning-gated answer, or held UTF-8 tail) before the
                     // terminal events. This is the last use of `sink`, so the
@@ -2787,6 +3312,14 @@ impl Serving {
                                 );
                                 return Ok(());
                             }
+                            serving.capture_native_terminal(
+                                &req,
+                                &o,
+                                budget.max(0) as u64,
+                                &e,
+                                &chunk.id,
+                                crate::serve_log::session_header(&headers),
+                            );
                             if !gone {
                                 if ollama_streamed {
                                     write_ollama_failure(conn, &e, serving.context_dead);
@@ -2807,7 +3340,7 @@ impl Serving {
                     }
                     if logprobs.is_some() && logprob_flush_enabled(streaming, gone) {
                         if let Err(e) = flush_logprob_stream(
-                            &mut conn.stream,
+                            conn,
                             &tokenizer,
                             &o,
                             &entries,
@@ -2819,6 +3352,9 @@ impl Serving {
                             &mut log_stream,
                             reasoning_expected,
                             &stops,
+                            continuous_usage_stats.then(|| {
+                                ChatUsage::new(prompt_len as u64, completion_tokens as u64)
+                            }),
                         ) {
                             if streaming && !gone {
                                 if ollama_streamed {
@@ -2840,7 +3376,7 @@ impl Serving {
                     }
                     out = o;
                     stopped_by_id = stopped;
-                    generated = sampled;
+                    generated = completion_tokens;
                     template_logprobs = entries;
                 }
                 // The next request resumes whatever this one cached. The
@@ -2923,22 +3459,24 @@ impl Serving {
                 } else {
                     None
                 };
-                let responses_result = if let Some(plan) = responses_plan.as_ref() {
-                    let usage = responses_usage_for(
+                let mut responses_result = if let Some(plan) = responses_plan.as_ref() {
+                    match finish_responses_turn(
+                        serving,
                         &tokenizer,
+                        plan,
+                        &chunk,
+                        &stamp,
+                        &req,
                         &ids,
                         &out,
                         if resumed { cached as u64 } else { 0 },
-                        reasoning_expected,
-                    );
-                    let (answer, incomplete) = match responses_answer(
-                        &tokenizer,
-                        &req,
-                        &out,
                         stopped_by_id,
                         reasoning_expected,
+                        tool,
+                        false,
+                        responses_stream.as_mut(),
                     ) {
-                        Ok(done) => done,
+                        Ok(done) => Some(done),
                         Err(e) => {
                             if streaming && !gone {
                                 if ollama_streamed {
@@ -2957,15 +3495,14 @@ impl Serving {
                             }
                             return Err(e);
                         }
-                    };
-                    let resp =
-                        responses_reply(plan, &serving.model_id, &answer, incomplete, &usage);
-                    Some((resp, answer, incomplete, usage))
+                    }
                 } else {
                     None
                 };
-                let resp = match responses_result.as_ref() {
-                    Some((resp, _, _, _)) => resp.clone(),
+                let mut native_anomaly = None;
+                let mut deferred_prompt_token_ids = false;
+                let resp = match responses_result.as_mut() {
+                    Some(done) => std::mem::take(&mut done.body),
                     None => {
                         if let Some(reply) = ollama_result.as_ref() {
                             match reply.plan.route {
@@ -3010,7 +3547,7 @@ impl Serving {
                                 generated,
                             )?
                         } else {
-                            match chat_reply(
+                            match chat_reply_wire(
                                 serving,
                                 &tokenizer,
                                 &req,
@@ -3027,7 +3564,11 @@ impl Serving {
                                 t.elapsed().as_secs_f64(),
                                 &media,
                             ) {
-                                Ok(reply) => reply,
+                                Ok(reply) => {
+                                    native_anomaly = reply.anomaly;
+                                    deferred_prompt_token_ids = reply.deferred_prompt_token_ids;
+                                    reply.body
+                                }
                                 Err(e) => {
                                     return finish_single_request_chat_stream(
                                         conn,
@@ -3039,6 +3580,7 @@ impl Serving {
                                         &chunk,
                                         role_sent,
                                         include_usage,
+                                        continuous_usage_stats,
                                         false,
                                     )
                                     .map(|_| ());
@@ -3053,6 +3595,7 @@ impl Serving {
                     out.len(),
                     if resumed { cached } else { 0 },
                     usize::from(!images.is_empty()),
+                    conn.token.as_ref(),
                 );
                 // The same record the contract path and the batch finalizer
                 // publish, so a template boot is not a hole in the log.
@@ -3065,10 +3608,33 @@ impl Serving {
                 let mut per_request = RequestTiming {
                     enqueued_at,
                     prefill_us,
+                    prefill_started: generation_began.filter(|_| timing.first.is_some()),
+                    prefill_measured: generation_began.is_some() && timing.first.is_some(),
                     ..RequestTiming::default()
                 };
                 if out.len() > 1 {
                     per_request.note_width(1);
+                }
+                // A passthrough tool-call mistake is a normal 200 whose
+                // request-log class and replay bundle name the case.
+                let anomaly_class = native_anomaly.map(native_anomaly_class);
+                let tool_calls = crate::serve_log::reply_tool_calls(&resp);
+                let frame_markers = reply_frame_markers(&resp);
+                let mut failure_bundle = None;
+                let mut frame_outcome = None;
+                if let Some(class) = anomaly_class {
+                    let outcome = native_frame_outcome(tool_calls, frame_markers);
+                    failure_bundle = serving.capture_native_failure(
+                        &req,
+                        &out,
+                        &serving.model_id,
+                        budget.max(0) as u64,
+                        class,
+                        &chunk.id,
+                        crate::serve_log::session_header(&headers),
+                        outcome,
+                    );
+                    frame_outcome = Some(outcome);
                 }
                 let record = request_record(
                     serving.rank,
@@ -3080,6 +3646,35 @@ impl Serving {
                     t_input,
                     &per_request,
                     reply_finish(&resp),
+                    {
+                        crate::serve_log::RequestExtras {
+                            model: &serving.model_id,
+                            session: crate::serve_log::session_header(&headers),
+                            reasoning: crate::serve_log::reply_reasoning_tokens(&resp),
+                            lanes_at_admission: 1,
+                            lanes_at_finish: active_lanes(&serving.metrics),
+                            tool_calls,
+                            tool_calls_parsed: tool_calls,
+                            status: 200,
+                            error_class: anomaly_class,
+                            stream_cut: false,
+                            failure_bundle: failure_bundle.as_deref(),
+                            frame_outcome,
+                            frame_markers,
+                            shape: crate::serve_log::RequestShape::from_body(
+                                crate::serve_log::api_name(&path),
+                                &req,
+                                None,
+                            ),
+                            // The template path runs no contract admission, so
+                            // it cannot restore an exact-end checkpoint.
+                            reply_continue_hit: false,
+                        }
+                    },
+                    serving
+                        .self_test
+                        .as_ref()
+                        .is_some_and(|state| state.window_active()),
                 );
                 // One observation for this request, buffered or streamed. The
                 // template ladder fills the same `LaneTiming` the contract path
@@ -3088,17 +3683,9 @@ impl Serving {
                 finish_request(&mut serving.metrics, &record);
                 if streaming {
                     if !gone {
-                        if let (Some(state), Some((_, answer, incomplete, usage))) =
-                            (responses_stream.as_mut(), responses_result.as_ref())
-                        {
-                            let status = if *incomplete {
-                                ResponsesStatus::Incomplete
-                            } else {
-                                ResponsesStatus::Completed
-                            };
-                            state.set_text(answer.clone());
-                            for frame in state.finish(status, Some(usage), None) {
-                                if write_sse_frame(&mut conn.stream, &frame).is_err() {
+                        if let Some(frames) = responses_result.and_then(|done| done.tail) {
+                            for frame in frames {
+                                if write_sse_frame(conn, &frame).is_err() {
                                     break;
                                 }
                             }
@@ -3113,7 +3700,7 @@ impl Serving {
                             );
                             for frame in state.finish(stop_reason, stop_sequence.as_deref(), &usage)
                             {
-                                if write_sse_frame(&mut conn.stream, &frame).is_err() {
+                                if write_sse_frame(conn, &frame).is_err() {
                                     break;
                                 }
                             }
@@ -3123,7 +3710,7 @@ impl Serving {
                                 .unwrap_or("length");
                             let usage = resp["usage"].clone();
                             write_completions_tail(
-                                &mut conn.stream,
+                                conn,
                                 &chunk,
                                 &[0],
                                 finish,
@@ -3132,21 +3719,22 @@ impl Serving {
                                 plan.request.continuous_usage_stats,
                             );
                         } else if let Some(reply) = ollama_result.as_ref() {
-                            write_ollama_done(&mut conn.stream, reply);
+                            write_ollama_done(conn, reply);
                         } else {
                             write_sse_tail(
-                                &mut conn.stream,
+                                conn,
                                 &resp,
                                 &chunk,
                                 role_sent,
                                 include_usage,
+                                continuous_usage_stats,
                                 false,
                             );
                             // Every chat stream ends with the sentinel, in
                             // every mode: a client that reads only
                             // `[DONE]` as the success terminator must not see a
                             // template-replay boot truncate its turn.
-                            reply_done(&mut conn.stream);
+                            reply_done(conn);
                         }
                     }
                     // The stream *is* the response; a JSON body after [DONE]
@@ -3167,7 +3755,11 @@ impl Serving {
                     out.len(),
                     t.elapsed().as_secs_f32()
                 );
-                conn.reply("200 OK", &resp.to_string());
+                let wire = serialize_chat_reply_body(
+                    &resp,
+                    deferred_prompt_token_ids.then_some(ids.as_slice()),
+                );
+                conn.reply("200 OK", &wire);
             }
             _ => {
                 reply_error(

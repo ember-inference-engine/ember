@@ -43,7 +43,7 @@ pub fn default_ladder_split(
     }
     let mut names: Vec<String> = Vec::new();
     let mut windows: Vec<Option<(usize, usize)>> = Vec::new();
-    if !skip_state() {
+    {
         // The narrowest init, exactly as `default_ladder` and the publisher
         // ladder select it. File order is the exporter's, not a width order:
         // the reference contract declares `init32` before `init1`, so the old
@@ -83,19 +83,13 @@ pub fn default_ladder_split(
             windows.push(None);
         }
     }
-    if !skip_state() {
+    {
         if let Some(name) = smallest_decode(model) {
             for _ in 1..budget.max(1) {
                 names.push(name.clone());
                 windows.push(None);
             }
         }
-        // A cache-able split request must leave the split checkpoint in its one
-        // snapshot row. The trailing close is for the dense (split == 0) shape
-        // only: on a split ladder it would write the same row at the prompt's
-        // end, so `remember_prefix` would advertise a span the row no longer
-        // holds. Keep the planned shape and the
-        // executed shape the same here.
         if split == 0 {
             if let Some(name) = snapshot {
                 names.push(name);
@@ -144,18 +138,17 @@ pub fn default_ladder_resume(
 /// offset). The request's one snapshot row captures the state there and the
 /// finalizer stores exactly that span.
 ///
-/// The generated answer is not checkpointed. A checkpoint row is an exact
-/// endpoint — its partial tail page, recurrent state and consumed count are
-/// copied at the snapshot — so a row captured after `S` tokens cannot restore
-/// a shorter prefix. Keeping the row at the prompt split is what makes the
-/// entry usable by a client that re-renders the assistant turn without the
-/// reasoning it sampled: the prompt up to and including the header is a prefix
-/// (the header is reproduced), but the marker after it is chosen by the next
-/// render and a forced tool choice appends its call-block prefix after that
-/// (`serve::session_prompt_span`).
-///  states the trade: the generated tail is dropped, not branched,
-/// because a branch would need its own state row *and* a duplicate page lease
-/// for the same prefix pages.
+///
+/// `exact_end` (`Serving::prefix_exact`) changes one case under
+/// `--exact-resume`: a page-aligned prompt whose turn leaves no new session
+/// page (local split 0) keeps the prompt-end snapshot, the same exact-end
+/// checkpoint the MTP publisher ladder takes
+/// (`default_ladder_publisher_resume`). The row then holds exactly the whole
+/// prompt and `serve::session_store_tokens_at` accepts it; the trailing
+/// snapshot after the generated tokens is still dropped. Under
+/// `--exact-continue` (`PrefixExact::Continue`, the request's render evidence
+/// held) the prompt's exact end is the turn's only checkpoint, aligned or not:
+/// the ladder plans no split and keeps that same prompt-end snapshot.
 pub fn default_ladder_session(
     pkg: &PackageContracts,
     prompt_len: usize,
@@ -163,6 +156,7 @@ pub fn default_ladder_session(
     prefix_len: usize,
     page_tokens: usize,
     session_boundary: usize,
+    exact_end: crate::serve::PrefixExact,
 ) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
     if prompt_len <= prefix_len {
         anyhow::bail!(
@@ -175,25 +169,39 @@ pub fn default_ladder_session(
     // The caller derives this from the request's rendered structure; round it
     // again here so a mis-sized argument can only shorten the span, never move
     // the split past the reproduced prefix or off a page edge.
-    let split = session_boundary.min(prompt_len.saturating_sub(1)) / page * page;
+    let split = if exact_end.unaligned() {
+        0
+    } else {
+        session_boundary.min(prompt_len.saturating_sub(1)) / page * page
+    };
     let local_split = split.saturating_sub(prefix_len).min(local_len);
     let (mut ladder, mut out_windows) = default_ladder_split(pkg, local_len, budget, local_split)?;
-    // A split of 0 leaves `default_ladder_split`'s closing snapshot at the
-    // prompt's end. That endpoint includes the assistant marker and is not one
-    // `serve::session_store_tokens` may advertise, so drop it instead of
-    // launching a snapshot the cache must refuse.
+    // A split of 0 leaves `default_ladder_split`'s snapshot at the prompt's
+    // end and its trailing close after the decode steps. The prompt end
+    // includes the assistant marker and is not one `serve::session_store_tokens`
+    // may advertise, so drop both instead of launching a snapshot the cache
+    // must refuse — unless the exact end is the checkpoint: then the first
+    // snapshot (the prompt end, before any decode) stays and only the trailing
+    // one goes, because it would overwrite the row with generated tokens.
     if local_split == 0 {
+        let keep_prompt_end =
+            exact_end.full_hit() && (exact_end.unaligned() || prompt_len.is_multiple_of(page));
         let contracts = &pkg.model.graphs;
         let mut kept_names = Vec::with_capacity(ladder.len());
         let mut kept_windows = Vec::with_capacity(out_windows.len());
+        let mut kept_snapshot = false;
         for (name, window) in ladder.into_iter().zip(out_windows) {
             let is_snapshot = contracts
                 .iter()
                 .any(|graph| graph.name == name && graph.kind == kind::SNAPSHOT);
-            if !is_snapshot {
-                kept_names.push(name);
-                kept_windows.push(window);
+            if is_snapshot {
+                if !keep_prompt_end || kept_snapshot {
+                    continue;
+                }
+                kept_snapshot = true;
             }
+            kept_names.push(name);
+            kept_windows.push(window);
         }
         ladder = kept_names;
         out_windows = kept_windows;
@@ -221,4 +229,3 @@ pub fn default_ladder_session(
     }
     Ok((ladder, out_windows))
 }
-

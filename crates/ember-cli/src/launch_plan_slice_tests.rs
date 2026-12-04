@@ -1,17 +1,13 @@
 //! A joiner's slice of one boundary: the rungs the plan orders behind its next
 //! one, tested beside `launch_plan`.
-//!
-//! The cases live in their own file so the planner's module file stays under
-//! the 5,000-line guard (the file-size guard). `launch_plan.rs` declares
-//! the module with `#[path]`; the fixtures come from `launch_plan::tests`.
 
 use super::tests::reports_with_decoding_rows;
 use super::{
-    plan_step, LaneReport, PrefillFailure, PrefillReport, PrefillWindow, StepFailure, StepReport,
-    StepWork, PREFILL_AHEAD_RUNGS,
+    plan_step, HostRestorePhase, LaneReport, PrefillFailure, PrefillReport, PrefillWindow,
+    StepFailure, StepReport, StepWork, PREFILL_AHEAD_RUNGS,
 };
 
-/// The rung over `[start, end` at the shared table's price.
+/// The rung over `[start, end)` at the shared table's price.
 fn rung(start: usize, end: usize) -> PrefillWindow {
     PrefillWindow {
         start,
@@ -47,6 +43,8 @@ fn world(step: u64, ladders: &[(i64, usize, &[PrefillWindow])]) -> Vec<StepRepor
                         mtp: None,
                         held: false,
                         waited_us: 9_000,
+                        host_origin: None,
+                        host_restore: HostRestorePhase::None,
                     },
                 );
             }
@@ -67,10 +65,6 @@ fn turns(work: &StepWork) -> Vec<(i64, usize, usize)> {
         .collect()
 }
 
-/// A warm agent turn's ladder is a restore and one sampling rung the
-/// log's `restore1`, `prefill128`). Both are priced at the narrowest rung, so
-/// the pair fits the stall four decoding lanes leave and runs in one boundary
-/// instead of two with a decode step between.
 #[test]
 fn a_warm_joiner_runs_its_restore_and_its_tail_in_one_boundary() {
     let ladder = [rung(17_920, 17_920), rung(17_920, 18_029)];

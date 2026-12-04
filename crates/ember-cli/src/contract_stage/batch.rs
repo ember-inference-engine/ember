@@ -27,6 +27,38 @@ pub struct BatchLane {
     pub budget: u32,
 }
 
+/// Borrowed view of one batched decode lane, avoiding per-step clones of
+/// `pages`, `tokens`, and `sampling` on the hot dense decode path.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchLaneRef<'a> {
+    pub slot: i64,
+    pub state_slot: i64,
+    pub generation: i64,
+    pub consumed: i64,
+    pub pending: i64,
+    pub tokens: &'a [u32],
+    pub pages: &'a [i32],
+    pub sampling: &'a ember_core::stage::Sampling,
+    pub budget: u32,
+}
+
+#[cfg(test)]
+impl BatchLane {
+    pub fn as_ref(&self) -> BatchLaneRef<'_> {
+        BatchLaneRef {
+            slot: self.slot,
+            state_slot: self.state_slot,
+            generation: self.generation,
+            consumed: self.consumed,
+            pending: self.pending,
+            tokens: &self.tokens,
+            pages: &self.pages,
+            sampling: &self.sampling,
+            budget: self.budget,
+        }
+    }
+}
+
 /// Where a decode launch stages each lane's per-request values.
 ///
 /// A `decodeN` launch writes one row per lane at that lane's physical request
@@ -64,6 +96,7 @@ pub enum DecodeStaging {
 /// package's `binding.padding` values. It is the `--decode-wave padded` arm:
 /// one captured `decodeN` for the live cohort, dead rows staged exactly as the
 /// official packer stages them (`packing.rs:468-475`, `:776-801`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn decode_batch(
     pkg: &PackageContracts,
@@ -77,6 +110,309 @@ pub fn decode_batch(
     staging: DecodeStaging,
     padded_submission_rows: bool,
 ) -> Result<(Frame, Report)> {
+    let refs: Vec<BatchLaneRef<'_>> = lanes.iter().map(BatchLane::as_ref).collect();
+    decode_batch_refs(
+        pkg,
+        plan,
+        graph,
+        &refs,
+        sampling,
+        budget,
+        eos,
+        seq,
+        staging,
+        padded_submission_rows,
+    )
+}
+
+/// Zero-copy counterpart to [`decode_batch`] taking borrowed lane slices.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn decode_batch_refs(
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lanes: &[BatchLaneRef<'_>],
+    sampling: &ember_core::stage::Sampling,
+    budget: u32,
+    eos: &[u32],
+    seq: i64,
+    staging: DecodeStaging,
+    padded_submission_rows: bool,
+) -> Result<(Frame, Report)> {
+    decode_batch_refs_skip_grammar(
+        pkg,
+        plan,
+        graph,
+        lanes,
+        sampling,
+        budget,
+        eos,
+        seq,
+        staging,
+        padded_submission_rows,
+        0,
+    )
+}
+
+/// Pre-compiled staging metadata for one dense batched decode graph.
+///
+/// Resolves graph contract index, buffer bindings, allocation addresses,
+/// page-table offsets, `request_pending_token` capacity, and shared-sampling
+/// presence once per boot so repeated batched dense steps eliminate per-step
+/// linear scans over `model.graphs`, `plan.buffers`, `plan.allocations`, and
+/// `cache.page_tables`.
+#[derive(Debug)]
+pub(crate) struct CompiledDenseGraph {
+    contract_idx: usize,
+    compiled: ember_core::stage_contract::CompiledGraphStage,
+    pending_token_capacity: Option<u64>,
+    has_shared_sampling: bool,
+    image_token: u32,
+}
+
+impl CompiledDenseGraph {
+    pub(crate) fn compile(pkg: &PackageContracts, plan: &LoadPlan, graph: &str) -> Result<Self> {
+        let model = &pkg.model;
+        let frontend = &pkg.frontend;
+        let contract_idx = model
+            .graphs
+            .iter()
+            .position(|c| c.name == graph)
+            .with_context(|| format!("the package declares no graph named {graph}"))?;
+        let contract = &model.graphs[contract_idx];
+        let compiled = ember_core::stage_contract::CompiledGraphStage::compile(
+            contract,
+            plan,
+            Some(&model.cache),
+        );
+        let pending_token_capacity = plan
+            .buffers
+            .iter()
+            .find(|b| b.name == "request_pending_token")
+            .map(|b| b.capacity);
+        let has_shared_sampling = has_shared_sampling_input(contract);
+        let image_token = frontend
+            .image
+            .and_then(|i| i.image_token_id)
+            .or(model.frontend.image_token.map(|t| t as u32))
+            .unwrap_or(ember_core::stage::IMAGE_TOKEN);
+        Ok(Self {
+            contract_idx,
+            compiled,
+            pending_token_capacity,
+            has_shared_sampling,
+            image_token,
+        })
+    }
+}
+
+/// [`decode_batch_refs_skip_grammar`] backed by a pre-compiled
+/// [`CompiledDenseGraph`], producing a byte-identical [`Frame`] and [`Report`]
+/// while avoiding per-step linear scans over contracts, buffers, allocations,
+/// and page tables.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_batch_compiled_refs_skip_grammar(
+    compiled: &CompiledDenseGraph,
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lanes: &[BatchLaneRef<'_>],
+    sampling: &ember_core::stage::Sampling,
+    budget: u32,
+    eos: &[u32],
+    seq: i64,
+    staging: DecodeStaging,
+    padded_submission_rows: bool,
+    skip_grammar_slots: u64,
+) -> Result<(Frame, Report)> {
+    let model = &pkg.model;
+    let contract = &model.graphs[compiled.contract_idx];
+    if compiled.has_shared_sampling {
+        if let Some(message) = shared_sampling_conflict_refs(contract, lanes) {
+            anyhow::bail!("{message}");
+        }
+    }
+    if lanes.is_empty() {
+        anyhow::bail!("a batched launch needs at least one lane");
+    }
+    if compiled.pending_token_capacity.is_some() {
+        if let Some(lane) = lanes.iter().find(|lane| lane.pending < 0) {
+            anyhow::bail!(
+                "decode lane at slot {} has no published token (pending {}); the sampling prefill \
+                 must settle a no-publication lane before decode",
+                lane.slot,
+                lane.pending
+            );
+        }
+    }
+    let empty: [u32; 0] = [];
+    let empty_pages: [i32; 0] = [];
+    fn core_lane_from_ref<'a>(
+        l: &BatchLaneRef<'a>,
+        eos_count: usize,
+    ) -> ember_core::stage_contract::Lane<'a> {
+        ember_core::stage_contract::Lane {
+            slot: l.slot,
+            generation: l.generation,
+            consumed: l.consumed,
+            pending: l.pending,
+            tokens: l.tokens,
+            pages: l.pages,
+            state_slot: l.state_slot,
+            seed: l.sampling.seed,
+            top_k: l.sampling.top_k,
+            sample: true,
+            eos_count,
+        }
+    }
+    let eos_count = eos.len();
+    const INLINE_LANES: usize = 32;
+    let mut stack_lanes = [ember_core::stage_contract::Lane {
+        slot: 0,
+        generation: 0,
+        consumed: 0,
+        pending: 0,
+        tokens: &empty,
+        pages: &empty_pages,
+        state_slot: 0,
+        seed: 0,
+        top_k: 0,
+        sample: true,
+        eos_count: 0,
+    }; INLINE_LANES];
+    let heap_lanes: Vec<ember_core::stage_contract::Lane<'_>>;
+    let core_lanes: &[ember_core::stage_contract::Lane<'_>] = if lanes.len() <= INLINE_LANES {
+        for (dst, lane) in stack_lanes.iter_mut().zip(lanes) {
+            *dst = core_lane_from_ref(lane, eos_count);
+        }
+        &stack_lanes[..lanes.len()]
+    } else {
+        heap_lanes = lanes
+            .iter()
+            .map(|lane| core_lane_from_ref(lane, eos_count))
+            .collect();
+        &heap_lanes
+    };
+    let ctx = StageCtx {
+        lanes: core_lanes,
+        compact_request_rows: matches!(staging, DecodeStaging::CompactRow0),
+        padded_submission_rows,
+        slot: 0,
+        generation: 1,
+        seq,
+        tokens: &empty,
+        prompt: &empty,
+        positions_start: 0,
+        consumed: 0,
+        snapshot_consumed: 0,
+        pending: -1,
+        pages: &empty_pages,
+        state_slot: 1,
+        execution_rows: 1,
+        snapshot_slot: 2,
+        prefix_slot: 1,
+        concurrency: plan.concurrency.max(1),
+        cache: Some(&model.cache),
+        image: None,
+        images: &[],
+        feature_slot: -1,
+        feature_offset: 0,
+        image_token: compiled.image_token,
+        audio: None,
+        audio_feature_slot: -1,
+        audio_feature_offset: 0,
+        audio_token: 0,
+        sampling,
+        max_new_tokens: budget,
+        eos_ids: eos,
+        eos_count,
+        sample: true,
+        grammar: None,
+    };
+    let planned = compiled.compiled.plan_graph_skip_resident_masks(
+        contract,
+        plan,
+        &ctx,
+        0,
+        skip_grammar_slots,
+    );
+    if let Some(reason) = planned.capacity_refused() {
+        anyhow::bail!("{graph}: {reason}");
+    }
+    if padded_submission_rows {
+        if let Some(skipped) = planned.skipped.iter().find(|name| {
+            contract.inputs.iter().any(|input| {
+                &input.name == *name
+                    && input.indexing == ember_core::stage_contract::indexing::SUBMISSION_ROW
+            })
+        }) {
+            anyhow::bail!(
+                "{graph}: submission row {skipped} does not fit its declared buffer; the padded \
+                 launch would run with stale rows"
+            );
+        }
+    }
+    if !planned.skipped.is_empty() && crate::serve::trace_ladder_enabled() {
+        serve_out!("[  warn  ] Batch.   {graph} skipped {:?}", planned.skipped);
+    }
+    let mut writes = planned.writes;
+    for w in &mut writes {
+        w.launch = 0;
+    }
+    let consumes_pending = compiled.compiled.consumes_pending();
+    if !consumes_pending {
+        if let Some(capacity) = compiled.pending_token_capacity {
+            for lane in lanes {
+                if let Some(write) = sampler_sentinel_write_for_capacity(capacity, 0, lane.slot) {
+                    writes.push(write);
+                }
+            }
+        }
+    }
+    Ok((
+        Frame {
+            writes,
+            host: Vec::new(),
+            launch_streams: vec![None, None],
+            launches: 1,
+            unresolved: Vec::new(),
+        },
+        Report {
+            graph: graph.to_string(),
+            #[cfg(test)]
+            skipped: planned.skipped,
+            sample: true,
+            pending_input: consumes_pending,
+            prompt_start: 0,
+            prompt_end: 0,
+            frame: compiled.compiled.completion_frame(seq),
+            sequence: seq,
+            boundary: None,
+        },
+    ))
+}
+
+/// [`decode_batch_refs`] with a `skip_grammar_slots` bitmask forwarded to
+/// `ember_core::stage_contract::plan_graph` so callers that stage
+/// `sampling_grammar_mask` directly (such as batched dense decode) never
+/// allocate and immediately discard 517–993 KiB/step of unconstrained `0xFF`
+/// mask buffers.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn decode_batch_refs_skip_grammar(
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lanes: &[BatchLaneRef<'_>],
+    sampling: &ember_core::stage::Sampling,
+    budget: u32,
+    eos: &[u32],
+    seq: i64,
+    staging: DecodeStaging,
+    padded_submission_rows: bool,
+    skip_grammar_slots: u64,
+) -> Result<(Frame, Report)> {
     let model = &pkg.model;
     let frontend = &pkg.frontend;
     let contract = model
@@ -84,7 +420,7 @@ pub fn decode_batch(
         .iter()
         .find(|c| c.name == graph)
         .with_context(|| format!("the package declares no graph named {graph}"))?;
-    if let Some(message) = shared_sampling_conflict(contract, lanes) {
+    if let Some(message) = shared_sampling_conflict_refs(contract, lanes) {
         anyhow::bail!("{message}");
     }
     if lanes.is_empty() {
@@ -96,13 +432,14 @@ pub fn decode_batch(
     // skipped; refuse before staging it into `token_ids` / `pending_token_ids`.
     // Real token ids are non-negative, including token 0. A package without the
     // `request_pending_token` page has no sentinel to observe; its legacy
-    // readback is unchanged.
-    if plan
-        .buffers
-        .iter()
-        .any(|buffer| buffer.name == "request_pending_token")
-    {
-        if let Some(lane) = lanes.iter().find(|lane| lane.pending < 0) {
+    // readback is unchanged. Check the lanes first so steady-state decode steps
+    // (all `pending >= 0`) skip scanning `plan.buffers`.
+    if let Some(lane) = lanes.iter().find(|lane| lane.pending < 0) {
+        if plan
+            .buffers
+            .iter()
+            .any(|buffer| buffer.name == "request_pending_token")
+        {
             anyhow::bail!(
                 "decode lane at slot {} has no published token (pending {}); the sampling prefill \
                  must settle a no-publication lane before decode",
@@ -111,28 +448,58 @@ pub fn decode_batch(
             );
         }
     }
-    let core_lanes: Vec<ember_core::stage_contract::Lane<'_>> = lanes
-        .iter()
-        .map(|l| ember_core::stage_contract::Lane {
+    let empty: [u32; 0] = [];
+    let empty_pages: [i32; 0] = [];
+    fn core_lane_from_ref<'a>(
+        l: &BatchLaneRef<'a>,
+        eos_count: usize,
+    ) -> ember_core::stage_contract::Lane<'a> {
+        ember_core::stage_contract::Lane {
             slot: l.slot,
             generation: l.generation,
             consumed: l.consumed,
             pending: l.pending,
-            tokens: &l.tokens,
-            pages: &l.pages,
+            tokens: l.tokens,
+            pages: l.pages,
             state_slot: l.state_slot,
             seed: l.sampling.seed,
             top_k: l.sampling.top_k,
             // A decode step samples every live lane; its sampling settings were
             // admitted with the lane.
             sample: true,
-            eos_count: eos.len(),
-        })
-        .collect();
-    let empty: [u32; 0] = [];
-    let empty_pages: [i32; 0] = [];
+            eos_count,
+        }
+    }
+    let eos_count = eos.len();
+    const INLINE_LANES: usize = 32;
+    let mut stack_lanes = [ember_core::stage_contract::Lane {
+        slot: 0,
+        generation: 0,
+        consumed: 0,
+        pending: 0,
+        tokens: &empty,
+        pages: &empty_pages,
+        state_slot: 0,
+        seed: 0,
+        top_k: 0,
+        sample: true,
+        eos_count: 0,
+    }; INLINE_LANES];
+    let heap_lanes: Vec<ember_core::stage_contract::Lane<'_>>;
+    let core_lanes: &[ember_core::stage_contract::Lane<'_>] = if lanes.len() <= INLINE_LANES {
+        for (dst, lane) in stack_lanes.iter_mut().zip(lanes) {
+            *dst = core_lane_from_ref(lane, eos_count);
+        }
+        &stack_lanes[..lanes.len()]
+    } else {
+        heap_lanes = lanes
+            .iter()
+            .map(|lane| core_lane_from_ref(lane, eos_count))
+            .collect();
+        &heap_lanes
+    };
     let ctx = StageCtx {
-        lanes: &core_lanes,
+        lanes: core_lanes,
         compact_request_rows: matches!(staging, DecodeStaging::CompactRow0),
         padded_submission_rows,
         slot: 0,
@@ -171,7 +538,13 @@ pub fn decode_batch(
         sample: true,
         grammar: None,
     };
-    let planned = ember_core::stage_contract::plan_graph(contract, plan, &ctx, 0);
+    let planned = ember_core::stage_contract::plan_graph_skip_resident_masks(
+        contract,
+        plan,
+        &ctx,
+        0,
+        skip_grammar_slots,
+    );
     if let Some(reason) = planned.capacity_refused() {
         anyhow::bail!("{graph}: {reason}");
     }
@@ -192,10 +565,9 @@ pub fn decode_batch(
             );
         }
     }
-    if !planned.skipped.is_empty() && std::env::var("EMBER_TRACE_LADDER").is_ok() {
+    if !planned.skipped.is_empty() && crate::serve::trace_ladder_enabled() {
         serve_out!("[  warn  ] Batch.   {graph} skipped {:?}", planned.skipped);
     }
-    let bytes = planned.total_bytes();
     let mut writes = planned.writes;
     for w in &mut writes {
         w.launch = 0;
@@ -209,9 +581,16 @@ pub fn decode_batch(
     // page as its next-token input owns that value instead: staging the
     // sentinel would replace the token with -1.
     if !consumes_pending_page(contract) {
-        for lane in lanes {
-            if let Some(write) = sampler_sentinel_write(plan, 0, lane.slot) {
-                writes.push(write);
+        if let Some(capacity) = plan
+            .buffers
+            .iter()
+            .find(|b| b.name == "request_pending_token")
+            .map(|b| b.capacity)
+        {
+            for lane in lanes {
+                if let Some(write) = sampler_sentinel_write_for_capacity(capacity, 0, lane.slot) {
+                    writes.push(write);
+                }
             }
         }
     }
@@ -225,173 +604,12 @@ pub fn decode_batch(
         },
         Report {
             graph: graph.to_string(),
-            bytes,
+            #[cfg(test)]
             skipped: planned.skipped,
             sample: true,
             pending_input: consumes_pending_page(contract),
             prompt_start: 0,
             prompt_end: 0,
-            frame: ember_core::stage_contract::completion_frame(plan, seq),
-            sequence: seq,
-            boundary: None,
-        },
-    ))
-}
-
-/// Stage one packed prefill launch for a whole cohort.
-///
-/// Each [`BatchLane::tokens`] is that lane's chunk for this launch, `consumed`
-/// is its absolute offset at the chunk start, and `pages` is the lane's full
-/// page list. `sample[k]` is true only for a lane whose final chunk is in this
-/// launch: a packed prefill that samples a lane halfway through its prompt
-/// publishes that partial record, and the lane then decodes from it.
-///
-/// This is the stager the latent `kind == 4` path in `StageCtx { lanes }` was
-/// built for. It does not choose the graph: the serving gate must have checked
-/// the graph's declared `batch_capacity` and packed-token capacity first. The
-/// graph's own staged buffers are checked here (`capacity_refused`), so a
-/// narrow capture is a named refusal rather than a write into the next
-/// allocation.
-#[allow(clippy::too_many_arguments)]
-pub fn prefill_batch(
-    pkg: &PackageContracts,
-    plan: &LoadPlan,
-    graph: &str,
-    lanes: &[BatchLane],
-    sample: &[bool],
-    seq: i64,
-) -> Result<(Frame, Report)> {
-    if lanes.is_empty() {
-        anyhow::bail!("a cohort prefill needs at least one lane");
-    }
-    if lanes.len() != sample.len() {
-        anyhow::bail!(
-            "a cohort prefill has {} lane(s) but {} sample flag(s)",
-            lanes.len(),
-            sample.len()
-        );
-    }
-    let contract = pkg
-        .model
-        .graphs
-        .iter()
-        .find(|candidate| candidate.name == graph)
-        .ok_or_else(|| anyhow::anyhow!("the package declares no graph {graph}"))?;
-    if contract.kind != kind::PREFILL {
-        anyhow::bail!("{graph} is operation {}, not a prefill", contract.kind);
-    }
-    let first = &lanes[0];
-    if lanes.iter().any(|lane| {
-        !lane.sampling.same_distribution(&first.sampling) || lane.budget != first.budget
-    }) {
-        anyhow::bail!(
-            "{graph}: cohort lanes disagree on sampling or budget, which this graph stages \
-             once for the launch"
-        );
-    }
-    let total_tokens: usize = lanes.iter().map(|lane| lane.tokens.len()).sum();
-    if total_tokens == 0 {
-        anyhow::bail!("{graph}: a cohort prefill needs at least one token");
-    }
-    if let Some(capacity) = prefill_graph_capacity(contract, plan) {
-        if total_tokens > capacity {
-            anyhow::bail!(
-                "{graph}: {total_tokens} packed token(s) exceed the graph's staged capacity \
-                 {capacity}"
-            );
-        }
-    }
-    let core_lanes: Vec<ember_core::stage_contract::Lane<'_>> = lanes
-        .iter()
-        .zip(sample)
-        .map(|(lane, sample)| ember_core::stage_contract::Lane {
-            slot: lane.slot,
-            generation: lane.generation,
-            consumed: lane.consumed,
-            pending: lane.pending,
-            tokens: &lane.tokens,
-            pages: &lane.pages,
-            state_slot: lane.state_slot,
-            seed: lane.sampling.seed,
-            top_k: lane.sampling.top_k,
-            sample: *sample,
-            eos_count: pkg.frontend.eos_token_ids.len(),
-        })
-        .collect();
-    let empty: [u32; 0] = [];
-    let empty_pages: [i32; 0] = [];
-    let ctx = StageCtx {
-        lanes: &core_lanes,
-        compact_request_rows: false,
-        padded_submission_rows: false,
-        slot: 0,
-        generation: 1,
-        seq,
-        tokens: &empty,
-        prompt: &empty,
-        positions_start: 0,
-        consumed: 0,
-        snapshot_consumed: 0,
-        pending: -1,
-        pages: &empty_pages,
-        state_slot: 1,
-        execution_rows: 1,
-        snapshot_slot: 2,
-        prefix_slot: 1,
-        concurrency: plan.concurrency.max(1),
-        cache: Some(&pkg.model.cache),
-        image: None,
-        images: &[],
-        feature_slot: -1,
-        feature_offset: 0,
-        image_token: pkg
-            .frontend
-            .image
-            .and_then(|i| i.image_token_id)
-            .or(pkg.model.frontend.image_token.map(|t| t as u32))
-            .unwrap_or(ember_core::stage::IMAGE_TOKEN),
-        audio: None,
-        audio_feature_slot: -1,
-        audio_feature_offset: 0,
-        audio_token: pkg.model.audio.as_ref().map_or(0, |a| a.audio_token),
-        sampling: &first.sampling,
-        max_new_tokens: first.budget,
-        eos_ids: &pkg.frontend.eos_token_ids,
-        eos_count: pkg.frontend.eos_token_ids.len(),
-        sample: sample.iter().any(|flag| *flag),
-        grammar: None,
-    };
-    let planned = ember_core::plan_graph(contract, plan, &ctx, 0);
-    if let Some(reason) = planned.capacity_refused() {
-        anyhow::bail!("{graph}: {reason}");
-    }
-    let prompt_start = lanes
-        .iter()
-        .map(|l| l.consumed.max(0) as usize)
-        .min()
-        .unwrap_or(0);
-    let prompt_end = lanes
-        .iter()
-        .map(|l| l.consumed.max(0) as usize + l.tokens.len())
-        .max()
-        .unwrap_or(0);
-    let bytes = planned.total_bytes();
-    Ok((
-        Frame {
-            writes: planned.writes,
-            host: Vec::new(),
-            launch_streams: vec![None; 2],
-            launches: 1,
-            unresolved: Vec::new(),
-        },
-        Report {
-            graph: graph.to_string(),
-            bytes,
-            skipped: planned.skipped,
-            sample: sample.iter().any(|flag| *flag),
-            pending_input: consumes_pending_page(contract),
-            prompt_start,
-            prompt_end,
             frame: ember_core::stage_contract::completion_frame(plan, seq),
             sequence: seq,
             boundary: None,
@@ -450,6 +668,10 @@ pub fn speculative_state_slot(slot: i64, execution_rows: u64) -> i64 {
     1i64.saturating_add(slot.saturating_mul(rows))
 }
 
+/// Static zero-token slice used to carry each speculative lane's verified
+/// length without heap-allocating a `Vec<u32>` per lane on every decode round.
+const SPECULATIVE_ZERO_TOKENS: [u32; 128] = [0u32; 128];
+
 /// Stage one complete speculative launch for one request. The graph has no
 /// token-id input: `query_lengths` is the length the host reserved, and the
 /// pending token is already in the request's state row. Copy sources are
@@ -466,6 +688,37 @@ pub fn speculative_round(
     eos: &[u32],
     execution_rows: u64,
 ) -> Result<(Frame, Report)> {
+    speculative_round_skip_resident_masks(
+        pkg,
+        plan,
+        graph,
+        lane,
+        seq,
+        budget,
+        sampling,
+        eos,
+        execution_rows,
+        0,
+    )
+}
+
+/// [`speculative_round`] that skips authoring unconstrained
+/// `sampling_grammar_mask` rows for physical request slots whose bit is set in
+/// `skip_unconstrained_grammar_slots` (slots `< 64`). Passing `0` is
+/// byte-identical to [`speculative_round`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn speculative_round_skip_resident_masks(
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lane: SpecStageLane<'_>,
+    seq: i64,
+    budget: u32,
+    sampling: &ember_core::stage::Sampling,
+    eos: &[u32],
+    execution_rows: u64,
+    skip_unconstrained_grammar_slots: u64,
+) -> Result<(Frame, Report)> {
     let model = &pkg.model;
     let contract = model
         .graphs
@@ -481,7 +734,11 @@ pub fn speculative_round(
     if lane.length == 0 {
         anyhow::bail!("a speculative round needs a positive reserved length");
     }
-    let placeholders = vec![0u32; lane.length];
+    let overflow_placeholders =
+        (lane.length > SPECULATIVE_ZERO_TOKENS.len()).then(|| vec![0u32; lane.length]);
+    let placeholders: &[u32] = SPECULATIVE_ZERO_TOKENS
+        .get(..lane.length)
+        .unwrap_or_else(|| overflow_placeholders.as_deref().expect("overflow"));
     let empty: [u32; 0] = [];
     let ctx = StageCtx {
         lanes: &[],
@@ -492,7 +749,7 @@ pub fn speculative_round(
         seq,
         // Only `query_lengths` reads this slice on a speculative graph; the
         // captured operation has no prompt-token input.
-        tokens: &placeholders,
+        tokens: placeholders,
         prompt: &empty,
         positions_start: lane.consumed as usize,
         consumed: lane.consumed,
@@ -526,7 +783,13 @@ pub fn speculative_round(
         sample: true,
         grammar: None,
     };
-    let planned = ember_core::stage_contract::plan_graph(contract, plan, &ctx, 0);
+    let planned = ember_core::stage_contract::plan_graph_skip_resident_masks(
+        contract,
+        plan,
+        &ctx,
+        0,
+        skip_unconstrained_grammar_slots,
+    );
     if let Some(reason) = planned.capacity_refused() {
         anyhow::bail!("{graph}: {reason}");
     }
@@ -536,7 +799,6 @@ pub fn speculative_round(
             planned.skipped.join(", ")
         );
     }
-    let bytes = planned.total_bytes();
     let mut writes = planned.writes;
     for write in &mut writes {
         write.launch = 0;
@@ -551,7 +813,7 @@ pub fn speculative_round(
         },
         Report {
             graph: graph.to_string(),
-            bytes,
+            #[cfg(test)]
             skipped: planned.skipped,
             sample: true,
             pending_input: consumes_pending_page(contract),
@@ -584,6 +846,7 @@ pub fn speculative_round(
 /// staged as "no proposals" (`-1` ids, count 0) and its grammar mask as the
 /// disabled `-1` row. A constrained lane is refused with `--mtp` before it can
 /// reach this function.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn speculative_batch(
     pkg: &PackageContracts,
     plan: &LoadPlan,
@@ -595,30 +858,45 @@ pub fn speculative_batch(
     eos: &[u32],
     execution_rows: u64,
 ) -> Result<(Frame, Report)> {
-    let model = &pkg.model;
-    let contract = model
-        .graphs
-        .iter()
-        .find(|c| c.name == graph)
-        .with_context(|| format!("the package declares no graph named {graph}"))?;
-    if contract.kind != kind::SPECULATIVE {
-        anyhow::bail!(
-            "{graph} has operation {}, not a complete speculative operation",
-            contract.kind
-        );
-    }
+    speculative_batch_with_resident_masks(
+        pkg,
+        plan,
+        graph,
+        lanes,
+        seq,
+        budget,
+        sampling,
+        eos,
+        execution_rows,
+        0,
+    )
+}
+
+/// Validate `lanes` against `spec` and `device_prefix`, build the stack-backed
+/// `StageCtx` (zero heap allocation for `lanes.len() <= 32`), and run `f`.
+///
+/// Shared by [`speculative_batch_with_resident_masks`],
+/// [`speculative_batch_compiled_with_resident_masks`], and direct resident
+/// wave packing so every speculative staging entry point enforces identical
+/// lane, slot, ceiling, and packed-capacity invariants.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_validated_spec_stage_ctx<R>(
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    spec: ember_core::mtp::SpecGraph,
+    device_prefix: bool,
+    lanes: &[SpecStageLane<'_>],
+    seq: i64,
+    budget: u32,
+    sampling: &ember_core::stage::Sampling,
+    eos: &[u32],
+    execution_rows: u64,
+    f: impl FnOnce(&StageCtx<'_>) -> Result<R>,
+) -> Result<R> {
     if lanes.is_empty() {
         anyhow::bail!("a speculative wave needs at least one lane");
     }
-    let spec = ember_core::mtp::SpecGraph::from_name(graph)
-        .with_context(|| format!("{graph} is not a captured speculative graph"))?;
-    // Upstream ABI 6's packed graphs stage immutable per-lane ceilings and the
-    // captured program allocates within its physical row budget. Ceilings may
-    // therefore sum above `P`; only the exact `query_lengths` form must fit.
-    let device_prefix = contract
-        .inputs
-        .iter()
-        .any(ember_core::ContractInput::is_speculative_prefix_limit);
     if lanes.len() > spec.batch {
         anyhow::bail!(
             "{graph} captures {} request row(s), but the wave has {} lane(s)",
@@ -626,9 +904,10 @@ pub fn speculative_batch(
             lanes.len()
         );
     }
-    let mut placeholders: Vec<Vec<u32>> = Vec::with_capacity(lanes.len());
+    let mut overflow_placeholders: Vec<Vec<u32>> = Vec::new();
     let mut total_rows = 0usize;
-    let mut slots: Vec<i64> = Vec::with_capacity(lanes.len());
+    let mut seen_slots_mask = 0u64;
+    let mut seen_high_slots: Option<std::collections::HashSet<i64>> = None;
     for (row, lane) in lanes.iter().enumerate() {
         if lane.length == 0 {
             anyhow::bail!("speculative lane {row} has no reserved inputs");
@@ -652,20 +931,28 @@ pub fn speculative_batch(
                 lane.slot
             );
         }
-        if slots.contains(&lane.slot) {
+        let duplicate = if lane.slot < 64 {
+            let bit = 1u64 << (lane.slot as u32);
+            let dup = (seen_slots_mask & bit) != 0;
+            seen_slots_mask |= bit;
+            dup
+        } else {
+            !seen_high_slots
+                .get_or_insert_with(std::collections::HashSet::new)
+                .insert(lane.slot)
+        };
+        if duplicate {
             anyhow::bail!(
                 "speculative lane {row} names physical slot {} a sibling already owns",
                 lane.slot
             );
         }
-        slots.push(lane.slot);
         total_rows = total_rows
             .checked_add(lane.length)
             .ok_or_else(|| anyhow::anyhow!("speculative query length total overflowed"))?;
-        // `query_lengths` and `speculative_prefix_limits` both read each lane's
-        // token-slice length, so the reserved ceiling is carried by a
-        // placeholder run of that length.
-        placeholders.push(vec![0u32; lane.length]);
+        if lane.length > SPECULATIVE_ZERO_TOKENS.len() {
+            overflow_placeholders.push(vec![0u32; lane.length]);
+        }
     }
     if !device_prefix && total_rows > spec.packed {
         anyhow::bail!(
@@ -673,10 +960,21 @@ pub fn speculative_batch(
             spec.packed
         );
     }
-    let core_lanes: Vec<ember_core::stage_contract::Lane<'_>> = lanes
-        .iter()
-        .zip(placeholders.iter())
-        .map(|(lane, tokens)| ember_core::stage_contract::Lane {
+    let empty: [u32; 0] = [];
+    let empty_pages: [i32; 0] = [];
+    fn core_lane_from_spec<'a>(
+        lane: &SpecStageLane<'a>,
+        overflow: &mut std::slice::Iter<'a, Vec<u32>>,
+    ) -> ember_core::stage_contract::Lane<'a> {
+        let tokens: &'a [u32] = SPECULATIVE_ZERO_TOKENS
+            .get(..lane.length)
+            .unwrap_or_else(|| {
+                overflow
+                    .next()
+                    .expect("overflow placeholder allocated for wide lane")
+                    .as_slice()
+            });
+        ember_core::stage_contract::Lane {
             slot: lane.slot,
             generation: lane.generation,
             consumed: lane.consumed,
@@ -686,27 +984,46 @@ pub fn speculative_batch(
             state_slot: lane.state_slot,
             seed: lane.seed,
             top_k: lane.top_k,
-            // The verify launch samples each lane's accepted token.
             sample: true,
             eos_count: lane.eos_count,
-        })
-        .collect();
-    let empty: [u32; 0] = [];
-    let empty_pages: [i32; 0] = [];
+        }
+    }
+    let mut overflow_iter = overflow_placeholders.iter();
+    const INLINE_LANES: usize = 32;
+    let mut stack_lanes = [ember_core::stage_contract::Lane {
+        slot: 0,
+        generation: 0,
+        consumed: 0,
+        pending: 0,
+        tokens: &empty,
+        pages: &empty_pages,
+        state_slot: 0,
+        seed: 0,
+        top_k: 0,
+        sample: true,
+        eos_count: 0,
+    }; INLINE_LANES];
+    let heap_lanes: Vec<ember_core::stage_contract::Lane<'_>>;
+    let core_lanes: &[ember_core::stage_contract::Lane<'_>] = if lanes.len() <= INLINE_LANES {
+        for (dst, lane) in stack_lanes.iter_mut().zip(lanes) {
+            *dst = core_lane_from_spec(lane, &mut overflow_iter);
+        }
+        &stack_lanes[..lanes.len()]
+    } else {
+        heap_lanes = lanes
+            .iter()
+            .map(|lane| core_lane_from_spec(lane, &mut overflow_iter))
+            .collect();
+        &heap_lanes
+    };
+    let model = &pkg.model;
     let ctx = StageCtx {
-        lanes: &core_lanes,
+        lanes: core_lanes,
         compact_request_rows: false,
-        // The official packer sizes every submission array by
-        // `limits.request_capacity()` and fills the dead tail with
-        // `binding.padding` before overwriting one row per live lane
-        // (`helios/src/model/packing.rs:457-475,784-787`). Staging only the live
-        // rows leaves a previous launch's slots/generations in the tail.
         padded_submission_rows: true,
         slot: 0,
         generation: 1,
         seq,
-        // The captured operation has no prompt-token input and
-        // `speculative_batch` carries each lane's length in its placeholder.
         tokens: &empty,
         prompt: &empty,
         positions_start: 0,
@@ -741,56 +1058,194 @@ pub fn speculative_batch(
         sample: true,
         grammar: None,
     };
-    let planned = ember_core::stage_contract::plan_graph(contract, plan, &ctx, 0);
-    if let Some(reason) = planned.capacity_refused() {
-        anyhow::bail!("{graph}: {reason}");
-    }
-    if !planned.skipped.is_empty() {
+    f(&ctx)
+}
+
+/// [`speculative_batch_with_resident_masks`] backed by a pre-compiled
+/// [`ember_core::stage_contract::CompiledGraphStage`], eliminating per-round
+/// graph, buffer, allocation, and page-table scans while producing a
+/// byte-identical [`Frame`] and [`Report`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn speculative_batch_compiled_with_resident_masks(
+    compiled: &ember_core::stage_contract::CompiledGraphStage,
+    contract: &ember_core::GraphContract,
+    spec: ember_core::mtp::SpecGraph,
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lanes: &[SpecStageLane<'_>],
+    seq: i64,
+    budget: u32,
+    sampling: &ember_core::stage::Sampling,
+    eos: &[u32],
+    execution_rows: u64,
+    skip_unconstrained_grammar_slots: u64,
+) -> Result<(Frame, Report)> {
+    if compiled.graph_kind() != kind::SPECULATIVE {
         anyhow::bail!(
-            "{graph}: speculative inputs [{}] cannot be staged per lane",
-            planned.skipped.join(", ")
+            "{graph} has operation {}, not a complete speculative operation",
+            compiled.graph_kind()
         );
     }
-    let bytes = planned.total_bytes();
-    let mut writes = planned.writes;
-    for write in &mut writes {
-        write.launch = 0;
+    with_validated_spec_stage_ctx(
+        pkg,
+        plan,
+        graph,
+        spec,
+        compiled.device_prefix(),
+        lanes,
+        seq,
+        budget,
+        sampling,
+        eos,
+        execution_rows,
+        |ctx| {
+            let planned = compiled.plan_graph_skip_resident_masks(
+                contract,
+                plan,
+                ctx,
+                0,
+                skip_unconstrained_grammar_slots,
+            );
+            if let Some(reason) = planned.capacity_refused() {
+                anyhow::bail!("{graph}: {reason}");
+            }
+            if !planned.skipped.is_empty() {
+                anyhow::bail!(
+                    "{graph}: speculative inputs [{}] cannot be staged per lane",
+                    planned.skipped.join(", ")
+                );
+            }
+            let mut writes = planned.writes;
+            for write in &mut writes {
+                write.launch = 0;
+            }
+            Ok((
+                Frame {
+                    writes,
+                    host: Vec::new(),
+                    launch_streams: vec![None, None],
+                    launches: 1,
+                    unresolved: Vec::new(),
+                },
+                Report {
+                    graph: graph.to_string(),
+                    #[cfg(test)]
+                    skipped: planned.skipped,
+                    sample: true,
+                    pending_input: compiled.consumes_pending(),
+                    prompt_start: 0,
+                    prompt_end: 0,
+                    frame: compiled.completion_frame(seq),
+                    sequence: seq,
+                    boundary: None,
+                },
+            ))
+        },
+    )
+}
+
+/// [`speculative_batch`] that skips authoring unconstrained
+/// `sampling_grammar_mask` rows for physical request slots whose bit is set in
+/// `skip_unconstrained_grammar_slots` (slots `< 64`). Passing `0` is
+/// byte-identical to [`speculative_batch`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn speculative_batch_with_resident_masks(
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lanes: &[SpecStageLane<'_>],
+    seq: i64,
+    budget: u32,
+    sampling: &ember_core::stage::Sampling,
+    eos: &[u32],
+    execution_rows: u64,
+    skip_unconstrained_grammar_slots: u64,
+) -> Result<(Frame, Report)> {
+    let model = &pkg.model;
+    let contract = model
+        .graphs
+        .iter()
+        .find(|c| c.name == graph)
+        .with_context(|| format!("the package declares no graph named {graph}"))?;
+    if contract.kind != kind::SPECULATIVE {
+        anyhow::bail!(
+            "{graph} has operation {}, not a complete speculative operation",
+            contract.kind
+        );
     }
-    Ok((
-        Frame {
-            writes,
-            host: Vec::new(),
-            launch_streams: vec![None, None],
-            launches: 1,
-            unresolved: Vec::new(),
+    if lanes.is_empty() {
+        anyhow::bail!("a speculative wave needs at least one lane");
+    }
+    let spec = ember_core::mtp::SpecGraph::from_any_name(graph)
+        .map(|(_, spec)| spec)
+        .with_context(|| format!("{graph} is not a captured speculative graph"))?;
+    let device_prefix = contract
+        .inputs
+        .iter()
+        .any(ember_core::ContractInput::is_speculative_prefix_limit);
+    with_validated_spec_stage_ctx(
+        pkg,
+        plan,
+        graph,
+        spec,
+        device_prefix,
+        lanes,
+        seq,
+        budget,
+        sampling,
+        eos,
+        execution_rows,
+        |ctx| {
+            let planned = ember_core::stage_contract::plan_graph_skip_resident_masks(
+                contract,
+                plan,
+                ctx,
+                0,
+                skip_unconstrained_grammar_slots,
+            );
+            if let Some(reason) = planned.capacity_refused() {
+                anyhow::bail!("{graph}: {reason}");
+            }
+            if !planned.skipped.is_empty() {
+                anyhow::bail!(
+                    "{graph}: speculative inputs [{}] cannot be staged per lane",
+                    planned.skipped.join(", ")
+                );
+            }
+            let mut writes = planned.writes;
+            for write in &mut writes {
+                write.launch = 0;
+            }
+            Ok((
+                Frame {
+                    writes,
+                    host: Vec::new(),
+                    launch_streams: vec![None, None],
+                    launches: 1,
+                    unresolved: Vec::new(),
+                },
+                Report {
+                    graph: graph.to_string(),
+                    #[cfg(test)]
+                    skipped: planned.skipped,
+                    sample: true,
+                    pending_input: consumes_pending_page(contract),
+                    prompt_start: 0,
+                    prompt_end: 0,
+                    frame: ember_core::stage_contract::completion_frame(plan, seq),
+                    sequence: seq,
+                    boundary: None,
+                },
+            ))
         },
-        Report {
-            graph: graph.to_string(),
-            bytes,
-            skipped: planned.skipped,
-            sample: true,
-            pending_input: consumes_pending_page(contract),
-            prompt_start: 0,
-            prompt_end: 0,
-            frame: ember_core::stage_contract::completion_frame(plan, seq),
-            sequence: seq,
-            boundary: None,
-        },
-    ))
+    )
 }
 
 /// The decode graph's inputs that stage one sampling or budget value for the whole
 /// submission: `SamplingSeed` (22), `SamplingParameters` (23), `SamplingTopK` (24)
 /// and `MaxNewTokens` (25).
 ///
-/// `SamplingSeed` (22) and `SamplingTopK` (24) are per-lane in the official
-/// packer (`helios/src/model/packing.rs:670-671`, commit `18b16e17`) and are
-/// staged per active row by `stage_contract::batched_values`, so they are not
-/// in this list. `SamplingParameters` (23) is the six-float block and
-/// `MaxNewTokens` (25) is the budget: each is one staged value every row reads.
-/// No package in the store binds them on a batched decode today
-/// (`admission_parameters` and friends are written per lane by each lane's own
-/// `init` launch); this is the tripwire for a package that does.
 pub fn shared_sampling_inputs(contract: &ember_core::GraphContract) -> Vec<&str> {
     const SHARED: [u64; 2] = [23, 25];
     contract
@@ -808,21 +1263,37 @@ pub fn shared_sampling_inputs(contract: &ember_core::GraphContract) -> Vec<&str>
 /// same settings - the one shared write is then every lane's own value. `Some`
 /// otherwise: the caller must refuse the batch rather than decode it all with
 /// lane 0's values.
+#[cfg(test)]
 pub fn shared_sampling_conflict(
     contract: &ember_core::GraphContract,
     lanes: &[BatchLane],
 ) -> Option<String> {
-    let shared = shared_sampling_inputs(contract);
-    if shared.is_empty() || lanes.len() < 2 {
+    if lanes.len() < 2 {
+        return None;
+    }
+    let refs: Vec<BatchLaneRef<'_>> = lanes.iter().map(BatchLane::as_ref).collect();
+    shared_sampling_conflict_refs(contract, &refs)
+}
+
+fn has_shared_sampling_input(contract: &ember_core::GraphContract) -> bool {
+    contract.inputs.iter().any(|i| matches!(i.source, 23 | 25))
+}
+
+pub fn shared_sampling_conflict_refs(
+    contract: &ember_core::GraphContract,
+    lanes: &[BatchLaneRef<'_>],
+) -> Option<String> {
+    if lanes.len() < 2 || !has_shared_sampling_input(contract) {
         return None;
     }
     let first = &lanes[0];
     if lanes[1..]
         .iter()
-        .all(|l| l.sampling.same_distribution(&first.sampling) && l.budget == first.budget)
+        .all(|l| l.sampling.same_distribution(first.sampling) && l.budget == first.budget)
     {
         return None;
     }
+    let shared = shared_sampling_inputs(contract);
     Some(format!(
         "the decode graph {} binds [{}] as one value for the whole batch, so lanes \
          may not disagree on sampling settings or max_tokens",
@@ -831,18 +1302,94 @@ pub fn shared_sampling_conflict(
     ))
 }
 
-/// Whether the package's narrowest text decode graph binds a shared sampling input.
+/// Whether the package's batched decode graphs bind a shared sampling input.
 ///
-/// Computed once at boot so the HTTP admission seam can reject a request whose
-/// settings disagree with the lanes already admitted.
-/// A package that declares no text decode graph answers `true`: refusing mixed
-/// settings on a package with nothing to stage is harmless, staging them shared
-/// is not.
 pub fn decode_binds_shared_sampling(pkg: &PackageContracts) -> bool {
     let model = &pkg.model;
-    smallest_decode(model)
-        .and_then(|name| model.graphs.iter().find(|g| g.name == name))
-        .map(|g| !shared_sampling_inputs(g).is_empty())
-        .unwrap_or(true)
+    if let Some(graph) =
+        smallest_decode(model).and_then(|name| model.graphs.iter().find(|g| g.name == name))
+    {
+        return has_shared_sampling_input(graph);
+    }
+    // A kind-8 graph outside the served speculative name families is
+    // present/not used, so it must not answer for the graphs a wave stages.
+    let mut speculative = model
+        .graphs
+        .iter()
+        .filter(|graph| {
+            graph.kind == kind::SPECULATIVE && ember_core::mtp::is_any_speculative_name(&graph.name)
+        })
+        .peekable();
+    speculative.peek().is_none() || speculative.any(has_shared_sampling_input)
 }
 
+#[cfg(test)]
+mod batch_fastpath_tests {
+    use super::*;
+
+    #[test]
+    fn shared_sampling_conflict_refs_fast_path_matches_input_presence_and_agreement() {
+        let make_contract = |sources: &[u64]| ember_core::GraphContract {
+            name: "decode4".into(),
+            kind: 5,
+            state_rows_per_request: 1,
+            draft_cursor_lag: None,
+            pending_token: None,
+            inputs: sources
+                .iter()
+                .enumerate()
+                .map(|(i, &source)| ember_core::ContractInput {
+                    name: format!("in_{i}"),
+                    source,
+                    indexing: 2,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: None,
+                })
+                .collect(),
+        };
+        let samp_a = ember_core::stage::Sampling::default();
+        let samp_b = ember_core::stage::Sampling {
+            temperature: samp_a.temperature + 0.5,
+            ..Default::default()
+        };
+        let tok = [1u32];
+        let pages = [0i32];
+        fn make_lane<'a>(
+            slot: i64,
+            tokens: &'a [u32],
+            pages: &'a [i32],
+            sampling: &'a ember_core::stage::Sampling,
+            budget: u32,
+        ) -> BatchLaneRef<'a> {
+            BatchLaneRef {
+                slot,
+                state_slot: slot + 1,
+                generation: 1,
+                consumed: 4,
+                pending: 1,
+                tokens,
+                pages,
+                sampling,
+                budget,
+            }
+        }
+
+        let no_shared = make_contract(&[1, 22, 24]);
+        let disagree = [
+            make_lane(0, &tok, &pages, &samp_a, 16),
+            make_lane(1, &tok, &pages, &samp_b, 32),
+        ];
+        assert!(shared_sampling_conflict_refs(&no_shared, &disagree).is_none());
+
+        let with_shared = make_contract(&[1, 23, 25]);
+        let agree = [
+            make_lane(0, &tok, &pages, &samp_a, 16),
+            make_lane(1, &tok, &pages, &samp_a, 16),
+        ];
+        assert!(shared_sampling_conflict_refs(&with_shared, &agree).is_none());
+        let conflict = shared_sampling_conflict_refs(&with_shared, &disagree).unwrap();
+        assert!(conflict.contains("in_1, in_2"));
+    }
+
+}

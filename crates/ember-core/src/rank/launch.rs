@@ -27,19 +27,12 @@
 //! records that answer as data (every ordered pair must be true) so the policy
 //! is testable on a machine with no GPU.
 //!
-//! Same-process TP shares one process address space. Each rank owns a disjoint
-//! VA set, maps only its own allocations, and grants every rank's device access
-//! to those mappings (`cuMemSetAccess` with one descriptor per device). A peer
-//! then reads the owner's VA directly. That is why the mapping validates PEER
-//! views by owner VA rather than rewriting them: rewriting would make a rank
-//! read its own copy of another rank's buffer, which is exactly the silent
-//! corruption the ticket forbids.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use thiserror::Error;
 
-use crate::rank::plan::{DeviceRange, VaRange};
+use crate::rank::plan::{find_cross_rank_overlap, DeviceRange, VaRange};
 use crate::rank::schedule::{RankSchedule, ScheduleError, ScheduleStep};
 use crate::rank::RankId;
 
@@ -181,13 +174,6 @@ impl RankMapping {
     }
 }
 
-/// One owned allocation in the world, with its owner.
-#[derive(Debug, Clone)]
-struct OwnedRange {
-    owner: RankId,
-    range: DeviceRange,
-}
-
 /// The world's owned allocations and per-rank PEER views.
 ///
 /// Derivation is a pure pass over the schedules: every `Allocate` step is an
@@ -220,29 +206,24 @@ impl WorldMapping {
             }
         }
 
-        let mut owned: Vec<OwnedRange> = Vec::new();
+        let mut owned: Vec<(RankId, &DeviceRange)> = Vec::new();
+        let mut owned_names: HashSet<(RankId, &str)> = HashSet::new();
         let mut reserved: Vec<(RankId, VaRange)> = Vec::new();
-        let mut pending: Vec<(RankId, DeviceRange)> = Vec::new();
+        let mut pending: Vec<(RankId, &DeviceRange)> = Vec::new();
         for schedule in schedules {
             for step in &schedule.steps {
                 match step {
                     ScheduleStep::Allocate { allocation } => {
-                        if owned
-                            .iter()
-                            .any(|o| o.owner == schedule.rank && o.range.name == allocation.name)
-                        {
+                        if !owned_names.insert((schedule.rank, allocation.name.as_str())) {
                             return Err(MappingError::DuplicateOwned {
                                 rank: schedule.rank,
                                 allocation: allocation.name.clone(),
                             });
                         }
-                        owned.push(OwnedRange {
-                            owner: schedule.rank,
-                            range: allocation.clone(),
-                        });
+                        owned.push((schedule.rank, allocation));
                     }
                     ScheduleStep::MapPeer { allocation } => {
-                        pending.push((schedule.rank, allocation.clone()));
+                        pending.push((schedule.rank, allocation));
                     }
                     ScheduleStep::Reserve { range } => {
                         reserved.push((schedule.rank, *range));
@@ -262,28 +243,20 @@ impl WorldMapping {
         // Owned allocations must be disjoint across ranks: they share one
         // process address space, so two owners at the same VA would map two
         // physical allocations over each other.
-        for (index, first) in owned.iter().enumerate() {
-            for second in &owned[index + 1..] {
-                if first.owner == second.owner {
-                    continue;
-                }
-                if ranges_overlap(
-                    first.range.va,
-                    first.range.bytes,
-                    second.range.va,
-                    second.range.bytes,
-                ) {
-                    return Err(MappingError::Overlap {
-                        first_rank: first.owner,
-                        first_name: first.range.name.clone(),
-                        first_va: first.range.va,
-                        second_rank: second.owner,
-                        second_name: second.range.name.clone(),
-                        second_va: second.range.va,
-                        bytes: first.range.bytes.min(second.range.bytes),
-                    });
-                }
-            }
+        if let Some(((first_rank, first), (second_rank, second))) =
+            find_cross_rank_overlap(owned.iter().map(|&(owner, range)| {
+                (range.va, range.va.saturating_add(range.bytes), owner, range)
+            }))
+        {
+            return Err(MappingError::Overlap {
+                first_rank,
+                first_name: first.name.clone(),
+                first_va: first.va,
+                second_rank,
+                second_name: second.name.clone(),
+                second_va: second.va,
+                bytes: first.bytes.min(second.bytes),
+            });
         }
 
         let mut ranks: Vec<RankMapping> = schedules
@@ -295,52 +268,65 @@ impl WorldMapping {
                 reserved: Vec::new(),
             })
             .collect();
-        for entry in &owned {
-            ranks[entry.owner].owned.push(entry.range.clone());
+        for &(owner, range) in &owned {
+            ranks[owner].owned.push(range.clone());
         }
-        for (rank, range) in &reserved {
-            ranks[*rank].reserved.push(*range);
+        for &(rank, range) in &reserved {
+            ranks[rank].reserved.push(range);
         }
 
-        for (rank, allocation) in pending {
-            // A PEER row is named for its role (`peer-2`) and the owner's row is
-            // named for its contents (`device-328`); the shared facts are the
-            // owner's address and extent, which is what a graph argument names.
-            // Matching by name would refuse a real package whose peer names do
-            // not repeat the owner's allocation name.
-            let mut matches = owned
-                .iter()
-                .filter(|o| o.range.va == allocation.va && o.range.bytes == allocation.bytes);
-            let Some(first) = matches.next() else {
-                return Err(MappingError::PeerUnowned {
-                    rank,
-                    allocation: allocation.name,
-                    va: allocation.va,
-                    bytes: allocation.bytes,
-                });
-            };
-            if matches.next().is_some() {
-                return Err(MappingError::PeerAmbiguous {
-                    rank,
-                    allocation: allocation.name,
+        if !pending.is_empty() {
+            // Index owned allocations by `(va, bytes)` once so peer resolution
+            // is O(1) instead of scanning every owned allocation per peer.
+            let mut owned_by_range: HashMap<(u64, u64), Option<usize>> =
+                HashMap::with_capacity(owned.len());
+            for (idx, &(_, range)) in owned.iter().enumerate() {
+                owned_by_range
+                    .entry((range.va, range.bytes))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(idx));
+            }
+            for (rank, allocation) in pending {
+                // A PEER row is named for its role (`peer-2`) and the owner's row is
+                // named for its contents (`device-328`); the shared facts are the
+                // owner's address and extent, which is what a graph argument names.
+                // Matching by name would refuse a real package whose peer names do
+                // not repeat the owner's allocation name.
+                let Some(entry) = owned_by_range
+                    .get(&(allocation.va, allocation.bytes))
+                    .copied()
+                else {
+                    return Err(MappingError::PeerUnowned {
+                        rank,
+                        allocation: allocation.name.clone(),
+                        va: allocation.va,
+                        bytes: allocation.bytes,
+                    });
+                };
+                let Some(owner_idx) = entry else {
+                    return Err(MappingError::PeerAmbiguous {
+                        rank,
+                        allocation: allocation.name.clone(),
+                        va: allocation.va,
+                        bytes: allocation.bytes,
+                    });
+                };
+                let (owner, owner_range) = owned[owner_idx];
+                if owner == rank {
+                    return Err(MappingError::PeerIsSelf {
+                        rank,
+                        allocation: allocation.name.clone(),
+                        va: allocation.va,
+                    });
+                }
+                ranks[rank].peers.push(PeerView {
+                    owner,
+                    allocation: allocation.name.clone(),
+                    owner_allocation: owner_range.name.clone(),
                     va: allocation.va,
                     bytes: allocation.bytes,
                 });
             }
-            if first.owner == rank {
-                return Err(MappingError::PeerIsSelf {
-                    rank,
-                    allocation: allocation.name,
-                    va: allocation.va,
-                });
-            }
-            ranks[rank].peers.push(PeerView {
-                owner: first.owner,
-                allocation: allocation.name,
-                owner_allocation: first.range.name.clone(),
-                va: allocation.va,
-                bytes: allocation.bytes,
-            });
         }
 
         Ok(Self { ranks })
@@ -359,6 +345,23 @@ impl WorldMapping {
             .flat_map(|rank| rank.reserved.iter().map(move |range| (rank.rank, *range)))
             .collect();
         check_reservation_disjointness(&reserved)?;
+
+        let any_peers = self.ranks.iter().any(|rank| !rank.peers.is_empty());
+        let owner_counts: Vec<HashMap<(u64, u64), usize>> = if any_peers {
+            self.ranks
+                .iter()
+                .map(|rank| {
+                    let mut counts = HashMap::with_capacity(rank.owned.len());
+                    for a in &rank.owned {
+                        *counts.entry((a.va, a.bytes)).or_insert(0) += 1;
+                    }
+                    counts
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         for (index, rank) in self.ranks.iter().enumerate() {
             if rank.rank != index {
                 return Err(MappingError::RankOrder {
@@ -366,6 +369,10 @@ impl WorldMapping {
                     rank: rank.rank,
                 });
             }
+            if rank.peers.is_empty() {
+                continue;
+            }
+            let owned_intervals = merged_owned_intervals(&rank.owned);
             for peer in &rank.peers {
                 if peer.owner == rank.rank {
                     return Err(MappingError::PeerIsSelf {
@@ -374,19 +381,12 @@ impl WorldMapping {
                         va: peer.va,
                     });
                 }
-                let Some(owner) = self.ranks.get(peer.owner) else {
-                    return Err(MappingError::PeerUnowned {
-                        rank: rank.rank,
-                        allocation: peer.allocation.clone(),
-                        va: peer.va,
-                        bytes: peer.bytes,
-                    });
-                };
-                let matched = owner
-                    .owned
-                    .iter()
-                    .filter(|a| a.va == peer.va && a.bytes == peer.bytes);
-                if matched.count() != 1 {
+                let matched_count = owner_counts
+                    .get(peer.owner)
+                    .and_then(|counts| counts.get(&(peer.va, peer.bytes)))
+                    .copied()
+                    .unwrap_or(0);
+                if matched_count != 1 {
                     return Err(MappingError::PeerUnowned {
                         rank: rank.rank,
                         allocation: peer.allocation.clone(),
@@ -394,11 +394,7 @@ impl WorldMapping {
                         bytes: peer.bytes,
                     });
                 }
-                if rank
-                    .owned
-                    .iter()
-                    .any(|a| ranges_overlap(a.va, a.bytes, peer.va, peer.bytes))
-                {
+                if overlaps_merged(&owned_intervals, peer.va, peer.bytes) {
                     return Err(MappingError::PeerAliasesOwn {
                         rank: rank.rank,
                         allocation: peer.allocation.clone(),
@@ -423,11 +419,45 @@ impl WorldMapping {
     }
 }
 
-fn ranges_overlap(a_va: u64, a_bytes: u64, b_va: u64, b_bytes: u64) -> bool {
-    a_bytes != 0
-        && b_bytes != 0
-        && a_va < b_va.saturating_add(b_bytes)
-        && b_va < a_va.saturating_add(a_bytes)
+/// Sort and coalesce non-empty half-open owned VA intervals `[va, va.saturating_add(bytes))`.
+fn merged_owned_intervals(owned: &[DeviceRange]) -> Vec<(u64, u64)> {
+    let mut intervals: Vec<(u64, u64)> = owned
+        .iter()
+        .filter_map(|a| {
+            let end = a.va.saturating_add(a.bytes);
+            (a.bytes != 0 && a.va < end).then_some((a.va, end))
+        })
+        .collect();
+    if intervals.len() <= 1 {
+        return intervals;
+    }
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// Whether `[va, va.saturating_add(bytes))` overlaps any interval in `merged`.
+fn overlaps_merged(merged: &[(u64, u64)], va: u64, bytes: u64) -> bool {
+    if bytes == 0 || merged.is_empty() {
+        return false;
+    }
+    let end = va.saturating_add(bytes);
+    if va >= end {
+        return false;
+    }
+    let idx = merged.partition_point(|&(start, _)| start < end);
+    idx > 0 && merged[idx - 1].1 > va
 }
 
 /// A same-process payload-2 world validated end to end, before any CUDA
@@ -471,22 +501,24 @@ pub fn validate_payload2_world(
 /// are the rank's own business (the package signs them); the shared VA space is
 /// what makes a cross-rank overlap a mapping failure.
 fn check_reservation_disjointness(reserved: &[(RankId, VaRange)]) -> Result<(), MappingError> {
-    for (index, (first_rank, first)) in reserved.iter().enumerate() {
-        for (second_rank, second) in &reserved[index + 1..] {
-            if first_rank == second_rank {
-                continue;
-            }
-            if first.overlaps(second) {
-                return Err(MappingError::ReservationOverlap {
-                    first_rank: *first_rank,
-                    first_base: first.base,
-                    first_bytes: first.bytes,
-                    second_rank: *second_rank,
-                    second_base: second.base,
-                    second_bytes: second.bytes,
-                });
-            }
-        }
+    if let Some(((first_rank, first), (second_rank, second))) =
+        find_cross_rank_overlap(reserved.iter().map(|&(rank, range)| {
+            (
+                range.base,
+                range.base.saturating_add(range.bytes),
+                rank,
+                range,
+            )
+        }))
+    {
+        return Err(MappingError::ReservationOverlap {
+            first_rank,
+            first_base: first.base,
+            first_bytes: first.bytes,
+            second_rank,
+            second_base: second.base,
+            second_bytes: second.bytes,
+        });
     }
     Ok(())
 }
@@ -1559,5 +1591,55 @@ mod tests {
             LockstepGraph::new(1),
             Err(LockstepError::Degree { degree: 1 })
         ));
+    }
+
+    #[test]
+    fn merged_owned_intervals_detects_nested_adjacent_and_boundary_overlaps() {
+        let owned = vec![
+            DeviceRange {
+                name: "outer".into(),
+                va: 0x1000,
+                bytes: 0x4000, // [0x1000, 0x5000)
+                memory: 0,
+            },
+            DeviceRange {
+                name: "nested".into(),
+                va: 0x2000,
+                bytes: 0x1000, // [0x2000, 0x3000)
+                memory: 0,
+            },
+            DeviceRange {
+                name: "adjacent".into(),
+                va: 0x5000,
+                bytes: 0x2000, // [0x5000, 0x7000) -> merges to [0x1000, 0x7000)
+                memory: 0,
+            },
+            DeviceRange {
+                name: "high".into(),
+                va: u64::MAX - 0x10,
+                bytes: 0x100, // saturates to [u64::MAX - 0x10, u64::MAX)
+                memory: 0,
+            },
+            DeviceRange {
+                name: "zero".into(),
+                va: 0x9000,
+                bytes: 0,
+                memory: 0,
+            },
+        ];
+        let merged = merged_owned_intervals(&owned);
+        assert_eq!(merged, vec![(0x1000, 0x7000), (u64::MAX - 0x10, u64::MAX)]);
+
+        // Touching before/after does not overlap; zero-byte never overlaps.
+        assert!(!overlaps_merged(&merged, 0x0, 0x1000));
+        assert!(!overlaps_merged(&merged, 0x7000, 0x1000));
+        assert!(!overlaps_merged(&merged, 0x2000, 0));
+        assert!(!overlaps_merged(&merged, u64::MAX, 16));
+
+        // Overlap at start, middle, spanning gap, and saturating high boundary.
+        assert!(overlaps_merged(&merged, 0x0f00, 0x0200));
+        assert!(overlaps_merged(&merged, 0x4f00, 0x0200));
+        assert!(overlaps_merged(&merged, 0x6f00, 0x1000));
+        assert!(overlaps_merged(&merged, u64::MAX - 0x20, 0x20));
     }
 }

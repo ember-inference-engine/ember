@@ -31,14 +31,6 @@ pub(crate) const MAX_DECODED_IMAGE_BYTES: u64 = 256 << 20;
 
 /// The most image entries one request may read and decode, whatever the package
 /// declares.
-///
-/// `vision.max_images` is the package's own count and stays the admission
-/// dimension; this is the seam's rail, so a package that omits the field (zero
-/// means "undeclared") cannot make the seam read an unbounded list before
-/// admission refuses it, and a package that declares a wider count cannot make
-/// it read one either. It is a policy bound, not a measured package limit: 16 is
-/// far above the image counts measured here measured two, this PR's
-/// tests three) and far below what a 32 MiB body can carry.
 pub(crate) const MAX_REQUEST_IMAGES: usize = 16;
 
 /// The most decoded pixel bytes one request may hold across all of its images.
@@ -60,7 +52,7 @@ pub(crate) enum MessagePartLayout {
     /// The pre-existing flattening: text parts concatenated without a
     /// separator; image parts travel through their own request field.
     Legacy,
-    /// The official DeepSeek V4.1 lowering (`helios/src/frontend/deepseek.rs:29-79`):
+    /// The official DeepSeek V4.1 lowering:
     /// a content array's parts are joined with `\n\n`, and an image part is an
     /// image placeholder at its own position.
     OfficialDsv41,
@@ -77,22 +69,14 @@ pub(crate) fn request_level_image_count(req: &serde_json::Value) -> usize {
             .map_or(0, Vec::len)
 }
 
-/// The official `template_messages` instruction merge
-/// (`helios/src/server/inference.rs:225-260`): when any message has role
-/// `developer`, every `system` and `developer` message is hoisted into one
-/// leading system turn and the rest keep their order. With more than one
-/// instruction, or a developer turn, each section is labelled with its role.
-pub(crate) fn normalize_official_instruction_turns(
-    req: &serde_json::Value,
-) -> Result<serde_json::Value> {
-    let Some(messages) = req.get("messages").and_then(|v| v.as_array()) else {
-        return Ok(req.clone());
-    };
+fn merge_official_instruction_turn(
+    messages: &[serde_json::Value],
+) -> Result<Option<serde_json::Value>> {
     if !messages
         .iter()
         .any(|message| message.get("role").and_then(|v| v.as_str()) == Some("developer"))
     {
-        return Ok(req.clone());
+        return Ok(None);
     }
     let instructions: Vec<&serde_json::Value> = messages
         .iter()
@@ -137,13 +121,32 @@ pub(crate) fn normalize_official_instruction_turns(
             sections.push(text);
         }
     }
+    Ok(Some(serde_json::json!({
+        "role": "system",
+        "content": sections.join("\n\n"),
+    })))
+}
+
+/// The official `template_messages` instruction merge
+///: when any message has role
+/// `developer`, every `system` and `developer` message is hoisted into one
+/// leading system turn and the rest keep their order. With more than one
+/// instruction, or a developer turn, each section is labelled with its role.
+#[allow(dead_code)]
+pub(crate) fn normalize_official_instruction_turns(
+    req: &serde_json::Value,
+) -> Result<std::borrow::Cow<'_, serde_json::Value>> {
+    let Some(obj) = req.as_object() else {
+        return Ok(std::borrow::Cow::Borrowed(req));
+    };
+    let Some(messages) = obj.get("messages").and_then(|v| v.as_array()) else {
+        return Ok(std::borrow::Cow::Borrowed(req));
+    };
+    let Some(merged_system) = merge_official_instruction_turn(messages)? else {
+        return Ok(std::borrow::Cow::Borrowed(req));
+    };
     let mut normalized = Vec::with_capacity(messages.len());
-    if !sections.is_empty() {
-        normalized.push(serde_json::json!({
-            "role": "system",
-            "content": sections.join("\n\n"),
-        }));
-    }
+    normalized.push(merged_system);
     normalized.extend(
         messages
             .iter()
@@ -155,9 +158,18 @@ pub(crate) fn normalize_official_instruction_turns(
             })
             .cloned(),
     );
-    let mut out = req.clone();
-    out["messages"] = serde_json::Value::Array(normalized);
-    Ok(out)
+    let mut normalized = Some(serde_json::Value::Array(normalized));
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k == "messages" {
+            if let Some(array) = normalized.take() {
+                out.insert(k.clone(), array);
+            }
+        } else {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(std::borrow::Cow::Owned(serde_json::Value::Object(out)))
 }
 
 /// The conversation from the request, in the order given, through the official
@@ -170,14 +182,45 @@ pub(crate) fn request_messages_for_dsml(
     audio_message: Option<usize>,
     keep_empty_assistant: bool,
 ) -> Result<Vec<ember_core::Message>> {
-    let normalized = normalize_official_instruction_turns(req)?;
-    let mut messages = request_messages_with_layout(
-        &normalized,
-        fallback,
-        audio_message,
-        keep_empty_assistant,
-        MessagePartLayout::OfficialDsv41,
-    )?;
+    let image_offset = request_level_image_count(req);
+    let mut messages = if let Some(list) = req.get("messages").and_then(|v| v.as_array()) {
+        if let Some(merged_system) = merge_official_instruction_turn(list)? {
+            let mut refs: Vec<&serde_json::Value> = Vec::with_capacity(list.len());
+            refs.push(&merged_system);
+            refs.extend(list.iter().filter(|message| {
+                !matches!(
+                    message.get("role").and_then(|v| v.as_str()),
+                    Some("system" | "developer")
+                )
+            }));
+            parse_request_messages_with_layout(
+                refs,
+                image_offset,
+                fallback,
+                audio_message,
+                keep_empty_assistant,
+                MessagePartLayout::OfficialDsv41,
+            )?
+        } else {
+            parse_request_messages_with_layout(
+                list.iter(),
+                image_offset,
+                fallback,
+                audio_message,
+                keep_empty_assistant,
+                MessagePartLayout::OfficialDsv41,
+            )?
+        }
+    } else {
+        parse_request_messages_with_layout(
+            std::iter::empty(),
+            image_offset,
+            fallback,
+            audio_message,
+            keep_empty_assistant,
+            MessagePartLayout::OfficialDsv41,
+        )?
+    };
     append_official_response_instruction(&mut messages, req)?;
     Ok(messages)
 }
@@ -254,6 +297,29 @@ pub(crate) fn request_messages_with_layout(
     layout: MessagePartLayout,
 ) -> Result<Vec<ember_core::Message>> {
     let image_offset = request_level_image_count(req);
+    let list = req
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    parse_request_messages_with_layout(
+        list.iter(),
+        image_offset,
+        fallback,
+        audio_message,
+        keep_empty_assistant,
+        layout,
+    )
+}
+
+fn parse_request_messages_with_layout<'a>(
+    list: impl IntoIterator<Item = &'a serde_json::Value>,
+    image_offset: usize,
+    fallback: &str,
+    audio_message: Option<usize>,
+    keep_empty_assistant: bool,
+    layout: MessagePartLayout,
+) -> Result<Vec<ember_core::Message>> {
     let mut image_index = 0usize;
     let mut text_of = |v: &serde_json::Value| -> Result<String> {
         match v {
@@ -300,126 +366,114 @@ pub(crate) fn request_messages_with_layout(
             _ => Ok(String::new()),
         }
     };
-    let mut out: Vec<ember_core::Message> = req
-        .get("messages")
-        .and_then(|m| m.as_array())
-        .map(|list| -> Result<Vec<ember_core::Message>> {
-            let mut messages = Vec::with_capacity(list.len());
-            for (index, m) in list.iter().enumerate() {
-                let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-                // The deprecated pre-tool_calls shape carries a call the
-                // renderer cannot show; dropping it would answer as if the
-                // assistant had never asked for the function.
-                if m.get("function_call").is_some_and(|value| !value.is_null()) {
+    let iter = list.into_iter();
+    let mut out = Vec::with_capacity(iter.size_hint().0);
+    for (index, m) in iter.enumerate() {
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        // The deprecated pre-tool_calls shape carries a call the
+        // renderer cannot show; dropping it would answer as if the
+        // assistant had never asked for the function.
+        if m.get("function_call").is_some_and(|value| !value.is_null()) {
+            anyhow::bail!("message {index} function_call is not supported; use tool_calls");
+        }
+        let has_audio = audio_message == Some(index);
+        let mut content = text_of(m.get("content").unwrap_or(&serde_json::Value::Null))?;
+        if has_audio {
+            content.truncate(content.trim_end().len());
+            content.push_str(ember_core::chat::AUDIO_PLACEHOLDER);
+        }
+        let mut tool_calls = Vec::new();
+        if let Some(calls) = m.get("tool_calls").filter(|value| !value.is_null()) {
+            let Some(calls) = calls.as_array() else {
+                anyhow::bail!("message {index} tool_calls must be an array");
+            };
+            for call in calls {
+                match call.get("type") {
+                    // `null` is absent on this surface, as elsewhere.
+                    None | Some(serde_json::Value::Null) => {}
+                    Some(serde_json::Value::String(kind)) if kind == "function" => {}
+                    Some(serde_json::Value::String(other)) => {
+                        anyhow::bail!(
+                            "message {index} tool_calls type {other:?} is not \
+                             supported; only function calls are rendered"
+                        )
+                    }
+                    Some(other) => {
+                        anyhow::bail!(
+                            "message {index} tool_calls type must be \"function\"; \
+                             found {other}"
+                        )
+                    }
+                }
+                let Some(function) = call.get("function") else {
+                    anyhow::bail!("message {index} tool_calls entry has no function");
+                };
+                let Some(name) = function.get("name").and_then(|value| value.as_str()) else {
+                    anyhow::bail!("message {index} tool_calls function.name must be a string");
+                };
+                let arguments = match function.get("arguments") {
+                    Some(serde_json::Value::String(text)) => {
+                        let value: serde_json::Value =
+                            serde_json::from_str(text).map_err(|error| {
+                                anyhow::anyhow!(
+                                    "message {index} tool_calls `{name}` arguments are not \
+                                     valid JSON: {error}"
+                                )
+                            })?;
+                        value
+                    }
+                    Some(value @ serde_json::Value::Object(_)) => value.clone(),
+                    Some(_) => {
+                        anyhow::bail!(
+                            "message {index} tool_calls `{name}` arguments must be a \
+                             JSON object"
+                        )
+                    }
+                    None => serde_json::Value::Object(serde_json::Map::new()),
+                };
+                if !arguments.is_object() {
                     anyhow::bail!(
-                        "message {index} function_call is not supported; use tool_calls"
+                        "message {index} tool_calls `{name}` arguments must be a JSON object"
                     );
                 }
-                let has_audio = audio_message == Some(index);
-                let mut content = text_of(m.get("content").unwrap_or(&serde_json::Value::Null))?;
-                if has_audio {
-                    content.truncate(content.trim_end().len());
-                    content.push_str(ember_core::chat::AUDIO_PLACEHOLDER);
-                }
-                let mut tool_calls = Vec::new();
-                if let Some(calls) = m.get("tool_calls").filter(|value| !value.is_null()) {
-                    let Some(calls) = calls.as_array() else {
-                        anyhow::bail!("message {index} tool_calls must be an array");
-                    };
-                    for call in calls {
-                        match call.get("type") {
-                            // `null` is absent on this surface, as elsewhere.
-                            None | Some(serde_json::Value::Null) => {}
-                            Some(serde_json::Value::String(kind)) if kind == "function" => {}
-                            Some(serde_json::Value::String(other)) => {
-                                anyhow::bail!(
-                                    "message {index} tool_calls type {other:?} is not \
-                                     supported; only function calls are rendered"
-                                )
-                            }
-                            Some(other) => {
-                                anyhow::bail!(
-                                    "message {index} tool_calls type must be \"function\"; \
-                                     found {other}"
-                                )
-                            }
-                        }
-                        let Some(function) = call.get("function") else {
-                            anyhow::bail!("message {index} tool_calls entry has no function");
-                        };
-                        let Some(name) = function.get("name").and_then(|value| value.as_str())
-                        else {
-                            anyhow::bail!("message {index} tool_calls function.name must be a string");
-                        };
-                        let arguments = match function.get("arguments") {
-                            Some(serde_json::Value::String(text)) => {
-                                let value: serde_json::Value = serde_json::from_str(text)
-                                    .map_err(|error| {
-                                        anyhow::anyhow!(
-                                            "message {index} tool_calls `{name}` arguments are not \
-                                             valid JSON: {error}"
-                                        )
-                                    })?;
-                                value
-                            }
-                            Some(value @ serde_json::Value::Object(_)) => value.clone(),
-                            Some(_) => {
-                                anyhow::bail!(
-                                    "message {index} tool_calls `{name}` arguments must be a \
-                                     JSON object"
-                                )
-                            }
-                            None => serde_json::Value::Object(serde_json::Map::new()),
-                        };
-                        if !arguments.is_object() {
-                            anyhow::bail!(
-                                "message {index} tool_calls `{name}` arguments must be a JSON object"
-                            );
-                        }
-                        tool_calls.push(ember_core::chat::ToolCallMessage {
-                            id: call
-                                .get("id")
-                                .and_then(|value| value.as_str())
-                                .map(str::to_string),
-                            name: name.to_string(),
-                            arguments,
-                        });
-                    }
-                }
-                let reasoning = match m
-                    .get("reasoning_content")
-                    .filter(|value| !value.is_null())
-                {
-                    None => None,
-                    Some(serde_json::Value::String(text)) => Some(text.clone()),
-                    Some(_) => {
-                        anyhow::bail!("message {index} reasoning_content must be a string")
-                    }
-                };
-                // The DSML renderer needs an empty assistant turn (recipe
-                // renders its own marker); the other families keep dropping
-                // one, so their prompts do not change.
-                let keep = !content.is_empty()
-                    || !tool_calls.is_empty()
-                    || role == "tool"
-                    || (keep_empty_assistant && role == "assistant")
-                    || reasoning.is_some();
-                if keep {
-                    messages.push(ember_core::Message {
-                        role: role.to_string(),
-                        content,
-                        reasoning,
-                        tool_calls,
-                        tool_call_id: m
-                            .get("tool_call_id")
-                            .and_then(|value| value.as_str())
-                            .map(str::to_string),
-                    });
-                }
+                tool_calls.push(ember_core::chat::ToolCallMessage {
+                    id: call
+                        .get("id")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                    name: name.to_string(),
+                    arguments,
+                });
             }
-            Ok(messages)
-        })
-        .unwrap_or_else(|| Ok(Vec::new()))?;
+        }
+        let reasoning = match m.get("reasoning_content").filter(|value| !value.is_null()) {
+            None => None,
+            Some(serde_json::Value::String(text)) => Some(text.clone()),
+            Some(_) => {
+                anyhow::bail!("message {index} reasoning_content must be a string")
+            }
+        };
+        // The DSML renderer needs an empty assistant turn (recipe
+        // renders its own marker); the other families keep dropping
+        // one, so their prompts do not change.
+        let keep = !content.is_empty()
+            || !tool_calls.is_empty()
+            || role == "tool"
+            || (keep_empty_assistant && role == "assistant")
+            || reasoning.is_some();
+        if keep {
+            out.push(ember_core::Message {
+                role: role.to_string(),
+                content,
+                reasoning,
+                tool_calls,
+                tool_call_id: m
+                    .get("tool_call_id")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string),
+            });
+        }
+    }
     if out.is_empty() {
         out.push(ember_core::Message::user(fallback));
     }
@@ -428,12 +482,6 @@ pub(crate) fn request_messages_with_layout(
 
 /// Fold the leading `system`/`developer` turns into one system message for the
 /// legacy text renderers.
-///
-/// OpenAI clients (and `client` in particular) send a base system prompt and a
-/// second environment/system reminder. The legacy renderers have one system
-/// slot: `ImStart` refuses the second turn and Gemma/Gemma4 would emit it with
-/// a role their checkpoints were not trained on. The DSML recipe and the native
-/// Jinja templates render each message themselves, so they are not merged.
 pub(crate) fn merge_legacy_system_turns(messages: &mut Vec<ember_core::Message>) {
     let leading = messages
         .iter()
@@ -458,16 +506,45 @@ pub(crate) fn merge_legacy_system_turns(messages: &mut Vec<ember_core::Message>)
     messages.insert(0, ember_core::Message::system(parts.join("\n\n")));
 }
 
+/// How the rendered DSML prompt framed the request's tool choice
+/// ([`super::chat::choice_frame`]). The prompt and the parser must agree, so
+/// the render decides it once and the parser plan consumes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ChoiceFrame {
+    /// The prompt ends at the assistant turn; the parser enforces the choice
+    /// as the request states it. Every non-DSML render and every literal
+    /// token prompt.
+    #[default]
+    Open,
+    /// Thinking off with a required or named choice: the prompt ended inside
+    /// an opened call block, so the output starts at the first invoke.
+    CallBlock,
+    /// Thinking on with `tool_choice: "required"`: the choice is `auto`, as
+    /// in the official encoder,
+    /// and a prose answer completes normally.
+    RequiredAsAuto,
+}
+
 /// Build the immutable per-request native parser plan. The lane constructs a
 /// parser from this; the plan itself owns no mutable state.
+///
+/// `frame` is how the rendered prompt framed the choice ([`ChoiceFrame`]). A
+/// DSML call is bounded by the official 1 MiB complete-call limit.
 pub(crate) fn native_parser_config(
     plan: &crate::grammar_serve::ToolPlan,
     format: ember_core::tool_parser::NativeToolFormat,
+    frame: ChoiceFrame,
 ) -> ember_core::tool_parser::ParserConfig {
+    let dsml = matches!(
+        format,
+        ember_core::tool_parser::NativeToolFormat::Dsml { .. }
+    );
     let mut config = ember_core::tool_parser::ParserConfig::new(format);
+    config.reject_duplicate_parameters = true;
     config.declared_tools = Some(plan.tools.iter().map(|decl| decl.name.clone()).collect());
     config.selected_tool = plan.selected_name().map(str::to_string);
-    config.require_call = plan.required || plan.selected_name().is_some();
+    config.require_call =
+        (plan.required && frame != ChoiceFrame::RequiredAsAuto) || plan.selected_name().is_some();
     config.allow_parallel = plan.parallel.unwrap_or(true);
     config.schemas = Some(
         plan.tools
@@ -475,6 +552,10 @@ pub(crate) fn native_parser_config(
             .map(|decl| (decl.name.clone(), decl.parameters.clone()))
             .collect(),
     );
+    config.starts_in_tool_calls = frame == ChoiceFrame::CallBlock && dsml;
+    if dsml {
+        config.max_call_bytes = Some(ember_core::tool_parser::DSML_MAX_CALL_BYTES);
+    }
     config
 }
 
@@ -712,52 +793,64 @@ pub(crate) fn request_images(
     if let Some(refusal) = image_count_refusal(count, max_images) {
         return Err(refusal.into());
     }
-    let mut bytes: Vec<Vec<u8>> = Vec::new();
-    let mut push_bytes = |b: Vec<u8>| bytes.push(b);
-    let from_value = |v: &serde_json::Value| -> Result<Vec<u8>> {
-        if let Some(s) = v.as_str() {
-            // A URL is not a local path and this server does not fetch one.
-            // Decoding it as base64 produced "image is not valid base64", which
-            // tells a client nothing; name the unsupported source instead.
-            if s.starts_with("http://") || s.starts_with("https://") {
-                return Err(anyhow::Error::new(crate::modality::ModalityRefusal::bad(
-                    "unsupported_image_source",
-                    "image_url remote URLs are not fetched; send a data URL or a local path",
-                )));
-            }
-            if s.starts_with("data:") || s.len() > 64 && !s.ends_with(".png") {
-                let payload = s.rsplit("base64,").next().unwrap_or(s);
-                return base64::engine::general_purpose::STANDARD
+    enum ImageInput<'a> {
+        Base64(&'a str),
+        Path(&'a str),
+        Value(&'a serde_json::Value),
+    }
+
+    let decode_input = |input: &ImageInput<'_>| -> Result<Vec<u8>> {
+        match input {
+            ImageInput::Base64(b64) => {
+                let payload = b64.rsplit("base64,").next().unwrap_or(b64);
+                base64::engine::general_purpose::STANDARD
                     .decode(payload.trim())
-                    .context("image is not valid base64");
+                    .context("image is not valid base64")
             }
-            return read_image_file(s);
+            ImageInput::Path(path) => read_image_file(path),
+            ImageInput::Value(v) => {
+                if let Some(s) = v.as_str() {
+                    // A URL is not a local path and this server does not fetch one.
+                    // Decoding it as base64 produced "image is not valid base64", which
+                    // tells a client nothing; name the unsupported source instead.
+                    if s.starts_with("http://") || s.starts_with("https://") {
+                        return Err(anyhow::Error::new(crate::modality::ModalityRefusal::bad(
+                            "unsupported_image_source",
+                            "image_url remote URLs are not fetched; send a data URL or a local path",
+                        )));
+                    }
+                    if s.starts_with("data:") || s.len() > 64 && !s.ends_with(".png") {
+                        let payload = s.rsplit("base64,").next().unwrap_or(s);
+                        return base64::engine::general_purpose::STANDARD
+                            .decode(payload.trim())
+                            .context("image is not valid base64");
+                    }
+                    return read_image_file(s);
+                }
+                if let Some(b64) = v.get("image").and_then(|x| x.as_str()) {
+                    let payload = b64.rsplit("base64,").next().unwrap_or(b64);
+                    return base64::engine::general_purpose::STANDARD
+                        .decode(payload.trim())
+                        .context("image is not valid base64");
+                }
+                if let Some(path) = v.get("image_path").and_then(|x| x.as_str()) {
+                    return read_image_file(path);
+                }
+                anyhow::bail!("an image entry must be a path, base64, or an object with one")
+            }
         }
-        if let Some(b64) = v.get("image").and_then(|x| x.as_str()) {
-            let payload = b64.rsplit("base64,").next().unwrap_or(b64);
-            return base64::engine::general_purpose::STANDARD
-                .decode(payload.trim())
-                .context("image is not valid base64");
-        }
-        if let Some(path) = v.get("image_path").and_then(|x| x.as_str()) {
-            return read_image_file(path);
-        }
-        anyhow::bail!("an image entry must be a path, base64, or an object with one")
     };
+
+    let mut inputs: Vec<ImageInput<'_>> = Vec::new();
     if let Some(b64) = req.get("image").and_then(|v| v.as_str()) {
-        let payload = b64.rsplit("base64,").next().unwrap_or(b64);
-        push_bytes(
-            base64::engine::general_purpose::STANDARD
-                .decode(payload.trim())
-                .context("image is not valid base64")?,
-        );
+        inputs.push(ImageInput::Base64(b64));
     }
     if let Some(path) = req.get("image_path").and_then(|v| v.as_str()) {
-        push_bytes(read_image_file(path)?);
+        inputs.push(ImageInput::Path(path));
     }
     if let Some(list) = req.get("images").and_then(|v| v.as_array()) {
         for entry in list {
-            push_bytes(from_value(entry)?);
+            inputs.push(ImageInput::Value(entry));
         }
     }
     // Content-part images follow the request-level entries, in message then
@@ -774,11 +867,52 @@ pub(crate) fn request_images(
             continue;
         }
         let source = crate::modality::content_part_image_source(part)?;
-        push_bytes(from_value(source)?);
+        inputs.push(ImageInput::Value(source));
     }
-    if bytes.is_empty() {
+    if inputs.is_empty() {
         return Ok(Vec::new());
     }
+
+    let bytes: Vec<Vec<u8>> = if inputs.len() >= 2 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(inputs.len());
+        if workers >= 2 {
+            let chunk_size = inputs.len().div_ceil(workers);
+            let chunks: Vec<Vec<Result<Vec<u8>>>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in inputs.chunks(chunk_size) {
+                    let decode_ref = &decode_input;
+                    handles.push(scope.spawn(move || {
+                        let mut res = Vec::with_capacity(chunk.len());
+                        for item in chunk {
+                            res.push(decode_ref(item));
+                        }
+                        res
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("image source decode worker panicked"))
+                    .collect()
+            });
+            let mut out = Vec::with_capacity(inputs.len());
+            for chunk in chunks {
+                for item in chunk {
+                    out.push(item?);
+                }
+            }
+            out
+        } else {
+            inputs
+                .iter()
+                .map(&decode_input)
+                .collect::<Result<Vec<_>>>()?
+        }
+    } else {
+        vec![decode_input(&inputs[0])?]
+    };
     // Headers first, decode second: the per-request budget is only a bound if
     // every declared size is summed before the first buffer is allocated.
     let mut readers = Vec::with_capacity(bytes.len());
@@ -817,20 +951,82 @@ pub(crate) fn request_images(
         }
         readers.push(reader);
     }
-    let mut out = Vec::with_capacity(readers.len());
-    for mut reader in readers {
-        let mut buf = vec![0u8; reader.output_buffer_size()];
-        let info = reader.next_frame(&mut buf)?;
-        let (w, h) = (info.width as usize, info.height as usize);
-        let rgb = match info.color_type {
-            png::ColorType::Rgb => buf[..w * h * 3].to_vec(),
-            png::ColorType::Rgba => buf[..w * h * 4]
-                .chunks(4)
-                .flat_map(|p| [p[0], p[1], p[2]])
-                .collect(),
-            other => anyhow::bail!("unsupported PNG colour type {other:?}"),
+    let decode_frame =
+        |mut reader: png::Reader<std::io::Cursor<Vec<u8>>>| -> Result<(usize, usize, Vec<u8>)> {
+            let mut buf = vec![0u8; reader.output_buffer_size()];
+            let info = reader.next_frame(&mut buf)?;
+            let (w, h) = (info.width as usize, info.height as usize);
+            let rgb = match info.color_type {
+                png::ColorType::Rgb => {
+                    let len = w * h * 3;
+                    assert!(len <= buf.len());
+                    buf.truncate(len);
+                    buf
+                }
+                png::ColorType::Rgba => {
+                    let pixels = w * h;
+                    let src_len = pixels * 4;
+                    assert!(src_len <= buf.len());
+                    let slice = &mut buf[..src_len];
+                    let mut dst = 0usize;
+                    for src in (0..src_len).step_by(4) {
+                        let r = slice[src];
+                        let g = slice[src + 1];
+                        let b = slice[src + 2];
+                        slice[dst] = r;
+                        slice[dst + 1] = g;
+                        slice[dst + 2] = b;
+                        dst += 3;
+                    }
+                    buf.truncate(dst);
+                    buf
+                }
+                other => anyhow::bail!("unsupported PNG colour type {other:?}"),
+            };
+            Ok((w, h, rgb))
         };
-        out.push((w, h, rgb));
+    if readers.len() >= 2 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(readers.len());
+        if workers >= 2 {
+            let chunk_size = readers.len().div_ceil(workers);
+            let mut batches: Vec<Vec<png::Reader<std::io::Cursor<Vec<u8>>>>> =
+                Vec::with_capacity(workers);
+            let mut iter = readers.into_iter();
+            loop {
+                let batch: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                batches.push(batch);
+            }
+            let decoded_batches: Vec<Vec<Result<(usize, usize, Vec<u8>)>>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(batches.len());
+                    for batch in batches {
+                        handles.push(
+                            scope.spawn(move || batch.into_iter().map(decode_frame).collect()),
+                        );
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("png frame decode worker panicked"))
+                        .collect()
+                });
+            let mut out = Vec::new();
+            for batch in decoded_batches {
+                for item in batch {
+                    out.push(item?);
+                }
+            }
+            return Ok(out);
+        }
+    }
+    let mut out = Vec::with_capacity(readers.len());
+    for reader in readers {
+        out.push(decode_frame(reader)?);
     }
     Ok(out)
 }
@@ -1199,4 +1395,148 @@ pub(crate) fn reject_mixed_settings_against(
         "unsupported_mixed_settings",
     );
     true
+}
+
+#[cfg(test)]
+mod request_opt_parity_tests {
+    use super::*;
+
+    fn encode_png(w: u32, h: u32, color: png::ColorType, pixels: &[u8]) -> String {
+        use base64::Engine as _;
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(color);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("png header");
+            writer.write_image_data(pixels).expect("png data");
+        }
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&out)
+        )
+    }
+
+    #[test]
+    fn developer_normalization_preserves_key_order_and_matches_dsml_lowering() {
+        let req = serde_json::json!({
+            "model": "dsv41",
+            "temperature": 0.3,
+            "messages": [
+                {"role": "system", "content": "base rules"},
+                {"role": "developer", "content": [{"type": "text", "text": "dev rules"}]},
+                {"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]},
+                {"role": "assistant", "content": "seen"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "ping"}}],
+            "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}
+        });
+        let normalized = normalize_official_instruction_turns(&req).expect("normalize");
+        let orig_keys: Vec<&str> = req
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let norm_keys: Vec<&str> = normalized
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(norm_keys, orig_keys, "top-level key order must stay intact");
+
+        let mut want = request_messages_with_layout(
+            &normalized,
+            "fallback",
+            None,
+            true,
+            MessagePartLayout::OfficialDsv41,
+        )
+        .expect("via normalized");
+        append_official_response_instruction(&mut want, &req).expect("schema");
+        let got = request_messages_for_dsml(&req, "fallback", None, true).expect("direct dsml");
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(&want) {
+            assert_eq!(a.role, b.role);
+            assert_eq!(a.content, b.content);
+        }
+    }
+
+    #[test]
+    fn in_place_png_rgb_and_rgba_decode_matches_reference_pixels() {
+        let (w, h) = (7u32, 5u32);
+        let mut expected_rgb = Vec::with_capacity((w * h * 3) as usize);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for i in 0..(w * h) {
+            let r = (i * 11 % 251) as u8;
+            let g = (i * 23 % 251) as u8;
+            let b = (i * 37 % 251) as u8;
+            expected_rgb.extend_from_slice(&[r, g, b]);
+            rgba.extend_from_slice(&[r, g, b, (i * 53 % 255) as u8]);
+        }
+        let req = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "images": [
+                encode_png(w, h, png::ColorType::Rgb, &expected_rgb),
+                encode_png(w, h, png::ColorType::Rgba, &rgba),
+            ]
+        });
+        let decoded = request_images(&req, true, 4, false, "/v1/chat/completions").expect("decode");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], (w as usize, h as usize, expected_rgb.clone()));
+        assert_eq!(decoded[1], (w as usize, h as usize, expected_rgb));
+    }
+
+    #[test]
+    fn parallel_request_images_preserves_order_and_lowest_index_error_precedence() {
+        let mut expected = Vec::new();
+        let mut urls = Vec::new();
+        for idx in 0..6u32 {
+            let (w, h) = (8 + idx, 6 + idx);
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for p in 0..(w * h) {
+                let r = ((p * 7 + idx * 13) & 0xff) as u8;
+                let g = ((p * 11 + idx * 19) & 0xff) as u8;
+                let b = ((p * 17 + idx * 23) & 0xff) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
+                rgba.extend_from_slice(&[r, g, b, 200]);
+            }
+            let data_url = if idx % 2 == 0 {
+                encode_png(w, h, png::ColorType::Rgb, &rgb)
+            } else {
+                encode_png(w, h, png::ColorType::Rgba, &rgba)
+            };
+            expected.push((w as usize, h as usize, rgb));
+            urls.push(serde_json::Value::String(data_url));
+        }
+        let req = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "images": urls,
+        });
+        let got = request_images(&req, true, 8, false, "/v1/chat/completions").expect("decode");
+        assert_eq!(got, expected);
+
+        // Lowest-index error wins deterministically across parallel workers:
+        // index 1 has a remote URL refusal, index 3 has invalid base64.
+        let bad_req = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "images": [
+                urls[0],
+                "https://example.com/blocked.png",
+                urls[2],
+                "data:image/png;base64,!!!not-valid-base64!!!",
+            ],
+        });
+        for _ in 0..8 {
+            let err = request_images(&bad_req, true, 8, false, "/v1/chat/completions")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("remote URLs are not fetched"),
+                "expected index-1 error, got: {err}"
+            );
+        }
+    }
 }

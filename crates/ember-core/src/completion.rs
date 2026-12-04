@@ -23,18 +23,19 @@
 //!    lane's state.
 //! 3. **A row is never read past its declared width.** A reference-packed package
 //!    declares eight words (header only); an ABI-6 package declares `16 + T` for its
-//!    own `completion_token_capacity` (`T` in `1..=8`). A fixed 24-word read would run
-//!    into the next lane's header on a shallower table and come back as a plausible,
-//!    wrong record. [`read_record`] refuses a row with no token slot
-//!    ([`ReadFault::NarrowRow`]), and [`read_header`] is the eight-word path for
-//!    header-only packages.
+//!    own `completion_token_capacity` (`T` in `1..=128`). A fixed 24-word read on a
+//!    shallower table would run into the next lane's header and come back as a
+//!    plausible, wrong record, while a fixed 24-word read on a wider ABI-6 table
+//!    would truncate emitted tokens past slot 7. [`read_record`] refuses a row with
+//!    no token slot ([`ReadFault::NarrowRow`]), and [`read_header`] is the
+//!    eight-word path for header-only packages.
 //!
 //! The bounds for fields 8..15 are enforced by [`crate::mtp::Record::check`],
 //! which [`read_record`] applies to every record it returns: `emitted ≤ width`,
 //! `offered ≤ width − 1`, `accepted ≤ min(offered, emitted)`, the copy mask inside its
 //! 32-bit word and with no bit at or above the offered count, `draft_cursor ≥ −1`,
 //! reserved fields `12 = −1` and `14 = 0`, padding `−1`, field 4 equal to the last
-//! vector token or `−1`, and `width ∈ 1..=8`.
+//! vector token or `−1`, and `width ∈ 1..=128` (bounded by the row's capacity `T`).
 
 use crate::mtp::{Record, RecordFault};
 
@@ -50,6 +51,9 @@ pub const RECORD_FIELD_WORDS: usize = crate::mtp::RECORD_FIELD_WORDS;
 
 /// Narrowest completion row that carries a token vector: `16 + T` with `T = 1`.
 pub const MIN_RECORD_WORDS: usize = RECORD_FIELD_WORDS + 1;
+
+/// Widest completion row supported by ABI-6: `16 + T` with `T = 128` (`144` words).
+pub const MAX_RECORD_WORDS: usize = RECORD_FIELD_WORDS + crate::mtp::MAX_RECORD_TOKENS;
 
 /// The declared shape of a package's `completion_records` buffer, in words.
 ///
@@ -72,26 +76,43 @@ impl RecordLayout {
     /// wrapped: every later stride is then known not to overflow.
     #[must_use]
     pub fn from_shape(shape: &[u64]) -> Option<Self> {
-        let dims: Vec<usize> = shape
-            .iter()
-            .map(|&d| usize::try_from(d).ok())
-            .collect::<Option<Vec<_>>>()?;
-        let layout = match dims.as_slice() {
-            [frames, lanes, words] if *frames > 0 && *lanes > 0 && *words > 0 => Self {
-                frames: *frames,
-                lanes: *lanes,
-                words: *words,
-            },
-            [lanes, words] if *lanes > 0 && *words > 0 => Self {
-                frames: 1,
-                lanes: *lanes,
-                words: *words,
-            },
-            [words] if *words > 0 => Self {
-                frames: 1,
-                lanes: 1,
-                words: *words,
-            },
+        let layout = match shape {
+            [f, l, w] => {
+                let frames = usize::try_from(*f).ok()?;
+                let lanes = usize::try_from(*l).ok()?;
+                let words = usize::try_from(*w).ok()?;
+                if frames == 0 || lanes == 0 || words == 0 {
+                    return None;
+                }
+                Self {
+                    frames,
+                    lanes,
+                    words,
+                }
+            }
+            [l, w] => {
+                let lanes = usize::try_from(*l).ok()?;
+                let words = usize::try_from(*w).ok()?;
+                if lanes == 0 || words == 0 {
+                    return None;
+                }
+                Self {
+                    frames: 1,
+                    lanes,
+                    words,
+                }
+            }
+            [w] => {
+                let words = usize::try_from(*w).ok()?;
+                if words == 0 {
+                    return None;
+                }
+                Self {
+                    frames: 1,
+                    lanes: 1,
+                    words,
+                }
+            }
             _ => return None,
         };
         layout.table_bytes_checked()?;
@@ -119,9 +140,10 @@ impl RecordLayout {
     /// Token slots `T` the readable prefix of a row declares, or `None` when
     /// the row has no token slot at all (`words <= 16`).
     ///
-    /// A row wider than 24 words is read through its first 24 (the ABI-4
-    /// prefix, as before): extra trailing words are ignored, never treated as
-    /// more token slots. A narrower row returns its own `words - 16`.
+    /// A row wider than [`MAX_RECORD_WORDS`] (144 words) is read through its
+    /// first 144 words (`MAX_RECORD_TOKENS = 128` slots): extra trailing words
+    /// are ignored, never treated as more token slots. A narrower row returns
+    /// its own `words - 16`.
     #[must_use]
     pub fn token_capacity(&self) -> Option<usize> {
         self.words
@@ -405,15 +427,14 @@ impl std::fmt::Display for ReadFault {
 
 impl std::error::Error for ReadFault {}
 
-/// Decode the readable part of the row at `(frame, slot)`: the whole declared
-/// `16 + T` width, or the ABI-4 24-word prefix of a wider row. A row with no
-/// token slot and a short buffer are refused before touching a byte.
-fn read_row_words(
-    buffer: &[u8],
+/// Validate bounds for reading the `(frame, slot)` row and return
+/// `(byte_slice, word_count)`.
+fn row_byte_slice<'a>(
+    buffer: &'a [u8],
     layout: &RecordLayout,
     frame: usize,
     slot: usize,
-) -> Result<Vec<i64>, ReadFault> {
+) -> Result<(&'a [u8], usize), ReadFault> {
     let offset = layout.row_offset(frame, slot).ok_or(ReadFault::NoRow {
         frame,
         slot,
@@ -426,7 +447,7 @@ fn read_row_words(
             need: MIN_RECORD_WORDS,
         });
     }
-    let words = layout.words().min(RECORD_WORDS);
+    let words = layout.words().min(MAX_RECORD_WORDS);
     let need = words * 8;
     let end = offset.checked_add(need).ok_or(ReadFault::ShortBuffer {
         have: buffer.len().saturating_sub(offset),
@@ -438,59 +459,40 @@ fn read_row_words(
             need,
         });
     }
-    Ok(buffer[offset..end]
-        .chunks_exact(8)
-        .map(|chunk| {
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(chunk);
-            i64::from_le_bytes(raw)
-        })
-        .collect())
+    Ok((&buffer[offset..end], words))
 }
 
-/// Decode `N` little-endian words from the row `(frame, slot)`, refusing a narrow row
-/// and a short buffer before touching a byte.
-fn read_words<const N: usize>(
-    buffer: &[u8],
-    layout: &RecordLayout,
-    frame: usize,
-    slot: usize,
-) -> Result<[i64; N], ReadFault> {
-    let offset = layout.row_offset(frame, slot).ok_or(ReadFault::NoRow {
-        frame,
-        slot,
-        frames: layout.frames,
-        lanes: layout.lanes,
-    })?;
-    if layout.words < N {
-        return Err(ReadFault::NarrowRow {
-            words: layout.words,
-            need: N,
-        });
+#[inline(always)]
+fn read_le_i64(bytes: &[u8], word_idx: usize) -> i64 {
+    let off = word_idx * 8;
+    i64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+}
+
+#[inline]
+fn header_from_le_bytes(bytes: &[u8]) -> RecordHeader {
+    RecordHeader {
+        generation: read_le_i64(bytes, 0),
+        sequence: read_le_i64(bytes, 1),
+        consumed: read_le_i64(bytes, 2),
+        generated: read_le_i64(bytes, 3),
+        sampled: read_le_i64(bytes, 4),
+        status: read_le_i64(bytes, 5),
+        error: read_le_i64(bytes, 6),
+        reserved: read_le_i64(bytes, 7),
     }
-    let need = N * 8;
-    let end = offset.checked_add(need).ok_or(ReadFault::ShortBuffer {
-        have: buffer.len().saturating_sub(offset),
-        need,
-    })?;
-    if buffer.len() < end {
-        return Err(ReadFault::ShortBuffer {
-            have: buffer.len().saturating_sub(offset),
-            need,
-        });
-    }
-    let mut words = [0i64; N];
-    for (word, chunk) in words.iter_mut().zip(buffer[offset..end].chunks_exact(8)) {
-        // Decode explicitly, least-significant byte first. The copy stays in safe
-        // code: `chunks_exact(8)` makes the length exact, and no indexing or panic
-        // sits on the read path.
-        let mut raw = [0u8; 8];
-        for (dst, src) in raw.iter_mut().zip(chunk) {
-            *dst = *src;
-        }
-        *word = i64::from_le_bytes(raw);
-    }
-    Ok(words)
+}
+
+#[inline]
+fn record_bytes_is_no_sample(bytes: &[u8]) -> bool {
+    let words = bytes.len() / 8;
+    (MIN_RECORD_WORDS..=MAX_RECORD_WORDS).contains(&words)
+        && read_le_i64(bytes, 4) == -1
+        && read_le_i64(bytes, 8) == 1
+        && read_le_i64(bytes, 5) == 1
+        && read_le_i64(bytes, 6) == 0
+        && bytes[RECORD_FIELD_WORDS * 8..]
+            .chunks_exact(8)
+            .all(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()) == -1)
 }
 
 /// Read the eight header words of the row `(frame, slot)`.
@@ -504,17 +506,30 @@ pub fn read_header(
     frame: usize,
     slot: usize,
 ) -> Result<RecordHeader, ReadFault> {
-    let w: [i64; HEADER_WORDS] = read_words(buffer, layout, frame, slot)?;
-    let header = RecordHeader {
-        generation: w[0],
-        sequence: w[1],
-        consumed: w[2],
-        generated: w[3],
-        sampled: w[4],
-        status: w[5],
-        error: w[6],
-        reserved: w[7],
-    };
+    let offset = layout.row_offset(frame, slot).ok_or(ReadFault::NoRow {
+        frame,
+        slot,
+        frames: layout.frames,
+        lanes: layout.lanes,
+    })?;
+    if layout.words < HEADER_WORDS {
+        return Err(ReadFault::NarrowRow {
+            words: layout.words,
+            need: HEADER_WORDS,
+        });
+    }
+    let need = HEADER_WORDS * 8;
+    let end = offset.checked_add(need).ok_or(ReadFault::ShortBuffer {
+        have: buffer.len().saturating_sub(offset),
+        need,
+    })?;
+    if buffer.len() < end {
+        return Err(ReadFault::ShortBuffer {
+            have: buffer.len().saturating_sub(offset),
+            need,
+        });
+    }
+    let header = header_from_le_bytes(&buffer[offset..end]);
     header.check().map_err(ReadFault::Record)?;
     Ok(header)
 }
@@ -522,7 +537,7 @@ pub fn read_header(
 /// Read one complete completion record from the row `(frame, slot)`.
 ///
 /// The row is the package's declared `16 + T` words: 24 for ABI-4/T=8, and
-/// `16 + T` for an ABI-6 package that declares a shallower
+/// `16 + T` (`T` in `1..=128`) for an ABI-6 package that declares its
 /// `completion_token_capacity`. Returns [`crate::mtp::Record`], the tree's
 /// single completion definition, after applying [`Record::check`] — so fields
 /// 8..15 are bounded before a caller sees them. The record is transport-valid,
@@ -534,8 +549,8 @@ pub fn read_record(
     frame: usize,
     slot: usize,
 ) -> Result<Record, ReadFault> {
-    let words = read_row_words(buffer, layout, frame, slot)?;
-    Record::from_row_words(&words).map_err(ReadFault::Record)
+    let (bytes, _) = row_byte_slice(buffer, layout, frame, slot)?;
+    Record::from_le_bytes(bytes).map_err(ReadFault::Record)
 }
 
 /// Whether these words are the completion row a **non-publishing** sampling
@@ -553,12 +568,109 @@ pub fn read_record(
 /// transport fault, because the fail-closed sampler is doing what its contract
 /// says.
 pub fn record_is_no_sample(words: &[i64]) -> bool {
-    (MIN_RECORD_WORDS..=RECORD_WORDS).contains(&words.len())
+    (MIN_RECORD_WORDS..=MAX_RECORD_WORDS).contains(&words.len())
         && words[4] == -1
         && words[8] == 1
-        && words[16..].iter().all(|word| *word == -1)
         && words[5] == 1
         && words[6] == 0
+        && words[16..].iter().all(|word| *word == -1)
+}
+
+/// Read one complete completion record from the row `(frame, slot)` into a
+/// caller-owned `out` record, reusing its token buffer allocation.
+pub fn read_record_into(
+    buffer: &[u8],
+    layout: &RecordLayout,
+    frame: usize,
+    slot: usize,
+    out: &mut Record,
+) -> Result<(), ReadFault> {
+    let (bytes, _) = row_byte_slice(buffer, layout, frame, slot)?;
+    out.read_from_le_bytes_into(bytes)
+        .map_err(ReadFault::Record)
+}
+
+/// Structurally validate row `(frame, slot)` without allocating a token
+/// vector. Succeeds iff [`read_record_or_no_sample`] would succeed.
+pub fn check_record_or_no_sample(
+    buffer: &[u8],
+    layout: &RecordLayout,
+    frame: usize,
+    slot: usize,
+) -> Result<(), ReadFault> {
+    let (bytes, _) = row_byte_slice(buffer, layout, frame, slot)?;
+    if record_bytes_is_no_sample(bytes) {
+        return Ok(());
+    }
+    Record::validate_le_bytes(bytes)
+        .map(|_| ())
+        .map_err(ReadFault::Record)
+}
+
+/// Result of inspecting a single row's header and body in one zero-allocation
+/// pass ([`inspect_header_and_row`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowCheck {
+    /// Header did not decode or did not satisfy the caller's predicate.
+    NoMatch,
+    /// Header decoded and satisfied the predicate, and the full row is whole
+    /// (header-only layout, fail-closed no-sample sentinel, or valid record).
+    WholeMatch,
+    /// Header decoded and satisfied the predicate, but the row body is torn
+    /// or malformed.
+    TornMatch,
+}
+
+/// Inspect row `(frame, slot)` directly from `buffer` with zero stack staging:
+/// validate the 8-word header, evaluate `pred(&header)`, and — only if `pred`
+/// returns `true` — verify that the remaining body words are whole without
+/// allocating or re-reading the header.
+///
+/// Matches `read_header(table, layout, frame, slot).is_ok_and(pred)` paired
+/// with `layout.words() <= HEADER_WORDS || read_record_or_no_sample(...).is_ok()`
+/// on every valid, narrow, short, OOB, and torn row.
+pub fn inspect_header_and_row(
+    buffer: &[u8],
+    layout: &RecordLayout,
+    frame: usize,
+    slot: usize,
+    pred: impl FnOnce(&RecordHeader) -> bool,
+) -> RowCheck {
+    if layout.words() <= HEADER_WORDS {
+        return match read_header(buffer, layout, frame, slot) {
+            Ok(header) if pred(&header) => RowCheck::WholeMatch,
+            _ => RowCheck::NoMatch,
+        };
+    }
+    let Ok((bytes, _)) = row_byte_slice(buffer, layout, frame, slot) else {
+        // For `9..=16` words or a short buffer that still contains the 8-word
+        // header, preserve the exact distinction between `NoMatch` (header
+        // didn't decode or didn't match) and `TornMatch` (header matched but
+        // `row_is_whole` fails).
+        return match read_header(buffer, layout, frame, slot) {
+            Ok(header) if pred(&header) => RowCheck::TornMatch,
+            _ => RowCheck::NoMatch,
+        };
+    };
+    // Stage 1: decode only the 8-word (64 B) header directly from `bytes`
+    // without staging a stack copy. On polling misses this touches at most the
+    // first cache line of the row.
+    let header = header_from_le_bytes(&bytes[..HEADER_WORDS * 8]);
+    if header.check().is_err() || !pred(&header) {
+        return RowCheck::NoMatch;
+    }
+    // Stage 2: header matched and passed `header.check()`; validate only the
+    // body fields (8..15) and token vector directly from `bytes`.
+    if Record::check_le_bytes_body_after_header(bytes, header.sampled)
+        || (header.sampled == -1
+            && header.status == 1
+            && header.error == 0
+            && record_bytes_is_no_sample(bytes))
+    {
+        RowCheck::WholeMatch
+    } else {
+        RowCheck::TornMatch
+    }
 }
 
 /// Read one record, distinguishing the fail-closed sampler sentinel from a
@@ -575,11 +687,11 @@ pub fn read_record_or_no_sample(
     frame: usize,
     slot: usize,
 ) -> Result<Option<Record>, ReadFault> {
-    let words = read_row_words(buffer, layout, frame, slot)?;
-    if record_is_no_sample(&words) {
+    let (bytes, _) = row_byte_slice(buffer, layout, frame, slot)?;
+    if record_bytes_is_no_sample(bytes) {
         return Ok(None);
     }
-    Record::from_row_words(&words)
+    Record::from_le_bytes(bytes)
         .map(Some)
         .map_err(ReadFault::Record)
 }
@@ -874,7 +986,7 @@ mod tests {
     }
 
     /// ABI-6 sizes a completion row from the package's own
-    /// `completion_token_capacity`: `16 + T` words, `T` in `1..=8`. The same
+    /// `completion_token_capacity`: `16 + T` words, `T` in `1..=128`. The same
     /// reader must return the whole emitted vector for every depth, with no
     /// fixed 24-word stride and no read into the next lane.
     #[test]
@@ -1082,13 +1194,82 @@ mod tests {
     }
 
     #[test]
-    fn declared_words_above_24_read_the_first_24() {
-        let mut words = MEASURED.to_vec();
+    fn wide_abi6_tables_roundtrip_and_validate_capacity_for_t16_to_t128() {
+        for capacity in [16usize, 32, 64, 128] {
+            let emitted = capacity;
+            let offered = capacity - 1;
+            let accepted = offered;
+            let tokens: Vec<i64> = (1000..1000 + capacity as i64).collect();
+            let words = completion_row(capacity, emitted, offered, accepted, capacity, &tokens);
+            assert_eq!(words.len(), 16 + capacity);
+            let direct = Record::from_row_words(&words).unwrap();
+            assert_eq!(direct.vector(), &tokens[..]);
+
+            let layout = RecordLayout::from_shape(&[2, 2, (16 + capacity) as u64]).unwrap();
+            assert_eq!(layout.token_capacity(), Some(capacity));
+            let mut table = vec![0u8; layout.table_bytes()];
+            let at = layout.row_offset(1, 1).unwrap();
+            table[at..at + words.len() * 8].copy_from_slice(&bytes_of(&words));
+
+            let record = read_record(&table, &layout, 1, 1).unwrap();
+            assert_eq!(record, direct);
+            assert_eq!(record.width, capacity);
+            assert_eq!(record.vector(), &tokens[..]);
+            assert_eq!(record.sampled, tokens[emitted - 1]);
+
+            // A round wider than the declared capacity is refused.
+            if capacity < crate::mtp::MAX_RECORD_TOKENS {
+                let mut too_wide = words.clone();
+                too_wide[15] = (capacity + 1) as i64;
+                assert_eq!(
+                    Record::from_row_words(&too_wide),
+                    Err(RecordFault::WidthExceedsCapacity {
+                        width: capacity + 1,
+                        capacity,
+                    })
+                );
+            }
+        }
+
+        // Width 129 is refused as BadWidth(129) even on a 144-word row.
+        let mut over = completion_row(128, 1, 0, 0, 128, &[42]);
+        over[15] = 129;
+        assert_eq!(
+            Record::from_row_words(&over),
+            Err(RecordFault::BadWidth(129))
+        );
+        let (buf, layout) = one_row(&over);
+        assert_eq!(
+            read_record(&buf, &layout, 0, 0),
+            Err(ReadFault::Record(RecordFault::BadWidth(129)))
+        );
+
+        // Non-publishing sentinel also works on wide ABI-6 rows.
+        let wide_sentinel = completion_row(64, 1, 0, 0, 1, &[-1]);
+        assert!(record_is_no_sample(&wide_sentinel));
+        let (buf, layout) = one_row(&wide_sentinel);
+        assert_eq!(read_record_or_no_sample(&buf, &layout, 0, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn declared_words_above_max_read_the_first_max_record_words() {
+        let mut words_32 = MEASURED.to_vec();
+        words_32.extend_from_slice(&[0xBEEF, 1, 2, 3, 4, 5, 6, 7]);
+        let (buf_32, layout_32) = one_row(&words_32);
+        assert_eq!(layout_32.words, 32);
+        assert_eq!(
+            read_record(&buf_32, &layout_32, 0, 0),
+            Err(ReadFault::Record(RecordFault::VectorNotPadded)),
+            "32-word rows are read completely, not truncated at 24"
+        );
+
+        let mut words = completion_row(crate::mtp::MAX_RECORD_TOKENS, 0, 0, 0, 1, &[]);
         words.extend_from_slice(&[0xBEEF, 1, 2, 3, 4, 5, 6, 7]);
         let (buf, layout) = one_row(&words);
-        assert_eq!(layout.words, 32);
+        assert_eq!(layout.words, MAX_RECORD_WORDS + 8);
+        assert_eq!(layout.token_capacity(), Some(crate::mtp::MAX_RECORD_TOKENS));
         let rec = read_record(&buf, &layout, 0, 0).unwrap();
-        assert_eq!((rec.generation, rec.consumed), (1, 54));
+        assert_eq!((rec.generation, rec.consumed), (7, 57));
     }
 
     #[test]
@@ -1189,12 +1370,21 @@ mod tests {
     }
 
     #[test]
-    fn field_15_width_is_one_to_eight() {
-        for bad in [0i64, 9, -1] {
+    fn field_15_width_is_one_to_capacity_and_max_record_tokens() {
+        for bad in [0i64, 129, -1] {
             let mut w = MEASURED;
             w[15] = bad;
             assert_eq!(fault_of(&w), ReadFault::Record(RecordFault::BadWidth(bad)));
         }
+        let mut w = MEASURED;
+        w[15] = 9;
+        assert_eq!(
+            fault_of(&w),
+            ReadFault::Record(RecordFault::WidthExceedsCapacity {
+                width: 9,
+                capacity: 8,
+            })
+        );
     }
 
     #[test]
@@ -1374,5 +1564,129 @@ mod tests {
         );
         let line = StateTransferFault::Sampled { recorded: 12 }.to_string();
         assert!(line.contains("sampled 12"), "{line}");
+    }
+
+    #[test]
+    fn zero_alloc_row_validation_and_read_into_match_allocating_readers() {
+        // Test ABI-4 (24 words) and ABI-6 (48 words) valid rows, no-sample
+        // sentinel, header-only (8 words), narrow (12 words), short buffer,
+        // OOB slot, and torn/malformed rows.
+        for capacity in [8usize, 32] {
+            let layout =
+                RecordLayout::from_shape(&[2, 4, (RECORD_FIELD_WORDS + capacity) as u64]).unwrap();
+            let mut buf = vec![0u8; layout.table_bytes()];
+            let tokens = [42i64, 99, 1001];
+            let valid = completion_row(capacity, 3, 2, 2, 4, &tokens);
+            let at = layout.row_offset(1, 2).unwrap();
+            buf[at..at + valid.len() * 8].copy_from_slice(&bytes_of(&valid));
+
+            // 1. Valid row: check_record_or_no_sample, read_record_into, and
+            // inspect_header_and_row all match allocating readers.
+            assert_eq!(check_record_or_no_sample(&buf, &layout, 1, 2), Ok(()));
+            let expected = read_record(&buf, &layout, 1, 2).unwrap();
+            let mut reused = Record::with_token_capacity(capacity);
+            read_record_into(&buf, &layout, 1, 2, &mut reused).unwrap();
+            assert_eq!(reused, expected);
+            assert_eq!(
+                inspect_header_and_row(&buf, &layout, 1, 2, |h| h.generation == 7
+                    && h.sequence == 12),
+                RowCheck::WholeMatch
+            );
+            assert_eq!(
+                inspect_header_and_row(&buf, &layout, 1, 2, |h| h.generation == 8),
+                RowCheck::NoMatch
+            );
+
+            // 2. Fail-closed no-sample sentinel row.
+            let mut sentinel = vec![0i64; RECORD_FIELD_WORDS + capacity];
+            sentinel[0] = 7;
+            sentinel[1] = 13;
+            sentinel[2] = 16;
+            sentinel[3] = 1;
+            sentinel[4] = -1;
+            sentinel[5] = 1;
+            sentinel[8] = 1;
+            sentinel[12] = -1;
+            sentinel[13] = -1;
+            sentinel[15] = 1;
+            sentinel[16..].fill(-1);
+            let at_s = layout.row_offset(0, 1).unwrap();
+            buf[at_s..at_s + sentinel.len() * 8].copy_from_slice(&bytes_of(&sentinel));
+            assert_eq!(check_record_or_no_sample(&buf, &layout, 0, 1), Ok(()));
+            assert_eq!(
+                inspect_header_and_row(&buf, &layout, 0, 1, |h| h.generation == 7),
+                RowCheck::WholeMatch
+            );
+
+            // 3. Torn body: valid header matching pred, invalid reserved word 12.
+            let mut torn = valid.clone();
+            torn[12] = 0;
+            let at_t = layout.row_offset(1, 3).unwrap();
+            buf[at_t..at_t + torn.len() * 8].copy_from_slice(&bytes_of(&torn));
+            assert_eq!(
+                check_record_or_no_sample(&buf, &layout, 1, 3),
+                read_record_or_no_sample(&buf, &layout, 1, 3).map(|_| ())
+            );
+            assert_eq!(
+                read_record_into(&buf, &layout, 1, 3, &mut reused),
+                read_record(&buf, &layout, 1, 3).map(|_| ())
+            );
+            assert_eq!(
+                inspect_header_and_row(&buf, &layout, 1, 3, |h| h.generation == 7),
+                RowCheck::TornMatch
+            );
+            assert_eq!(
+                inspect_header_and_row(&buf, &layout, 1, 3, |h| h.generation == 99),
+                RowCheck::NoMatch
+            );
+        }
+
+        // 4. Header-only (8 words) vs narrow (12 words) vs short buffer.
+        let hdr_only = RecordLayout::from_shape(&[1, 1, 8]).unwrap();
+        let hdr_bytes = bytes_of(&MEASURED[..8]);
+        assert_eq!(
+            inspect_header_and_row(&hdr_bytes, &hdr_only, 0, 0, |h| h.generation == 1),
+            RowCheck::WholeMatch
+        );
+        let narrow = RecordLayout::from_shape(&[1, 1, 12]).unwrap();
+        let narrow_bytes = bytes_of(&MEASURED[..12]);
+        assert_eq!(
+            inspect_header_and_row(&narrow_bytes, &narrow, 0, 0, |h| h.generation == 1),
+            RowCheck::TornMatch
+        );
+        assert_eq!(
+            inspect_header_and_row(&narrow_bytes, &narrow, 0, 0, |h| h.generation == 9),
+            RowCheck::NoMatch
+        );
+    }
+
+    #[test]
+    fn bulk_le_decode_handles_unaligned_slices_and_wide_rows() {
+        for capacity in [8usize, 32, 128] {
+            let row = completion_row(capacity, 4, 3, 3, 6, &[11, 22, 33, 44]);
+            let raw = bytes_of(&row);
+            // Prepend 3 padding bytes so the row slice starts at an odd,
+            // 1-byte-aligned address, exercising unaligned bulk LE copies.
+            let mut unaligned = vec![0xAAu8; 3 + raw.len()];
+            unaligned[3..].copy_from_slice(&raw);
+            let slice = &unaligned[3..];
+            let layout = RecordLayout::from_shape(&[1, 1, row.len() as u64]).unwrap();
+
+            let hdr = read_header(slice, &layout, 0, 0).unwrap();
+            assert_eq!((hdr.generation, hdr.sequence, hdr.sampled), (7, 12, 44));
+
+            let rec = read_record(slice, &layout, 0, 0).unwrap();
+            let mut reused = Record::with_token_capacity(capacity);
+            read_record_into(slice, &layout, 0, 0, &mut reused).unwrap();
+            assert_eq!(reused, rec);
+            assert_eq!(
+                inspect_header_and_row(slice, &layout, 0, 0, |h| h.sequence == 12),
+                RowCheck::WholeMatch
+            );
+            assert_eq!(
+                inspect_header_and_row(slice, &layout, 0, 0, |h| h.sequence == 999),
+                RowCheck::NoMatch
+            );
+        }
     }
 }

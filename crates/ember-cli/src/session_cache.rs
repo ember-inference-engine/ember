@@ -8,12 +8,9 @@
 //!
 //! # The key
 //!
-//! A prompt is cut into blocks of `block_tokens` ids (128 on the ticket's
-//! package, but supplied by the caller because the package declares its page
-//! width). For each full block the chain stores
 //!
 //! ```text
-//! h_0 = H(tag || domain || 0 || zeros || block_0)
+//! h_0 = H(tag || domain || 0 || zeros  || block_0)
 //! h_i = H(tag || domain || i || h_{i-1} || block_i)
 //! ```
 //!
@@ -41,15 +38,6 @@
 //! the maximum hit: `max_hit_blocks = live_blocks - 1`. Otherwise the final
 //! partial block is already outside the hit, and `max_hit_blocks = live_blocks`.
 //!
-//! For the ticket's 128-token pages this is the L-134 analogue derived for
-//! Ember: the hit is at most `prompt_len - 128` when the prompt is a whole
-//! number of pages, or at most `floor(prompt_len / 128) * 128` otherwise. The
-//! reference runtime's 134 is its 128-token block plus six tokens of
-//! sliding-window state that it may have to replay. Ember's snapshot row holds
-//! the model state at the hit boundary itself (see the audit doc), so the
-//! exact path needs no approximate replay; the extra six are not part of this
-//! cache's contract. A caller that cannot prove the state is exact passes a
-//! larger `min_suffix_tokens` to [`SessionIndex::match_longest`].
 //!
 //! # Eviction and budget
 //!
@@ -107,14 +95,19 @@ impl BlockChain {
         let blocks = tokens.len() / block_tokens;
         let mut hashes = Vec::with_capacity(blocks);
         let mut previous = [0u8; 32];
+        let mut token_bytes = [0u8; 512];
         for (index, block) in tokens.chunks_exact(block_tokens).enumerate() {
             let mut hasher = Sha256::new();
             hasher.update(CHAIN_TAG);
             hasher.update(domain);
             hasher.update((index as u64).to_le_bytes());
             hasher.update(previous);
-            for token in block {
-                hasher.update(token.to_le_bytes());
+            for chunk in block.chunks(128) {
+                let bytes = chunk.len() * 4;
+                for (dst, token) in token_bytes[..bytes].chunks_exact_mut(4).zip(chunk) {
+                    dst.copy_from_slice(&token.to_le_bytes());
+                }
+                hasher.update(&token_bytes[..bytes]);
             }
             let digest: [u8; 32] = hasher.finalize().into();
             let mut step = [0u8; 16];
@@ -153,6 +146,7 @@ impl BlockChain {
         let blocks = tokens.len() / block_tokens;
         let mut hashes = self.hashes.clone();
         let mut previous = self.last_digest;
+        let mut token_bytes = [0u8; 512];
         for index in hashes.len()..blocks {
             let block = &tokens[index * block_tokens..(index + 1) * block_tokens];
             let mut hasher = Sha256::new();
@@ -160,8 +154,12 @@ impl BlockChain {
             hasher.update(self.domain);
             hasher.update((index as u64).to_le_bytes());
             hasher.update(previous);
-            for token in block {
-                hasher.update(token.to_le_bytes());
+            for chunk in block.chunks(128) {
+                let bytes = chunk.len() * 4;
+                for (dst, token) in token_bytes[..bytes].chunks_exact_mut(4).zip(chunk) {
+                    dst.copy_from_slice(&token.to_le_bytes());
+                }
+                hasher.update(&token_bytes[..bytes]);
             }
             let digest: [u8; 32] = hasher.finalize().into();
             let mut step = [0u8; 16];
@@ -231,15 +229,38 @@ impl BlockChain {
     /// the first differing step, so a divergence before the end can never be
     /// followed by an accidental match.
     #[must_use]
+    #[allow(dead_code)] // Pure-module surface for the next slice and its CPU tests.
     pub fn common_blocks(&self, other: &Self) -> usize {
         if self.block_tokens != other.block_tokens || self.domain != other.domain {
             return 0;
         }
-        self.hashes
-            .iter()
-            .zip(other.hashes.iter())
-            .take_while(|(left, right)| left == right)
-            .count()
+        let limit = self.hashes.len().min(other.hashes.len());
+        if limit == 0 {
+            return 0;
+        }
+        if limit <= 8 {
+            return self.hashes[..limit]
+                .iter()
+                .zip(&other.hashes[..limit])
+                .take_while(|(left, right)| left == right)
+                .count();
+        }
+        if self.hashes[limit - 1] == other.hashes[limit - 1] {
+            return limit;
+        }
+        // Cumulative SHA-256 chain steps: binary-search the first differing
+        // block in O(log B).
+        let mut lo = 0usize;
+        let mut hi = limit - 1;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if self.hashes[mid] == other.hashes[mid] {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     /// The largest whole-block hit allowed for this live chain: one token must
@@ -254,30 +275,6 @@ impl BlockChain {
         } else {
             blocks
         }
-    }
-}
-
-/// The serving switch: `--session-cache off|on`.
-///
-/// On is the default since the earlier replay
-/// . It enables the resident prefix cache the
-/// same page/state machinery as `--prefix-cache`) and uses this module's
-/// block-chain match to choose the longest entry. Off is the explicit control
-/// arm and leaves the legacy full-prefill path byte-identical.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
-pub enum Switch {
-    /// No session cache: full prefill for every request.
-    Off,
-    /// Resident session cache with block-chain matching.
-    #[default]
-    On,
-}
-
-impl Switch {
-    /// Whether the cache is enabled.
-    #[must_use]
-    pub fn is_on(self) -> bool {
-        matches!(self, Self::On)
     }
 }
 
@@ -376,6 +373,14 @@ pub struct SessionIndex {
     block_tokens: usize,
     budget_tokens: Option<usize>,
     entries: BTreeMap<u64, Entry>,
+    /// Unpinned LRU eviction index `(last_used, seq, id)` maintained only when
+    /// `budget_tokens.is_some()` so budgetless rebuilds pay zero tree overhead.
+    lru_unpinned: std::collections::BTreeSet<(u64, u64, u64)>,
+    /// First-block lookup `(domain, hashes[0]) -> resident ids` so
+    /// `match_longest` skips disjoint prefixes/domains in O(1).
+    by_first_block: std::collections::HashMap<([u8; 32], BlockDigest), Vec<u64>>,
+    /// Resident child counts keyed by parent id so `children(id)` is O(1).
+    child_counts: std::collections::HashMap<u64, usize>,
     used_tokens: usize,
     clock: u64,
     next_seq: u64,
@@ -396,11 +401,43 @@ impl SessionIndex {
             block_tokens: block_tokens.max(1),
             budget_tokens,
             entries: BTreeMap::new(),
+            lru_unpinned: std::collections::BTreeSet::new(),
+            by_first_block: std::collections::HashMap::new(),
+            child_counts: std::collections::HashMap::new(),
             used_tokens: 0,
             clock: 0,
             next_seq: 0,
             stats: IndexStats::default(),
         }
+    }
+
+    /// Remove `id` from `entries` and every secondary index in lockstep.
+    fn remove_entry_indexed(&mut self, id: u64) -> Option<Entry> {
+        let removed = self.entries.remove(&id)?;
+        self.used_tokens = self.used_tokens.saturating_sub(removed.tokens);
+        if self.budget_tokens.is_some() && removed.pins == 0 {
+            self.lru_unpinned
+                .remove(&(removed.last_used, removed.seq, id));
+        }
+        let first_key = (removed.chain.domain(), removed.chain.hashes()[0]);
+        if let Some(bucket) = self.by_first_block.get_mut(&first_key) {
+            if let Some(pos) = bucket.iter().position(|&cid| cid == id) {
+                bucket.swap_remove(pos);
+            }
+            if bucket.is_empty() {
+                self.by_first_block.remove(&first_key);
+            }
+        }
+        if let Some(parent) = removed.parent {
+            if let Some(count) = self.child_counts.get_mut(&parent) {
+                if *count <= 1 {
+                    self.child_counts.remove(&parent);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        Some(removed)
     }
 
     /// Tokens per block the index accepts.
@@ -536,47 +573,50 @@ impl SessionIndex {
             }
             if enforce_budget {
                 let mut projected = self.used_tokens.saturating_sub(old).saturating_add(tokens);
-                let mut candidates: Vec<(u64, usize, u64, u64)> = self
-                    .entries
-                    .iter()
-                    .filter(|(candidate, entry)| **candidate != id && entry.pins == 0)
-                    .map(|(candidate, entry)| {
-                        (*candidate, entry.tokens, entry.last_used, entry.seq)
-                    })
-                    .collect();
-                candidates.sort_by_key(|(_, _, last_used, seq)| (*last_used, *seq));
-                for (candidate, charge, _, _) in candidates {
-                    if projected <= budget {
-                        break;
-                    }
-                    projected = projected.saturating_sub(charge);
-                    evicted.push(candidate);
-                }
                 if projected > budget {
-                    self.stats.insert_refusals += 1;
-                    return Err(IndexError::AllPinned);
-                }
-                for victim in &evicted {
-                    if let Some(removed) = self.entries.remove(victim) {
-                        self.used_tokens = self.used_tokens.saturating_sub(removed.tokens);
-                        self.stats.evictions += 1;
+                    for &(_, _, candidate) in &self.lru_unpinned {
+                        if projected <= budget {
+                            break;
+                        }
+                        if candidate == id {
+                            continue;
+                        }
+                        let charge = self.entries[&candidate].tokens;
+                        projected = projected.saturating_sub(charge);
+                        evicted.push(candidate);
+                    }
+                    if projected > budget {
+                        self.stats.insert_refusals += 1;
+                        return Err(IndexError::AllPinned);
+                    }
+                    for &victim in &evicted {
+                        if self.remove_entry_indexed(victim).is_some() {
+                            self.stats.evictions += 1;
+                        }
                     }
                 }
             }
         }
-        if let Some(previous) = self.entries.remove(&id) {
-            self.used_tokens = self.used_tokens.saturating_sub(previous.tokens);
-        }
+        let _ = self.remove_entry_indexed(id);
         self.clock = self.clock.saturating_add(1).max(last_used.unwrap_or(0));
         self.next_seq = self.next_seq.saturating_add(1);
         let seq = self.next_seq;
+        let entry_last_used = last_used.unwrap_or(self.clock);
+        let first_key = (chain.domain(), chain.hashes()[0]);
+        self.by_first_block.entry(first_key).or_default().push(id);
+        if let Some(parent_id) = parent {
+            *self.child_counts.entry(parent_id).or_insert(0) += 1;
+        }
+        if self.budget_tokens.is_some() && !pinned {
+            self.lru_unpinned.insert((entry_last_used, seq, id));
+        }
         self.entries.insert(
             id,
             Entry {
                 chain,
                 tokens,
                 pages,
-                last_used: last_used.unwrap_or(self.clock),
+                last_used: entry_last_used,
                 seq,
                 pins: u32::from(pinned),
                 parent,
@@ -610,14 +650,56 @@ impl SessionIndex {
         if cap == 0 {
             return None;
         }
+        let domain = live.domain();
+        let live_hashes = live.hashes();
+        let candidates = self.by_first_block.get(&(domain, live_hashes[0]))?;
         let mut best: Option<(u64, usize, u64, u64, u32, usize)> = None;
-        for (id, entry) in &self.entries {
-            let matched = entry.chain.common_blocks(live).min(cap);
+        for &id in candidates {
+            let entry = &self.entries[&id];
+            let max_possible = entry.chain.blocks().min(cap);
+            if max_possible == 0 {
+                continue;
+            }
+            let entry_hashes = entry.chain.hashes();
+            if let Some((_, best_matched, best_used, best_seq, _, _)) = best {
+                if max_possible < best_matched {
+                    continue;
+                }
+                let tie_wins = (entry.last_used, entry.seq) > (best_used, best_seq);
+                if max_possible == best_matched && !tie_wins {
+                    continue;
+                }
+                // Cumulative SHA-256 chain hashes: a mismatch at `probe` proves
+                // `common_blocks <= probe` in a single 16-byte compare.
+                let probe = if tie_wins {
+                    best_matched - 1
+                } else {
+                    best_matched
+                };
+                if entry_hashes[probe] != live_hashes[probe] {
+                    continue;
+                }
+            }
+            let matched = if entry_hashes[max_possible - 1] == live_hashes[max_possible - 1] {
+                max_possible
+            } else {
+                let mut lo = 1usize;
+                let mut hi = max_possible - 1;
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1);
+                    if entry_hashes[mid] == live_hashes[mid] {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            };
             if matched == 0 {
                 continue;
             }
             let candidate = (
-                *id,
+                id,
                 matched,
                 entry.last_used,
                 entry.seq,
@@ -635,7 +717,12 @@ impl SessionIndex {
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
         if let Some(entry) = self.entries.get_mut(&id) {
+            let old_used = entry.last_used;
             entry.last_used = clock;
+            if self.budget_tokens.is_some() && entry.pins == 0 {
+                self.lru_unpinned.remove(&(old_used, entry.seq, id));
+                self.lru_unpinned.insert((clock, entry.seq, id));
+            }
         }
         self.stats.misses = self.stats.misses.saturating_sub(1);
         self.stats.hits += 1;
@@ -654,7 +741,12 @@ impl SessionIndex {
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
         if let Some(entry) = self.entries.get_mut(&id) {
+            let old_used = entry.last_used;
             entry.last_used = clock;
+            if self.budget_tokens.is_some() && entry.pins == 0 {
+                self.lru_unpinned.remove(&(old_used, entry.seq, id));
+                self.lru_unpinned.insert((clock, entry.seq, id));
+            }
             true
         } else {
             false
@@ -664,6 +756,9 @@ impl SessionIndex {
     /// Pin an entry so capacity eviction cannot take it.
     pub fn pin(&mut self, id: u64) -> bool {
         if let Some(entry) = self.entries.get_mut(&id) {
+            if entry.pins == 0 && self.budget_tokens.is_some() {
+                self.lru_unpinned.remove(&(entry.last_used, entry.seq, id));
+            }
             entry.pins = entry.pins.saturating_add(1);
             true
         } else {
@@ -674,7 +769,12 @@ impl SessionIndex {
     /// Release one pin. Returns whether the entry exists.
     pub fn unpin(&mut self, id: u64) -> bool {
         if let Some(entry) = self.entries.get_mut(&id) {
-            entry.pins = entry.pins.saturating_sub(1);
+            if entry.pins > 0 {
+                entry.pins -= 1;
+                if entry.pins == 0 && self.budget_tokens.is_some() {
+                    self.lru_unpinned.insert((entry.last_used, entry.seq, id));
+                }
+            }
             true
         } else {
             false
@@ -683,8 +783,7 @@ impl SessionIndex {
 
     /// Remove one entry. Returns the token charge that was released.
     pub fn remove(&mut self, id: u64) -> Option<usize> {
-        let removed = self.entries.remove(&id)?;
-        self.used_tokens = self.used_tokens.saturating_sub(removed.tokens);
+        let removed = self.remove_entry_indexed(id)?;
         Some(removed.tokens)
     }
 
@@ -692,6 +791,9 @@ impl SessionIndex {
     pub fn clear(&mut self) -> Vec<u64> {
         let ids = self.entries.keys().copied().collect();
         self.entries.clear();
+        self.lru_unpinned.clear();
+        self.by_first_block.clear();
+        self.child_counts.clear();
         self.used_tokens = 0;
         ids
     }
@@ -717,10 +819,7 @@ impl SessionIndex {
     /// Resident checkpoints that name `id` as their parent.
     #[must_use]
     pub fn children(&self, id: u64) -> usize {
-        self.entries
-            .values()
-            .filter(|entry| entry.parent == Some(id))
-            .count()
+        self.child_counts.get(&id).copied().unwrap_or(0)
     }
 
     /// The entry's LRU clock, if resident.
@@ -1118,18 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_defaults_on_and_parses_off_on() {
-        use clap::ValueEnum;
-        assert_eq!(Switch::default(), Switch::On);
-        assert!(Switch::On.is_on());
-        assert!(!Switch::Off.is_on());
-        assert_eq!(Switch::from_str("off", true).unwrap(), Switch::Off);
-        assert_eq!(Switch::from_str("on", true).unwrap(), Switch::On);
-        assert!(Switch::from_str("maybe", true).is_err());
-    }
-
-    #[test]
-    fn the_128_token_geometry_matches_the_ticket_l_134_analogue() {
+    fn the_128_token_geometry_matches_page_boundaries() {
         let mut index = SessionIndex::new(128, None);
         let entry = Arc::new(BlockChain::new(128, domain(1), &vec![5; 256]));
         index.insert(1, entry, 2, false).unwrap();
@@ -1139,5 +1227,181 @@ mod tests {
         assert_eq!(index.match_longest(&longer, 0).unwrap().tokens, 256);
         let one_page = BlockChain::new(128, domain(1), &vec![5; 200]);
         assert_eq!(index.match_longest(&one_page, 0).unwrap().tokens, 128);
+    }
+
+    #[test]
+    fn match_longest_cumulative_probe_matches_naive_oracle_across_tie_breaks() {
+        let block = 4usize;
+        let dom_a = domain(0xaa);
+        let dom_b = domain(0xbb);
+        let base: Vec<u32> = (0..32 * block as u32).collect();
+
+        // Build 36 chains across two domains with varied divergence depths and
+        // intentional exact duplicates to stress `(matched, last_used, seq)` ties.
+        let mut entries: Vec<(u64, Arc<BlockChain>, u32, u64)> = Vec::new();
+        for i in 0..36u64 {
+            let mut toks = base.clone();
+            let div_block = ((i as usize) * 5) % 32;
+            toks[div_block * block] = 0x1000 + (i as u32 / 3);
+            let dom = if i % 9 == 0 { dom_b } else { dom_a };
+            let len_blocks = 4 + ((i as usize) * 7) % 29;
+            toks.truncate(len_blocks * block);
+            let chain = Arc::new(BlockChain::new(block, dom, &toks));
+            entries.push((100 + i, chain, len_blocks as u32, (i * 13) % 11));
+        }
+
+        let mut index = SessionIndex::new(block, Some(100_000));
+        for (id, chain, pages, used) in &entries {
+            index
+                .insert_resident(*id, Arc::clone(chain), *pages, false, *used)
+                .unwrap();
+        }
+
+        // Verify binary-search `common_blocks` against linear scan on all pairs.
+        for (_, a, _, _) in &entries {
+            for (_, b, _, _) in &entries {
+                let linear = if a.block_tokens() != b.block_tokens() || a.domain() != b.domain() {
+                    0
+                } else {
+                    a.hashes()
+                        .iter()
+                        .zip(b.hashes())
+                        .take_while(|(l, r)| l == r)
+                        .count()
+                };
+                assert_eq!(a.common_blocks(b), linear);
+            }
+        }
+
+        // Query across varied divergence depths and suffix margins.
+        for q in 0..40usize {
+            let mut toks = base.clone();
+            let div = (q * 3) % 32;
+            toks[div * block] = 0x1000 + (q as u32 % 12);
+            if q % 2 == 1 {
+                toks.push(999_999);
+            }
+            let live = BlockChain::new(block, dom_a, &toks);
+            let margin = (q % 3) * block;
+            let cap = live.max_hit_blocks().saturating_sub(margin.div_ceil(block));
+
+            // Compute naive oracle using current index clocks/seqs before mutation.
+            let mut oracle: Option<(u64, usize, u64, u64, u32, usize)> = None;
+            for (id, entry) in &index.entries {
+                let matched = if entry.chain.domain() != live.domain() {
+                    0
+                } else {
+                    entry
+                        .chain
+                        .hashes()
+                        .iter()
+                        .zip(live.hashes())
+                        .take_while(|(l, r)| l == r)
+                        .count()
+                        .min(cap)
+                };
+                if matched == 0 {
+                    continue;
+                }
+                let cand = (
+                    *id,
+                    matched,
+                    entry.last_used,
+                    entry.seq,
+                    entry.pages,
+                    entry.tokens,
+                );
+                if oracle.is_none_or(|cur| (cand.1, cand.2, cand.3) > (cur.1, cur.2, cur.3)) {
+                    oracle = Some(cand);
+                }
+            }
+            let got = index.match_longest(&live, margin);
+            match (got, oracle) {
+                (Some(h), Some((id, blocks, _, _, pages, entry_tokens))) => {
+                    assert_eq!(
+                        (h.id, h.blocks, h.tokens, h.pages, h.entry_tokens),
+                        (id, blocks, blocks * block, pages, entry_tokens),
+                        "query {q} margin {margin}"
+                    );
+                }
+                (None, None) => {}
+                (g, o) => panic!("query {q} mismatch: got={g:?}, oracle={o:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_session_index_preserves_lru_pins_replace_and_child_counts() {
+        let dom = [0x22u8; 32];
+        let chain = |seed: u32, len: usize| {
+            let toks: Vec<u32> = (0..len as u32).map(|k| seed * 1000 + k).collect();
+            Arc::new(BlockChain::new(128, dom, &toks))
+        };
+        let mut idx = SessionIndex::new(128, Some(3 * 128));
+        assert!(idx
+            .insert(1, chain(1, 128), 2, false)
+            .unwrap()
+            .evicted
+            .is_empty());
+        assert!(idx
+            .insert(2, chain(2, 128), 2, false)
+            .unwrap()
+            .evicted
+            .is_empty());
+        assert!(idx
+            .insert(3, chain(3, 128), 2, false)
+            .unwrap()
+            .evicted
+            .is_empty());
+
+        // Pin id 1, touch id 2 -> id 3 becomes LRU unpinned victim.
+        assert!(idx.pin(1));
+        assert!(idx.touch(2));
+        let ins4 = idx.insert(4, chain(4, 128), 2, false).unwrap();
+        assert_eq!(ins4.evicted, vec![3]);
+        assert!(idx.entry_tokens(3).is_none());
+
+        // Pin 2 and 4 too -> AllPinned must leave index untouched.
+        assert!(idx.pin(2));
+        assert!(idx.pin(4));
+        assert_eq!(
+            idx.insert(5, chain(5, 128), 2, false),
+            Err(IndexError::AllPinned)
+        );
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.tokens_used(), 3 * 128);
+
+        // Replacing pinned id 1 with same-size chain succeeds without evicting 1.
+        let rep = idx.insert(1, chain(10, 128), 2, true).unwrap();
+        assert!(rep.evicted.is_empty());
+        // Old first block for seed 1 must no longer match; seed 10 must match.
+        let q_old = BlockChain::new(128, dom, &(0..130u32).map(|k| 1000 + k).collect::<Vec<_>>());
+        let q_new = BlockChain::new(
+            128,
+            dom,
+            &(0..130u32).map(|k| 10_000 + k).collect::<Vec<_>>(),
+        );
+        assert!(idx.match_longest(&q_old, 0).is_none());
+        assert_eq!(idx.match_longest(&q_new, 0).unwrap().id, 1);
+
+        // Unpin id 1 -> becomes evictable again.
+        assert!(idx.unpin(1));
+        let ins5 = idx.insert(5, chain(5, 128), 2, false).unwrap();
+        assert_eq!(ins5.evicted, vec![1]);
+
+        // Parent/children accounting via insert_resident_child, remove, and clear.
+        let mut tree = SessionIndex::new(128, None);
+        tree.insert_resident(10, chain(10, 128), 2, false, 1)
+            .unwrap();
+        tree.insert_resident_child(11, 10, chain(11, 128), 2, false, 2)
+            .unwrap();
+        tree.insert_resident_child(12, 10, chain(12, 128), 2, false, 3)
+            .unwrap();
+        assert_eq!(tree.children(10), 2);
+        assert_eq!(tree.remove(11), Some(128));
+        assert_eq!(tree.children(10), 1);
+        let cleared = tree.clear();
+        assert_eq!(cleared, vec![10, 12]);
+        assert_eq!(tree.children(10), 0);
     }
 }

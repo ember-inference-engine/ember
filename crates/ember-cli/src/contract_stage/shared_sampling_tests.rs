@@ -1,5 +1,8 @@
-//! Shared sampling inputs and mixed-setting refusal. Moved out of `contract_stage.rs` unchanged.
-use super::{shared_sampling_conflict, shared_sampling_inputs, BatchLane};
+//! Shared sampling inputs and mixed-setting refusal.
+use super::{
+    decode_binds_shared_sampling, shared_sampling_conflict, shared_sampling_inputs, BatchLane,
+    PackageContracts,
+};
 use ember_core::contract::ContractInput;
 use ember_core::stage::Sampling;
 use ember_core::GraphContract;
@@ -44,7 +47,7 @@ fn lane(temperature: f32, budget: u32) -> BatchLane {
 
 /// The store's own decode contracts bind none of the shared sampling sources -
 /// `sample_enabled`, pages and state rows are per lane - so a batch on them never
-/// trips the refusal. This is the shape every packager package declares today.
+/// trips the refusal. This is the shape every packaged package declares today.
 #[test]
 fn a_decode_graph_without_sampling_inputs_has_none() {
     let contract = graph(&[
@@ -102,4 +105,59 @@ fn agreeing_lanes_never_conflict() {
         shared_sampling_conflict(&contract, &[seeded, other_seed]).is_none(),
         "a differing seed must not conflict on a shared-sampling graph"
     );
+}
+
+fn package(graphs: Vec<GraphContract>) -> PackageContracts {
+    PackageContracts {
+        path: "synthetic.safetensors".into(),
+        model: ember_core::ModelContract {
+            version: 1,
+            vocabulary: 262_144,
+            vision: Default::default(),
+            cache: Default::default(),
+            frontend: Default::default(),
+            audio: None,
+            graphs,
+        },
+        frontend: Default::default(),
+        max_sequence_tokens: 2_048,
+        serving_page_tokens: 0,
+        serving_concurrency: 0,
+        serving_model_id: String::new(),
+        serving_snapshots: 0,
+        prefill_chunk_size: 0,
+    }
+}
+
+fn speculative(name: &str, inputs: &[(&str, u64)]) -> GraphContract {
+    GraphContract {
+        name: name.to_string(),
+        kind: 8,
+        ..graph(inputs)
+    }
+}
+
+#[test]
+fn a_speculative_only_package_answers_for_its_speculative_graphs() {
+    let per_lane = [("sample_enabled", 6), ("page_tables", 14)];
+    assert!(!decode_binds_shared_sampling(&package(vec![
+        speculative("speculativeBx1", &per_lane),
+        speculative("speculativeBx8", &per_lane),
+    ])));
+    assert!(
+        decode_binds_shared_sampling(&package(vec![
+            speculative("speculativeBx1", &per_lane),
+            speculative("speculativeBx8", &[("admission_parameters", 23)]),
+        ])),
+        "one speculative graph staging a shared block keeps the refusal"
+    );
+    assert!(
+        decode_binds_shared_sampling(&package(Vec::new())),
+        "a package with nothing to batch keeps the safe answer"
+    );
+    // A dense decode graph still decides, whatever the speculative graphs bind.
+    assert!(!decode_binds_shared_sampling(&package(vec![
+        graph(&per_lane),
+        speculative("speculativeBx8", &[("admission_parameters", 23)]),
+    ])));
 }

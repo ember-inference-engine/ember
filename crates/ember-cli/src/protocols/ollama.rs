@@ -36,8 +36,6 @@ impl OllamaShowRequest {
 
 /// The served identity and advertised metadata for Ollama discovery.
 ///
-/// `model_id` is the checkpoint identifier. This runtime has no served alias
-/// configuration, so the advertised `id` is always that identifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OllamaDiscovery {
     pub model_id: String,
@@ -204,10 +202,6 @@ impl OllamaGeneration {
                 &["keep_alive", "logprobs", "top_logprobs"],
             ),
         };
-        // `ember_test` is the serving contract's request-level test object
-        // the serving handler carries it
-        // from the original body onto this route's canonical body, so the wire
-        // parser admits it and the one boot gate decides.
         for key in object.keys() {
             if !["model", "stream", "options", "format", "ember_test"].contains(&key.as_str())
                 && !route_fields.contains(&key.as_str())
@@ -341,6 +335,72 @@ pub fn ollama_chat_chunk(model: &str, created_at: &str, content: &str) -> Value 
     body.insert("message".to_string(), ollama_message(content));
     body.insert("done".to_string(), json!(false));
     Value::Object(body)
+}
+
+/// Render one nonterminal `POST /api/generate` NDJSON line (including trailing
+/// `\n`) directly into `out`, preserving exact `preserve_order` key order
+/// without allocating intermediate `serde_json::Map` / `Value` objects.
+pub fn write_ollama_generate_chunk_into(
+    out: &mut Vec<u8>,
+    model: &str,
+    created_at: &str,
+    response: &str,
+) {
+    #[derive(serde::Serialize)]
+    struct OllamaGenerateChunk<'a> {
+        model: &'a str,
+        created_at: &'a str,
+        response: &'a str,
+        done: bool,
+    }
+    serde_json::to_writer(
+        &mut *out,
+        &OllamaGenerateChunk {
+            model,
+            created_at,
+            response,
+            done: false,
+        },
+    )
+    .expect("an Ollama generate chunk serialises into a byte buffer");
+    out.push(b'\n');
+}
+
+/// Render one nonterminal `POST /api/chat` NDJSON line (including trailing
+/// `\n`) directly into `out`, preserving exact `preserve_order` key order
+/// without allocating intermediate `serde_json::Map` / `Value` objects.
+pub fn write_ollama_chat_chunk_into(
+    out: &mut Vec<u8>,
+    model: &str,
+    created_at: &str,
+    content: &str,
+) {
+    #[derive(serde::Serialize)]
+    struct OllamaMessage<'a> {
+        role: &'static str,
+        content: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct OllamaChatChunk<'a> {
+        model: &'a str,
+        created_at: &'a str,
+        message: OllamaMessage<'a>,
+        done: bool,
+    }
+    serde_json::to_writer(
+        &mut *out,
+        &OllamaChatChunk {
+            model,
+            created_at,
+            message: OllamaMessage {
+                role: "assistant",
+                content,
+            },
+            done: false,
+        },
+    )
+    .expect("an Ollama chat chunk serialises into a byte buffer");
+    out.push(b'\n');
 }
 
 /// The terminal `POST /api/generate` NDJSON line.
@@ -689,11 +749,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 /// The sampling record `/v1/models` publishes under `flare`.
 ///
-/// `ranges` is `Some` only when the package declares a
-/// `DefaultSamplingParameters` record. Ember's generation-config/CLI fallback
-/// keeps a client value instead of pinning it, so publishing an all-null range
-/// block there would claim a pinning rule the server does not apply
-/// .
 pub struct SamplingCard {
     /// The eight scalar defaults; never carries the ranges.
     pub defaults: Value,
@@ -780,6 +835,11 @@ pub fn model_card(
         "root": id,
         "parent": Value::Null,
         "max_model_len": max_model_len,
+        // DeepSeek's model card names the same capacity `context_window`
+        // ("the total token capacity of the context window, counting both
+        // input and output tokens"); a DeepSeek-native client reads that
+        // spelling, so the card publishes both.
+        "context_window": max_model_len,
         "permission": [{
             "id": format!("modelperm-{created}-0"),
             "object": "model_permission",

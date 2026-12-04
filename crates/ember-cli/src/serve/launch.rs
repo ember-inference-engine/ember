@@ -20,41 +20,52 @@ impl Serving {
         let fingerprint = self
             .launch_fingerprint
             .unwrap_or_else(BatchFingerprint::unshaped);
+        let graph = self.gate_graph(graph);
         // SIM4: a CPU replay has no device launch, so the real launch gate is
         // the only execution. The hook records the ordered graph list and the
         // gate fails typed on any rank whose list diverges.
         #[cfg(test)]
         if self.s.session.is_none() {
             if let Some(result) = crate::serve::sim4::gate_launch(self, fingerprint, graph) {
+                if result.is_ok() {
+                    self.acct_gate();
+                }
                 return result;
             }
             anyhow::bail!("a gated launch reached a CPU replay without a SIM4 hook");
         }
-        // An event pair is armed around this launch only while a sampled dense
-        // step (`EMBER_STEP_TIMELINE`) or a profiled prefill rung
-        // (`EMBER_PROFILE_PREFILL`) is staging: `timeline_launch` is `None` on
-        // every other launch and on every boot with both unset, so the
-        // shipped path takes one branch and reads no clock. The driver
-        // records `begin` after the gate releases (so the rank wait is not
-        // inside the graph window) and `end` after the launch; the gate wait
-        // comes back as a host duration.
-        if let Some((begin, end)) = self.timeline_launch.get() {
-            let (gate_ns, events_ok) = self.s.cuda.graph_launch_shaped_observed(
-                exec,
-                self.stream,
-                graph,
-                fingerprint,
-                Some(begin),
-                Some(end),
-            )?;
-            self.timeline_gate_ns.set(gate_ns);
-            self.timeline_events_ok.set(events_ok);
-            Ok(())
+        // The event pair is armed on every CUDA launch for the always-on
+        // device/wall account; `timeline_launch` carries it, so this branch is
+        // taken on the shipped path too. A sampled dense step
+        // (`EMBER_STEP_TIMELINE`) or profiled prefill rung
+        // (`EMBER_PROFILE_PREFILL`) adds its own diagnostic record and reads
+        // the same pair. The driver records `begin` after the gate releases
+        // (so the rank wait is not inside the graph window) and `end` after
+        // the launch; the gate wait comes back as a host duration.
+        let launched = if let Some((begin, end)) = self.timeline_launch.get() {
+            self.s
+                .cuda
+                .graph_launch_shaped_observed(
+                    exec,
+                    self.stream,
+                    graph,
+                    fingerprint,
+                    Some(begin),
+                    Some(end),
+                )
+                .map(|(gate_ns, events_ok)| {
+                    self.timeline_gate_ns.set(gate_ns);
+                    self.timeline_events_ok.set(events_ok);
+                })
         } else {
             self.s
                 .cuda
                 .graph_launch_shaped(exec, self.stream, graph, fingerprint)
+        };
+        if launched.is_ok() {
+            self.acct_gate();
         }
+        launched
     }
 
     /// Test-only: raise one real SIGINT when the scripted ladder reaches
@@ -152,7 +163,9 @@ impl Serving {
         // A pooled lane that consumed its reserved page grows here, before the
         // cohort votes: a lane the pool cannot fund ends at length exactly like
         // an unpublished one, and its removal changes the voted launch shape.
+        let span = self.acct(RoundSpan::Pages);
         settled.extend(self.grow_decode_pages(live));
+        self.acct(RoundSpan::Vote);
         // The split changes the cohort and therefore the launch shape. Vote it
         // before the drain can prefetch a successor: the prefetch launches
         // under `launch_fingerprint`, and leaving the old N-lane value there
@@ -170,6 +183,7 @@ impl Serving {
                 return Err(error);
             }
         }
+        self.acct(span);
         let outcome = if let Some(inflight) = &self.dense_inflight {
             self.drain_prefetched_step(live, trace_step, inflight.slots.len())
         } else if live.is_empty() {
@@ -201,6 +215,7 @@ impl Serving {
         trace_step: i64,
         lanes: usize,
     ) -> Result<Vec<Live>> {
+        self.acct_taint();
         let timed = lanes > 0
             && ((self.mtp_calibration.is_some() && self.is_leader())
                 || crate::serve_log::trace_batch_enabled());
@@ -225,6 +240,9 @@ impl Serving {
     /// is that lane's normal end) and finishes with `stop`; every other lane
     /// gets the typed [`SamplingNoPublication`]. Neither aborts the cohort.
     pub(crate) fn settle_unpublished_decode_lanes(&self, live: &mut Vec<Live>) -> Vec<Live> {
+        if live.iter().all(|lane| lane.pending >= 0) {
+            return Vec::new();
+        }
         if !pending_sentinel_enabled()
             && !self
                 .load_plan()
@@ -265,19 +283,42 @@ impl Serving {
     /// `free_pages()` call sees them.
     pub(crate) fn evict_idle_prefixes_until(&mut self, want_free: usize) -> usize {
         let mut evicted = 0;
-        while self
-            .kv_pool
-            .as_ref()
-            .is_some_and(|pool| pool.free_pages() < want_free)
-        {
-            let Some(index) = idle_victim_index(&self.cached, self.cache_now_ms()) else {
+        let now_ms = self.cache_now_ms();
+        while let Some(free) = self.kv_pool.as_ref().map(PagePool::free_pages) {
+            let Some(need) = want_free.checked_sub(free).filter(|&n| n > 0) else {
                 break;
             };
-            let slot = self.cached[index].slot;
-            let removed = take_with_descendants(&mut self.cached, |entry| entry.slot == slot);
-            self.prefix_hook.evicted();
-            self.clear_released_entries(removed);
-            evicted += 1;
+            match take_idle_victims_for_pages(&mut self.cached, need, now_ms) {
+                Some(mut removed) => {
+                    if removed.is_empty() {
+                        break;
+                    }
+                    let count = removed.len();
+                    for _ in 0..count {
+                        self.prefix_hook.evicted();
+                    }
+                    self.note_reply_releases(&removed, "idle");
+                    // Copy the idle victims (and, for chains, their flattened
+                    // ancestors) before the leases return their pages.
+                    self.park_policy_victims(&mut removed);
+                    self.clear_released_entries_sequential_caused(removed, "idle");
+                    evicted += count;
+                }
+                None => {
+                    // Synthetic duplicate-slot fallback: keep exact single-victim semantics.
+                    let Some(index) = idle_victim_index(&self.cached, now_ms) else {
+                        break;
+                    };
+                    let slot = self.cached[index].slot;
+                    let mut removed =
+                        take_with_descendants(&mut self.cached, |entry| entry.slot == slot);
+                    self.prefix_hook.evicted();
+                    self.note_reply_releases(&removed, "idle");
+                    self.park_policy_victims(&mut removed);
+                    self.clear_released_entries_caused(removed, "idle");
+                    evicted += 1;
+                }
+            }
         }
         evicted
     }
@@ -294,17 +335,13 @@ impl Serving {
         // Unset (the default) changes nothing.
         static FORCED_WAVE_FAILURE: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
+        static FAIL_DECODE_WAVE_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if live.len() > 1
-            && std::env::var("EMBER_FAIL_DECODE_WAVE").is_ok()
+            && *FAIL_DECODE_WAVE_ENV.get_or_init(|| std::env::var("EMBER_FAIL_DECODE_WAVE").is_ok())
             && !FORCED_WAVE_FAILURE.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             anyhow::bail!("forced decode-step failure (EMBER_FAIL_DECODE_WAVE)");
         }
-        // The boundary's decode-step ordinal is a plan fact used by the
-        // stretch fallback below. Count this call before any branch, including
-        // the prefetch drain, so it stays the batch loop's `0..decode_steps`.
-        let step_index = self.stretch_step;
-        self.stretch_step = self.stretch_step.saturating_add(1);
         // A lookahead launch is already on the stream. Drain it before choosing
         // any other step: its lanes advanced one token and their rows must be
         // committed before the step votes or prices another shape.
@@ -344,7 +381,10 @@ impl Serving {
                 self.wide_round = None;
                 return self.decode_queued_step(live, trace_step);
             }
-            self.discard_queued_round();
+            // The round is drained unread and closes no cycle: the next
+            // completion wait would span two boundaries (round_account.rs).
+            self.acct_taint();
+            self.discard_queued_round("boundary_mismatch");
         }
         // A boundary that reported joiners or a retirement cannot know the
         // decode set its step will launch. The world plan says so with one
@@ -353,50 +393,57 @@ impl Serving {
         // decode launch. The fallback installs its cover/prefetch/wide
         // decision for the actual lanes, so the vote and the Cover executor
         // below read the real rows.
-        //
-        // A stretch boundary's carried partition is consumed by its first
-        // decode step. Every later step enters one fresh world round instead
-        // of a rank-local guard; `stretch_steps` and the step ordinal are plan
-        // facts, not live-set samples. Steps run in order on every rank, so
-        // the board key is collective.
-        let stretch_steps = self.stretch_steps.max(1);
         if self.fallback_round {
             self.fallback_round = false;
             let step = self.current_plan.as_ref().map_or(0, |plan| plan.step);
             self.submit_fallback_plan(live, step)?;
-        } else if self
-            .current_plan
-            .as_ref()
-            .is_some_and(|plan| plan.masked_decode)
-            && stretch_steps > 1
-            && step_index > 0
-        {
-            let step = self.current_plan.as_ref().map_or(0, |plan| plan.step);
-            self.submit_fallback_plan(live, step)?;
         }
+        self.acct(RoundSpan::StageAgree);
         #[cfg(test)]
         crate::serve::sim4::before_decode_agreement(self, live);
-        let pipeline = wave_runs_spec(live) && self.spec_pipeline_refusal(live).is_none();
+        let spec_step = wave_runs_spec(live);
+        let pipeline_refusal = spec_step
+            .then(|| self.spec_pipeline_refusal(live))
+            .flatten();
+        let pipeline = spec_step && pipeline_refusal.is_none();
+        #[cfg(test)]
+        let pipeline = spec_step && crate::serve::sim4::pipeline_intent(pipeline);
+        self.spec_queue.pipeline_refusal = pipeline_refusal;
         // The live set can shrink (a lane finished) or grow (continuous
         // admission) between steps. Vote the new lane count and launch plan
         // before any launch of this step, so a rank whose set diverged fails
         // typed at the gate instead of launching a different number of graphs.
         let fingerprint = self.wave_fingerprint(live)?;
         let degraded = self.agree_decode_before_staging(live, trace_step, fingerprint, pipeline)?;
+        self.acct(RoundSpan::Vote);
         if self.launch_fingerprint != Some(fingerprint) {
             self.vote_wave(fingerprint)?;
             self.launch_fingerprint = Some(fingerprint);
         }
-        if degraded {
+        self.acct(RoundSpan::Prelude);
+        if let Some(reason) = degraded {
+            // Every rank stamps its lanes: the request record is published by
+            // whichever rank answers the request, and the reason is the
+            // world's verdict, the same on each.
+            for lane in live.iter_mut() {
+                lane.per_request.note_gate_degrade(reason);
+            }
             // Do not launch a successor priced for the discarded state.
             let done = self.decode_dense_wave(live, trace_step, false)?;
             if self.is_leader() {
-                record_gate_degrade(&mut self.metrics);
+                record_gate_degrade(&mut self.metrics, reason);
             }
             return Ok(done);
         }
         #[cfg(test)]
         if self.scripted.is_some() && crate::serve::sim4::active() {
+            // A carried speculative plan (wide, legacy or lone-lane) is the
+            // production host decision; the SIM4 executor commits it through
+            // the same mtp_batch transaction with a scripted completion table.
+            // A dense step falls through to the existing scripted dense path.
+            if let Some(result) = crate::serve::sim4::decode_spec_replay(self, live, trace_step) {
+                return result;
+            }
             return self.decode_replay_step(live, trace_step);
         }
         // Consume the agreed partition once. The executor checks its live
@@ -422,11 +469,6 @@ impl Serving {
                 live.len()
             );
         }
-        // A lone sidecar lane keeps its arm [::wave_runs_spec], comment
-        // 27049); under the mask its round is the plan's `spec_round`, never a
-        // rank-local re-price. Every multi-lane decision above came from the
-        // world plan: the leader's complete wide partition or its `< 8`-lane
-        // legacy round. A follower never re-runs `cohort_step`.
         if wave_runs_spec(live) {
             // Under the mask every lone-lane speculative launch is the round
             // the plan named. No carried round means the leader had no legal
@@ -491,10 +533,25 @@ impl Serving {
             }
             let timed = host_trace::armed() || self.step_log.is_some();
             let started = timed.then(std::time::Instant::now);
-            let graph = self.dense_step_graph(group.len(), Some(group.len()))?;
+            // A failure anywhere below must put the whole cohort back in
+            // `live`: the wave abort (`decode_or_abandon` -> `abandon_wave`) is
+            // what answers every client and returns its page lease, prefix
+            // ticket and snapshot reservation. Returning through `?` with the
+            // wave still moved out dropped the lanes unanswered and leaked
+            // their admissions. `decode_dense_fanout` restores the same way.
+            let graph = match self.dense_step_graph(group.len(), Some(group.len())) {
+                Ok(graph) => graph,
+                Err(error) => {
+                    restore_replay_group(&mut slots, &indices, group, done, live);
+                    return Err(error);
+                }
+            };
             let plan_us = started.map_or(0u64, |t| t.elapsed().as_micros() as u64);
             let t_gate = timed.then(std::time::Instant::now);
-            self.launch(0, &graph)?;
+            if let Err(error) = self.launch(0, &graph) {
+                restore_replay_group(&mut slots, &indices, group, done, live);
+                return Err(error);
+            }
             let gate_us = t_gate.map_or(0u64, |t| t.elapsed().as_micros() as u64);
             let t_sync = timed.then(std::time::Instant::now);
             crate::serve::sim4::sleep_decode(group.len());
@@ -514,8 +571,15 @@ impl Serving {
             let launched_lanes = group.len();
             host_trace::begin_publication();
             let t_commit = timed.then(std::time::Instant::now);
-            let finished =
-                self.commit_dense_publications(&mut group, &sampled, &terminal, None, &commit)?;
+            let finished = match self
+                .commit_dense_publications(&mut group, &sampled, &terminal, None, &commit)
+            {
+                Ok(finished) => finished,
+                Err(error) => {
+                    restore_replay_group(&mut slots, &indices, group, done, live);
+                    return Err(error);
+                }
+            };
             let commit_us = t_commit.map_or(0u64, |t| t.elapsed().as_micros() as u64);
             let (publication_us, sink_us) = host_trace::publication_totals();
             let sample = host_trace::RoundSample {
@@ -546,6 +610,7 @@ impl Serving {
                         read_us: sample.read_us,
                         commit_us: sample.commit_us,
                         total_us: 0,
+                        ..crate::profile::StepRec::default()
                     }
                     .close(),
                 );
@@ -576,12 +641,26 @@ impl Serving {
         elapsed_us: u64,
         launch_kind: Option<crate::mtp_serve::RoundKind>,
     ) {
-        self.metrics
-            .decode_lanes
-            .observe(lanes as f64, &DECODE_LANE_BUCKETS);
-        self.metrics.decode_step_lanes = lanes as u64;
+        // A dense step is one round that commits one token per lane, so the
+        // same width/output pair a speculative round records applies.
+        record_decode_round(&mut self.metrics, lanes, lanes, elapsed_us);
         let wave = self.current_plan.as_ref().map_or(0, |plan| plan.generation);
         crate::serve_log::trace_dense_step(self.rank, wave, trace_step, lanes, elapsed_us);
+        if lanes > 0 {
+            let applied_kind = launch_kind.unwrap_or(crate::mtp_serve::RoundKind::Steady);
+            crate::serve::mtp::executor_ledger::cost_sample(
+                "dense",
+                None,
+                u64::try_from(trace_step).ok(),
+                lanes,
+                lanes,
+                0,
+                0,
+                elapsed_us,
+                applied_kind,
+                self.is_leader() && (launch_kind.is_some() || self.mtp_calibration.is_some()),
+            );
+        }
         if lanes > 0 && self.is_leader() {
             let kind = match launch_kind {
                 Some(kind) => kind,
@@ -599,7 +678,7 @@ impl Serving {
     /// advanced here, and the launch's end event is retired for the next
     /// step's idle gap. The event pair is read after the drain's wait, so both
     /// events have completed. A launch whose events were never armed (the
-    /// switch off takes the `take()` and returns; that is the whole off-cost
+    /// switch off) takes the `take()` and returns; that is the whole off-cost
     /// on the drain path.
     ///
     /// The width is `inflight.slots.len()`, the launch's own row set, not the
@@ -643,10 +722,31 @@ impl Serving {
             }
             return;
         }
+        // The always-on account reads this launch's window before the sampled
+        // timeline's branches move the retired end. A launch whose start was
+        // never recorded (a synthetic in-flight record) is not a round sample;
+        // the device window is still worth exporting.
+        if let Some((device_us, wait_us)) = self.read_device_window(&begin, &end) {
+            let wall_us = self
+                .take_dense_launch_started(inflight.sequence)
+                .map_or(0, |started| {
+                    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+                });
+            let lanes = if self.round_lanes == 0 {
+                inflight.slots.len()
+            } else {
+                self.round_lanes
+            };
+            self.record_round_perf(lanes, Shape::Dense, wall_us, device_us, wait_us);
+        }
         let Some(step) = sampled else {
             // Unsampled steps pay no elapsed query; they only hand their end
-            // event to the next sampled step's idle gap.
-            self.retired_timeline_end = Some(end);
+            // event to the next sampled step's idle gap. `read_device_window`
+            // has already finished reading the previous `retired_timeline_end`.
+            if let Some(prev) = self.retired_timeline_end.replace(end) {
+                self.retire_event(prev);
+            }
+            self.retire_event(begin);
             return;
         };
         let Some(launch_ns) = end.elapsed_since(&begin) else {
@@ -674,7 +774,10 @@ impl Serving {
                 .as_ref()
                 .and_then(|previous| begin.elapsed_since(previous))
         };
-        self.retired_timeline_end = Some(end);
+        if let Some(prev) = self.retired_timeline_end.replace(end) {
+            self.retire_event(prev);
+        }
+        self.retire_event(begin);
         let sample = crate::step_timeline::StepSample {
             step,
             lanes: inflight.slots.len(),
@@ -684,10 +787,181 @@ impl Serving {
             idle_ns,
             gate_ns,
         };
-        if let Some(switch) = self.step_timeline.as_mut() {
-            switch.write(&sample);
-        }
         record_step_sample(&mut self.metrics, &sample);
+    }
+
+    /// Arm the launch's event pair for the always-on device/wall account and,
+    /// when enabled, the step profile and sampled step timeline. The pair is
+    /// leased from the speculative timing pool, which reuses a completed
+    /// round's handles. `None` only when an event cannot be leased or created;
+    /// an observation that cannot be taken never fails the round.
+    ///
+    /// `Serving::launch` reads the pair through `timeline_launch`: the begin
+    /// event is recorded after the world gate releases, so the window is the
+    /// graph's own execution and the gate wait comes back separately.
+    pub(crate) fn arm_spec_launch_events(&mut self) -> Option<(DenseEvent, DenseEvent)> {
+        self.timeline_gate_ns.set(0);
+        self.timeline_events_ok.set(false);
+        let pool = self.spec_timeline_pool()?;
+        let begin = DenseEvent::new_pooled(self.s.cuda.clone(), pool.clone()).ok()?;
+        let end = DenseEvent::new_pooled(self.s.cuda.clone(), pool).ok()?;
+        self.timeline_launch
+            .set(Some((begin.handle(), end.handle())));
+        Some((begin, end))
+    }
+
+    /// The speculative launch bracket's pool, allocated on the first arm. A
+    /// CPU replay has no device event to create, so it arms nothing.
+    fn spec_timeline_pool(&mut self) -> Option<Rc<TimelineEventPool>> {
+        self.s.session.as_ref()?;
+        if self.spec_timeline_event_pool.is_none() {
+            self.spec_timeline_event_pool = Some(TimelineEventPool::new(self.s.cuda.clone()));
+        }
+        self.spec_timeline_event_pool.clone()
+    }
+
+    /// Whether a diagnostic wants the post-wait wake probe. The event pair is
+    /// always armed for the device/wall account, but the probe records a third
+    /// event and spins up to 1 ms; a shipped boot must not pay it.
+    pub(crate) fn wants_wake_probe(&self) -> bool {
+        self.step_log.is_some() || self.step_timeline.is_some()
+    }
+
+    /// Read the host's reaction lag off the device clock after a completion
+    /// wait returned: record a fresh event on the stream the wait drained (the
+    /// readback stream when `behind`, a successor already queued; otherwise
+    /// the serving stream) and measure the launch's `end` event to that wake.
+    ///
+    /// `end` is timing-enabled and retires when the graph completes, so the
+    /// window is the wait's overshoot plus the host work this round did between
+    /// the launch and the wait that outlasted the graph (and, for a queued
+    /// successor, the completion copy the wait is ordered behind). The stream
+    /// is already drained, so the wake lands within microseconds; the bounded
+    /// spin only covers a driver that has not retired the record yet. A CPU
+    /// replay, an unarmed or unrecorded pair, a failed wait, a
+    /// create/record/query failure and a bound overrun all answer `None`: an
+    /// observation that cannot be taken never fails the round.
+    pub(crate) fn wake_after_wait(
+        &self,
+        events: Option<&(DenseEvent, DenseEvent)>,
+        events_ok: bool,
+        behind: bool,
+    ) -> Option<u64> {
+        let (_, end) = events?;
+        if !events_ok || self.s.session.is_none() {
+            return None;
+        }
+        let stream = if behind {
+            self.readback_stream
+        } else {
+            self.stream
+        };
+        let wake = DenseEvent::new(self.s.cuda.clone()).ok()?;
+        wake.record(stream).ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1);
+        loop {
+            match wake.query() {
+                Ok(true) => break,
+                Ok(false) if std::time::Instant::now() < deadline => std::hint::spin_loop(),
+                _ => return None,
+            }
+        }
+        Some(wake.elapsed_since(end)? / 1_000)
+    }
+
+    /// Close one speculative launch's sampled window into the step timeline
+    /// and the always-on device/wall account.
+    ///
+    /// The grouped round and the staged single-lane round both call this after
+    /// their sync with the pair `arm_spec_launch_events` returned. The device
+    /// window and the previous end are read before the timeline's own branches,
+    /// so the always-on sample exists with `EMBER_STEP_TIMELINE` off. The
+    /// caller prices the round's host span at the commit through
+    /// [`Self::record_pending_perf`].
+    pub(crate) fn close_spec_timeline(
+        &mut self,
+        begin: DenseEvent,
+        end: DenseEvent,
+        gate_ns: u64,
+        events_ok: bool,
+        lanes: usize,
+        shape: Shape,
+    ) {
+        // The window is read before the retired end is replaced: the wait
+        // endpoint is the previous round's retired end. Recycle is gated on a
+        // readable window so a pair whose elapsed query failed is destroyed
+        // rather than handed to the next launch.
+        let window = if events_ok {
+            self.read_device_window(&begin, &end)
+        } else {
+            None
+        };
+        if let Some((device_us, wait_us)) = window {
+            self.note_pending_perf(shape, lanes, device_us, wait_us);
+        }
+        let sampled = self
+            .step_timeline
+            .as_mut()
+            .and_then(|switch| switch.next_step());
+        if !events_ok {
+            self.retired_timeline_end = None;
+            if let Some(switch) = self.step_timeline.as_mut() {
+                switch.note_event_error();
+                switch
+                    .gap_flag()
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return;
+        }
+        let Some(step) = sampled else {
+            self.retire_spec_timeline(begin, end, window.is_some());
+            return;
+        };
+        let Some(device_ns) = end.elapsed_since(&begin) else {
+            self.retired_timeline_end = None;
+            if let Some(switch) = self.step_timeline.as_ref() {
+                switch
+                    .gap_flag()
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return;
+        };
+        let gap = self.step_timeline.as_ref().is_some_and(|switch| {
+            switch
+                .gap_flag()
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+        });
+        let idle_ns = if gap {
+            None
+        } else {
+            self.retired_timeline_end
+                .as_ref()
+                .and_then(|previous| begin.elapsed_since(previous))
+        };
+        self.retire_spec_timeline(begin, end, window.is_some());
+        let sample = crate::step_timeline::StepSample {
+            step,
+            lanes,
+            device_ns,
+            idle_ns,
+            gate_ns,
+        };
+        record_step_sample(&mut self.metrics, &sample);
+    }
+
+    /// Retire a speculative round's end event and, when `recycle` proves the
+    /// round's wait and elapsed reads completed, return the begin and the
+    /// previous end to the timing pool. On the fail-closed arm both are
+    /// destroyed; the end still becomes the next wait's endpoint.
+    fn retire_spec_timeline(&mut self, mut begin: DenseEvent, end: DenseEvent, recycle: bool) {
+        let mut previous = self.retired_timeline_end.take();
+        self.retired_timeline_end = Some(end);
+        if recycle {
+            begin.recycle();
+            if let Some(previous) = previous.as_mut() {
+                previous.recycle();
+            }
+        }
     }
 
     /// Run this step's dense work under the configured wave scheduler.
@@ -704,6 +978,13 @@ impl Serving {
         trace_step: i64,
         lookahead: bool,
     ) -> Result<Vec<Live>> {
+        // A package with no dense decode graphs steps these lanes on the
+        // speculative catalog at width one.
+        if !self.dense_decode {
+            let reason = self.wave_cover_reason(live);
+            self.note_cover_reason(reason);
+            return self.decode_width_one_cover(live, trace_step);
+        }
         #[cfg(test)]
         if self.scripted.is_some() && crate::serve::sim4::active() {
             return self.decode_replay_step(live, trace_step);
@@ -724,6 +1005,10 @@ impl Serving {
         live: &mut Vec<Live>,
         trace_step: i64,
     ) -> Result<Vec<Live>> {
+        if !self.dense_decode {
+            self.note_cover_reason("dense_group");
+            return self.decode_width_one_cover(live, trace_step);
+        }
         self.decode_dense_wave_with(live, trace_step, false, true)
     }
 
@@ -736,8 +1021,11 @@ impl Serving {
     ) -> Result<Vec<Live>> {
         // A dense step is device work between two speculative rounds: the next
         // round inherits no device-idle window across it, so neither end of
-        // that gap may be priced as one.
+        // that gap may be priced as one. Reset only the speculative cache so
+        // consecutive dense decode steps keep their own `DenseResident` shadow.
+        self.wave_resident.invalidate_for_dense();
         self.spec_ready_at = None;
+        self.acct_taint();
         // Time the whole dense step for the dense-fallback policy. A failed
         // step is not a cost sample; an empty wave has no rate.
         let lanes = live.len();
@@ -751,13 +1039,6 @@ impl Serving {
             let kind = crate::mtp_serve::RoundKind::from_builds(
                 self.graph_builds.saturating_sub(builds_before),
             );
-            // A subgroup's non-lookahead launch and a prefetched drain's
-            // residual wait are not whole-wave dense prices.
-            if !local_cover && lanes >= super::mtp::COHORT_PLAN_MIN_LANES && self.is_leader() {
-                if let Some(online) = &mut self.online_wide {
-                    online.observe_dense(lanes, elapsed, kind);
-                }
-            }
             self.observe_dense_step(lanes, trace_step, elapsed, Some(kind));
         }
         result
@@ -770,6 +1051,9 @@ impl Serving {
         lookahead: bool,
         local_cover: bool,
     ) -> Result<Vec<Live>> {
+        // A deferred speculative publication is made before the dense arm
+        // demotes the sidecar it reads and appends dense tokens to `out`.
+        self.settle_owed_publications(live)?;
         // A dense step is device work between two speculative rounds; its
         // fence (if any) is counted separately from a speculative round's.
         self.spec_boundary_waits = SpecBoundaryWaits::default();
@@ -952,6 +1236,7 @@ impl Serving {
     ) -> Result<Vec<Live>> {
         // The world round's record starts before the step can move or finish a
         // lane; its per-lane rows are filled by the commit seams below.
+        self.acct(RoundSpan::Ready);
         self.begin_world_round(live, trace_step);
         // A step that follows a boundary plan can take a decode launch (and,
         // on a prefetched stream, a drain) before the next boundary. Publish
@@ -959,6 +1244,7 @@ impl Serving {
         // report must not read the launch as a dead rank.
         self.note_plan_progress();
         let outcome = self.decode_step(live, trace_step);
+        self.acct(RoundSpan::Settle);
         // The line closes before the failure fences: they drain a launch the
         // failed step left on the stream, which is not this round's span.
         self.finish_world_round(outcome.is_ok());
@@ -971,7 +1257,10 @@ impl Serving {
                 // aborted).
                 self.fence_all_inflight();
                 if !shutdown::requested() {
-                    if let Err(sync) = self.sync_serving_stream() {
+                    if let Err(sync) = self.sync_serving_stream_at(
+                        "launch fence drain",
+                        super::stall::RoundShape::default(),
+                    ) {
                         serve_err!(
                             "[  warn  ] decode abort could not drain the serving stream: \
                              {sync:#}"
@@ -992,32 +1281,23 @@ impl Serving {
 impl Serving {
     /// The page count a live lane's next launch can touch.
     ///
-    /// A dense lane keeps the pre- horizon exactly
-    /// (`ids.len() + steps + 1`): it publishes at most one token per step, so
-    /// `steps` already names the position of the token the next launch writes.
-    /// (`generated` runs one ahead of `steps` in production because the
-    /// admission token is committed during prefill; funding it too takes one
-    /// extra page per dense lane and stops `pooled_lane_grows_page` refusing
-    /// the successor prefetch at a page boundary.)
-    ///
     /// A speculative lane needs both terms. `steps` advances once per **round**
     /// while one round commits up to the catalogue width, so only `generated`
     /// names the committed token position; `reserved` is the width the next
     /// launch may occupy past it: the catalogue's widest captured round
     /// (`max_width`, drafts included). Funding only `steps + 1` left the round's
     /// page-table tail `-1`, which the device reads as page 0 or refuses
-    /// . The draft view adds no second term: `draft_page_tables` is
+    ///. The draft view adds no second term: `draft_page_tables` is
     /// this same id list at `page_offset = 1`.
     pub(crate) fn lane_pages_needed(&self, lane: &Live) -> usize {
         self.lane_pages_needed_for(lane, 1)
     }
 
-    /// [`Self::lane_pages_needed`] for a decode stretch of `steps` steps.
+    /// [`Self::lane_pages_needed`] for a horizon of `steps` decode steps.
     ///
-    /// The boundary funds the whole stretch when a share is set. A dense lane
-    /// advances one token per step; a speculative lane may advance its
-    /// catalogue width per round, the same `reserved` term the single-step
-    /// horizon uses. A stretch of one is the pre-change horizon exactly.
+    /// A dense lane advances one token per step; a speculative lane may advance
+    /// its catalogue width per round, the same `reserved` term the single-step
+    /// horizon uses. The lone-lane successor pre-fund uses a two-step horizon.
     pub(crate) fn lane_pages_needed_for(&self, lane: &Live, steps: u64) -> usize {
         let committed = lane_committed(lane);
         let reserved = if lane.mtp.is_some() {
@@ -1039,10 +1319,6 @@ impl Serving {
     }
 
     /// Whether the package declares the sampler's `-1` publication sentinel.
-    ///
-    /// Growth funds the lanes [`Self::stretch_lane_fundable`] keeps and the
-    /// stretch guard counts the same lanes. Both ask this one probe, so the
-    /// two filters cannot disagree about a lane whose sampler settled.
     pub(crate) fn pending_sentinel_declared(&self) -> bool {
         self.load_plan()
             .buffers
@@ -1050,48 +1326,18 @@ impl Serving {
             .any(|buffer| buffer.name == "request_pending_token")
     }
 
-    /// Whether planned growth funds this lane and the stretch guard counts it.
+    /// Whether planned decode page growth funds this lane.
     ///
     /// A lane the plan will retire for a client event or a local failure, and
     /// a lane whose sampler left the `-1` sentinel, does not decode this
-    /// boundary. Growth skips it; the stretch guard must skip it too, or its
-    /// page horizon could cut the stretch on one rank only.
-    pub(crate) fn stretch_lane_fundable(lane: &Live, settled_sentinel: bool) -> bool {
-        if lane.pool_lease.is_none()
-            || lane.done
-            || lane.stopped
-            || lane.gone
-            || lane.failure.is_some()
-        {
+    /// boundary. A client-gone lane is done, except one a pending window plan
+    /// holds ([`Self::hold_window_hangup`]): that lane may still launch with
+    /// its peers at this boundary, so it is funded exactly as they fund it.
+    pub(crate) fn decode_lane_fundable(lane: &Live, settled_sentinel: bool) -> bool {
+        if lane.pool_lease.is_none() || lane.done || lane.stopped || lane.failure.is_some() {
             return false;
         }
         !(settled_sentinel && lane.pending < 0)
-    }
-
-    /// Whether this boundary's stretch treats `pending == -1` as a settle.
-    ///
-    /// One step runs no stretch, and a boot without a pool cannot grow a page
-    /// inside it, so neither needs the probe. Otherwise this is the package
-    /// question growth asks ([`Self::pending_sentinel_declared`]); sharing it
-    /// keeps the two lane filters from drifting.
-    pub(crate) fn stretch_settled_sentinel(&self, decode_steps: u64) -> bool {
-        decode_steps > 1 && self.kv_pool.is_some() && self.pending_sentinel_declared()
-    }
-
-    /// Whether the stretch may run another step on this rank.
-    ///
-    /// The boundary funded `planned_stretch_steps(joining)`, the upper bound
-    /// the plan's `decode_steps` never exceeds, for every lane planned growth
-    /// counts. A lane that needs a page beyond that horizon (one adopted after
-    /// the growth) must not reach [`Self::grow_decode_pages`], which cannot
-    /// evict an idle prefix and ends a lane locally: the stretch stops before
-    /// that step and the next boundary plans the growth.
-    pub(crate) fn stretch_step_funded(&self, lives: &[Live], settled_sentinel: bool) -> bool {
-        self.kv_pool.is_none()
-            || !lives
-                .iter()
-                .filter(|lane| Self::stretch_lane_fundable(lane, settled_sentinel))
-                .any(|lane| self.lane_pages_needed(lane) > lane.pages.len())
     }
 
     /// Grow every pooled lane whose next token crossed a page boundary.
@@ -1175,55 +1421,32 @@ impl Serving {
         ended
     }
 
-    /// One-step planned growth, the pre-change horizon. Production's boundary
-    /// growth is [`Self::grow_planned_stretch_pages`].
-    #[cfg(test)]
-    pub(crate) fn grow_planned_decode_pages(
-        &mut self,
-        live: &mut [Live],
-    ) -> std::collections::BTreeSet<i64> {
-        self.grow_planned_decode_pages_for(live, 1)
-    }
-
-    /// Fund the whole decode stretch a continuous boundary's share may run.
-    ///
-    /// A share runs `K` decode steps before the next boundary, and each step
-    /// can cross a page. Growing only the next token at the boundary left the
-    /// stretch's later steps to [`Self::grow_decode_pages`], which cannot evict
-    /// an idle prefix (the driver moves `cached` out) and ends a lane locally
-    /// on a refused lease instead of the plan's world-wide `PoolExhausted`.
-    /// This funds `K` steps up front, so the stretch's growth is the same
-    /// world decision every boundary already makes. `K` here is an upper bound:
-    /// the smallest seed step (one row) with the widest rung every joining
-    /// lane may launch, capped at two seconds. The plan's own `decode_steps`
-    /// is never larger, and the loop breaks before a step the funded horizon
-    /// does not cover. A boundary whose only decoding lane is speculative
-    /// plans one step, so that boundary uses only the first of the `K` steps
-    /// this growth funds; the bound stays arm-blind because the plan does not
-    /// exist yet.
-    pub(crate) fn grow_planned_stretch_pages(
-        &mut self,
-        live: &mut [Live],
-        joining: usize,
-    ) -> std::collections::BTreeSet<i64> {
-        let stretch = self.planned_stretch_steps(joining);
-        self.grow_planned_decode_pages_for(live, stretch)
-    }
-
-    /// The upper bound on this boundary's decode steps under the share.
-    ///
-    /// The plan may be smaller: a boundary whose only decoding lane is on the
-    /// speculative arm carries one step, because the round's graph and length
-    /// are the leader-only width controller's and a stretch step could not be
-    /// world-planned.
-    pub(crate) fn planned_stretch_steps(&self, joining: usize) -> u64 {
-        let share = crate::decode_share::decode_share_ppm();
-        if share.is_none() || joining == 0 {
-            return 1;
+    /// Lease `missing` fresh pages into `lane`'s growable pool lease and
+    /// extend the frame's page row by the appended suffix. The ordinary
+    /// boundary growth and the lone C1 successor pre-fund share this path, so
+    /// the page hygiene exists once. `false` means the pool refused the lease
+    /// or the append failed; the caller decides whether that retires the lane.
+    pub(crate) fn grow_pooled_lane_lease(&mut self, lane: &mut Live, missing: usize) -> bool {
+        let slot = lane.slot;
+        let Some(pool) = self.kv_pool.as_ref() else {
+            return false;
+        };
+        let Ok(mut lease) = pool.lease(missing) else {
+            return false;
+        };
+        self.clear_lease_pages(&mut lease);
+        let Some(owner) = lane.pool_lease.as_mut() else {
+            return false;
+        };
+        // A restored prefix can be in the frame row but owned by another lease.
+        let before = owner.len();
+        if let Err(error) = owner.append(&mut lease) {
+            serve_err!("[  warn  ] KV pool. lane slot {slot} could not grow its lease: {error}");
+            return false;
         }
-        let rung = crate::continuous::prefill_launch_cost_us(self.admission_prefill_chunk)
-            .saturating_mul(u64::try_from(joining).unwrap_or(u64::MAX));
-        crate::decode_share::steps_for_rung(rung, crate::decode_cover::seed_step_us(1), share)
+        lane.pages
+            .extend(owner.pages()[before..].iter().map(|&page| page as i32));
+        true
     }
 
     /// Lease the pages every live pooled lane needs before the step plan.
@@ -1242,23 +1465,9 @@ impl Serving {
     /// sentinel), and lanes the plan will retire for a client event or a local
     /// failure, are skipped: growing them would evict idle prefixes no launch
     /// needs.
-    ///
-    /// The target is `lane_pages_needed_for(lane, stretch)`: the prompt plus
-    /// the committed position plus the width each of `stretch` launches may
-    /// occupy. A dense lane occupies one token per step and keeps its pre-
-    /// horizon; a speculative lane reserves the catalogue's widest captured
-    /// round per step, because `steps` counts rounds while one round commits up
-    /// to `max_width` tokens. `stretch` is 1 for
-    /// the pre-change caller and `planned_stretch_steps` for a share boundary.
-    /// The dense successor prefetch is still funded by refusal instead:
-    /// `dense_lookahead_refusal` keeps the serial order at the boundary whose
-    /// successor would need a page this hook has not grown
-    /// (`pooled_lane_grows_page`), so no launch stages a short row and this
-    /// hook does not have to grow a page early.
-    pub(crate) fn grow_planned_decode_pages_for(
+    pub(crate) fn grow_planned_decode_pages(
         &mut self,
         live: &mut [Live],
-        stretch: u64,
     ) -> std::collections::BTreeSet<i64> {
         let mut exhausted = std::collections::BTreeSet::new();
         if self.kv_pool.is_none() {
@@ -1273,10 +1482,10 @@ impl Serving {
         let settled_sentinel = self.pending_sentinel_declared();
         let mut needs: Vec<(usize, usize)> = Vec::new();
         for (index, lane) in live.iter().enumerate() {
-            if !Self::stretch_lane_fundable(lane, settled_sentinel) {
+            if !Self::decode_lane_fundable(lane, settled_sentinel) {
                 continue;
             }
-            let target = self.lane_pages_needed_for(lane, stretch);
+            let target = self.lane_pages_needed(lane);
             let missing = target.saturating_sub(lane.pages.len());
             if missing > 0 {
                 needs.push((index, missing));
@@ -1296,33 +1505,8 @@ impl Serving {
         }
         for (index, missing) in needs {
             let slot = live[index].slot;
-            let grown = self
-                .kv_pool
-                .as_ref()
-                .expect("pooled growth has a pool")
-                .lease(missing);
-            let mut lease = match grown {
-                Ok(lease) => lease,
-                Err(_) => {
-                    exhausted.insert(slot);
-                    continue;
-                }
-            };
-            self.clear_lease_pages(&mut lease);
-            let ids: Vec<i32> = lease.pages().iter().map(|page| *page as i32).collect();
-            let appended = live[index]
-                .pool_lease
-                .as_mut()
-                .map(|pool_lease| pool_lease.append(&mut lease));
-            match appended {
-                Some(Ok(())) => live[index].pages.extend_from_slice(&ids),
-                Some(Err(error)) => {
-                    serve_err!(
-                        "[  warn  ] KV pool. lane slot {slot} could not grow its                          lease: {error}"
-                    );
-                    exhausted.insert(slot);
-                }
-                None => {}
+            if !self.grow_pooled_lane_lease(&mut live[index], missing) {
+                exhausted.insert(slot);
             }
         }
         // SIM4: a configured replay can report one live lane as unfundable by
@@ -1331,4 +1515,32 @@ impl Serving {
         crate::serve::sim4::maybe_force_pool_exhausted(&mut exhausted, live);
         exhausted
     }
+}
+
+/// Put a replayed decode step's lanes back into `live` before returning its
+/// error.
+///
+/// [`Serving::decode_replay_step`] moves the whole wave into slot options so
+/// it can run one planned group at a time. A failure must restore every lane
+/// it moved - the in-flight group and the untouched siblings - because the
+/// wave abort (`decode_or_abandon` -> `abandon_wave`) is what answers each
+/// client and returns its page lease, prefix ticket and snapshot reservation.
+/// The production fanout path ([`Serving::decode_dense_fanout`]) restores the
+/// same set for the same reason.
+#[cfg(test)]
+fn restore_replay_group(
+    slots: &mut [Option<Live>],
+    indices: &[usize],
+    group: Vec<Live>,
+    done: Vec<Live>,
+    live: &mut Vec<Live>,
+) {
+    for (index, lane) in indices.iter().copied().zip(group) {
+        slots[index] = Some(lane);
+    }
+    let mut restored: Vec<Live> = slots.iter_mut().filter_map(Option::take).collect();
+    // A lane this same step already finished is still the wave's: its client
+    // has not been answered and its admission has not been released.
+    restored.extend(done);
+    *live = restored;
 }

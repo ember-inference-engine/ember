@@ -3,7 +3,7 @@ use crate::value::merge_object::MergeSeq;
 use crate::value::{DynObject, ObjectRepr, Value, ValueKind, ValueRepr};
 
 const MIN_I128_AS_POS_U128: u128 = 170141183460469231731687303715884105728;
-// EMBER FORK (review 2040 / B9): the stock limits (100 MB for a repeated
+// EMBER FORK: the stock limits (100 MB for a repeated
 // string, no bound for a repeated lazy sequence) still let a package template
 // request a multi-gigabyte allocation from one expression. Ember's render
 // budget is 8 MiB, and a materialised element is several words wide, so both
@@ -11,7 +11,7 @@ const MIN_I128_AS_POS_U128: u128 = 170141183460469231731687303715884105728;
 const MAX_REPEATED_STRING_LEN: usize = 8 * 1024 * 1024;
 const MAX_REPEATED_SEQ_LEN: usize = 1 << 18;
 const MAX_STRING_CONCAT_LEN: usize = 8 * 1024 * 1024;
-// EMBER FORK (review 2045 / B9 compound values): the operator/filter bound
+// EMBER FORK: the operator/filter bound
 // above is a top-level element count. A small compound whose elements are large
 // strings can still stringify beyond the render budget, and `~`/`in` do that
 // before any ember filter can intervene. These are the recursive content and

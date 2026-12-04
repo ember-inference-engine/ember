@@ -5,26 +5,17 @@
 //! prompt read 45 rungs of 4,096 tokens; the first 21 gathered rows at
 //! 0.36–1.05 s per rung against 0.025–0.077 s warm, and a boot whose cache had
 //! just been evicted by another container spent **59.1 s** in rung 1 alone.
-//! A prompt's rows are scattered over the 196.6 GB plane (24 hashed rows per
-//! token, 256 B each), so one request's read-ahead can never pre-touch the next
-//! prompt's rows. Only two shapes remove the cost: hold the tables in RAM
-//! (vLLM-Moet's ~18 min boot), or warm the page cache behind serving.
+//! A prompt's rows are scattered over the 196.6 GB plane (up to 24 hashed rows
+//! per token — the rank's staged width — 256 B each), so one request's
+//! read-ahead can never pre-touch the next prompt's rows. Only two shapes
+//! remove the cost: hold the tables in RAM (vLLM-Moet's ~18 min boot), or
+//! warm the page cache behind serving.
 //!
 //! `helios` (hyperflare) takes the first: `helios/src/engram/reader.rs` fills a
 //! sealed `memfd` from parallel loaders at preparation time, then maps it
 //! read-only with `MADV_POPULATE_READ`. This module takes the second, because
 //! Ember's boot is measured: the listener binds and `/health` answers while
 //! the pass runs, so residency is never in front of `ready`.
-//!
-//! **The pass populates the request mapping, not a file read.** A page-cache
-//! warm through `pread` leaves the mapping's page-table entries cold: the
-//! first row that lands on a page still takes a fault to install its PTE even
-//! when the page cache holds it. The ENGRAMPOP receipt measured that bill at
-//! 2.4–3.9 µs per row with the page cache already warm
-//! . `MADV_POPULATE_READ` on
-//! the shared [`MappedWeights`] does the disk read and the page-table work
-//! once, so a later prompt's scattered rows are hits.
-//!
 //! The pass:
 //!
 //! * starts as soon as the boot opens the row sources, before the catalogue
@@ -36,8 +27,17 @@
 //! * reports residency from the mapping the request path reads through
 //!   ([`MappedWeights::resident_bytes`]), not from its own progress, so an
 //!   evicted page shows up as a lower number;
-//! * optionally `mlock`s the mapping, and refuses that half quietly when the
-//!   host's locked-memory limit or `MemAvailable` is short.
+//! * `mlock`s the mapping by default when the host's locked-memory limit and
+//!   free memory (cgroup included) cover every rank's planes, and refuses
+//!   that half quietly otherwise. Ranks that map the same file extent (a
+//!   shared table) need one lock: `mlock` pins the page-cache pages every
+//!   such mapping reads, so a later rank admits [`PageLock::Shared`];
+//! * before it reports `done`, runs a **settle gate**: a full `mincore` scan
+//!   of every plane re-populates each window the kernel evicted while the
+//!   pass ran (an unlocked 45.78 GiB plane loses pages to the boot's other
+//!   page-cache traffic), so `done` means resident, not merely read once. A
+//!   host that keeps evicting past [`SETTLE_ROUNDS`] ends the pass
+//!   `unsettled`, never `done`.
 //!
 //! It never gates a request. `/health` 200 means the listener and service are
 //! ready; `engram_warm.state` says whether the table is still `warming` or
@@ -45,13 +45,28 @@
 //! admission read-ahead (`ember-cli/src/serve/engram.rs`); the pages the
 //! pass has reached are already hits.
 
-use super::source::{available_memory_bytes, MappedWeights};
+pub use super::source::CgroupHeadroom;
+use super::source::{
+    available_memory_bytes, cgroup_headroom, locked_vm_bytes, FileExtent, MappedWeights,
+};
 use super::{EngramCatalog, RowSource};
 use crate::payload2::Payload2;
 use crate::{Error, Result};
+pub use rehome::{NodeMemory, RehomeLedger, RehomeReport, REHOME_RESERVE_BYTES};
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+/// The re-home of the planes' page cache onto the cards' NUMA node.
+mod rehome;
+
+/// Target contiguous byte span per batched `mlock` syscall during a parallel
+/// unpaced warm. Batching along a monotonic per-plane frontier collapses
+/// 4 MiB chunk locking by 64× (eliminating `mmap_lock` write-lock stalls and
+/// out-of-order VMA fragmentation) while still pinning completed prefixes
+/// before the tail finishes.
+const MLOCK_BATCH_BYTES: u64 = 256 << 20;
 
 /// Default pacing of the pass: unpaced. The pass starts during boot, before
 /// the front serves a request, and its work is one page-table install per
@@ -80,6 +95,65 @@ const PROGRESS_REPORT: Duration = Duration::from_secs(10);
 /// available, at least 16 GiB, so a warm never evicts the boot's own working
 /// set to reach its last page.
 const MIN_RESERVE_BYTES: u64 = 16 << 30;
+
+/// Full `mincore` scans the settle gate runs before `done`; each scan that
+/// finds an evicted window re-populates it. Three bounds the gate on a host
+/// that keeps evicting (the pass then ends [`WarmState::Unsettled`] with its
+/// `unsettled_bytes`) while covering the common case: one re-warm of what
+/// the boot's own traffic displaced.
+pub const SETTLE_ROUNDS: u64 = 3;
+
+/// Bytes this process has admitted for `mlock` across every planned warm,
+/// and bytes actually locked. A `--gpus` world plans one warm per rank in one
+/// process: `RLIMIT_MEMLOCK` is per process and the ranks plan against the
+/// same free memory, so each admission has to see the others' reservations.
+static LOCK_RESERVED: AtomicU64 = AtomicU64::new(0);
+static LOCK_HELD: AtomicU64 = AtomicU64::new(0);
+/// Serializes one admission's read of the budget with its reservation, and
+/// holds the file extents admitted passes lock.
+static LOCK_ADMISSION: std::sync::Mutex<Vec<LockedExtents>> = std::sync::Mutex::new(Vec::new());
+
+/// The file extents one admitted pass locks, and the rank that planned it.
+///
+#[derive(Debug)]
+struct LockedExtents {
+    rank: u32,
+    extents: Vec<FileExtent>,
+    /// The owner's [`LockHold`]: gone with the last warm that holds it (the
+    /// owner or a rank sharing it), and not [`LockHold::pinned`] once the
+    /// owner's lock stopped short of its planes.
+    hold: std::sync::Weak<LockHold>,
+}
+
+impl LockedExtents {
+    fn live(&self) -> bool {
+        self.hold
+            .upgrade()
+            .is_some_and(|hold| hold.pinned.load(Ordering::Acquire))
+    }
+}
+
+/// The process's `mlock` reservations at the time of an admission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LockBudget {
+    /// Bytes earlier warms reserved (locked or still to lock).
+    pub reserved: u64,
+    /// Bytes of those reservations already locked. Locked pages are no
+    /// longer in `MemAvailable`, so they are added back before the
+    /// reservations are subtracted.
+    pub locked: u64,
+}
+
+impl LockBudget {
+    /// The process-wide reservations right now.
+    #[must_use]
+    pub fn current() -> Self {
+        Self {
+            reserved: LOCK_RESERVED.load(Ordering::Acquire),
+            locked: LOCK_HELD.load(Ordering::Acquire),
+        }
+    }
+}
 
 /// One table's weight plane: the mapping the request path reads the same rows
 /// through, plus the file extent the boot line and the tests name it by.
@@ -111,22 +185,30 @@ pub struct WarmPolicy {
 /// The `mlock` half of a warm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageLock {
-    /// `EMBER_ENGRAM_MLOCK` did not ask for it.
+    /// `EMBER_ENGRAM_MLOCK` turned it off.
     Off,
-    /// Asked for; [`plan`] has not resolved the host yet.
+    /// Asked for (the default); [`plan`] has not resolved the host yet.
     Requested,
     /// The host's locked-memory limit and free memory cover every plane.
     On,
-    /// Asked for and refused; the token is the refusal reason.
+    /// Asked for, and every plane is a file extent an earlier pass of this
+    /// process (planned by `rank`) was admitted to lock. Its lock pins the
+    /// pages this mapping reads too, so this pass reserves and locks nothing.
+    /// The pages stay pinned while that pass's lock does; a lock that stops
+    /// short is reported on its own pass.
+    Shared { rank: u32 },
+    /// Asked for and refused; the token is the refusal reason. The settle
+    /// gate then carries residency alone.
     Refused(&'static str),
 }
 
 impl WarmPolicy {
     /// The policy this process's environment asks for. The pass is paced by
     /// `EMBER_ENGRAM_WARM_MBPS` (MiB/s, default [`DEFAULT_WARM_MIB_PER_SECOND`],
-    /// `0` for unpaced) and optionally locked by `EMBER_ENGRAM_MLOCK=1`. The
-    /// lock is only *requested* here; [`plan`] decides whether the host can
-    /// carry it. A budget that is not a MiB/s count refuses the warm with
+    /// `0` for unpaced) and locked unless `EMBER_ENGRAM_MLOCK` is an off word
+    /// (`0`/`off`/`false`/`no`; an unrecognized value is off too). The lock is
+    /// only *requested* here; [`plan`] decides whether the host can carry it.
+    /// A budget that is not a MiB/s count refuses the warm with
     /// `Skipped("mbps")` rather than silently falling back to the default.
     pub fn from_env() -> std::result::Result<Self, &'static str> {
         let bytes_per_second = match std::env::var("EMBER_ENGRAM_WARM_MBPS") {
@@ -134,16 +216,14 @@ impl WarmPolicy {
             Err(std::env::VarError::NotPresent) => parse_warm_budget(None)?,
             Err(std::env::VarError::NotUnicode(_)) => return Err("mbps"),
         };
-        let requested =
-            std::env::var("EMBER_ENGRAM_MLOCK").is_ok_and(|value| flag(&value) == Some(true));
         Ok(Self {
             bytes_per_second,
             chunk_bytes: WARM_CHUNK_BYTES,
-            page_lock: if requested {
-                PageLock::Requested
-            } else {
-                PageLock::Off
-            },
+            page_lock: lock_requested(
+                std::env::var_os("EMBER_ENGRAM_MLOCK")
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .as_deref(),
+            ),
         })
     }
 
@@ -190,6 +270,13 @@ fn warm_enabled() -> bool {
     match std::env::var("EMBER_ENGRAM_WARM") {
         Ok(value) => flag(&value) == Some(true),
         Err(_) => true,
+    }
+}
+
+fn lock_requested(value: Option<&str>) -> PageLock {
+    match value.map(flag) {
+        None | Some(Some(true)) => PageLock::Requested,
+        Some(_) => PageLock::Off,
     }
 }
 
@@ -241,9 +328,15 @@ impl WarmPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarmState {
     Running,
+    /// Every plane was read and the settle gate found no evicted page.
     Done,
     Cancelled,
     Failed,
+    /// Every plane was read, but pages were still evicted after
+    /// [`SETTLE_ROUNDS`] re-populations (`unsettled_bytes` says how many).
+    /// Terminal like `done`, and never reported as it: a request that
+    /// hashes to an evicted window still takes a major fault.
+    Unsettled,
 }
 
 impl WarmState {
@@ -255,6 +348,7 @@ impl WarmState {
             WarmState::Done => "done",
             WarmState::Cancelled => "cancelled",
             WarmState::Failed => "failed",
+            WarmState::Unsettled => "unsettled",
         }
     }
 
@@ -264,6 +358,7 @@ impl WarmState {
             WarmState::Done => 1,
             WarmState::Cancelled => 2,
             WarmState::Failed => 3,
+            WarmState::Unsettled => 4,
         }
     }
 
@@ -272,6 +367,7 @@ impl WarmState {
             1 => WarmState::Done,
             2 => WarmState::Cancelled,
             3 => WarmState::Failed,
+            4 => WarmState::Unsettled,
             _ => WarmState::Running,
         }
     }
@@ -286,11 +382,21 @@ pub struct ResidentSnapshot {
     /// Resident bytes sampled from the mapping the request path reads.
     pub resident_bytes: u64,
     pub locked_bytes: u64,
+    /// Settle-gate scans that found an evicted window and re-populated it
+    /// (0 when the pass's pages were all still resident at the end).
+    pub settle_rounds: u64,
+    /// Bytes the settle gate re-populated, summed over its rounds.
+    pub rewarmed_bytes: u64,
+    /// Bytes of plane windows still holding an evicted page after the last
+    /// settle scan (window granularity, [`WARM_CHUNK_BYTES`]). A `done` pass
+    /// has zero; a nonzero count ends the pass `unsettled` (or `cancelled`
+    /// when a cancel stopped the gate).
+    pub unsettled_bytes: u64,
     pub state: WarmState,
 }
 
 impl ResidentSnapshot {
-    /// Whether the pass finished.
+    /// Whether the pass finished with every page resident.
     #[must_use]
     pub fn done(&self) -> bool {
         self.state == WarmState::Done
@@ -324,15 +430,49 @@ pub struct EngramResidentWarm {
     locked: AtomicU64,
     resident: AtomicU64,
     sampled_ms: AtomicU64,
-    /// Test-only: how long a sample sleeps before it reads the mappings, so a
-    /// test can hold a sample still while another thread polls the state.
+    /// Test-only hooks, boxed so they do not grow [`WarmPlan`].
     #[cfg(test)]
-    sample_delay_us: AtomicU64,
+    hooks: Box<TestHooks>,
     state: AtomicU8,
     cancel: AtomicBool,
     /// Set by the first failed `mlock`; page locking is a best-effort half.
     lock_stopped: AtomicBool,
     lock_error: std::sync::Mutex<Option<String>>,
+    /// This warm's share of the process-wide [`LOCK_RESERVED`] and
+    /// [`LOCK_HELD`]: its planes when [`plan`] admitted the lock, shrunk to
+    /// what it locked once locking stops, and released when the last warm
+    /// holding it drops. A [`PageLock::Shared`] warm holds its owner's, so the
+    /// owner's locked mappings outlive the owner while a sharer serves.
+    /// [`LOCK_ADMISSION`]'s entry for the owner holds it weakly.
+    lock_hold: std::sync::Arc<LockHold>,
+    settle_rounds: AtomicU64,
+    rewarmed: AtomicU64,
+    unsettled: AtomicU64,
+}
+
+/// Test-only hooks of an [`EngramResidentWarm`].
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct TestHooks {
+    /// A logical clock advanced only by the pacing loop's requested sleeps.
+    pacing_clock: Option<std::sync::Mutex<Instant>>,
+    /// Observe what `/health` can see immediately before the final sample is published.
+    before_final_publish: Option<fn(&EngramResidentWarm)>,
+    /// A file whose pages the pass drops (`MappedWeights::evict`) between its
+    /// last chunk and the settle gate, modelling the kernel reclaiming an
+    /// unlocked plane.
+    evict_before_settle: std::sync::Mutex<Option<std::fs::File>>,
+    /// Drop the pages again before every later settle scan too: a host that
+    /// keeps evicting faster than the gate re-populates.
+    evict_every_scan: AtomicBool,
+    /// Cancel the pass as the gate starts re-populating.
+    cancel_in_settle: AtomicBool,
+    /// The evicted bytes the gate's first scan then found.
+    evicted_at_settle: AtomicU64,
+    /// Number of `MappedWeights::lock` syscalls issued by this pass.
+    lock_calls: AtomicU64,
+    /// Optional test override for the parallel `mlock` batch size (0 = default).
+    mlock_batch_bytes: AtomicU64,
 }
 
 impl EngramResidentWarm {
@@ -350,11 +490,15 @@ impl EngramResidentWarm {
             resident: AtomicU64::new(0),
             sampled_ms: AtomicU64::new(0),
             #[cfg(test)]
-            sample_delay_us: AtomicU64::new(0),
+            hooks: Box::default(),
             state: AtomicU8::new(WarmState::Running.wire()),
             cancel: AtomicBool::new(false),
             lock_stopped: AtomicBool::new(false),
             lock_error: std::sync::Mutex::new(None),
+            lock_hold: std::sync::Arc::default(),
+            settle_rounds: AtomicU64::new(0),
+            rewarmed: AtomicU64::new(0),
+            unsettled: AtomicU64::new(0),
         }
     }
 
@@ -395,6 +539,28 @@ impl EngramResidentWarm {
         })
     }
 
+    /// Whether this warm is [`PageLock::Shared`] and every one of its planes
+    /// shares the exact `Arc<MappedPlane>` already owned and locked by the
+    /// [`PageLock::On`] pass.
+    ///
+    /// When ranks reuse one read-only weight mapping, only the lock-owning pass
+    /// needs to walk and `mlock` its PTEs; skipping a `Shared` pass over the
+    /// exact same mapping prevents it from shadowing the owner if it arrives at
+    /// `start()` first.
+    #[must_use]
+    pub fn shares_lock_owner_mapping(&self) -> bool {
+        if !matches!(self.policy.page_lock, PageLock::Shared { .. }) {
+            return false;
+        }
+        !self.planes.is_empty()
+            && self.planes.iter().all(|plane| {
+                self.lock_hold
+                    ._maps
+                    .iter()
+                    .any(|owner| owner.same_mapping(&plane.mapped))
+            })
+    }
+
     /// Ask the pass to stop at its next chunk boundary. Idempotent.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
@@ -416,12 +582,23 @@ impl EngramResidentWarm {
             self.sampled_ms.store(now.max(1), Ordering::Release);
             self.resident.store(resident, Ordering::Release);
         }
+        self.snapshot_with(
+            self.resident.load(Ordering::Acquire),
+            WarmState::from_wire(self.state.load(Ordering::Acquire)),
+        )
+    }
+
+    /// The counters as one snapshot, with the caller's residency and state.
+    fn snapshot_with(&self, resident_bytes: u64, state: WarmState) -> ResidentSnapshot {
         ResidentSnapshot {
             total_bytes: self.total_bytes,
             warmed_bytes: self.warmed.load(Ordering::Acquire),
-            resident_bytes: self.resident.load(Ordering::Acquire),
+            resident_bytes,
             locked_bytes: self.locked.load(Ordering::Acquire),
-            state: WarmState::from_wire(self.state.load(Ordering::Acquire)),
+            settle_rounds: self.settle_rounds.load(Ordering::Acquire),
+            rewarmed_bytes: self.rewarmed.load(Ordering::Acquire),
+            unsettled_bytes: self.unsettled.load(Ordering::Acquire),
+            state,
         }
     }
 
@@ -439,13 +616,7 @@ impl EngramResidentWarm {
         // before the terminal state, so an Acquire load that sees the terminal
         // state also sees that sample in the fields read after it.
         let state = WarmState::from_wire(self.state.load(Ordering::Acquire));
-        ResidentSnapshot {
-            total_bytes: self.total_bytes,
-            warmed_bytes: self.warmed.load(Ordering::Acquire),
-            resident_bytes: self.resident.load(Ordering::Acquire),
-            locked_bytes: self.locked.load(Ordering::Acquire),
-            state,
-        }
+        self.snapshot_with(self.resident.load(Ordering::Acquire), state)
     }
 
     /// Run the pass to completion, cancellation or failure. Blocking; the boot
@@ -455,7 +626,13 @@ impl EngramResidentWarm {
     pub fn run(&self, mut on_progress: impl FnMut(&ResidentSnapshot)) -> WarmReport {
         // The pass may start long after `new`: take the pacing clock here so
         // the budget is measured over the pass, not over the boot.
-        let start = *self.started.get_or_init(Instant::now);
+        let now = Instant::now;
+        #[cfg(test)]
+        let now = || match &self.hooks.pacing_clock {
+            Some(clock) => *clock.lock().unwrap(),
+            None => now(),
+        };
+        let start = *self.started.get_or_init(now);
         // Publish the first sample before the walk: `/health` answers from the
         // published value, so a probe during the pass still reports what the
         // mapping holds without walking it on the probe's thread.
@@ -463,47 +640,87 @@ impl EngramResidentWarm {
         let mut error = None;
         let state = match self.walk(start, &mut on_progress) {
             // A cancel that lands after the last chunk still read everything:
-            // report the pass as done rather than as a cancelled one that
-            // claims a full byte count.
+            // the settle gate then decides between done and cancelled rather
+            // than a cancelled state that claims a full byte count.
             Ok(())
                 if self.cancel.load(Ordering::Acquire)
                     && self.warmed.load(Ordering::Acquire) < self.total_bytes =>
             {
                 WarmState::Cancelled
             }
-            Ok(()) => {
-                // Publish only a mapping the planned extent covers in full:
-                // `WarmPlane` is public, and a caller can name fewer bytes
-                // than its mapping holds. The row source reads the mapping's
-                // rows, so a short extent cannot vouch for them.
-                for plane in &self.planes {
-                    if plane.bytes == plane.mapped.len() {
-                        plane.mapped.mark_populated();
+            Ok(()) => match self.settle() {
+                Ok(WarmState::Done) => {
+                    // Publish only a mapping the planned extent covers in
+                    // full: `WarmPlane` is public, and a caller can name fewer
+                    // bytes than its mapping holds. The row source reads the
+                    // mapping's rows, so a short extent cannot vouch for them.
+                    let all_full_extents = self
+                        .planes
+                        .iter()
+                        .all(|plane| plane.bytes == plane.mapped.len());
+                    let fully_locked_owner = self.policy.page_lock == PageLock::On
+                        && !self.lock_stopped.load(Ordering::Acquire)
+                        && self.locked.load(Ordering::Acquire) == self.total_bytes
+                        && all_full_extents;
+                    for plane in &self.planes {
+                        if plane.bytes == plane.mapped.len() {
+                            plane.mapped.mark_populated();
+                            if fully_locked_owner {
+                                plane.mapped.mark_locked();
+                            } else if matches!(self.policy.page_lock, PageLock::Shared { .. }) {
+                                plane.mapped.attach_shared_lock(std::sync::Arc::clone(
+                                    &self.lock_hold.complete_lock,
+                                ));
+                            }
+                        }
                     }
+                    if fully_locked_owner {
+                        self.lock_hold.complete_lock.store(true, Ordering::Release);
+                    }
+                    WarmState::Done
                 }
-                WarmState::Done
-            }
+                // `unsettled` or `cancelled`: an evicted page is still in the
+                // mapping, so the row source keeps its cache in front of it.
+                Ok(state) => state,
+                Err(failure) => {
+                    error = Some(failure);
+                    WarmState::Failed
+                }
+            },
             Err(failure) => {
                 error = Some(failure);
                 WarmState::Failed
             }
         };
+        // Whatever the pass did not lock is no longer reserved: another
+        // rank's admission may use it.
+        self.shrink_lock_reservation();
+        // A shared lock that stopped short pins nothing for this rank either:
+        // report it instead of trusting it.
+        if let PageLock::Shared { rank } = self.policy.page_lock {
+            if !self.lock_hold.pinned.load(Ordering::Acquire) {
+                self.lock_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_or_insert_with(|| {
+                        format!("rank {rank}'s page lock stopped short; these pages are not locked")
+                    });
+            }
+        }
         // Publish the pass's own result before the terminal state word:
         // `/health` reads both from the published snapshot, so a reader that
         // observes `done` must also observe the value this final sample
         // computed, never the previous pass's sample.
         let resident = self.sample_resident();
+        #[cfg(test)]
+        if let Some(observe) = self.hooks.before_final_publish {
+            observe(self);
+        }
         self.resident.store(resident, Ordering::Release);
         self.state.store(state.wire(), Ordering::Release);
-        let snapshot = ResidentSnapshot {
-            total_bytes: self.total_bytes,
-            warmed_bytes: self.warmed.load(Ordering::Acquire),
-            // Sample now so the boot log reports the pass's own result without
-            // waiting for a scrape.
-            resident_bytes: resident,
-            locked_bytes: self.locked.load(Ordering::Acquire),
-            state,
-        };
+        // Sampled now so the boot log reports the pass's own result without
+        // waiting for a scrape.
+        let snapshot = self.snapshot_with(resident, state);
         on_progress(&snapshot);
         WarmReport {
             snapshot,
@@ -517,36 +734,664 @@ impl EngramResidentWarm {
         }
     }
 
+    /// The settle gate between the last chunk and `done`.
+    /// * `Done` when a scan finds every page resident;
+    /// * `Unsettled` when the last allowed scan still finds an evicted page
+    ///   (published as `unsettled_bytes`);
+    /// * `Cancelled` when a cancel lands while pages are still evicted — a
+    ///   shutdown must not publish `done` over a half-run gate.
+    ///
+    /// A locked plane cannot lose a page, so there the gate is one cheap
+    /// verification scan.
+    fn settle(&self) -> std::result::Result<WarmState, String> {
+        let window = self.policy.chunk_bytes.max(1);
+        let scan_window = MappedWeights::evict_window_bytes(window);
+        let max_workers = if self.policy.bytes_per_second == 0 {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .clamp(1, 8)
+        } else {
+            1
+        };
+        let mut rounds = 0u64;
+        loop {
+            #[cfg(test)]
+            self.evict_for_test(rounds == 0)?;
+            let evicted: Vec<(usize, Vec<(u64, u64)>)> = if max_workers >= 2 {
+                // Build window-aligned scan slices across all planes so even a
+                // single large plane fans `mincore` across up to 8 cores.
+                let mut tasks: Vec<(usize, u64, u64)> = Vec::new();
+                for (index, plane) in self.planes.iter().enumerate() {
+                    if plane.bytes == 0 {
+                        continue;
+                    }
+                    let windows_in_plane = plane.bytes.div_ceil(scan_window);
+                    let slices = if windows_in_plane >= 8 {
+                        let target = if self.planes.len() == 1 {
+                            max_workers
+                        } else {
+                            (max_workers / self.planes.len()).max(1)
+                        };
+                        target.min(usize::try_from(windows_in_plane).unwrap_or(target))
+                    } else {
+                        1
+                    };
+                    let per_slice_windows = windows_in_plane.div_ceil(slices as u64).max(1);
+                    let slice_bytes = per_slice_windows.saturating_mul(scan_window);
+                    let mut start = 0u64;
+                    while start < plane.bytes {
+                        let end = start.saturating_add(slice_bytes).min(plane.bytes);
+                        tasks.push((index, start, end));
+                        start = end;
+                    }
+                }
+                if tasks.len() >= 2 {
+                    let workers = max_workers.min(tasks.len());
+                    let next_task = AtomicUsize::new(0);
+                    let results: Vec<std::sync::Mutex<Vec<(u64, u64)>>> = (0..tasks.len())
+                        .map(|_| std::sync::Mutex::new(Vec::new()))
+                        .collect();
+                    let run_scan = || loop {
+                        let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                        if idx >= tasks.len() {
+                            break;
+                        }
+                        let (plane_idx, start, end) = tasks[idx];
+                        let plane = &self.planes[plane_idx];
+                        let found: Vec<(u64, u64)> = plane
+                            .mapped
+                            .evicted_windows_range(start, end, window)
+                            .into_iter()
+                            .filter(|&(offset, _)| offset < plane.bytes)
+                            .map(|(offset, len)| (offset, len.min(plane.bytes - offset)))
+                            .collect();
+                        *results[idx]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+                    };
+                    std::thread::scope(|scope| {
+                        for _ in 1..workers {
+                            scope.spawn(run_scan);
+                        }
+                        run_scan();
+                    });
+                    let mut by_plane: Vec<Vec<(u64, u64)>> =
+                        (0..self.planes.len()).map(|_| Vec::new()).collect();
+                    for ((plane_idx, _, _), cell) in tasks.iter().zip(results) {
+                        let mut found = cell
+                            .into_inner()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        by_plane[*plane_idx].append(&mut found);
+                    }
+                    by_plane.into_iter().enumerate().collect()
+                } else {
+                    self.planes
+                        .iter()
+                        .enumerate()
+                        .map(|(index, plane)| {
+                            let windows = plane
+                                .mapped
+                                .evicted_windows(window)
+                                .into_iter()
+                                .filter(|&(offset, _)| offset < plane.bytes)
+                                .map(|(offset, len)| (offset, len.min(plane.bytes - offset)))
+                                .collect();
+                            (index, windows)
+                        })
+                        .collect()
+                }
+            } else {
+                self.planes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, plane)| {
+                        let windows = plane
+                            .mapped
+                            .evicted_windows(window)
+                            .into_iter()
+                            .filter(|&(offset, _)| offset < plane.bytes)
+                            .map(|(offset, len)| (offset, len.min(plane.bytes - offset)))
+                            .collect();
+                        (index, windows)
+                    })
+                    .collect()
+            };
+            let bytes: u64 = evicted
+                .iter()
+                .flat_map(|(_, windows)| windows.iter().map(|&(_, len)| len))
+                .sum();
+            self.unsettled.store(bytes, Ordering::Release);
+            #[cfg(test)]
+            if rounds == 0 {
+                self.hooks.evicted_at_settle.store(bytes, Ordering::Release);
+            }
+            if bytes == 0 {
+                return Ok(WarmState::Done);
+            }
+            if self.cancel.load(Ordering::Acquire) {
+                return Ok(WarmState::Cancelled);
+            }
+            if rounds == SETTLE_ROUNDS {
+                return Ok(WarmState::Unsettled);
+            }
+            rounds += 1;
+            self.settle_rounds.store(rounds, Ordering::Release);
+            #[cfg(test)]
+            if self.hooks.cancel_in_settle.load(Ordering::Acquire) {
+                self.cancel();
+            }
+            if self.cancel.load(Ordering::Acquire) {
+                return Ok(WarmState::Cancelled);
+            }
+
+            // Coalesce contiguous evicted windows per plane up to 4x window
+            // (16 MiB at default 4 MiB chunk), then interleave across planes
+            // so parallel workers spread across distinct files and VMAs.
+            let max_span = window.saturating_mul(4).max(window);
+            let mut per_plane_spans: Vec<(usize, Vec<(u64, u64)>)> =
+                Vec::with_capacity(evicted.len());
+            let mut max_len = 0usize;
+            for (index, windows) in &evicted {
+                if windows.is_empty() {
+                    continue;
+                }
+                let mut merged: Vec<(u64, u64)> = Vec::new();
+                for &(offset, len) in windows {
+                    if len == 0 {
+                        continue;
+                    }
+                    if let Some((prev_off, prev_len)) = merged.last_mut() {
+                        if prev_off.saturating_add(*prev_len) == offset
+                            && prev_len.saturating_add(len) <= max_span
+                        {
+                            *prev_len += len;
+                            continue;
+                        }
+                    }
+                    merged.push((offset, len));
+                }
+                max_len = max_len.max(merged.len());
+                if !merged.is_empty() {
+                    per_plane_spans.push((*index, merged));
+                }
+            }
+            let mut spans: Vec<(usize, u64, u64)> = Vec::new();
+            for s in 0..max_len {
+                for (index, plane_spans) in &per_plane_spans {
+                    if let Some(&(offset, len)) = plane_spans.get(s) {
+                        spans.push((*index, offset, len));
+                    }
+                }
+            }
+
+            if max_workers >= 2 && spans.len() >= 2 {
+                let workers = max_workers.min(spans.len());
+                let next_span = AtomicUsize::new(0);
+                let failed = AtomicBool::new(false);
+                let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+                let run_rewarm = || {
+                    while !self.cancel.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
+                        let idx = next_span.fetch_add(1, Ordering::Relaxed);
+                        if idx >= spans.len() {
+                            break;
+                        }
+                        let (plane_idx, offset, len) = spans[idx];
+                        if let Err(error) = self.planes[plane_idx].mapped.populate(offset, len) {
+                            failed.store(true, Ordering::Release);
+                            let mut slot = first_error
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if slot.is_none() {
+                                *slot = Some(format!("table {plane_idx} settle: {error}"));
+                            }
+                            break;
+                        }
+                        self.rewarmed.fetch_add(len, Ordering::AcqRel);
+                    }
+                };
+                std::thread::scope(|scope| {
+                    for _ in 1..workers {
+                        scope.spawn(run_rewarm);
+                    }
+                    run_rewarm();
+                });
+                if let Some(error) = first_error
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    return Err(error);
+                }
+                if self.cancel.load(Ordering::Acquire) {
+                    return Ok(WarmState::Cancelled);
+                }
+            } else {
+                for &(plane_idx, offset, len) in &spans {
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Ok(WarmState::Cancelled);
+                    }
+                    self.planes[plane_idx]
+                        .mapped
+                        .populate(offset, len)
+                        .map_err(|error| format!("table {plane_idx} settle: {error}"))?;
+                    self.rewarmed.fetch_add(len, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+
+    /// The settle tests' stand-in for the kernel: drop every plane's pages
+    /// before the gate's first scan, and before each later one when the test
+    /// asks for a host that keeps evicting.
+    #[cfg(test)]
+    fn evict_for_test(&self, first_scan: bool) -> std::result::Result<(), String> {
+        if !first_scan && !self.hooks.evict_every_scan.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let file = self
+            .hooks
+            .evict_before_settle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(file) = file.as_ref() {
+            for plane in &self.planes {
+                plane
+                    .mapped
+                    .evict(file)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Mark this warm as holding a `bytes` reservation of the process-wide
+    /// lock budget; [`plan`] calls it once, under [`LOCK_ADMISSION`].
+    fn hold_lock_reservation(&self, bytes: u64) {
+        LOCK_RESERVED.fetch_add(bytes, Ordering::AcqRel);
+        self.lock_hold.reserved.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    /// Return the reserved bytes this warm did not (and now will not) lock.
+    /// A lock that stopped short no longer pins every plane, so no later rank
+    /// may share it. Runs on the pass's thread or on drop, and never for a
+    /// sharer: its hold is the owner's, which it does not lock into.
+    fn shrink_lock_reservation(&self) {
+        if matches!(self.policy.page_lock, PageLock::Shared { .. }) {
+            return;
+        }
+        let locked = self.locked.load(Ordering::Acquire);
+        let held = self.lock_hold.reserved.load(Ordering::Acquire);
+        if held > locked {
+            self.lock_hold.pinned.store(false, Ordering::Release);
+            self.lock_hold.reserved.store(locked, Ordering::Release);
+            release(&LOCK_RESERVED, held - locked);
+        }
+    }
+
     fn walk(
         &self,
         started: Instant,
         on_progress: &mut impl FnMut(&ResidentSnapshot),
     ) -> std::result::Result<(), String> {
         let chunk = self.policy.chunk_bytes.max(1);
-        let mut next_report = PROGRESS_REPORT;
-        for (index, plane) in self.planes.iter().enumerate() {
+        let mut plane_chunks = Vec::with_capacity(self.planes.len());
+        let mut total_chunks = 0u64;
+        for plane in &self.planes {
             plane.mapped.advise_hugepage();
-            let mut done = 0u64;
-            while done < plane.bytes {
-                if self.cancel.load(Ordering::Acquire) {
-                    return Ok(());
+            let count = plane.bytes.div_ceil(chunk);
+            plane_chunks.push(count);
+            total_chunks += count;
+        }
+        if total_chunks == 0 {
+            return Ok(());
+        }
+        let workers = if self.policy.bytes_per_second == 0 && total_chunks >= 2 {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(total_chunks as usize)
+        } else {
+            1
+        };
+        if workers <= 1 {
+            let mut next_report = PROGRESS_REPORT;
+            for (index, plane) in self.planes.iter().enumerate() {
+                let mut done = 0u64;
+                while done < plane.bytes {
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let step = chunk.min(plane.bytes - done);
+                    // On a single-worker locked pass, `mlock` faults and pins
+                    // the range in one PTE walk; only a lock refusal falls back
+                    // to `populate` so residency is still established.
+                    let locked_in_one_pass = self.policy.page_lock == PageLock::On
+                        && !self.lock_stopped.load(Ordering::Acquire)
+                        && self.try_lock_and_populate_range(plane, done, step);
+                    if !locked_in_one_pass {
+                        plane
+                            .mapped
+                            .populate(done, step)
+                            .map_err(|error| format!("table {index}: {error}"))?;
+                    }
+                    done += step;
+                    self.warmed.fetch_add(step, Ordering::AcqRel);
+                    self.wait_for_the_budget(started);
+                    if started.elapsed() >= next_report {
+                        next_report += PROGRESS_REPORT;
+                        on_progress(&self.snapshot());
+                    }
                 }
-                let step = chunk.min(plane.bytes - done);
-                plane
-                    .mapped
-                    .populate(done, step)
-                    .map_err(|error| format!("table {index}: {error}"))?;
-                done += step;
-                self.warmed.fetch_add(step, Ordering::AcqRel);
-                self.lock_range(plane, done - step, step);
-                self.wait_for_the_budget(started);
+            }
+            return Ok(());
+        }
+
+        // Partition contiguous chunk ranges per worker (each worker walks its
+        // own slice sequentially, keeping kernel readahead intact and spreading
+        // workers across separate planes/VMAs instead of contending on one PMD).
+        let stripe = 4u64;
+        let stripe_bytes = chunk.saturating_mul(stripe);
+        let worker_spans: Vec<(usize, usize, u64, u64)> = {
+            let mut all_chunks: Vec<(usize, usize, u64, u64)> =
+                Vec::with_capacity(usize::try_from(total_chunks).unwrap_or(0).min(131_072));
+            // Interleave coarse 16 MiB stripes across planes when multiple
+            // planes exist so workers touch distinct mappings concurrently
+            // while keeping sequential readahead within each stripe.
+            let max_stripes = plane_chunks
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .div_ceil(stripe);
+            for s in 0..max_stripes {
+                let s_idx = usize::try_from(s).unwrap_or(usize::MAX);
+                for (index, &count) in plane_chunks.iter().enumerate() {
+                    let start_c = s.saturating_mul(stripe);
+                    if start_c >= count {
+                        continue;
+                    }
+                    let end_c = start_c.saturating_add(stripe).min(count);
+                    let offset = start_c.saturating_mul(chunk);
+                    let end_bytes = end_c.saturating_mul(chunk).min(self.planes[index].bytes);
+                    all_chunks.push((index, s_idx, offset, end_bytes - offset));
+                }
+            }
+            all_chunks
+        };
+        let total_stripes = worker_spans.len();
+        let next_stripe = AtomicU64::new(0);
+        let failed = AtomicBool::new(false);
+        let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+        // Batch `mlock` along each plane's contiguous populated frontier in
+        // `MLOCK_BATCH_BYTES` (256 MiB) spans and drain them from at most one
+        // worker at a time without blocking sibling workers' parallel
+        // `MADV_POPULATE_READ` passes. This collapses `mlock` `mmap_lock`
+        // write-lock stalls 64x and avoids out-of-order VMA fragmentation.
+        struct PlaneLockFrontier {
+            done: Vec<bool>,
+            next_ready_stripe: usize,
+            locked_end: u64,
+            plane_bytes: u64,
+            stripe_bytes: u64,
+        }
+        struct LockScheduler {
+            planes: Vec<PlaneLockFrontier>,
+            pending: VecDeque<(usize, u64, u64)>,
+            draining: bool,
+        }
+        struct DrainGuard<'a> {
+            sched: &'a std::sync::Mutex<LockScheduler>,
+            armed: bool,
+        }
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut state = self
+                        .sched
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.draining = false;
+                }
+            }
+        }
+        #[cfg(test)]
+        let mlock_batch_bytes = match self.hooks.mlock_batch_bytes.load(Ordering::Acquire) {
+            0 => MLOCK_BATCH_BYTES,
+            v => v,
+        };
+        #[cfg(not(test))]
+        let mlock_batch_bytes = MLOCK_BATCH_BYTES;
+
+        let lock_sched: Option<std::sync::Mutex<LockScheduler>> =
+            if self.policy.page_lock == PageLock::On {
+                let frontiers = self
+                    .planes
+                    .iter()
+                    .zip(&plane_chunks)
+                    .map(|(plane, &count)| {
+                        let stripes = usize::try_from(count.div_ceil(stripe)).unwrap_or(0);
+                        PlaneLockFrontier {
+                            done: vec![false; stripes],
+                            next_ready_stripe: 0,
+                            locked_end: 0,
+                            plane_bytes: plane.bytes,
+                            stripe_bytes,
+                        }
+                    })
+                    .collect();
+                Some(std::sync::Mutex::new(LockScheduler {
+                    planes: frontiers,
+                    pending: VecDeque::new(),
+                    draining: false,
+                }))
+            } else {
+                None
+            };
+
+        let run_stripe = |span_idx: usize| -> bool {
+            if self.cancel.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+                return false;
+            }
+            let (index, stripe_in_plane, offset, len) = worker_spans[span_idx];
+            let plane = &self.planes[index];
+            if let Err(error) = plane.mapped.populate(offset, len) {
+                failed.store(true, Ordering::Release);
+                let mut slot = first_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(format!("table {index}: {error}"));
+                }
+                return false;
+            }
+            self.warmed.fetch_add(len, Ordering::AcqRel);
+            if let Some(sched) = lock_sched.as_ref() {
+                if !self.lock_stopped.load(Ordering::Acquire) {
+                    let first_job = {
+                        let mut state = sched
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let frontier = &mut state.planes[index];
+                        if stripe_in_plane < frontier.done.len() {
+                            frontier.done[stripe_in_plane] = true;
+                        }
+                        while frontier.next_ready_stripe < frontier.done.len()
+                            && frontier.done[frontier.next_ready_stripe]
+                        {
+                            frontier.next_ready_stripe += 1;
+                        }
+                        let ready_end = (frontier.next_ready_stripe as u64)
+                            .saturating_mul(frontier.stripe_bytes)
+                            .min(frontier.plane_bytes);
+                        if ready_end > frontier.locked_end
+                            && (ready_end - frontier.locked_end >= mlock_batch_bytes
+                                || frontier.next_ready_stripe == frontier.done.len())
+                        {
+                            let lock_off = frontier.locked_end;
+                            let lock_len = ready_end - lock_off;
+                            frontier.locked_end = ready_end;
+                            state.pending.push_back((index, lock_off, lock_len));
+                        }
+                        if !state.draining {
+                            if let Some(job) = state.pending.pop_front() {
+                                state.draining = true;
+                                Some(job)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(mut job) = first_job {
+                        let mut guard = DrainGuard { sched, armed: true };
+                        loop {
+                            if self.cancel.load(Ordering::Acquire)
+                                || failed.load(Ordering::Acquire)
+                                || self.lock_stopped.load(Ordering::Acquire)
+                            {
+                                let mut state = sched
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                state.pending.clear();
+                                state.draining = false;
+                                guard.armed = false;
+                                break;
+                            }
+                            let (p_idx, lock_off, lock_len) = job;
+                            self.lock_range(&self.planes[p_idx], lock_off, lock_len);
+                            let next = {
+                                let mut state = sched
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if self.cancel.load(Ordering::Acquire)
+                                    || failed.load(Ordering::Acquire)
+                                    || self.lock_stopped.load(Ordering::Acquire)
+                                {
+                                    state.pending.clear();
+                                    state.draining = false;
+                                    guard.armed = false;
+                                    None
+                                } else if let Some(next_job) = state.pending.pop_front() {
+                                    Some(next_job)
+                                } else {
+                                    state.draining = false;
+                                    guard.armed = false;
+                                    None
+                                }
+                            };
+                            match next {
+                                Some(next_job) => job = next_job,
+                                None => break,
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        };
+
+        let mut next_report = PROGRESS_REPORT;
+        let active_workers = workers.min(total_stripes).max(1);
+        std::thread::scope(|scope| {
+            for _ in 1..active_workers {
+                let run_stripe = &run_stripe;
+                let next_stripe = &next_stripe;
+                let failed = &failed;
+                scope.spawn(move || {
+                    while !self.cancel.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
+                        let idx = next_stripe.fetch_add(1, Ordering::Relaxed) as usize;
+                        if idx >= total_stripes {
+                            break;
+                        }
+                        if !run_stripe(idx) {
+                            break;
+                        }
+                    }
+                });
+            }
+            while !self.cancel.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
+                let idx = next_stripe.fetch_add(1, Ordering::Relaxed) as usize;
+                if idx >= total_stripes {
+                    break;
+                }
+                if !run_stripe(idx) {
+                    break;
+                }
                 if started.elapsed() >= next_report {
                     next_report += PROGRESS_REPORT;
                     on_progress(&self.snapshot());
                 }
             }
+        });
+
+        // Flush any remaining contiguous locked tail when the walk finished
+        // cleanly without cancel, error, or lock refusal.
+        if let Some(sched) = lock_sched.as_ref() {
+            if !self.cancel.load(Ordering::Acquire)
+                && !failed.load(Ordering::Acquire)
+                && !self.lock_stopped.load(Ordering::Acquire)
+            {
+                let remaining: Vec<(usize, u64, u64)> = {
+                    let mut guard = sched
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let state = &mut *guard;
+                    for (index, frontier) in state.planes.iter_mut().enumerate() {
+                        let ready_end = (frontier.next_ready_stripe as u64)
+                            .saturating_mul(frontier.stripe_bytes)
+                            .min(frontier.plane_bytes);
+                        if ready_end > frontier.locked_end {
+                            let lock_off = frontier.locked_end;
+                            let lock_len = ready_end - lock_off;
+                            frontier.locked_end = ready_end;
+                            state.pending.push_back((index, lock_off, lock_len));
+                        }
+                    }
+                    state.pending.drain(..).collect()
+                };
+                for (p_idx, lock_off, lock_len) in remaining {
+                    if self.cancel.load(Ordering::Acquire)
+                        || self.lock_stopped.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    self.lock_range(&self.planes[p_idx], lock_off, lock_len);
+                }
+            }
         }
-        Ok(())
+
+        match first_error
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Lock `offset..offset+len` in one kernel pass (`mlock` faults and pins
+    /// the range together). Returns `true` when the lock succeeded so the
+    /// caller does not need a redundant `populate` walk; on failure, records
+    /// the lock error and returns `false` so the caller still populates.
+    fn try_lock_and_populate_range(&self, plane: &WarmPlane, offset: u64, len: u64) -> bool {
+        #[cfg(test)]
+        self.hooks.lock_calls.fetch_add(1, Ordering::AcqRel);
+        if let Err(error) = plane.mapped.lock(offset, len) {
+            self.lock_stopped.store(true, Ordering::Release);
+            *self
+                .lock_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
+            self.shrink_lock_reservation();
+            return false;
+        }
+        self.locked.fetch_add(len, Ordering::AcqRel);
+        self.lock_hold.locked.fetch_add(len, Ordering::AcqRel);
+        LOCK_HELD.fetch_add(len, Ordering::AcqRel);
+        true
     }
 
     /// Sleep what the bytes read so far owe the budget. The wait is taken in
@@ -557,17 +1402,29 @@ impl EngramResidentWarm {
         if self.policy.bytes_per_second == 0 {
             return;
         }
+        let elapsed = started.elapsed();
+        #[cfg(test)]
+        let elapsed = match &self.hooks.pacing_clock {
+            Some(clock) => clock.lock().unwrap().duration_since(started),
+            None => elapsed,
+        };
+        let sleep = std::thread::sleep;
+        #[cfg(test)]
+        let sleep = |slice| match &self.hooks.pacing_clock {
+            Some(clock) => *clock.lock().unwrap() += slice,
+            None => sleep(slice),
+        };
         let mut owed = pace_shortfall(
             self.warmed.load(Ordering::Acquire),
             self.policy.bytes_per_second,
-            started.elapsed(),
+            elapsed,
         );
         while !owed.is_zero() {
             if self.cancel.load(Ordering::Acquire) {
                 return;
             }
             let slice = owed.min(Duration::from_millis(50));
-            std::thread::sleep(slice);
+            sleep(slice);
             owed -= slice;
         }
     }
@@ -580,30 +1437,90 @@ impl EngramResidentWarm {
         if self.policy.page_lock != PageLock::On || self.lock_stopped.load(Ordering::Acquire) {
             return;
         }
+        #[cfg(test)]
+        self.hooks.lock_calls.fetch_add(1, Ordering::AcqRel);
         if let Err(error) = plane.mapped.lock(offset, len) {
             self.lock_stopped.store(true, Ordering::Release);
             *self
                 .lock_error
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
+            self.shrink_lock_reservation();
             return;
         }
         self.locked.fetch_add(len, Ordering::AcqRel);
+        self.lock_hold.locked.fetch_add(len, Ordering::AcqRel);
+        LOCK_HELD.fetch_add(len, Ordering::AcqRel);
     }
 
     fn sample_resident(&self) -> u64 {
-        #[cfg(test)]
-        {
-            let delay = self.sample_delay_us.load(Ordering::Acquire);
-            if delay != 0 {
-                std::thread::sleep(Duration::from_micros(delay));
-            }
-        }
         self.planes
             .iter()
             .map(|plane| plane.mapped.resident_bytes())
             .sum()
     }
+}
+
+impl Drop for EngramResidentWarm {
+    /// An owner dropped before its lock finished (a plan the boot discarded,
+    /// a pass that never started) pins nothing more: unpin it for the ranks
+    /// still sharing it, and return what it did not lock.
+    fn drop(&mut self) {
+        self.shrink_lock_reservation();
+    }
+}
+
+/// A warm's share of the process-wide lock counters: what [`plan`] reserved
+/// for it and what it locked, plus the mappings it locked. The owner and
+/// every rank sharing its lock hold one; the last to drop returns the counts
+/// and unmaps the owner's mappings, which unlocks the pages and returns them
+/// to `MemAvailable`.
+#[derive(Debug, Default)]
+struct LockHold {
+    reserved: AtomicU64,
+    locked: AtomicU64,
+    /// `true` while the admitted lock covers (or will cover) every plane: set
+    /// by [`admit`] with the lock, cleared when locking stops short. A later
+    /// rank shares the lock only while it holds.
+    pinned: AtomicBool,
+    /// `true` strictly after the owner finishes `mlock(2)`ing 100% of every
+    /// full-extent plane and until `LockHold::drop` runs (before `_maps` drops).
+    /// Shared ranks observe this to skip per-gather `getrusage` syscalls once
+    /// the owner's lock is complete.
+    complete_lock: std::sync::Arc<AtomicBool>,
+    /// The owner's mappings, held only to keep them mapped: `mlock` is per
+    /// mapping, so the pages stay locked while any holder keeps them.
+    _maps: Vec<MappedWeights>,
+}
+
+impl LockHold {
+    fn over(maps: Vec<MappedWeights>) -> Self {
+        Self {
+            reserved: AtomicU64::new(0),
+            locked: AtomicU64::new(0),
+            pinned: AtomicBool::new(false),
+            complete_lock: std::sync::Arc::new(AtomicBool::new(false)),
+            _maps: maps,
+        }
+    }
+}
+
+impl Drop for LockHold {
+    fn drop(&mut self) {
+        self.complete_lock.store(false, Ordering::Release);
+        release(&LOCK_RESERVED, *self.reserved.get_mut());
+        release(&LOCK_HELD, *self.locked.get_mut());
+    }
+}
+
+/// Subtract `bytes` from a process-wide lock counter without wrapping.
+fn release(counter: &AtomicU64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+        Some(value.saturating_sub(bytes))
+    });
 }
 
 /// The wall time a pass may have taken after reading `bytes` at `budget`
@@ -642,25 +1559,87 @@ pub fn warm_admission(bytes: u64, available: Option<u64>) -> std::result::Result
     }
 }
 
-/// Whether `mlock` can cover `bytes`: the host's locked-memory limit and its
-/// free memory both have to.
+/// What the host can give a warm, read once per admission while
+/// [`LOCK_ADMISSION`] is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMemory {
+    /// `MemAvailable`. It excludes pages already locked (they are
+    /// unevictable); `None` refuses the warm.
+    pub available: Option<u64>,
+    /// The cgroup's headroom; locked pages are charged to it too.
+    pub cgroup: CgroupHeadroom,
+    /// The soft `RLIMIT_MEMLOCK` (`u64::MAX` with `CAP_IPC_LOCK`); `None`
+    /// refuses the lock.
+    pub lock_limit: Option<u64>,
+    /// Bytes this process holds locked (`VmLck`), Engram's own included;
+    /// `None` refuses the lock.
+    pub locked_vm: Option<u64>,
+}
+
+impl HostMemory {
+    /// This host and process, now.
+    #[must_use]
+    pub fn read() -> Self {
+        Self {
+            available: available_memory_bytes(),
+            cgroup: cgroup_headroom(),
+            lock_limit: MappedWeights::lock_limit_bytes(),
+            locked_vm: locked_vm_bytes(),
+        }
+    }
+}
+
+/// Whether `mlock` can cover `bytes` on top of what this process already
+/// reserved (`budget`) and locked: the locked-memory limit must hold every
+/// reservation, every other lock the process holds and `bytes`, and the free
+/// memory left after the other reservations must hold `bytes` plus the warm
+/// reserve.
+///
+/// `host.available` and the cgroup headroom exclude pages already locked, so
+/// the locked part of `budget` is added back before all of `budget.reserved`
+/// is subtracted; a world whose ranks plan concurrently therefore admits the
+/// same total whatever order their passes lock in. `host.locked_vm` counts
+/// Engram's own locked pages too, so they are taken out of it before the
+/// limit check adds the reservations.
 pub fn lock_admission(
     bytes: u64,
-    locked_limit: Option<u64>,
-    available: Option<u64>,
+    host: HostMemory,
+    budget: LockBudget,
 ) -> std::result::Result<(), &'static str> {
-    let Some(limit) = locked_limit else {
+    let (Some(limit), Some(locked_vm)) = (host.lock_limit, host.locked_vm) else {
         return Err("mlock-limit");
     };
-    let Some(available) = available else {
+    if host.cgroup == CgroupHeadroom::Unknown {
+        return Err("mlock-cgroup");
+    }
+    let Some(available) = lock_available(host.available, host.cgroup) else {
         return Err("mlock-memory");
     };
-    if limit < bytes {
+    let free = available
+        .saturating_add(budget.locked)
+        .saturating_sub(budget.reserved);
+    let other_locks = locked_vm.saturating_sub(budget.locked);
+    if limit
+        < other_locks
+            .saturating_add(budget.reserved)
+            .saturating_add(bytes)
+    {
         Err("mlock-limit")
-    } else if available < bytes.saturating_add(warm_reserve(available)) {
+    } else if free < bytes.saturating_add(warm_reserve(free)) {
         Err("mlock-memory")
     } else {
         Ok(())
+    }
+}
+
+/// The free memory the lock is admitted against: `MemAvailable`, capped by
+/// the cgroup v2 headroom when the process runs in a limited cgroup. An
+/// unknown cgroup has no figure to admit against.
+fn lock_available(available: Option<u64>, cgroup: CgroupHeadroom) -> Option<u64> {
+    match cgroup {
+        CgroupHeadroom::Unlimited => available,
+        CgroupHeadroom::Limited(headroom) => available.map(|available| available.min(headroom)),
+        CgroupHeadroom::Unknown => None,
     }
 }
 
@@ -676,18 +1655,22 @@ pub fn lock_admission(
 ///   cache pages cannot reach that path, so warming them would be wasted I/O;
 /// * `Skipped("memory")` when `MemAvailable` does not cover the planes plus the
 ///   reserve;
-/// * `Planned` otherwise, with the lock half already accepted or refused.
+/// * `Planned` otherwise, with the lock half already accepted or refused
+///   ([`lock_admission`] against `MemAvailable` capped by the cgroup's
+///   headroom, the process's other locked pages and its earlier
+///   reservations).
 pub fn plan(p2: &Payload2, catalog: &EngramCatalog, sources: &[RowSource]) -> Result<WarmPlan> {
-    plan_with_memory(p2, catalog, sources, available_memory_bytes())
+    plan_with_host(p2, catalog, sources, HostMemory::read)
 }
 
-/// [`plan`] with the host memory supplied, so a test can exercise both
-/// admission outcomes without depending on the host's `MemAvailable`.
-pub fn plan_with_memory(
+/// [`plan`] with the host supplied, so a test can exercise every admission
+/// outcome without depending on this machine's memory. `host` is called once,
+/// under the admission lock.
+pub fn plan_with_host(
     p2: &Payload2,
     catalog: &EngramCatalog,
     sources: &[RowSource],
-    available: Option<u64>,
+    host: impl Fn() -> HostMemory,
 ) -> Result<WarmPlan> {
     if catalog.tables.is_empty() {
         return Ok(WarmPlan::Skipped("no-tables"));
@@ -695,7 +1678,7 @@ pub fn plan_with_memory(
     if !warm_enabled() {
         return Ok(WarmPlan::Skipped("off"));
     }
-    let mut policy = match WarmPolicy::from_env() {
+    let policy = match WarmPolicy::from_env() {
         Ok(policy) => policy,
         Err(reason) => return Ok(WarmPlan::Skipped(reason)),
     };
@@ -703,12 +1686,11 @@ pub fn plan_with_memory(
         return Ok(WarmPlan::Skipped("no-tables"));
     }
     let mut planes = Vec::with_capacity(catalog.tables.len());
-    let mut total_bytes = 0u64;
     for (table, source) in catalog.tables.iter().zip(sources) {
         let Some(mapped) = source.mapped_weights() else {
             return Ok(WarmPlan::Skipped("direct"));
         };
-        let span = p2.engram_plane_span(table.layer, true)?;
+        let span = p2.engram_plane_span(table.layer, table.selected.rank, true)?;
         if span.bytes != mapped.len() {
             return Err(Error::Container(format!(
                 "Engram table {} weight plane is {} B but its mapping covers {} B",
@@ -717,9 +1699,6 @@ pub fn plan_with_memory(
                 mapped.len()
             )));
         }
-        total_bytes = total_bytes
-            .checked_add(span.bytes)
-            .ok_or_else(|| Error::Container("Engram resident: plane bytes overflow".into()))?;
         planes.push(WarmPlane {
             file: span.file,
             offset: span.offset,
@@ -727,571 +1706,92 @@ pub fn plan_with_memory(
             mapped,
         });
     }
-    if let Err(reason) = warm_admission(total_bytes, available) {
+    // Every table of one catalog is the same rank's view.
+    let rank = catalog.tables[0].selected.rank;
+    admit(planes, policy, rank, host)
+}
+
+/// Admit `planes` against the host and this process's lock reservations,
+/// and reserve the lock when it is admitted.
+///
+/// Read, admission and reservation are one step under [`LOCK_ADMISSION`]: a
+/// `--gpus` world's ranks plan on their own threads against the same limit
+/// and memory. The host is read inside the lock, after the process's
+/// reservations: a sibling pass that locks a chunk between the two reads
+/// can make free memory read at most that chunk low, never high.
+///
+/// A plan whose every plane is an extent of the same file an earlier, still
+/// pinning pass was admitted to lock is [`PageLock::Shared`] with that pass's
+/// `rank`: the pages are the same, so it is neither charged nor locked again.
+/// It holds the owner's [`LockHold`], which keeps the owner's locked mappings
+/// (and their charge) until the last rank sharing them drops.
+fn admit(
+    planes: Vec<WarmPlane>,
+    mut policy: WarmPolicy,
+    rank: u32,
+    host: impl Fn() -> HostMemory,
+) -> Result<WarmPlan> {
+    let total_bytes = planes.iter().try_fold(0u64, |total, plane| {
+        total
+            .checked_add(plane.bytes)
+            .ok_or_else(|| Error::Container("Engram resident: plane bytes overflow".into()))
+    })?;
+    // What the pass would lock: each plane's planned extent of its file.
+    let extents: Vec<FileExtent> = planes
+        .iter()
+        .map(|plane| FileExtent {
+            bytes: plane.bytes,
+            ..plane.mapped.file_extent()
+        })
+        .collect();
+    let mut locked = LOCK_ADMISSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    locked.retain(LockedExtents::live);
+    let budget = LockBudget::current();
+    let host = host();
+    if let Err(reason) = warm_admission(total_bytes, host.available) {
         return Ok(WarmPlan::Skipped(reason));
     }
+    let mut hold = None;
     if policy.page_lock == PageLock::Requested {
-        policy.page_lock =
-            match lock_admission(total_bytes, MappedWeights::lock_limit_bytes(), available) {
-                Ok(()) => PageLock::On,
+        let owner = locked
+            .iter()
+            .filter(|owner| {
+                !extents.is_empty() && extents.iter().all(|extent| owner.extents.contains(extent))
+            })
+            .find_map(|owner| Some((owner.rank, owner.hold.upgrade()?)));
+        policy.page_lock = match owner {
+            Some((rank, owner)) => {
+                hold = Some(owner);
+                PageLock::Shared { rank }
+            }
+            None => match lock_admission(total_bytes, host, budget) {
+                Ok(()) => {
+                    let maps = planes.iter().map(|plane| plane.mapped.clone()).collect();
+                    hold = Some(std::sync::Arc::new(LockHold::over(maps)));
+                    PageLock::On
+                }
                 Err(reason) => PageLock::Refused(reason),
-            };
+            },
+        };
     }
-    Ok(WarmPlan::Planned(EngramResidentWarm::new(planes, policy)))
+    let mut warm = EngramResidentWarm::new(planes, policy);
+    if let Some(hold) = hold {
+        warm.lock_hold = hold;
+    }
+    if policy.page_lock == PageLock::On {
+        warm.hold_lock_reservation(total_bytes);
+        warm.lock_hold.pinned.store(true, Ordering::Release);
+        locked.push(LockedExtents {
+            rank,
+            extents,
+            hold: std::sync::Arc::downgrade(&warm.lock_hold),
+        });
+    }
+    Ok(WarmPlan::Planned(warm))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engram::PlaneRef;
-
-    /// Serializes the one test that reads `EMBER_ENGRAM_WARM` through the
-    /// process environment.
-    static WARM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn the_warm_is_on_when_unset_and_off_when_disabled() {
-        let _guard = WARM_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = std::env::var_os("EMBER_ENGRAM_WARM");
-        std::env::remove_var("EMBER_ENGRAM_WARM");
-        assert!(warm_enabled(), "unset must leave the warm on");
-        for value in ["0", "off", "false", "typo"] {
-            std::env::set_var("EMBER_ENGRAM_WARM", value);
-            assert!(!warm_enabled(), "{value} must turn the warm off");
-        }
-        for value in ["1", "on", "true"] {
-            std::env::set_var("EMBER_ENGRAM_WARM", value);
-            assert!(warm_enabled(), "{value} must turn the warm on");
-        }
-        match previous {
-            Some(value) => std::env::set_var("EMBER_ENGRAM_WARM", value),
-            None => std::env::remove_var("EMBER_ENGRAM_WARM"),
-        }
-    }
-
-    /// A plane file plus the mapped source the request path would read: the
-    /// residency assertions then measure what a request measures.
-    fn plane(name: &str, weights_bytes: u64) -> (EngramResidentWarm, PathBuf) {
-        use std::io::Write;
-        let dir =
-            std::env::temp_dir().join(format!("engram-resident-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("planes.bin");
-        let weight_row = 16u64;
-        let scale_row = 2u64;
-        let rows = weights_bytes.div_ceil(weight_row);
-        let mut file = std::fs::File::create(&path).expect("create");
-        let weights: Vec<u8> = (0..rows * weight_row).map(|i| i as u8).collect();
-        file.write_all(&weights).expect("weights");
-        file.write_all(&vec![7u8; (rows * scale_row) as usize])
-            .expect("scales");
-        drop(file);
-        let weights_span = PlaneRef {
-            offset: 0,
-            bytes: rows * weight_row,
-        };
-        let scales_span = PlaneRef {
-            offset: weights_span.bytes,
-            bytes: rows * scale_row,
-        };
-        let source = RowSource::mapped(
-            1,
-            rows,
-            weight_row,
-            scale_row,
-            weights_span,
-            scales_span,
-            std::fs::File::open(&path).expect("open"),
-        )
-        .expect("mapped source");
-        let plane = WarmPlane {
-            file: path.clone(),
-            offset: 0,
-            bytes: weights_span.bytes,
-            mapped: source.mapped_weights().expect("mapped weights"),
-        };
-        let policy = WarmPolicy {
-            bytes_per_second: 0,
-            chunk_bytes: WARM_CHUNK_BYTES,
-            page_lock: PageLock::Off,
-        };
-        (EngramResidentWarm::new(vec![plane], policy), path)
-    }
-
-    fn uncapped() -> WarmPolicy {
-        WarmPolicy {
-            bytes_per_second: 0,
-            chunk_bytes: WARM_CHUNK_BYTES,
-            page_lock: PageLock::Off,
-        }
-    }
-
-    #[test]
-    fn a_warm_pass_reads_every_plane_byte() {
-        let (warm, path) = plane("whole", 32 * 16);
-        let total = warm.total_bytes();
-        assert!(
-            !warm.planes[0].mapped.is_populated(),
-            "a planned pass starts with the mapping unpopulated"
-        );
-        let report = warm.run(|_| {});
-        assert_eq!(report.error, None, "{report:?}");
-        assert_eq!(report.snapshot.state, WarmState::Done);
-        assert_eq!(report.snapshot.warmed_bytes, total);
-        assert!(report.snapshot.done());
-        assert!(
-            warm.planes[0].mapped.is_populated(),
-            "a done pass publishes the populated mapping to the row source"
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// A caller can name a shorter extent than the mapping holds. The pass
-    /// then read only that extent, so it must not vouch for the rest of the
-    /// mapping's rows.
-    #[test]
-    fn a_pass_does_not_publish_a_mapping_it_did_not_cover() {
-        let (mut warm, path) = plane("partial-cover", 32 * 16);
-        warm.planes[0].bytes = 16;
-        let report = warm.run(|_| {});
-        assert_eq!(report.snapshot.state, WarmState::Done);
-        assert!(
-            !warm.planes[0].mapped.is_populated(),
-            "a short planned extent must leave the row cache in use"
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn a_pass_covers_only_the_mapping_it_warms() {
-        let (same, path) = plane("covers-same", 32 * 16);
-        let (other, _) = plane("covers-other", 32 * 16);
-        let (mut shifted, _) = plane("covers-shifted", 32 * 16);
-        shifted.planes[0].offset = 4096;
-        assert!(same.covers(&same), "a pass covers its own mapping");
-        // A clone of the handle shares the `mmap`: one populate installs the
-        // entries for both.
-        let same_map = EngramResidentWarm::new(
-            vec![WarmPlane {
-                file: same.planes[0].file.clone(),
-                offset: same.planes[0].offset,
-                bytes: same.planes[0].bytes,
-                mapped: same.planes[0].mapped.clone(),
-            }],
-            uncapped(),
-        );
-        assert!(same.covers(&same_map), "one mapping is warmed once");
-        // A second mapping of the same file extent has its own page tables.
-        let twin = EngramResidentWarm::new(vec![mapped_plane(&path, 32 * 16)], uncapped());
-        assert!(
-            !same.covers(&twin),
-            "two mappings of one extent need two passes"
-        );
-        assert!(
-            !same.covers(&other),
-            "two packages' planes are different mappings"
-        );
-        assert!(
-            !same.covers(&shifted),
-            "a rank's shard starts at its own offset in the file"
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn a_cancelled_pass_stops_before_it_reads_everything() {
-        let (warm, path) = plane("cancel", 4 << 20);
-        warm.cancel();
-        let report = warm.run(|_| {});
-        assert_eq!(report.snapshot.state, WarmState::Cancelled);
-        assert_eq!(
-            report.snapshot.warmed_bytes, 0,
-            "cancel is checked before a chunk"
-        );
-        assert!(!report.snapshot.done());
-        assert!(
-            !warm.planes[0].mapped.is_populated(),
-            "a pass that read nothing must leave the row cache in use"
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn a_paced_pass_cannot_outrun_its_budget() {
-        // 16 chunks of 4 KiB at 32 KiB/s: ~2 s of wall time if the budget is
-        // honoured, microseconds if it is not.
-        let (warm, path) = plane("paced", 64 << 10);
-        let warm = EngramResidentWarm::new(
-            warm.planes,
-            WarmPolicy {
-                bytes_per_second: 32 << 10,
-                chunk_bytes: 4 << 10,
-                page_lock: PageLock::Off,
-            },
-        );
-        let report = warm.run(|_| {});
-        assert_eq!(report.snapshot.state, WarmState::Done);
-        assert_eq!(report.snapshot.warmed_bytes, 64 << 10);
-        assert!(
-            report.elapsed >= Duration::from_millis(1500),
-            "a 64 KiB pass at 32 KiB/s must take about 2 s, took {:?}",
-            report.elapsed
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn an_unpaced_pass_is_not_held_back() {
-        let (warm, path) = plane("unpaced", 64 << 10);
-        let report = warm.run(|_| {});
-        assert_eq!(report.snapshot.warmed_bytes, 64 << 10);
-        assert!(
-            report.elapsed < Duration::from_secs(1),
-            "unpaced must not sleep, took {:?}",
-            report.elapsed
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// The budget is measured from the pass, not from the plan. Boot plans the
-    /// warm when it opens the row sources and starts it from the same site, but
-    /// a plan-to-pass gap longer than the budget must not erase the debt and
-    /// let the pass read at device speed.
-    #[test]
-    fn the_pacing_clock_starts_when_the_pass_starts() {
-        let (warm, path) = plane("pacing-clock", 64 << 10);
-        let warm = EngramResidentWarm::new(
-            warm.planes,
-            WarmPolicy {
-                bytes_per_second: 64 << 10,
-                chunk_bytes: 4 << 10,
-                page_lock: PageLock::Off,
-            },
-        );
-        // 64 KiB at 64 KiB/s owes ~1 s; sleep past that budget before the
-        // pass so a clock captured at `new` would owe nothing.
-        std::thread::sleep(Duration::from_millis(1250));
-        let report = warm.run(|_| {});
-        assert_eq!(report.snapshot.state, WarmState::Done);
-        assert_eq!(report.snapshot.warmed_bytes, 64 << 10);
-        assert!(
-            report.elapsed >= Duration::from_millis(800),
-            "a 64 KiB pass at 64 KiB/s must pace from the pass start, took {:?}",
-            report.elapsed
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn the_pacing_target_is_the_byte_count_over_the_budget() {
-        assert_eq!(pace_target(0, 1 << 30), Duration::ZERO);
-        assert_eq!(pace_target(1 << 30, 1 << 30), Duration::from_secs(1));
-        assert_eq!(pace_target(1 << 29, 1 << 30), Duration::from_millis(500));
-        assert_eq!(pace_target(1 << 30, 0), Duration::ZERO, "zero is unpaced");
-        assert_eq!(
-            pace_shortfall(1 << 29, 1 << 30, Duration::from_millis(200)),
-            Duration::from_millis(300)
-        );
-        assert_eq!(
-            pace_shortfall(1 << 30, 1 << 30, Duration::from_secs(2)),
-            Duration::ZERO,
-            "a pass already behind its budget owes no sleep"
-        );
-    }
-
-    #[test]
-    fn the_budget_refuses_an_unparsable_or_overflowing_value() {
-        assert_eq!(
-            parse_warm_budget(None),
-            Ok(DEFAULT_WARM_MIB_PER_SECOND << 20)
-        );
-        assert_eq!(parse_warm_budget(Some("0")), Ok(0), "zero is unpaced");
-        assert_eq!(
-            parse_warm_budget(Some(" 2048 ")),
-            Ok(2048 << 20),
-            "an explicit budget still applies"
-        );
-        assert_eq!(parse_warm_budget(Some("fast")), Err("mbps"));
-        assert_eq!(parse_warm_budget(Some("")), Err("mbps"));
-        assert_eq!(
-            parse_warm_budget(Some(&(1u64 << 44).to_string())),
-            Err("mbps"),
-            "a shift that would land on zero is refused, not read as unpaced"
-        );
-    }
-
-    #[test]
-    fn a_plan_labels_a_skip_by_its_reason() {
-        assert_eq!(WarmPlan::Absent.label(), "absent");
-        assert_eq!(WarmPlan::Skipped("memory").label(), "skipped (memory)");
-        assert_eq!(WarmPlan::Skipped("mbps").label(), "skipped (mbps)");
-        let (warm, path) = plane("label", 16);
-        assert_eq!(WarmPlan::Planned(warm).label(), "unpaced");
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn a_short_host_is_refused_and_a_roomy_one_accepted() {
-        let gib = 1u64 << 30;
-        assert_eq!(warm_reserve(400 * gib), 50 * gib);
-        assert_eq!(warm_reserve(32 * gib), 16 * gib, "the floor is 16 GiB");
-        // 196.6 GB of planes on the measured host: 425 GB of page cache.
-        assert_eq!(warm_admission(197 * gib, Some(460 * gib)), Ok(()));
-        // Same planes, a host that cannot also keep its reserve.
-        assert_eq!(warm_admission(197 * gib, Some(200 * gib)), Err("memory"));
-        // The reserve floor is 16 GiB: 16 GiB available cannot also hold 1 GiB
-        // of planes, 20 GiB can.
-        assert_eq!(warm_admission(gib, Some(16 * gib)), Err("memory"));
-        assert_eq!(warm_admission(gib, Some(20 * gib)), Ok(()));
-        assert_eq!(warm_admission(gib, None), Err("memory"));
-    }
-
-    #[test]
-    fn the_lock_is_refused_without_the_locked_memory_limit_or_the_ram() {
-        let gib = 1u64 << 30;
-        assert_eq!(
-            lock_admission(196 * gib, Some(4 * gib), Some(460 * gib)),
-            Err("mlock-limit")
-        );
-        assert_eq!(
-            lock_admission(196 * gib, None, Some(460 * gib)),
-            Err("mlock-limit")
-        );
-        assert_eq!(
-            lock_admission(196 * gib, Some(200 * gib), Some(210 * gib)),
-            Err("mlock-memory")
-        );
-        assert_eq!(
-            lock_admission(196 * gib, Some(200 * gib), Some(460 * gib)),
-            Ok(())
-        );
-    }
-
-    /// The residency probe is what `/metrics` reports, so it has to move with
-    /// the mapping's pages. The plane is sparse, so no page of it is in the
-    /// page cache until the pass populates it.
-    #[test]
-    fn the_residency_probe_moves_with_the_pages_the_pass_read() {
-        let (warm, path) = sparse_plane("resident", 4 << 20);
-        let plane = &warm.planes[0];
-        assert_eq!(
-            plane.mapped.resident_bytes(),
-            0,
-            "a sparse, never-read plane must sample as empty"
-        );
-        let total = warm.total_bytes();
-        let report = warm.run(|_| {});
-        assert_eq!(report.snapshot.state, WarmState::Done);
-        assert_eq!(
-            report.snapshot.resident_bytes, total,
-            "every byte the pass read must be resident in the mapping"
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// The pass must populate the request mapping's page tables, not just the
-    /// page cache. `mincore` cannot tell the two apart (a `pread` warms the
-    /// page cache but a fresh mapping's first access still faults), so this
-    /// reads the mapping's `Rss` from `/proc/self/smaps`: a mapping whose PTEs
-    /// are installed counts its pages there, and one warmed only by a file read
-    /// counts zero. The plane is sparse, so it starts with neither.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_warm_populates_the_request_mappings_page_tables() {
-        let (warm, path) = sparse_plane("mapping-pte", 4 << 20);
-        let total = warm.total_bytes();
-        let (addr, _) = warm.planes[0].mapped.mapping_extent();
-        assert_eq!(
-            mapped_rss(addr),
-            0,
-            "a sparse mapping no thread has touched must map no page"
-        );
-        let report = warm.run(|_| {});
-        assert_eq!(report.snapshot.state, WarmState::Done, "{report:?}");
-        assert_eq!(report.snapshot.warmed_bytes, total);
-        assert_eq!(report.snapshot.resident_bytes, total);
-        assert!(
-            mapped_rss(addr) >= total,
-            "the pass must install the mapping's page tables (Rss {} of {total} B)",
-            mapped_rss(addr)
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// Two ranks map the same package shard with separate `mmap`s: the page
-    /// cache is shared, the page tables are not. A pass must install only its
-    /// own mapping's entries; the second mapping needs its own pass, which is
-    /// why `covers` keys on the mapping identity.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_warm_populates_each_mapping_it_is_planned_with() {
-        let dir =
-            std::env::temp_dir().join(format!("engram-resident-two-maps-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("sparse.bin");
-        let weights_bytes: u64 = 4 << 20;
-        let rows = weights_bytes.div_ceil(16);
-        let file = std::fs::File::create(&path).expect("create");
-        file.set_len(rows * 18).expect("sparse length");
-        drop(file);
-        let first = EngramResidentWarm::new(vec![mapped_plane(&path, weights_bytes)], uncapped());
-        let second = EngramResidentWarm::new(vec![mapped_plane(&path, weights_bytes)], uncapped());
-        let (a, _) = first.planes[0].mapped.mapping_extent();
-        let (b, _) = second.planes[0].mapped.mapping_extent();
-        assert_ne!(a, b, "the test needs two mappings");
-        assert_eq!(mapped_rss(a), 0);
-        assert_eq!(mapped_rss(b), 0);
-        let report = first.run(|_| {});
-        assert_eq!(report.snapshot.state, WarmState::Done, "{report:?}");
-        assert!(mapped_rss(a) >= weights_bytes);
-        assert_eq!(
-            mapped_rss(b),
-            0,
-            "populating one mapping must not install another mapping's entries"
-        );
-        let report = second.run(|_| {});
-        assert_eq!(report.snapshot.state, WarmState::Done, "{report:?}");
-        assert!(mapped_rss(b) >= weights_bytes);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// The mapped `Rss` of the VMA containing `addr`, from `/proc/self/smaps`.
-    #[cfg(target_os = "linux")]
-    fn mapped_rss(addr: usize) -> u64 {
-        let text = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
-        let mut inside = false;
-        for line in text.lines() {
-            if let Some((range, _)) = line.split_once(' ') {
-                if let Some((start, end)) = range.split_once('-') {
-                    if let (Ok(start), Ok(end)) =
-                        (u64::from_str_radix(start, 16), u64::from_str_radix(end, 16))
-                    {
-                        inside = start <= addr as u64 && (addr as u64) < end;
-                        continue;
-                    }
-                }
-            }
-            if inside {
-                if let Some(value) = line.strip_prefix("Rss:") {
-                    return value
-                        .trim()
-                        .trim_end_matches(" kB")
-                        .parse::<u64>()
-                        .unwrap_or(0)
-                        * 1024;
-                }
-            }
-        }
-        0
-    }
-
-    /// `/health` must never report `done` with the previous pass's sample: the
-    /// final sample is published before the terminal state word, so a poller
-    /// that observes `done` also observes the finished `resident_bytes`.
-    ///
-    /// The sparse plane starts empty and becomes resident as the pass reads
-    /// it. `sample_delay_us` holds the final sample for 300 ms: with the old
-    /// order (state stored first) the poller sees `done` while that sample is
-    /// still delayed, and `resident_bytes` is the start-time 0.
-    #[test]
-    fn health_cannot_observe_done_before_the_final_sample_is_published() {
-        let (warm, path) = sparse_plane("done-order", 4 << 20);
-        let total = warm.total_bytes();
-        warm.sample_delay_us.store(300_000, Ordering::Release);
-        std::thread::scope(|scope| {
-            let pass = scope.spawn(|| warm.run(|_| {}));
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let observed = loop {
-                let snapshot = warm.published_snapshot();
-                if snapshot.state == WarmState::Done {
-                    break snapshot;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "the pass never reported done: {snapshot:?}"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            };
-            assert_eq!(
-                observed.resident_bytes, total,
-                "done must carry the final sample, not the previous pass's"
-            );
-            let report = pass.join().expect("the pass thread");
-            assert_eq!(report.snapshot.resident_bytes, total);
-        });
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// A second independent mapping of an existing sparse file's weight plane.
-    fn mapped_plane(path: &std::path::Path, weights_bytes: u64) -> WarmPlane {
-        let weight_row = 16u64;
-        let scale_row = 2u64;
-        let rows = weights_bytes.div_ceil(weight_row);
-        let weights_span = PlaneRef {
-            offset: 0,
-            bytes: rows * weight_row,
-        };
-        let scales_span = PlaneRef {
-            offset: weights_span.bytes,
-            bytes: rows * scale_row,
-        };
-        let source = RowSource::mapped(
-            1,
-            rows,
-            weight_row,
-            scale_row,
-            weights_span,
-            scales_span,
-            std::fs::File::open(path).expect("open"),
-        )
-        .expect("mapped source");
-        WarmPlane {
-            file: path.to_path_buf(),
-            offset: 0,
-            bytes: weights_span.bytes,
-            mapped: source.mapped_weights().expect("mapped weights"),
-        }
-    }
-
-    /// A plane whose bytes are a hole: mapped, never in the page cache.
-    fn sparse_plane(name: &str, weights_bytes: u64) -> (EngramResidentWarm, PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("engram-resident-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("sparse.bin");
-        let weight_row = 16u64;
-        let scale_row = 2u64;
-        let rows = weights_bytes.div_ceil(weight_row);
-        let file = std::fs::File::create(&path).expect("create");
-        file.set_len(rows * (weight_row + scale_row))
-            .expect("sparse length");
-        drop(file);
-        let weights_span = PlaneRef {
-            offset: 0,
-            bytes: rows * weight_row,
-        };
-        let scales_span = PlaneRef {
-            offset: weights_span.bytes,
-            bytes: rows * scale_row,
-        };
-        let source = RowSource::mapped(
-            1,
-            rows,
-            weight_row,
-            scale_row,
-            weights_span,
-            scales_span,
-            std::fs::File::open(&path).expect("open"),
-        )
-        .expect("mapped source");
-        let plane = WarmPlane {
-            file: path.clone(),
-            offset: 0,
-            bytes: weights_span.bytes,
-            mapped: source.mapped_weights().expect("mapped weights"),
-        };
-        (EngramResidentWarm::new(vec![plane], uncapped()), path)
-    }
-}
+#[rustfmt::skip]
+mod tests;

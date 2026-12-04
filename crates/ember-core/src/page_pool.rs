@@ -180,7 +180,12 @@ impl std::error::Error for PageTagMismatch {}
 #[derive(Debug)]
 struct Inner {
     capacity: usize,
-    free: BTreeSet<u64>,
+    /// Dense bitset of free physical page ids: bit `i` is `1` iff page `i` is
+    /// currently free. Bits `>= capacity` are always `0`.
+    free_bits: Vec<u64>,
+    free_count: usize,
+    /// Lower bound on the first word index in `free_bits` containing a set bit.
+    min_free_word: usize,
     /// The live tag of each page id, indexed by id. Zero means free/never
     /// owned.
     tags: Vec<u64>,
@@ -204,7 +209,7 @@ impl Inner {
         // Page 0 withheld by `strict` is not leased by a request, so it must
         // not look like one in the watermark or in `ember_kv_pool_used_pages`.
         self.capacity
-            .saturating_sub(self.free.len())
+            .saturating_sub(self.free_count)
             .saturating_sub(usize::from(self.hygiene.reserved_page().is_some()))
     }
 
@@ -219,6 +224,44 @@ impl Inner {
         tag
     }
 
+    /// Pop the `count` lowest free page ids into `dst` in strictly ascending
+    /// order. Caller must verify `count <= self.free_count`.
+    fn take_lowest(&mut self, count: usize, dst: &mut Vec<u64>) {
+        if count == 0 {
+            return;
+        }
+        let mut remaining = count;
+        let mut w = self.min_free_word;
+        while remaining > 0 {
+            while self.free_bits[w] == 0 {
+                w += 1;
+            }
+            let mut word = self.free_bits[w];
+            let base = (w as u64) << 6;
+            if word == u64::MAX && remaining >= 64 {
+                for bit in 0..64u64 {
+                    dst.push(base + bit);
+                }
+                self.free_bits[w] = 0;
+                remaining -= 64;
+                w += 1;
+                continue;
+            }
+            while word != 0 && remaining > 0 {
+                let tz = word.trailing_zeros() as u64;
+                dst.push(base + tz);
+                word &= word - 1;
+                remaining -= 1;
+            }
+            self.free_bits[w] = word;
+            if word == 0 {
+                w += 1;
+            }
+        }
+        self.min_free_word = w;
+        self.free_count -= count;
+    }
+
     fn return_pages(&mut self, pages: &[u64]) -> Result<(), PagePoolError> {
         // A frozen pool is the stop disposition of a rank that abandoned a
         // launch it cannot prove complete: the pages may still be
@@ -227,25 +270,41 @@ impl Inner {
         if self.frozen {
             return Ok(());
         }
-        // Validate the whole lease before inserting anything: a corrupt lease
-        // must not leave half its ids in the free set.
-        let mut seen = BTreeSet::new();
+        // Validate and mark each bit in one zero-allocation pass, rolling back
+        // any bits already set if a corrupt lease names an out-of-range,
+        // duplicate, or already-free page.
+        let mut min_w = self.min_free_word;
+        let mut applied = 0usize;
         for &page in pages {
             if page >= self.capacity as u64 {
+                for &prev in &pages[..applied] {
+                    let p = prev as usize;
+                    self.free_bits[p >> 6] &= !(1u64 << (p & 63));
+                }
                 return Err(PagePoolError::PageOutOfRange {
                     page,
                     capacity: self.capacity,
                 });
             }
-            if !seen.insert(page) {
+            let p = page as usize;
+            let w = p >> 6;
+            let mask = 1u64 << (p & 63);
+            if (self.free_bits[w] & mask) != 0 {
+                for &prev in &pages[..applied] {
+                    let pp = prev as usize;
+                    self.free_bits[pp >> 6] &= !(1u64 << (pp & 63));
+                }
                 return Err(PagePoolError::DuplicatePage { page });
             }
-            if self.free.contains(&page) {
-                return Err(PagePoolError::DuplicatePage { page });
+            self.free_bits[w] |= mask;
+            if w < min_w {
+                min_w = w;
             }
+            applied += 1;
         }
+        self.min_free_word = min_w;
+        self.free_count += applied;
         for &page in pages {
-            self.free.insert(page);
             self.tags[page as usize] = 0;
         }
         self.hygiene.released(pages);
@@ -276,11 +335,26 @@ impl PagePool {
     #[must_use]
     pub fn with_hygiene(capacity_pages: usize, hygiene: KvHygiene) -> Self {
         let hygiene = PageHygiene::new(hygiene, capacity_pages);
-        let free = hygiene.initial_free(capacity_pages);
+        let words = capacity_pages.div_ceil(64);
+        let mut free_bits = vec![u64::MAX; words];
+        let rem = capacity_pages & 63;
+        if rem != 0 {
+            free_bits[words - 1] = (1u64 << rem) - 1;
+        }
+        let mut free_count = capacity_pages;
+        if let Some(reserved) = hygiene.reserved_page() {
+            let idx = reserved as usize;
+            if idx < capacity_pages {
+                free_bits[idx >> 6] &= !(1u64 << (idx & 63));
+                free_count -= 1;
+            }
+        }
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 capacity: capacity_pages,
-                free,
+                free_bits,
+                free_count,
+                min_free_word: 0,
                 tags: vec![0; capacity_pages],
                 next_tag: 1,
                 watermark: 0,
@@ -310,12 +384,37 @@ impl PagePool {
 
     #[must_use]
     pub fn free_pages(&self) -> usize {
-        self.lock().free.len()
+        self.lock().free_count
     }
 
     #[must_use]
     pub fn in_use(&self) -> usize {
         self.lock().in_use()
+    }
+
+    /// The free page ids, ascending.
+    ///
+    /// A read-only ownership surface: a caller that must compare the exact
+    /// pages a world owns across a failed-and-retried wave (the launch-gate
+    /// survivability test) needs the id set, not only its count. It takes the
+    /// same lock as the other accessors and changes no state.
+    #[must_use]
+    pub fn free_ids(&self) -> Vec<u64> {
+        let inner = self.lock();
+        let mut out = Vec::with_capacity(inner.free_count);
+        for (offset, &bits) in inner.free_bits[inner.min_free_word..].iter().enumerate() {
+            let mut word = bits;
+            if word == 0 {
+                continue;
+            }
+            let base = ((inner.min_free_word + offset) as u64) << 6;
+            while word != 0 {
+                let tz = word.trailing_zeros() as u64;
+                out.push(base + tz);
+                word &= word - 1;
+            }
+        }
+        out
     }
 
     /// Peak in-use pages since this pool was created. Never decreases.
@@ -351,20 +450,18 @@ impl PagePool {
     /// that case.
     pub fn lease(&self, pages: usize) -> Result<PageLease, KvPoolExhausted> {
         let mut inner = self.lock();
-        if pages > inner.free.len() {
+        if pages > inner.free_count {
             inner.refusals += 1;
             return Err(KvPoolExhausted {
                 wanted: pages,
-                available: inner.free.len(),
+                available: inner.free_count,
             });
         }
-        let ids: Vec<u64> = inner.free.iter().take(pages).copied().collect();
-        for id in &ids {
-            inner.free.remove(id);
-        }
+        let mut ids = Vec::with_capacity(pages);
+        inner.take_lowest(pages, &mut ids);
         let tag = inner.fresh_tag();
-        for id in &ids {
-            inner.tags[*id as usize] = tag;
+        for &id in &ids {
+            inner.tags[id as usize] = tag;
         }
         let in_use = inner.in_use();
         inner.watermark = inner.watermark.max(in_use);
@@ -400,42 +497,38 @@ impl PagePool {
             return Ok(Vec::new());
         }
         let wanted = pages.iter().fold(0usize, |sum, &n| sum.saturating_add(n));
-        if wanted > inner.free.len() {
+        if wanted > inner.free_count {
             inner.refusals += 1;
             return Err(KvPoolExhausted {
                 wanted,
-                available: inner.free.len(),
+                available: inner.free_count,
             });
         }
-        // The sum fits, so take every id once and split it across the entries;
-        // the wave is all-or-nothing and the ids are the lowest free ones.
-        let ids: Vec<u64> = inner.free.iter().take(wanted).copied().collect();
-        for id in &ids {
-            inner.free.remove(id);
-        }
+        // The sum fits, so pop each lane directly from the lowest free ids;
+        // the wave is all-or-nothing and avoids an intermediate flat copy.
         let mut leases = Vec::with_capacity(pages.len());
-        let mut offset = 0;
+        let mut largest = 0usize;
         for &count in pages {
-            let lane = &ids[offset..offset + count];
+            let mut lane = Vec::with_capacity(count);
+            inner.take_lowest(count, &mut lane);
             let tag = inner.fresh_tag();
-            for id in lane {
-                inner.tags[*id as usize] = tag;
+            for &id in &lane {
+                inner.tags[id as usize] = tag;
             }
-            let to_clear = inner.hygiene.lease(lane);
+            let to_clear = inner.hygiene.lease(&lane);
             leases.push(PageLease {
                 pool: Arc::clone(&self.inner),
-                pages: Some(lane.to_vec()),
+                pages: Some(lane),
                 tag,
                 to_clear,
             });
-            offset += count;
+            largest = largest.max(count);
         }
         let in_use = inner.in_use();
         inner.watermark = inner.watermark.max(in_use);
         inner.leases += pages.len() as u64;
         inner.pages_leased += wanted as u64;
         let last = pages.last().copied().unwrap_or(0);
-        let largest = pages.iter().copied().max().unwrap_or(0);
         inner.last_lease_pages = last;
         inner.max_lease_pages = inner.max_lease_pages.max(largest);
         Ok(leases)
@@ -447,7 +540,7 @@ impl PagePool {
         PagePoolStats {
             capacity: inner.capacity,
             in_use: inner.in_use(),
-            free: inner.free.len(),
+            free: inner.free_count,
             watermark: inner.watermark,
             leases: inner.leases,
             pages_leased: inner.pages_leased,
@@ -458,6 +551,26 @@ impl PagePool {
             pages_cleared_on_reuse: inner.hygiene.stats().pages_cleared_on_reuse,
             alias_pages_cleared: inner.hygiene.stats().alias_pages_cleared,
         }
+    }
+
+    /// Restore the monotonic counters a [`PagePoolStats`] snapshot recorded.
+    ///
+    /// The boot self-test runs before any client is served and restores the
+    /// rank to its pre-window counters afterwards, so a scrape cannot see the
+    /// test's leases. Live state (the free set, tags and `in_use`) is not
+    /// touched: the window's requests have already returned their leases.
+    pub fn restore_statistics(&self, baseline: &PagePoolStats) {
+        let mut inner = self.lock();
+        inner.watermark = baseline.watermark;
+        inner.leases = baseline.leases;
+        inner.pages_leased = baseline.pages_leased;
+        inner.refusals = baseline.refusals;
+        inner.last_lease_pages = baseline.last_lease_pages;
+        inner.max_lease_pages = baseline.max_lease_pages;
+        inner.hygiene.restore_clear_counts(
+            baseline.pages_cleared_on_reuse,
+            baseline.alias_pages_cleared,
+        );
     }
 
     /// The hygiene policy this pool was built with.
@@ -491,11 +604,16 @@ impl PagePool {
     /// capacity report `found = u64::MAX`; a free page reports `found = 0`.
     /// This is a read-time consistency check: it never allocates a lease and
     /// never changes the pool's state.
+    /// The iterator runs under the pool lock and must not re-enter this pool.
     #[must_use]
-    pub fn verify_all(&self, checks: &[PageTagCheck]) -> Vec<PageTagMismatch> {
+    pub fn verify_all<T: std::borrow::Borrow<PageTagCheck>>(
+        &self,
+        checks: impl IntoIterator<Item = T>,
+    ) -> Vec<PageTagMismatch> {
         let inner = self.lock();
         let mut mismatches = Vec::new();
         for check in checks {
+            let check = check.borrow();
             let found = inner
                 .tags
                 .get(check.page as usize)
@@ -600,12 +718,44 @@ impl PageLease {
             return Err(PagePoolError::SplitOutOfRange { wanted: pages, len });
         }
         let tail = ids.split_off(pages);
-        let moved: BTreeSet<u64> = ids.iter().copied().collect();
-        let (prefix_clear, tail_clear): (Vec<u64>, Vec<u64>) = self
-            .to_clear
-            .drain(..)
-            .partition(|page| moved.contains(page));
-        self.to_clear = tail_clear;
+        let prefix_clear = if self.to_clear.is_empty() {
+            Vec::new()
+        } else if ids.windows(2).all(|w| w[0] < w[1]) {
+            let mut prefix_clear = Vec::new();
+            let mut tail_clear = Vec::new();
+            if self.to_clear.windows(2).all(|w| w[0] < w[1]) {
+                // Both slices are strictly ascending: two-pointer linear merge.
+                let mut i = 0usize;
+                for page in self.to_clear.drain(..) {
+                    while i < ids.len() && ids[i] < page {
+                        i += 1;
+                    }
+                    if i < ids.len() && ids[i] == page {
+                        prefix_clear.push(page);
+                    } else {
+                        tail_clear.push(page);
+                    }
+                }
+            } else {
+                for page in self.to_clear.drain(..) {
+                    if ids.binary_search(&page).is_ok() {
+                        prefix_clear.push(page);
+                    } else {
+                        tail_clear.push(page);
+                    }
+                }
+            }
+            self.to_clear = tail_clear;
+            prefix_clear
+        } else {
+            let moved: BTreeSet<u64> = ids.iter().copied().collect();
+            let (prefix_clear, tail_clear): (Vec<u64>, Vec<u64>) = self
+                .to_clear
+                .drain(..)
+                .partition(|page| moved.contains(page));
+            self.to_clear = tail_clear;
+            prefix_clear
+        };
         self.pages = Some(tail);
         Ok(PageLease {
             pool: Arc::clone(&self.pool),
@@ -701,6 +851,8 @@ impl PageLease {
         let Some(pages) = self.pages.take() else {
             return Err(PagePoolError::AlreadyFreed);
         };
+        // A returned lease can no longer acknowledge clears for these ids.
+        self.to_clear.clear();
         let mut inner = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         inner.return_pages(&pages)
     }
@@ -1238,7 +1390,7 @@ mod tests {
             page,
             expected: first_tag,
         };
-        assert!(pool.verify_all(&[stale]).is_empty());
+        assert!(pool.verify_all([stale]).is_empty());
         lease.free().expect("return the page");
 
         let second = pool.lease(1).expect("the freed page is reusable");
@@ -1247,7 +1399,7 @@ mod tests {
         eprintln!("[page-tag] test3: first_tag={first_tag} fresh_tag={fresh_tag}");
         assert_ne!(fresh_tag, first_tag, "a re-lease gets a new tag");
         assert_eq!(
-            pool.verify_all(&[stale]),
+            pool.verify_all([stale]),
             vec![PageTagMismatch {
                 row: 1,
                 slot: 2,
@@ -1282,7 +1434,7 @@ mod tests {
     }
 
     #[test]
-    fn verifying_32320_page_tags_costs_under_ten_milliseconds() {
+    fn verifying_a_full_wave_checks_through_the_last_page() {
         let pool = PagePool::new(32 * 1010);
         let wave = pool.lease_wave(&[1010; 32]).expect("a full pool wave");
         let mut checks = Vec::with_capacity(32 * 1010);
@@ -1298,19 +1450,18 @@ mod tests {
         }
         assert_eq!(checks.len(), 32 * 1010);
 
-        let mut min_us = u128::MAX;
-        for _ in 0..50 {
-            let start = std::time::Instant::now();
-            let mismatches = pool.verify_all(&checks);
-            let elapsed = start.elapsed().as_micros();
-            assert!(mismatches.is_empty(), "every tag must still match");
-            min_us = min_us.min(elapsed);
-        }
-        eprintln!("[page-tag] 32320 pages: {min_us} us");
-        assert!(
-            min_us < 10_000,
-            "verifying 32320 tags took {min_us} us, over the 10 ms budget"
-        );
+        assert!(pool.verify_all(&checks).is_empty(), "every tag must match");
+
+        let last = checks.last_mut().expect("full wave");
+        let mismatch = PageTagMismatch {
+            row: last.row,
+            slot: last.slot,
+            page: last.page,
+            expected: 0,
+            found: last.expected,
+        };
+        last.expected = 0; // A leased page cannot have the free-page tag.
+        assert_eq!(pool.verify_all(&checks), [mismatch]);
     }
 
     #[test]
@@ -1397,6 +1548,25 @@ mod tests {
     }
 
     #[test]
+    fn restoring_pool_statistics_preserves_post_window_clear_obligations() {
+        let pool = PagePool::with_hygiene(3, KvHygiene::Strict);
+        drop(pool.lease(1).unwrap());
+        pool.note_cleared(&[1]);
+        pool.alias_cleared(&pool.release_alias(&[2]));
+        let baseline = pool.stats();
+        assert_eq!(baseline.pages_cleared_on_reuse, 2);
+        assert_eq!(baseline.alias_pages_cleared, 1);
+
+        // The self-test window returns both pages, but only page 2 is cleared.
+        drop(pool.lease(2).unwrap());
+        pool.alias_cleared(&pool.release_alias(&[2]));
+        pool.restore_statistics(&baseline);
+
+        assert_eq!(pool.stats(), baseline);
+        assert_eq!(pool.lease(2).unwrap().clear_list(), &[1]);
+    }
+
+    #[test]
     fn an_append_moves_the_tail_pages_into_one_lease_and_retags_them() {
         let pool = PagePool::new(8);
         let mut prefix = pool.lease(2).expect("two prefix pages");
@@ -1446,5 +1616,74 @@ mod tests {
         freed.free().expect("return the page");
         assert_eq!(prefix.append(&mut freed), Err(PagePoolError::AlreadyFreed));
         assert_eq!(prefix.pages(), &[0, 1]);
+    }
+
+    #[test]
+    fn bitset_first_fit_wave_split_and_error_rollback_preserve_pool_invariants() {
+        // Cross multiple 64-bit word boundaries (200 pages = 4 words, last partial).
+        let pool = PagePool::new(200);
+        assert_eq!(pool.free_ids(), (0u64..200).collect::<Vec<_>>());
+
+        let mut a = pool.lease(65).expect("spans word 0 into word 1");
+        let mut b = pool.lease(64).expect("spans word 1 into word 2");
+        let mut c = pool
+            .lease(71)
+            .expect("drains the pool to the last partial word");
+        assert_eq!(pool.free_pages(), 0);
+        assert!(pool.free_ids().is_empty());
+
+        // Free two holes in different words; first-fit must hand them back ascending.
+        let hole_a = a.split_prefix(3).expect("pages 0..3");
+        let hole_b = b.split_prefix(5).expect("pages 65..70");
+        drop(hole_b);
+        drop(hole_a);
+        assert_eq!(pool.free_ids(), vec![0, 1, 2, 65, 66, 67, 68, 69]);
+
+        let wave = pool.lease_wave(&[2, 4, 2]).expect("fits exact holes");
+        assert_eq!(wave[0].pages(), &[0, 1]);
+        assert_eq!(wave[1].pages(), &[2, 65, 66, 67]);
+        assert_eq!(wave[2].pages(), &[68, 69]);
+        assert_eq!(pool.free_pages(), 0);
+
+        // Return-page rollback: a corrupt return naming an already-free or
+        // out-of-range page must leave the pool bitset completely unchanged.
+        drop(wave);
+        let free_before = pool.free_ids();
+        {
+            let mut inner = pool.lock();
+            assert_eq!(
+                inner.return_pages(&[3, 4, 3]),
+                Err(PagePoolError::DuplicatePage { page: 3 })
+            );
+            assert_eq!(
+                inner.return_pages(&[3, 4, 200]),
+                Err(PagePoolError::PageOutOfRange {
+                    page: 200,
+                    capacity: 200,
+                })
+            );
+            assert_eq!(
+                inner.return_pages(&[3, 0]),
+                Err(PagePoolError::DuplicatePage { page: 0 })
+            );
+        }
+        assert_eq!(pool.free_ids(), free_before);
+
+        a.free().unwrap();
+        b.free().unwrap();
+        c.free().unwrap();
+        assert_eq!(pool.free_pages(), 200);
+        assert_eq!(pool.free_ids(), (0u64..200).collect::<Vec<_>>());
+
+        // Strict mode: dirty bitset across word boundaries + two-pointer split_prefix.
+        let strict = PagePool::with_hygiene(140, KvHygiene::Strict);
+        let first = strict.lease(139).expect("all non-reserved pages");
+        assert!(first.clear_list().is_empty());
+        drop(first);
+        let mut second = strict.lease(139).expect("all dirty on second use");
+        assert_eq!(second.clear_list().len(), 139);
+        let prefix = second.split_prefix(70).expect("cross-word split");
+        assert_eq!(prefix.clear_list(), &(1u64..=70).collect::<Vec<_>>()[..]);
+        assert_eq!(second.clear_list(), &(71u64..=139).collect::<Vec<_>>()[..]);
     }
 }

@@ -24,18 +24,25 @@ pub(crate) fn signed_vocabulary(
 /// `logprobs_claim::prove`: a resume graph carries the same sampler and the
 /// generation writer, so excluding it would let a resumed request publish a
 /// token without staging its flag or reading its logprob row.
+///
+/// A terminal export's encoder-only `prefill<cap>` (kind 4 with a
+/// `terminal_` twin) writes no generation: the deferral launches it before the
+/// terminal chunk, and it stages no grammar or logprob write.
 pub(crate) fn is_sampling_launch(
     contracts: &crate::contract_stage::PackageContracts,
     name: &str,
 ) -> bool {
-    contracts
-        .model
-        .graphs
+    let graphs = &contracts.model.graphs;
+    graphs
         .iter()
         .find(|graph| graph.name == name)
-        .map(|graph| matches!(graph.kind, 4 | 5 | 6 | 8 | 12))
+        .map(|graph| match graph.kind {
+            4 => crate::contract_stage::is_ladder_prefill(graphs, graph),
+            5 | 6 | 8 | 12 | 14 => true,
+            _ => false,
+        })
         .unwrap_or_else(|| {
-            name.starts_with("prefill")
+            crate::prefill_policy::prefill_rung_tail(name).is_some()
                 || name.starts_with("decode")
                 || name.starts_with("resume")
                 || name.starts_with("speculative")
@@ -48,7 +55,7 @@ pub(crate) fn is_sampling_launch(
 ///
 /// `Init`, `Restore` and `Snapshot` are the three kinds Ember stages a state
 /// command for (`stage_dense_state`). The official runtime validates the same
-/// three plus `Vision` (`helios/src/scheduler.rs:2377-2397`); Ember's vision
+/// three plus `Vision`; Ember's vision
 /// launch stages no request-row command, so the row it runs against still
 /// belongs to the preceding init and checking it here would refuse every image
 /// request.
@@ -134,13 +141,46 @@ pub(crate) enum TransferDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StateTransferRefusal {
     /// The row does not report this request's attribution or counters
-    /// (`helios/src/scheduler.rs:2381-2388`).
+    ///
     Mismatch(ember_core::completion::StateTransferFault),
     /// The package itself refused the transfer: status 3, the device's failure
     /// word. A refused *restore* is refused like a mismatch because the retry
     /// seam re-runs the same restore against the same row, so it cannot
     /// recover; init and snapshot keep their existing status-3 retry.
     Device { status: i64, error: i64 },
+    /// The completion header itself was never read: the host copy exhausted
+    /// its bound ([`crate::session::readback::Unsettled`]). The launch was
+    /// already fenced, so this is not a device or collective fault, but the
+    /// row cannot prove the restored state belongs to this request. A
+    /// planner-backed world treats it as a restore that failed validation
+    /// ([`ReadFaultPolicy::Vote`]); every other caller keeps the read error
+    /// terminal.
+    ReadFault {
+        copies: u32,
+        unlanded: usize,
+        disagreements: u32,
+    },
+    /// At least one rank could not validate this restore's completion row.
+    /// The local row may have been usable, but the lane retires on every
+    /// rank before any suffix or sample runs.
+    WorldUnvalidated,
+}
+
+impl StateTransferRefusal {
+    /// The typed read fault this copy gave, when it is the completion header's
+    /// exhausted readback. Only [`crate::session::readback::Site::CompletionHeader`]
+    /// is eligible: the state-transfer read has no other site, and a device
+    /// or layout error must stay terminal.
+    pub(crate) fn completion_header_read_fault(error: &anyhow::Error) -> Option<Self> {
+        let unsettled = error.downcast_ref::<crate::session::readback::Unsettled>()?;
+        (unsettled.site == crate::session::readback::Site::CompletionHeader).then_some(
+            Self::ReadFault {
+                copies: unsettled.copies,
+                unlanded: unsettled.unlanded,
+                disagreements: unsettled.disagreements,
+            },
+        )
+    }
 }
 
 impl std::fmt::Display for StateTransferRefusal {
@@ -151,22 +191,41 @@ impl std::fmt::Display for StateTransferRefusal {
                 f,
                 "the package refused the transfer (status {status}, error {error})"
             ),
+            Self::ReadFault {
+                copies,
+                unlanded,
+                disagreements,
+            } => write!(
+                f,
+                "readback at completion-header never settled: {copies} copies, \
+                 {unlanded} unlanded word(s), {disagreements} disagreement(s)"
+            ),
+            Self::WorldUnvalidated => f.write_str(
+                "the restore completion header was not validated by every rank; \
+                 the lane is retired before its suffix runs",
+            ),
         }
     }
 }
 
-/// The refusal a state-transfer row carries, or `None` when the row is usable.
+/// Whether a completion-header read fault may be recovered at this call site.
 ///
-/// Status 3 is the device's own failure word, and the request already has a
-/// retry seam for it: a second
-/// request's `init1` reports status 3 with the *previous* row's counters and a
-/// generation that never advances, and the retry is what completes the reset.
-/// So an init or snapshot at status 3 is never a refusal here, whatever its
-/// attribution: the row may still carry the previous launch's generation or
-/// sequence, and the ordering in
-/// [`RecordHeader::validate_state_transfer`](ember_core::completion::RecordHeader::validate_state_transfer)
-/// (the official predicate checks attribution before the status-3 exception)
-/// must not turn that documented retry into an `End`.
+/// Only a **planner-backed batch** may turn it into a world decision: every
+/// rank is at the same rung of the same staged ladder and the next gate entry
+/// is the shared point where the wave can be failed before another graph
+/// launches. The single-request and unplanned callers keep the read error
+/// terminal: they have no planner that can retire the look-ahead the peers
+/// already agreed to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadFaultPolicy {
+    /// Return the read error unchanged.
+    Fatal,
+    /// Return [`StateTransferRefusal::ReadFault`] so the batch can vote it at
+    /// the next launch gate.
+    Vote,
+}
+
+/// The refusal a state-transfer row carries, or `None` when the row is usable.
 ///
 /// A **restore** the package itself refused (status 3) is refused instead: the
 /// retry seam re-runs the same restore against the same row, so it cannot
@@ -197,20 +256,26 @@ pub(crate) fn state_transfer_refusal(
 /// ([`crate::session::settle_read`], site `state-transfer`): under relaxed
 /// ordering the waited copy can still hold the staging buffer's previous
 /// bytes, whose generation or sequence names an earlier launch (see
-/// `session::settle`). The caller decides the returned copy with its own
-/// unchanged refusal, so a row that stays refused after the bound is refused
-/// exactly as the first copy would have been.
+/// `session::settle`). A copy whose header does not decode at all (the
+/// zero-filled destination reads `generation 0 is not positive`) is the same
+/// hazard and is copied again too ([`crate::session::header_does_not_decode`]);
+/// a device error is returned as it is. The caller decides the returned copy
+/// with its own unchanged refusal, so a row that stays refused or undecodable
+/// after the bound fails exactly as the first copy would have.
 pub(crate) fn settle_state_transfer_row(
     kind: u64,
     resume: &crate::contract_stage::Resume,
     facts: ember_core::completion::StateTransferFacts,
-    first: ember_core::completion::RecordHeader,
-    recopy: impl FnMut() -> Result<ember_core::completion::RecordHeader>,
+    first: Result<ember_core::completion::RecordHeader>,
+    mut recopy: impl FnMut() -> Result<ember_core::completion::RecordHeader>,
 ) -> Result<ember_core::completion::RecordHeader> {
-    let refused = |row: &ember_core::completion::RecordHeader| {
-        usize::from(state_transfer_refusal(kind, resume, row, facts).is_some())
+    let stale = |copy: &Result<ember_core::completion::RecordHeader>| {
+        usize::from(match copy {
+            Ok(row) => state_transfer_refusal(kind, resume, row, facts).is_some(),
+            Err(error) => crate::session::header_does_not_decode(error),
+        })
     };
-    crate::session::settle_read("state-transfer", first, refused, recopy)
+    crate::session::settle_read("state-transfer", first, stale, || Ok(recopy()))?
 }
 
 /// A state-transfer launch published a completion row this request cannot use
@@ -316,25 +381,43 @@ mod tests {
         }
     }
 
-    /// Settle `copies` in order, then decide the settled copy as every caller
-    /// does. Returns the refusal and the copies never taken.
-    fn decide(copies: Vec<RecordHeader>) -> (Option<String>, usize) {
+    /// The copy `read_header` returns for a destination still zero-filled.
+    fn zeroed() -> anyhow::Result<RecordHeader> {
+        let fault = RecordHeader {
+            generation: 0,
+            sequence: 0,
+            consumed: 0,
+            generated: 0,
+            sampled: 0,
+            status: 0,
+            error: 0,
+            reserved: 0,
+        }
+        .check()
+        .expect_err("a zeroed header does not decode");
+        Err(ember_core::completion::ReadFault::Record(fault).into())
+    }
+
+    /// Settle the read results `copies` in order. Returns the settled copy and
+    /// the copies never taken.
+    fn settle(copies: Vec<anyhow::Result<RecordHeader>>) -> (anyhow::Result<RecordHeader>, usize) {
         let mut queue = VecDeque::from(copies);
         let first = queue.pop_front().expect("a first copy");
         let row = settle_state_transfer_row(kind::INIT, &resume(), FACTS, first, || {
-            queue
-                .pop_front()
-                .ok_or_else(|| anyhow::anyhow!("no copy scripted"))
-        })
-        .expect("every recopy is scripted");
-        let refusal = state_transfer_refusal(kind::INIT, &resume(), &row, FACTS);
-        (refusal.map(|refusal| refusal.to_string()), queue.len())
+            queue.pop_front().expect("every recopy is scripted")
+        });
+        (row, queue.len())
     }
 
-    /// A 32k prefill was refused with
-    /// `state-transfer completion generation 6 != expected 7` and the world
-    /// aborted. A copy that still holds the previous request's row is copied
-    /// again, and the fresh copy is accepted.
+    /// Settle `copies` in order, then decide the settled copy as every caller
+    /// does. Returns the refusal and the copies never taken.
+    fn decide(copies: Vec<RecordHeader>) -> (Option<String>, usize) {
+        let (row, left) = settle(copies.into_iter().map(Ok).collect());
+        let row = row.expect("every copy decodes");
+        let refusal = state_transfer_refusal(kind::INIT, &resume(), &row, FACTS);
+        (refusal.map(|refusal| refusal.to_string()), left)
+    }
+
     #[test]
     fn a_state_transfer_copy_that_names_the_previous_generation_is_copied_again() {
         assert_eq!(decide(vec![row(6), row(7)]), (None, 0));
@@ -352,5 +435,37 @@ mod tests {
                 1
             )
         );
+    }
+
+    #[test]
+    fn a_state_transfer_copy_whose_header_does_not_decode_is_copied_again() {
+        let (settled, left) = settle(vec![zeroed(), Ok(row(7))]);
+        let settled = settled.expect("the fresh copy decodes");
+        assert_eq!(settled, row(7));
+        assert!(state_transfer_refusal(kind::INIT, &resume(), &settled, FACTS).is_none());
+        assert_eq!(left, 0, "the fresh copy was the one read");
+    }
+
+    /// A row that never decodes fails after the bound with the read's own
+    /// message; a device error is not a stale copy and is returned at once.
+    #[test]
+    fn an_undecodable_state_transfer_row_fails_after_the_bound_and_a_device_error_at_once() {
+        let limit = usize::try_from(crate::session::RECOPY_LIMIT).expect("a small bound");
+        let (settled, left) = settle((0..limit + 2).map(|_| zeroed()).collect());
+        assert_eq!(
+            format!("{:#}", settled.expect_err("the zeroed row fails")),
+            "record refused: generation 0 is not positive"
+        );
+        assert_eq!(left, 1, "one read and RECOPY_LIMIT copies");
+
+        let (settled, left) = settle(vec![
+            Err(anyhow::anyhow!("cuMemcpyDtoH failed")),
+            Ok(row(7)),
+        ]);
+        assert_eq!(
+            format!("{:#}", settled.expect_err("the device error stands")),
+            "cuMemcpyDtoH failed"
+        );
+        assert_eq!(left, 1, "a device error is not copied again");
     }
 }

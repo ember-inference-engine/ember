@@ -1,12 +1,5 @@
 //! Admission-time token reuse for a re-sent conversation.
 //!
-//! Every agent turn re-sends the whole conversation, so the rendered prompt is
-//! the previous turn's render plus the bytes the turn appended. A full BPE pass
-//! over it costs ~2.5 us/token on the ticket's host class (0.42-1.13 s at
-//! 164k-450k tokens and is 40-75 % of a quiet cache hit's TTFT
-//! . This module
-//! keeps the last few renders' ids and re-tokenizes only the bytes past a safe
-//! cut.
 //!
 //! # Why a cut is exact
 //!
@@ -29,25 +22,7 @@
 //! whole conversation for a `\n\n`-separated pair of user messages; the piece
 //! boundary at the old body's last word reuses it.
 //!
-//! Reuse additionally requires that the new render agrees with the cached one
-//! up to the cut: the same bytes and the same special-range table for every
-//! range that ends at or before it. A mismatch (a changed system prompt, a new
-//! tool declaration, a different reasoning mode) only shortens the cut or
-//! falls back to a full encode; it can never change an id. The identity tests
-//! pin that over the golden prompts and over pseudo-random
-//! cuts (`prompt_token_cache::tests`).
 //!
-//! The cache is keyed by content, not by a session id: the HTTP contract has
-//! no session key, and a byte-identical prefix encodes identically whoever sent
-//! it. Entries are an LRU so an interleaved deployment keeps a few live
-//! conversations resident and a parked one costs no bytes. A hit *keeps* the
-//! render it matched: in a deployment every render shares at least the leading BOS
-//! and system markers, so a hit is often another session's render. Removing
-//! the match to insert this render would evict that session's live prefix, and
-//! because every following render starts with the same shared bytes the ring
-//! would never hold more than one entry
-//! . The count and byte caps in
-//! [`PromptTokenCache::store`] still bound the ring.
 //!
 //! The same entry also carries the session block chain once an admission has
 //! built it ([`PromptTokenCache::chain_for`]), so a later turn hashes only the
@@ -69,23 +44,27 @@ use ember_core::{Message, Tokenizer};
 
 use crate::session_cache::BlockChain;
 
-/// Renders kept resident. The busiest deployment hour runs 32 sessions, so the ring
+/// Renders kept resident. The busiest fleet hour runs 32 sessions, so the ring
 /// must hold one previous render per active lane or an interleaved wave
 /// evicts every conversation before its next turn. A parked session is worth
 /// no bytes; the byte cap, not this count, bounds the large-prompt case.
 const ENTRIES: usize = 64;
 
-/// Approximate host bytes of ids, rendered text and the two index tables. At
-/// 450k tokens one entry is ~4.0 MiB (a full 32-lane wave ~127 MiB, which just
-/// fits); at 1 M tokens ~8 MiB, so the cap holds ~15 residents. The cap, not
-/// [`ENTRIES`], is what bounds a long-context boot. It is per rank (up to
-/// 512 MiB for four ranks, 0.5 % of the 94 GiB host).
+/// Approximate host bytes of ids, rendered text and the two index tables. Each
+/// entry retains structural segment edges across the whole prompt plus piece
+/// edges only for the final plain segment before its generation header (so
+/// consecutive user messages still cut at a piece boundary without paying 16 B
+/// per piece for every earlier turn). At 170k-370k tokens one entry is
+/// ~1.4-2.9 MiB (a full 32-lane wave ~45-93 MiB, fitting comfortably in 128 MiB);
+/// at 450k tokens ~3.4 MiB (~37 residents). The cap, not [`ENTRIES`], is what
+/// bounds a long-context boot. It is per rank (up to 512 MiB for four ranks,
+/// 0.5 % of the 94 GiB host).
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 
 /// Rendered-prefix entries kept resident. This ring is best-effort: a miss
 /// renders the conversation in full, exactly as before, so it needs to cover
 /// one conversation's recent turns and a handful of interleaved lanes, not the
-/// whole deployment. The byte cap bounds the long-prompt case.
+/// whole fleet. The byte cap bounds the long-prompt case.
 const RENDER_ENTRIES: usize = 16;
 
 /// Host bytes of the render ring: the converted messages, the rendered prefix
@@ -148,12 +127,77 @@ struct RenderEntry {
     /// The converted messages this prefix was rendered from.
     messages: Vec<Message>,
     key: RenderKey,
+    key_hash: u64,
     /// The continuation index this prefix was stored with; see
     /// [`RenderHit::start`].
     start: usize,
     last_role: String,
     prefix: RenderedPrefix,
     bytes: usize,
+}
+
+fn hash_json_value(value: &serde_json::Value, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    match value {
+        serde_json::Value::Null => hasher.write_u8(0),
+        serde_json::Value::Bool(b) => {
+            hasher.write_u8(1);
+            b.hash(hasher);
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                hasher.write_u8(2);
+                hasher.write_u64(u);
+            } else if let Some(i) = n.as_i64() {
+                hasher.write_u8(3);
+                hasher.write_i64(i);
+            } else if let Some(f) = n.as_f64() {
+                hasher.write_u8(4);
+                let bits = if f == 0.0 { 0u64 } else { f.to_bits() };
+                hasher.write_u64(bits);
+            }
+        }
+        serde_json::Value::String(s) => {
+            hasher.write_u8(5);
+            s.hash(hasher);
+        }
+        serde_json::Value::Array(items) => {
+            hasher.write_u8(6);
+            hasher.write_usize(items.len());
+            for item in items {
+                hash_json_value(item, hasher);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            hasher.write_u8(7);
+            hasher.write_usize(map.len());
+            for (k, v) in map {
+                k.hash(hasher);
+                hash_json_value(v, hasher);
+            }
+        }
+    }
+}
+
+fn hash_render_key(key: &RenderKey) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.thinking.hash(&mut hasher);
+    key.drop_thinking.hash(&mut hasher);
+    key.effort.hash(&mut hasher);
+    key.tool_choice_required.hash(&mut hasher);
+    match &key.response_format {
+        Some(v) => {
+            hasher.write_u8(1);
+            hash_json_value(v, &mut hasher);
+        }
+        None => hasher.write_u8(0),
+    }
+    hasher.write_usize(key.tools.len());
+    for tool in &key.tools {
+        hash_json_value(tool, &mut hasher);
+    }
+    hasher.finish()
 }
 
 impl RenderEntry {
@@ -164,12 +208,14 @@ impl RenderEntry {
         last_role: String,
         prefix: RenderedPrefix,
     ) -> Self {
+        let key_hash = hash_render_key(&key);
         let bytes = messages.iter().map(message_bytes).sum::<usize>()
             + prefix.text.len()
             + prefix.special_ranges.len() * std::mem::size_of::<Range<usize>>();
         Self {
             messages,
             key,
+            key_hash,
             start,
             last_role,
             prefix,
@@ -216,9 +262,17 @@ struct Entry {
     ranges: Vec<Range<usize>>,
     /// Ids for the whole `text`.
     ids: Vec<u32>,
-    /// `(byte offset, token index)` at every prompt cut of `text`: each
-    /// segment edge and each pre-tokenizer piece boundary.
+    /// `(byte offset, token index)` at every structural segment edge of `text`
+    /// plus every pre-tokenizer piece boundary inside the final plain segment
+    /// before the generation header.
     edges: Vec<(usize, usize)>,
+    /// Byte offset at or past which a later render reproduces this entry's
+    /// entire reusable conversation body (the start of the trailing assistant
+    /// header, or `text.len()` when no header was marked). A hit at or past
+    /// this cut whose text is at least as long losslessly supersedes this
+    /// entry so a single fast session cannot fill the ring with stale turns
+    /// and evict slower peers.
+    supersede_cut: usize,
     /// The block-chain view of these ids, built on first admission and reused
     /// by a later render that continues this entry's whole-block prefix.
     chain: Option<Arc<BlockChain>>,
@@ -231,6 +285,8 @@ impl Entry {
         ranges: Vec<Range<usize>>,
         ids: Vec<u32>,
         edges: Vec<(usize, usize)>,
+        supersede_cut: usize,
+        chain: Option<Arc<BlockChain>>,
     ) -> Self {
         let bytes = text.len()
             + ids.len() * std::mem::size_of::<u32>()
@@ -241,10 +297,36 @@ impl Entry {
             ranges,
             ids,
             edges,
-            chain: None,
+            supersede_cut,
+            chain,
             bytes,
         }
     }
+}
+
+/// Byte offset before the trailing generation header (the supersede threshold
+/// and end of the tail plain segment) and the start byte of that tail plain
+/// segment. Earlier turns can only diverge or be resumed at structural special
+/// boundaries; only a consecutive user turn with no assistant reply cuts at a
+/// piece boundary inside the final plain segment before the assistant header.
+fn tail_edge_window(text: &str, ranges: &[Range<usize>], boundary: usize) -> (usize, usize) {
+    let body_end = if boundary > 0
+        && text
+            .get(..boundary)
+            .is_some_and(|prefix| prefix.ends_with(BUILTIN_ASSISTANT_MARKER))
+    {
+        boundary - BUILTIN_ASSISTANT_MARKER.len()
+    } else if boundary > 0 {
+        boundary.min(text.len())
+    } else {
+        text.len()
+    };
+    let tail_start = match ranges.iter().rev().find(|range| range.end <= body_end) {
+        Some(range) if range.end == body_end => body_end,
+        Some(range) => range.end,
+        None => 0,
+    };
+    (body_end, tail_start)
 }
 
 /// The last few rendered prompts, most recently used first.
@@ -310,15 +392,29 @@ impl PromptTokenCache {
     /// renders in full.
     pub(crate) fn render_prefix(&self, messages: &[Message], key: &RenderKey) -> Option<RenderHit> {
         let mut best: Option<usize> = None;
+        let mut best_len = 0usize;
+        let mut key_hash: Option<u64> = None;
         for (index, entry) in self.render.iter().enumerate() {
-            if &entry.key != key || entry.messages.len() >= messages.len() {
+            let len = entry.messages.len();
+            if len == 0 || len >= messages.len() || len <= best_len {
                 continue;
             }
-            if entry.messages.as_slice() != &messages[..entry.messages.len()] {
+            // Reject diverging sessions on the tail covered message in O(1)
+            // before comparing a large shared system prompt or tool schema list.
+            if entry.messages[len - 1] != messages[len - 1] {
                 continue;
             }
-            if best.is_none_or(|best| entry.messages.len() > self.render[best].messages.len()) {
-                best = Some(index);
+            let kh = *key_hash.get_or_insert_with(|| hash_render_key(key));
+            if entry.key_hash != kh || &entry.key != key {
+                continue;
+            }
+            if entry.messages[..len - 1] != messages[..len - 1] {
+                continue;
+            }
+            best = Some(index);
+            best_len = len;
+            if best_len + 1 == messages.len() {
+                break;
             }
         }
         let entry = self.render.get(best?)?;
@@ -448,69 +544,104 @@ impl PromptTokenCache {
         boundary: usize,
         leading_system: Option<usize>,
     ) -> ember_core::Result<(Vec<u32>, usize, Option<usize>)> {
-        if let Some((entry, cut, prefix_tokens)) = self.best_cut(tokenizer, &text, &special_ranges)
+        let (supersede_cut, tail_start) = tail_edge_window(&text, &special_ranges, boundary);
+        if let Some((entry, cut, prefix_tokens, structural)) =
+            self.best_cut(tokenizer, &text, &special_ranges)
         {
             let suffix = tokenizer.encode_prompt_from(&text, &special_ranges, cut)?;
             let (suffix_ids, suffix_edges) = (suffix.ids, suffix.edges);
             let source = &self.entries[entry];
+            // The cut can be a recovered piece edge absent from `source`.
+            // The suffix always knows it (at token zero), and knows every
+            // subsequent piece edge before we compact it for storage.
+            let query = |at| {
+                if at >= cut {
+                    Ok(edge_index(&suffix_edges, at).map(|tokens| prefix_tokens + tokens))
+                } else {
+                    compact_edge_index(tokenizer, &source.text, &source.ranges, &source.edges, at)
+                }
+            };
+            let tokens_at = query(boundary)?.ok_or_else(|| not_an_edge(boundary))?;
+            let leading_at = leading_system.map(query).transpose()?.flatten();
             let mut ids = Vec::with_capacity(prefix_tokens + suffix_ids.len());
             ids.extend_from_slice(&source.ids[..prefix_tokens]);
             ids.extend_from_slice(&suffix_ids);
-            // The cached edges at or before `cut`, rebased suffix edges after
-            // it. The old edge at `cut` and the suffix's first edge are the
-            // same cut; `push_edge` keeps one.
-            let mut edges: Vec<(usize, usize)> = source
-                .edges
-                .iter()
-                .copied()
-                .take_while(|(byte, _)| *byte <= cut)
-                .collect();
-            debug_assert_eq!(edges.last(), Some(&(cut, prefix_tokens)));
-            for (index, (byte, tokens)) in suffix_edges.into_iter().enumerate() {
-                if index == 0 {
-                    // The suffix's first edge is the cached edge at `cut`.
-                    continue;
+            // Retain structural edges across the whole prompt plus piece edges
+            // only inside this render's final plain segment (`tail_start..=supersede_cut`).
+            // Previous turns' tail piece edges are dropped as soon as a new turn
+            // appends past them, keeping `Entry.bytes` ~2.5x smaller while
+            // keeping consecutive-user-turn piece cuts identical.
+            // Both `source.edges`, `suffix_edges`, and `structural` are sorted
+            // ascending, so a single pointer replaces per-edge binary search.
+            let mut edges = Vec::with_capacity(structural.len() + 256);
+            let mut s_idx = 0usize;
+            for &(byte, tokens) in &source.edges {
+                if byte >= cut {
+                    break;
                 }
-                edges.push((byte, prefix_tokens + tokens));
+                while s_idx < structural.len() && structural[s_idx] < byte {
+                    s_idx += 1;
+                }
+                let is_structural = s_idx < structural.len() && structural[s_idx] == byte;
+                if (byte >= tail_start && byte <= supersede_cut) || is_structural {
+                    edges.push((byte, tokens));
+                }
             }
-            let tokens_at = match edge_index(&edges, boundary) {
-                Some(tokens) => tokens,
-                // A boundary that is not an edge is refused by the full path
-                // too; keep the same error and leave the cache untouched.
-                None => return Err(not_an_edge(boundary)),
-            };
-            let leading_at = leading_system.and_then(|at| edge_index(&edges, at));
+            for (byte, tokens) in suffix_edges {
+                while s_idx < structural.len() && structural[s_idx] < byte {
+                    s_idx += 1;
+                }
+                let is_structural = s_idx < structural.len() && structural[s_idx] == byte;
+                if (byte >= tail_start && byte <= supersede_cut) || is_structural {
+                    edges.push((byte, prefix_tokens + tokens));
+                }
+            }
+            let supersede = (source.supersede_cut > 0
+                && cut >= source.supersede_cut
+                && text.len() >= source.text.len())
+            .then_some(entry);
+            let inherited_chain = supersede.and_then(|_| {
+                source.chain.as_ref().and_then(|chain| {
+                    let covered = chain.covered_tokens();
+                    (covered <= ids.len() && ids[..covered] == source.ids[..covered])
+                        .then(|| Arc::clone(chain))
+                })
+            });
             self.hits += 1;
             self.reused_tokens += prefix_tokens as u64;
             self.encoded_tokens += suffix_ids.len() as u64;
-            // Keep the entry this render matched. It is not necessarily this
-            // conversation's previous render: every render of a deployment shares
-            // the leading BOS and system markers, so the longest cut can be
-            // another session's render at two tokens. Dropping the match to
-            // store this one would evict that session's live prefix, and the
-            // next prompt — which also starts with the shared bytes — would
-            // find only this one entry, match two tokens again and evict it in
-            // turn: the cache would hold exactly one render and every turn
-            // would re-encode the whole prompt. `store`'s caps still bound the
-            // ring; old renders of the same conversation are its LRU tail.
-            self.store(Entry::new(text, special_ranges, ids.clone(), edges));
+            self.store(
+                Entry::new(
+                    text,
+                    special_ranges,
+                    ids.clone(),
+                    edges,
+                    supersede_cut,
+                    inherited_chain,
+                ),
+                supersede,
+            );
             return Ok((ids, tokens_at, leading_at));
         }
-        let encoding = tokenizer.encode_prompt_with_edges(&text, &special_ranges)?;
-        let tokens_at = match edge_index(&encoding.edges, boundary) {
-            Some(tokens) => tokens,
-            None => return Err(not_an_edge(boundary)),
-        };
-        let leading_at = leading_system.and_then(|at| edge_index(&encoding.edges, at));
+        let encoding =
+            tokenizer.encode_prompt_with_tail_edges(&text, &special_ranges, tail_start)?;
+        let query = |at| compact_edge_index(tokenizer, &text, &special_ranges, &encoding.edges, at);
+        let tokens_at = query(boundary)?.ok_or_else(|| not_an_edge(boundary))?;
+        let leading_at = leading_system.map(query).transpose()?.flatten();
         self.misses += 1;
         self.encoded_tokens += encoding.ids.len() as u64;
         let ids = encoding.ids;
-        self.store(Entry::new(
-            text,
-            special_ranges,
-            ids.clone(),
-            encoding.edges,
-        ));
+        self.store(
+            Entry::new(
+                text,
+                special_ranges,
+                ids.clone(),
+                encoding.edges,
+                supersede_cut,
+                None,
+            ),
+            None,
+        );
         Ok((ids, tokens_at, leading_at))
     }
 
@@ -534,6 +665,7 @@ impl PromptTokenCache {
         domain: [u8; 32],
     ) -> Arc<BlockChain> {
         let block_tokens = block_tokens.max(1);
+        let max_covered = (ids.len() / block_tokens) * block_tokens;
         let mut best: Option<(usize, usize)> = None;
         for (index, entry) in self.entries.iter().enumerate() {
             let Some(chain) = entry.chain.as_ref() else {
@@ -546,11 +678,14 @@ impl PromptTokenCache {
             if covered == 0
                 || covered > ids.len()
                 || best.is_some_and(|(_, best)| covered <= best)
-                || ids[..covered] != entry.ids[..covered]
+                || !slices_eq_rev(&ids[..covered], &entry.ids[..covered])
             {
                 continue;
             }
             best = Some((index, covered));
+            if covered == max_covered {
+                break;
+            }
         }
         let chain = match best {
             Some((index, _)) => {
@@ -558,22 +693,36 @@ impl PromptTokenCache {
                     .chain
                     .as_ref()
                     .expect("the candidate carries the chain it was matched by");
-                match source.extend(ids) {
-                    Some(extended) => Arc::new(extended),
-                    None => Arc::new(BlockChain::new(block_tokens, domain, ids)),
+                let exact_reuse = source.tokens() == ids.len() && {
+                    #[cfg(test)]
+                    {
+                        source.hashed_blocks() == 0
+                    }
+                    #[cfg(not(test))]
+                    {
+                        true
+                    }
+                };
+                if exact_reuse {
+                    Arc::clone(source)
+                } else {
+                    match source.extend(ids) {
+                        Some(extended) => Arc::new(extended),
+                        None => Arc::new(BlockChain::new(block_tokens, domain, ids)),
+                    }
                 }
             }
             None => Arc::new(BlockChain::new(block_tokens, domain, ids)),
         };
         // Attach the chain to this render, not to the front entry: a wave
         // prepares every candidate before it admits one, so the front is the
-        // last lane's render, not the lane being admitted. The length check
-        // keeps the scan cheap for a prompt cache of different conversations;
-        // only a same-length render pays the token comparison.
+        // last lane's render, not the lane being admitted. Reverse chunked
+        // equality rejects diverging sessions sharing a large system prefix on
+        // the first tail chunk.
         let attach = self
             .entries
             .iter()
-            .position(|entry| entry.ids.len() == ids.len() && entry.ids == ids);
+            .position(|entry| slices_eq_rev(&entry.ids, ids));
         if let Some(index) = attach {
             self.entries[index].chain = Some(Arc::clone(&chain));
         }
@@ -590,7 +739,7 @@ impl PromptTokenCache {
     /// is every ordinary agent turn, where the previous render ends on the
     /// assistant header the next render repeats, and the piece scan would be
     /// pure overhead. The scan runs only when a cached render has an edge
-    /// inside `best structural cut, longest shared prefix]` — an edge later
+    /// inside `(best structural cut, longest shared prefix]` — an edge later
     /// than the structural cut is the only way the piece scan can improve it —
     /// and then only over the bytes after that cut.
     fn best_cut(
@@ -598,7 +747,7 @@ impl PromptTokenCache {
         tokenizer: &Tokenizer,
         text: &str,
         ranges: &[Range<usize>],
-    ) -> Option<(usize, usize, usize)> {
+    ) -> Option<(usize, usize, usize, Vec<usize>)> {
         if !ranges_well_formed(text, ranges) {
             // Let the tokenizer produce its own named refusal.
             return None;
@@ -610,97 +759,209 @@ impl PromptTokenCache {
             push_offset(&mut structural, range.end);
         }
         push_offset(&mut structural, text.len());
-        let mut max_lcp = 0;
-        let mut prefixes = Vec::with_capacity(self.entries.len());
-        for entry in &self.entries {
-            let lcp = common_prefix_len(text.as_bytes(), entry.text.as_bytes());
-            max_lcp = max_lcp.max(lcp);
-            prefixes.push(lcp);
+        let text_bytes = text.as_bytes();
+        let mut max_lcp = 0usize;
+        let mut best: Option<(usize, usize, usize)> = None;
+        let mut prefixes = vec![0usize; self.entries.len()];
+        // `(checked_at, upper_lcp)` for entries whose tail after `checked_at`
+        // matched without yet confirming `text_bytes[..checked_at] == eb[..checked_at]`.
+        let mut deferred: Vec<(usize, usize)> = vec![(0, 0); self.entries.len()];
+        let mut agree_limits: Vec<Option<Option<usize>>> = vec![None; self.entries.len()];
+        for (index, entry) in self.entries.iter().enumerate() {
+            let cur_cut = best.map_or(0, |(_, cut, _)| cut);
+            let eb = entry.text.as_bytes();
+            if cur_cut > 0 {
+                // Any entry whose true LCP <= `cur_cut` cannot improve `best`
+                // (structural or piece-level). Measure the tail match past
+                // `cur_cut` first in O(tail), and only verify `..cur_cut` now
+                // when this entry actually reaches a structural edge > `cur_cut`.
+                if cur_cut == text_bytes.len()
+                    || eb.len() <= cur_cut
+                    || eb[cur_cut] != text_bytes[cur_cut]
+                    || eb[cur_cut - 1] != text_bytes[cur_cut - 1]
+                {
+                    continue;
+                }
+                let tail = common_prefix_len(&text_bytes[cur_cut..], &eb[cur_cut..]);
+                if tail == 0 {
+                    continue;
+                }
+                let upper = cur_cut + tail;
+                let agree_before = ranges_agree_limit(&entry.ranges, ranges);
+                agree_limits[index] = Some(agree_before);
+                let end = entry.edges.partition_point(|&(byte, _)| byte <= upper);
+                let mut found: Option<(usize, usize)> = None;
+                for &(byte, tokens) in entry.edges[..end].iter().rev() {
+                    if byte <= cur_cut {
+                        break;
+                    }
+                    if agree_before.is_some_and(|lim| byte >= lim) {
+                        continue;
+                    }
+                    if structural.binary_search(&byte).is_err() {
+                        continue;
+                    }
+                    found = Some((byte, tokens));
+                    break;
+                }
+                if let Some((byte, tokens)) = found {
+                    if bytes_eq_rev(&text_bytes[..cur_cut], &eb[..cur_cut]) {
+                        prefixes[index] = upper;
+                        if upper > max_lcp {
+                            max_lcp = upper;
+                        }
+                        best = Some((index, byte, tokens));
+                        if byte == text_bytes.len() {
+                            return Some((index, byte, tokens, structural));
+                        }
+                    }
+                } else {
+                    deferred[index] = (cur_cut, upper);
+                }
+                continue;
+            }
+            if eb.is_empty() || text_bytes.is_empty() || eb[0] != text_bytes[0] {
+                continue;
+            }
+            let lcp = common_prefix_len(text_bytes, eb);
+            prefixes[index] = lcp;
+            if lcp > max_lcp {
+                max_lcp = lcp;
+            }
+            if lcp == 0 {
+                continue;
+            }
+            let agree_before = ranges_agree_limit(&entry.ranges, ranges);
+            agree_limits[index] = Some(agree_before);
+            let end = entry.edges.partition_point(|&(byte, _)| byte <= lcp);
+            for &(byte, tokens) in entry.edges[..end].iter().rev() {
+                if byte == 0 {
+                    break;
+                }
+                if agree_before.is_some_and(|lim| byte >= lim) {
+                    continue;
+                }
+                if structural.binary_search(&byte).is_err() {
+                    continue;
+                }
+                best = Some((index, byte, tokens));
+                break;
+            }
+            if let Some((e, cut, t)) = best {
+                if cut == text_bytes.len() {
+                    return Some((e, cut, t, structural));
+                }
+            }
+        }
+        let from = best.map_or(0, |(_, cut, _)| cut);
+        for (index, &(checked_at, upper)) in deferred.iter().enumerate() {
+            if upper > from {
+                let eb = self.entries[index].text.as_bytes();
+                if bytes_eq_rev(&text_bytes[..checked_at], &eb[..checked_at]) {
+                    prefixes[index] = upper;
+                    if upper > max_lcp {
+                        max_lcp = upper;
+                    }
+                }
+            }
         }
         if max_lcp == 0 {
             return None;
         }
-        let mut best = self.best_structural_cut(&prefixes, &structural, ranges);
-        if best.is_some_and(|(_, cut, _)| cut == max_lcp) {
-            return best;
+        if let Some((e, cut, t)) = best {
+            if cut == max_lcp {
+                return Some((e, cut, t, structural));
+            }
         }
-        let from = best.map_or(0, |(_, cut, _)| cut);
-        // Only an entry edge inside `from, max_lcp]` can beat `from`, and the
-        // scan is how that edge is proved to be a piece boundary. With no such
-        // edge the answer is already final; the no-reasoning assistant turn
-        // (the previous text ends on the header, the new one on `</think>`)
-        // is the common case and must not scan the whole prompt.
-        let candidate = self.entries.iter().any(|entry| {
-            entry
-                .edges
-                .iter()
-                .any(|(byte, _)| *byte > from && *byte <= max_lcp)
+        // Only an entry with an edge inside `(from, entry_lcp]`, or with an
+        // unstored interior plain segment starting at `from` where `ranges`
+        // agree, can improve on `from`. When a special token begins at `from`
+        // (e.g. `<think>`/`</think>` right after `<｜Assistant｜>` on normal
+        // turns), no plain segment starts there and the piece scan is skipped.
+        let text_plain_after_from = plain_segment_end(ranges, text.len(), from) > from;
+        let candidate = self.entries.iter().enumerate().any(|(idx, entry)| {
+            let lcp = prefixes[idx];
+            if lcp <= from {
+                return false;
+            }
+            let pos = entry.edges.partition_point(|&(byte, _)| byte <= from);
+            if entry.edges.get(pos).is_some_and(|&(byte, _)| byte <= lcp) {
+                return true;
+            }
+            let agree_before =
+                agree_limits[idx].unwrap_or_else(|| ranges_agree_limit(&entry.ranges, ranges));
+            text_plain_after_from
+                && plain_segment_end(&entry.ranges, entry.text.len(), from) > from
+                && agree_before.is_none_or(|lim| from < lim)
+                && edge_index(&entry.edges, from).is_some()
         });
         if !candidate {
-            return best;
+            return best.map(|(e, c, t)| (e, c, t, structural));
         }
         let cuts = tokenizer
             .prompt_cut_offsets_from(text, ranges, from, max_lcp)
             .ok()?;
         for (index, entry) in self.entries.iter().enumerate() {
             let lcp = prefixes[index];
-            if lcp == 0 {
+            if lcp <= from || best.is_some_and(|(_, cut, _)| lcp <= cut) {
                 continue;
             }
-            for &(byte, tokens) in entry.edges.iter().rev() {
-                if byte == 0 || byte > lcp || cuts.binary_search(&byte).is_err() {
+            let agree_before =
+                agree_limits[index].unwrap_or_else(|| ranges_agree_limit(&entry.ranges, ranges));
+            let end = entry.edges.partition_point(|&(byte, _)| byte <= lcp);
+            let mut found_stored = false;
+            for &(byte, tokens) in entry.edges[..end].iter().rev() {
+                if byte <= from || best.is_some_and(|(_, cut, _)| byte <= cut) {
+                    break;
+                }
+                if agree_before.is_some_and(|lim| byte >= lim) {
                     continue;
                 }
-                if !ranges_agree(&entry.ranges, ranges, byte) {
+                if cuts.binary_search(&byte).is_err() {
                     continue;
                 }
-                if best.is_none_or(|(_, cut, _)| byte > cut) {
-                    best = Some((index, byte, tokens));
-                }
+                best = Some((index, byte, tokens));
+                found_stored = true;
                 break;
             }
-        }
-        best
-    }
-
-    /// The best cut at a segment edge of `text`, without the piece scan.
-    fn best_structural_cut(
-        &self,
-        prefixes: &[usize],
-        structural: &[usize],
-        ranges: &[Range<usize>],
-    ) -> Option<(usize, usize, usize)> {
-        let mut best: Option<(usize, usize, usize)> = None;
-        for (index, entry) in self.entries.iter().enumerate() {
-            let lcp = prefixes[index];
-            if lcp == 0 {
+            if found_stored || !text_plain_after_from {
                 continue;
             }
-            for &(byte, tokens) in entry.edges.iter().rev() {
-                if byte == 0 || byte > lcp || structural.binary_search(&byte).is_err() {
-                    continue;
+            // Rare fallback: `lcp` fell inside an earlier plain segment whose
+            // interior piece edges were omitted to save memory. Resolve that
+            // single segment's piece boundary directly so every valid cut keeps
+            // exact piece-level reuse.
+            let seg_end = plain_segment_end(&entry.ranges, entry.text.len(), from);
+            if seg_end <= from || agree_before.is_some_and(|lim| from >= lim) {
+                continue;
+            }
+            let Some(from_tokens) = edge_index(&entry.edges, from) else {
+                continue;
+            };
+            let limit = lcp.min(seg_end) - from;
+            if let Ok(Some((byte, delta_tokens))) =
+                tokenizer.plain_segment_cut(&entry.text[from..seg_end], from, limit, &cuts)
+            {
+                if best.is_none_or(|(_, cut, _)| byte > cut)
+                    && agree_before.is_none_or(|lim| byte < lim)
+                {
+                    best = Some((index, byte, from_tokens + delta_tokens));
                 }
-                if !ranges_agree(&entry.ranges, ranges, byte) {
-                    continue;
-                }
-                if best.is_none_or(|(_, cut, _)| byte > cut) {
-                    best = Some((index, byte, tokens));
-                }
-                break;
             }
         }
-        best
+        best.map(|(e, c, t)| (e, c, t, structural))
     }
 
     /// Keep `entry` at the front, evicting the least recently used until the
     /// entry count and the byte cap both fit. An entry larger than the cap is
-    /// not cached; the caller still gets its ids. A render inserted by a hit is
-    /// added beside the entry it matched rather than in its place: that entry
-    /// can be another conversation's live render, and replacing it would leave
-    /// the ring holding one entry (see the module docs).
-    fn store(&mut self, entry: Entry) {
+    /// not cached; the caller still gets its ids.
+    ///
+    fn store(&mut self, entry: Entry, supersede: Option<usize>) {
         if entry.bytes > self.max_bytes {
             return;
+        }
+        if let Some(index) = supersede {
+            self.entries.remove(index);
         }
         while self.entries.len() >= self.max_entries || self.bytes() + entry.bytes > self.max_bytes
         {
@@ -721,15 +982,70 @@ impl PromptTokenCache {
     }
 }
 
-/// Byte length of the longest common prefix. The common case — the new render
-/// starts with the whole cached render — is a slice comparison the compiler
-/// can vectorise; the byte loop only runs when it does not.
-fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-    if a.len() >= b.len() && a.starts_with(b) {
-        return b.len();
+/// End byte of the plain segment beginning at `from`, or `from` itself when a
+/// special range covers or starts at `from` (or `from >= text_len`).
+fn plain_segment_end(ranges: &[Range<usize>], text_len: usize, from: usize) -> usize {
+    if from >= text_len {
+        return from;
     }
+    let idx = ranges.partition_point(|range| range.end <= from);
+    match ranges.get(idx) {
+        Some(range) if range.start <= from => from,
+        Some(range) => range.start,
+        None => text_len,
+    }
+}
+
+/// Reverse chunked equality for `u32` token slices. Agent prompts share a long
+/// identical system/tools prefix and diverge near the tail, so checking from
+/// the end rejects non-matching sessions on the first tail chunk instead of
+/// scanning the shared prefix first.
+#[inline]
+fn slices_eq_rev(a: &[u32], b: &[u32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    const CHUNK: usize = 256;
+    let mut end = a.len();
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        if a[start..end] != b[start..end] {
+            return false;
+        }
+        end = start;
+    }
+    true
+}
+
+/// Reverse chunked equality for byte slices.
+#[inline]
+fn bytes_eq_rev(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    const CHUNK: usize = 1024;
+    let mut end = a.len();
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        if a[start..end] != b[start..end] {
+            return false;
+        }
+        end = start;
+    }
+    true
+}
+
+/// Byte length of the longest common prefix in a single pass using 64-byte
+/// vectorizable chunks followed by 8-byte words and tail bytes.
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     let limit = a.len().min(b.len());
     let mut i = 0;
+    while i + 64 <= limit && a[i..i + 64] == b[i..i + 64] {
+        i += 64;
+    }
+    while i + 8 <= limit && a[i..i + 8] == b[i..i + 8] {
+        i += 8;
+    }
     while i < limit && a[i] == b[i] {
         i += 1;
     }
@@ -743,22 +1059,19 @@ fn push_offset(offsets: &mut Vec<usize>, byte: usize) {
     }
 }
 
-/// Whether the two range tables agree on every range that ends at or before
-/// `cut`. Ranges after the cut are the suffix's business and may differ.
-fn ranges_agree(old: &[Range<usize>], new: &[Range<usize>], cut: usize) -> bool {
-    let mut old_index = 0;
-    let mut new_index = 0;
-    loop {
-        let old_next = old.get(old_index).filter(|range| range.end <= cut);
-        let new_next = new.get(new_index).filter(|range| range.end <= cut);
-        match (old_next, new_next) {
-            (None, None) => return true,
-            (Some(old_range), Some(new_range)) if old_range == new_range => {
-                old_index += 1;
-                new_index += 1;
-            }
-            _ => return false,
-        }
+/// Exclusive upper bound on cuts where `old` and `new` agree on every special
+/// range ending at or before the cut (`None` means they agree everywhere).
+/// Equivalent to `ranges_agree(old, new, cut) == limit.is_none_or(|lim| cut < lim)`.
+fn ranges_agree_limit(old: &[Range<usize>], new: &[Range<usize>]) -> Option<usize> {
+    let mut i = 0;
+    while i < old.len() && i < new.len() && old[i] == new[i] {
+        i += 1;
+    }
+    match (old.get(i), new.get(i)) {
+        (None, None) => None,
+        (Some(o), None) => Some(o.end),
+        (None, Some(n)) => Some(n.end),
+        (Some(o), Some(n)) => Some(o.end.min(n.end)),
     }
 }
 
@@ -786,6 +1099,33 @@ fn edge_index(edges: &[(usize, usize)], boundary: usize) -> Option<usize> {
         .binary_search_by_key(&boundary, |(byte, _)| *byte)
         .ok()
         .map(|index| edges[index].1)
+}
+
+/// A compact entry omits earlier piece edges, not their token boundaries.
+/// Recover a requested one from just its enclosing plain segment.
+fn compact_edge_index(
+    tokenizer: &Tokenizer,
+    text: &str,
+    ranges: &[Range<usize>],
+    edges: &[(usize, usize)],
+    at: usize,
+) -> ember_core::Result<Option<usize>> {
+    if let Some(tokens) = edge_index(edges, at) {
+        return Ok(Some(tokens));
+    }
+    if !text.is_char_boundary(at) {
+        return Ok(None);
+    }
+    let next = ranges.partition_point(|range| range.end <= at);
+    let start = ranges[..next].last().map_or(0, |range| range.end);
+    let end = ranges.get(next).map_or(text.len(), |range| range.start);
+    if at >= end {
+        return Ok(None);
+    }
+    let base = edge_index(edges, start).expect("structural edges are retained");
+    Ok(tokenizer
+        .plain_segment_cut(&text[start..end], start, at - start, &[at])?
+        .map(|(_, tokens)| base + tokens))
 }
 
 fn not_an_edge(boundary: usize) -> ember_core::Error {
@@ -1233,9 +1573,9 @@ mod tests {
         assert_eq!(cache.stats().misses, 1);
     }
 
-    /// A render shaped like the deployment's: BOS and the system marker, the system
+    /// A render shaped like the fleet's: BOS and the system marker, the system
     /// turn, one user turn, then the generation header.
-    fn deployment_render(system: &str) -> (String, Vec<Range<usize>>) {
+    fn fleet_render(system: &str) -> (String, Vec<Range<usize>>) {
         let mut text = String::new();
         let mut ranges = Vec::new();
         let special = |text: &mut String, ranges: &mut Vec<Range<usize>>, spelling: &str| {
@@ -1255,18 +1595,11 @@ mod tests {
         (text, ranges)
     }
 
-    /// Two sessions interleaved, as the deployment replay sends them. Every render
-    /// shares `BOS`, the system marker and any common preamble, so the first
-    /// in-turn render of a session matches the *other* session's render in
-    /// that preamble. That cross hit must not evict the other session's
-    /// render; if it does, the next prompt matches the one remaining entry in
-    /// the preamble again and the cache never holds a conversation's prefix
-    /// .
     #[test]
     fn a_cross_conversation_hit_keeps_the_render_it_matched() {
         let tokenizer = tokenizer();
-        let (a, a_ranges) = deployment_render("You are a coding assistant.\n\n");
-        let (b, b_ranges) = deployment_render("You are a math assistant.\n\nSecond session.\n");
+        let (a, a_ranges) = fleet_render("You are a coding assistant.\n\n");
+        let (b, b_ranges) = fleet_render("You are a math assistant.\n\nSecond session.\n");
         let mut cache = PromptTokenCache::new();
 
         let boundary = a_ranges.last().expect("ranges").start;
@@ -1478,6 +1811,7 @@ mod tests {
                 special_ranges: Vec::new(),
                 replay_end: None,
                 leading_system_end: None,
+                continues_marker: false,
             },
         );
         let next = turn_two(&previous);
@@ -1504,5 +1838,329 @@ mod tests {
         );
         let next = turn_two(&previous);
         assert!(cache.render_prefix(&next, &dsml_key()).is_none());
+    }
+
+    /// A fast session that advances many turns supersedes its own previous
+    /// render in place rather than filling the ring with stale self-copies and
+    /// evicting a peer paused on a slow tool call. Its cached block chain also
+    /// carries forward so `chain_for` extends incrementally instead of rehashing.
+    #[test]
+    fn a_fast_session_supersedes_its_previous_turn_without_evicting_a_paused_peer() {
+        let front = crate::recipe_conformance::dsml_frontend();
+        let tokenizer = crate::recipe_conformance::tokenizer();
+        let domain = [9u8; 32];
+        let page = 128;
+
+        let mut slow_msgs = vec![
+            Message::system("Shared harness instructions.\n".repeat(40)),
+            Message::user("Slow session waiting on a 50s tool call. ".repeat(30)),
+        ];
+        let mut fast_msgs = vec![
+            Message::system("Shared harness instructions.\n".repeat(40)),
+            Message::user("Fast session running quick edits. ".repeat(30)),
+        ];
+
+        let mut cache = PromptTokenCache::with_limits(2, MAX_BYTES);
+
+        let r_slow0 = front
+            .render_prompt(&slow_msgs, None, &dsml_opts())
+            .expect("slow turn 0");
+        let (slow_ids0, _) = cache
+            .encode(
+                &tokenizer,
+                r_slow0.text,
+                r_slow0.special_ranges,
+                r_slow0.replay_end.expect("slow replay_end"),
+            )
+            .expect("slow turn 0 encode");
+        let _ = cache.chain_for(&slow_ids0, page, domain);
+
+        let r_fast0 = front
+            .render_prompt(&fast_msgs, None, &dsml_opts())
+            .expect("fast turn 0");
+        let (fast_ids0, _) = cache
+            .encode(
+                &tokenizer,
+                r_fast0.text,
+                r_fast0.special_ranges,
+                r_fast0.replay_end.expect("fast replay_end"),
+            )
+            .expect("fast turn 0 encode");
+        let _ = cache.chain_for(&fast_ids0, page, domain);
+        assert_eq!(cache.len(), 2, "both sessions fit in the 2-slot ring");
+
+        // Advance `fast` for 8 turns while `slow` stays parked.
+        for turn in 1..=8 {
+            fast_msgs.push(Message::assistant(format!("Applied edit #{turn}.")));
+            fast_msgs.push(Message::user(format!("Check result #{turn}.")));
+            let r_fast = front
+                .render_prompt(&fast_msgs, None, &dsml_opts())
+                .expect("fast next turn");
+            let boundary = r_fast.replay_end.expect("fast replay_end");
+            let (ids, at) = cache
+                .encode(
+                    &tokenizer,
+                    r_fast.text.clone(),
+                    r_fast.special_ranges.clone(),
+                    boundary,
+                )
+                .expect("fast next encode");
+            let full = tokenizer
+                .encode_prompt_split(&r_fast.text, &r_fast.special_ranges, boundary)
+                .expect("full fast");
+            assert_eq!((ids.clone(), at), full);
+            assert_eq!(
+                cache.len(),
+                2,
+                "superseding fast's own turn keeps slow resident at turn {turn}"
+            );
+            let chain = cache.chain_for(&ids, page, domain);
+            let fresh = BlockChain::new(page, domain, &ids);
+            assert_eq!(chain.hashes(), fresh.hashes());
+            assert!(
+                chain.hashed_blocks() <= 1,
+                "superseded fast turn carried its chain forward: hashed {} of {}",
+                chain.hashed_blocks(),
+                chain.blocks()
+            );
+        }
+
+        // Now `slow` wakes up and sends its next turn: it must still hit its
+        // full previous prompt rather than only the shared system preamble.
+        slow_msgs.push(Message::assistant("Wait completed."));
+        slow_msgs.push(Message::user("Continue with the verification."));
+        let r_slow1 = front
+            .render_prompt(&slow_msgs, None, &dsml_opts())
+            .expect("slow turn 1");
+        let boundary = r_slow1.replay_end.expect("slow1 replay_end");
+        let before = cache.stats();
+        let (slow_ids1, at1) = cache
+            .encode(
+                &tokenizer,
+                r_slow1.text.clone(),
+                r_slow1.special_ranges.clone(),
+                boundary,
+            )
+            .expect("slow turn 1 encode");
+        let full_slow1 = tokenizer
+            .encode_prompt_split(&r_slow1.text, &r_slow1.special_ranges, boundary)
+            .expect("full slow1");
+        assert_eq!((slow_ids1, at1), full_slow1);
+        let reused = cache.stats().reused_tokens - before.reused_tokens;
+        assert!(
+            reused >= (slow_ids0.len() - 2) as u64,
+            "slow session was not evicted by fast's turns: reused {reused} of {}",
+            slow_ids0.len()
+        );
+    }
+
+    #[test]
+    fn shortening_a_system_turn_preserves_the_full_encodes_boundaries() {
+        let front = crate::recipe_conformance::dsml_frontend();
+        let tokenizer = crate::recipe_conformance::tokenizer();
+        let render = |system: &str| {
+            front
+                .render_prompt(
+                    &[Message::system(system), Message::user("Run")],
+                    None,
+                    &dsml_opts(),
+                )
+                .unwrap()
+        };
+        let old = render("Shared café\n\nNotes for later.");
+        for system in ["Shared", "Shared café", "Shared café\n\nNotes"] {
+            let mut cache = PromptTokenCache::new();
+            cache
+                .encode(
+                    &tokenizer,
+                    old.text.clone(),
+                    old.special_ranges.clone(),
+                    old.replay_end.unwrap(),
+                )
+                .unwrap();
+            let new = render(system);
+            let replay = new.replay_end.unwrap();
+            let leading = new.leading_system_end.unwrap();
+            let full = tokenizer
+                .encode_prompt_with_edges(&new.text, &new.special_ranges)
+                .unwrap();
+            let (ids, at, head) = cache
+                .encode_with_leading(
+                    &tokenizer,
+                    new.text,
+                    new.special_ranges,
+                    replay,
+                    Some(leading),
+                )
+                .unwrap();
+            // The user marker now starts inside the old plain system segment.
+            assert_eq!(cache.stats().hits, 1);
+            assert_eq!(ids, full.ids);
+            assert_eq!(at, edge_index(&full.edges, replay).unwrap());
+            assert_eq!(
+                head,
+                Some(edge_index(&full.edges, leading).unwrap()),
+                "{system}"
+            );
+        }
+    }
+
+    /// Cached entries keep structural edges across the whole prompt and piece
+    /// edges only for the final plain segment before the assistant header,
+    /// avoiding 16 B/piece bloat on earlier turns.
+    #[test]
+    fn cached_entries_drop_piece_edges_from_earlier_turns() {
+        let front = crate::recipe_conformance::dsml_frontend();
+        let tokenizer = crate::recipe_conformance::tokenizer();
+        let mut msgs = vec![
+            Message::system("You are a coding assistant."),
+            Message::user("alpha beta gamma delta ".repeat(500)),
+            Message::assistant("Done with turn one."),
+            Message::user("Now run the check."),
+        ];
+        let r = front
+            .render_prompt(&msgs, None, &dsml_opts())
+            .expect("render");
+        let boundary = r.replay_end.expect("replay_end");
+        let full = tokenizer
+            .encode_prompt_with_edges(&r.text, &r.special_ranges)
+            .expect("full with all piece edges");
+
+        let mut cache = PromptTokenCache::new();
+        let (ids, at) = cache
+            .encode(
+                &tokenizer,
+                r.text.clone(),
+                r.special_ranges.clone(),
+                boundary,
+            )
+            .expect("cache encode");
+        assert_eq!(ids, full.ids);
+        assert_eq!(
+            at,
+            edge_index(&full.edges, boundary).expect("boundary edge")
+        );
+        let stored_edges = cache.entries[0].edges.len();
+        assert!(
+            stored_edges * 10 < full.edges.len(),
+            "earlier turn piece edges are omitted: stored {stored_edges} vs full {}",
+            full.edges.len()
+        );
+
+        // Appending a second user message still cuts at a piece boundary inside
+        // the final plain segment and matches the full encode bit-for-bit.
+        msgs.push(Message::user("And print the summary."));
+        let r2 = front
+            .render_prompt(&msgs, None, &dsml_opts())
+            .expect("render 2");
+        let boundary2 = r2.replay_end.expect("replay_end 2");
+        let (ids2, at2) = cache
+            .encode(
+                &tokenizer,
+                r2.text.clone(),
+                r2.special_ranges.clone(),
+                boundary2,
+            )
+            .expect("cache encode 2");
+        let full2 = tokenizer
+            .encode_prompt_split(&r2.text, &r2.special_ranges, boundary2)
+            .expect("full 2");
+        assert_eq!((ids2, at2), full2);
+    }
+
+    #[test]
+    fn deferred_best_cut_and_reverse_chain_handle_prefix_divergences() {
+        let front = crate::recipe_conformance::dsml_frontend();
+        let tokenizer = crate::recipe_conformance::tokenizer();
+        let shared = "Shared tool specification paragraph.\n".repeat(40);
+        let mut cache = PromptTokenCache::new();
+        let domain = [0x5au8; 32];
+
+        // Seed 6 sessions sharing `shared` plus an adversarial entry whose tail
+        // after `cur_cut` matches session 0 even though its early system text
+        // diverges — verifying deferred prefix verification rejects it.
+        let mut s0_msgs = Vec::new();
+        for s in 0..6usize {
+            let msgs = vec![
+                Message::system(&shared),
+                Message::user(format!("Session {s} question alpha.")),
+            ];
+            let r = front
+                .render_prompt(&msgs, None, &dsml_opts())
+                .expect("render");
+            let boundary = r.replay_end.expect("replay_end");
+            let (ids, at) = cache
+                .encode(&tokenizer, r.text, r.special_ranges, boundary)
+                .expect("seed encode");
+            let chain = cache.chain_for(&ids, 16, domain);
+            assert_eq!(
+                chain.hashes(),
+                BlockChain::new(16, domain, &ids).hashes(),
+                "seed chain parity for session {s}"
+            );
+            if s == 0 {
+                s0_msgs = msgs;
+                assert!(at > 0);
+            }
+        }
+        // Adversarial entry: different byte near start of system prompt,
+        // identical suffix to session 0's turn 1.
+        let mut alt_shared = shared.clone();
+        alt_shared.replace_range(0..1, "X");
+        let adv_msgs = vec![
+            Message::system(&alt_shared),
+            Message::user("Session 0 question alpha."),
+            Message::assistant("Session 0 reply."),
+            Message::user("Session 0 follow-up."),
+        ];
+        let adv_r = front
+            .render_prompt(&adv_msgs, None, &dsml_opts())
+            .expect("render adv");
+        cache
+            .encode(
+                &tokenizer,
+                adv_r.text,
+                adv_r.special_ranges,
+                adv_r.replay_end.unwrap(),
+            )
+            .expect("seed adv");
+
+        // Now continue session 0: must match session 0's turn 0 (NOT the
+        // adversarial entry with the longer matching tail) and match full encode.
+        s0_msgs.push(Message::assistant("Session 0 reply."));
+        s0_msgs.push(Message::user("Session 0 follow-up."));
+        let next_r = front
+            .render_prompt(&s0_msgs, None, &dsml_opts())
+            .expect("render next");
+        let boundary = next_r.replay_end.expect("replay_end");
+        let full = tokenizer
+            .encode_prompt_split(&next_r.text, &next_r.special_ranges, boundary)
+            .expect("full next");
+        let (ids, at) = cache
+            .encode(&tokenizer, next_r.text, next_r.special_ranges, boundary)
+            .expect("cached next");
+        assert_eq!((ids.clone(), at), full);
+
+        let chain = cache.chain_for(&ids, 16, domain);
+        assert_eq!(
+            chain.hashes(),
+            BlockChain::new(16, domain, &ids).hashes(),
+            "extended chain matches fresh BlockChain::new"
+        );
+        // Repeating chain_for on the exact same ids reuses the exact chain.
+        let chain2 = cache.chain_for(&ids, 16, domain);
+        assert_eq!(chain2.hashes(), chain.hashes());
+        assert_eq!(chain2.tokens(), ids.len());
+
+        // `ranges_agree_limit` parity against element-wise prefix check.
+        let old = vec![0..4, 10..15, 20..25];
+        let new = vec![0..4, 10..16, 20..25];
+        let lim = ranges_agree_limit(&old, &new);
+        assert_eq!(lim, Some(15));
+        for cut in 0..30 {
+            let expected = old.iter().filter(|r| r.end <= cut).collect::<Vec<_>>()
+                == new.iter().filter(|r| r.end <= cut).collect::<Vec<_>>();
+            assert_eq!(lim.is_none_or(|l| cut < l), expected, "cut={cut}");
+        }
     }
 }

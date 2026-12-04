@@ -40,7 +40,7 @@ fn a_signed_single_table_mailbox_catalog_parses_through_the_new_module() {
     let raw = pkg.manifest_raw.clone();
     let meta = pkg.metadata_of(&raw).expect("metadata");
     let p2 = meta.as_payload2().expect("payload-2");
-    let catalog = EngramCatalog::from_payload2(p2).expect("catalog");
+    let catalog = EngramCatalog::from_payload2(p2, 0).expect("catalog");
     assert_eq!(catalog.tables.len(), 1);
     let table = &catalog.tables[0];
     assert_eq!(table.layer, 1);
@@ -110,7 +110,7 @@ fn fetch_rows_through_the_package_reader_is_compact_and_ordered() {
     let raw = pkg.manifest_raw.clone();
     let meta = pkg.metadata_of(&raw).expect("metadata");
     let p2 = meta.as_payload2().expect("payload-2");
-    let catalog = EngramCatalog::from_payload2(p2).expect("catalog");
+    let catalog = EngramCatalog::from_payload2(p2, 0).expect("catalog");
     let table: &EngramTable = &catalog.tables[0];
     let (weights, scales) =
         ember_core::engram::fetch_rows_via_package(&mut pkg, table, &[3, 5, 3, 47]).expect("rows");

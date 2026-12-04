@@ -3,6 +3,35 @@
 //! the test-only historical page paths; moved out of `serve.rs` unchanged
 //! (wave 1, the remainder of the cache glue).
 use super::*;
+
+/// How admission takes a selected parked image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostRoute {
+    /// Enqueue a per-lane paced ticket in the rank's FIFO upload queue; its
+    /// slices ride later decode rounds and the all-Ready plan promotes it.
+    Paced,
+    /// Restore inside this admission call.
+    Sync,
+}
+
+/// Route a selected parked image of `image_bytes` payload bytes. An image no
+/// larger than one paced `quantum` restores synchronously whatever the queue
+/// state: that copy is exactly what one paced slice moves on a decode round,
+/// so it stays within the pacing budget and saves the joiner the Ready-vote
+/// rounds. A larger image is restored synchronously when no peer decodes
+/// (`!defer`), and queued as a per-lane paced ticket when peers decode
+/// (`defer`), never dropped to a cold miss merely because another lane owns an
+/// in-flight ticket. A zero quantum means no transfer engine: no image is
+/// small.
+fn host_restore_route(defer: bool, image_bytes: u64, quantum: usize) -> HostRoute {
+    let small = quantum != 0 && image_bytes <= quantum as u64;
+    if small || !defer {
+        HostRoute::Sync
+    } else {
+        HostRoute::Paced
+    }
+}
+
 /// Check that a pooled lane's staged list is exactly the ownership it is about
 /// to exercise: the pinned entry's stored ids followed by the lane's own lease.
 ///
@@ -47,7 +76,7 @@ pub(crate) fn verify_pooled_stage(
     Ok(())
 }
 
-/// Collect the page-tag checks for the rows of `inflight` that are still live.
+/// Prepare borrowed prefix and suffix spans for the pool's single-lock scan.
 ///
 /// The expected tag is captured at launch time (`DenseInflight::prefix_tags` /
 /// `lease_tags`), not looked up here: that is what makes a re-lease after the
@@ -57,17 +86,12 @@ pub(crate) fn verify_pooled_stage(
 /// is what a batch trace and the completion record call the row; the second
 /// return value maps it to the lane's current position in `live` (a row whose
 /// lane left `live` has no checks and a `None` entry).
-pub(crate) fn collect_page_tag_checks(
+pub(crate) fn collect_page_tag_checks<'a>(
     page_tokens: usize,
     inflight: &DenseInflight,
-    live: &[Live],
-) -> Result<(Vec<PageTagCheck>, Vec<Option<usize>>)> {
-    let pages: usize = live
-        .iter()
-        .filter(|lane| inflight.row_for(lane).is_some())
-        .map(|lane| lane.pages.len())
-        .sum();
-    let mut checks = Vec::with_capacity(pages);
+    live: &'a [Live],
+) -> Result<(impl Iterator<Item = PageTagCheck> + 'a, Vec<Option<usize>>)> {
+    let mut spans = Vec::with_capacity(2 * inflight.slots.len());
     let mut row_to_live = vec![None; inflight.slots.len()];
     for (index, lane) in live.iter().enumerate() {
         let Some(row) = inflight.row_for(lane) else {
@@ -88,24 +112,19 @@ pub(crate) fn collect_page_tag_checks(
         let lease_tag = *inflight.lease_tags.get(row).ok_or_else(|| {
             anyhow::anyhow!("inflight row {row} has no lease tag (row/slots disagree)")
         })?;
-        for &page in &lane.pages[..restored] {
-            checks.push(PageTagCheck {
-                row,
-                slot: lane.slot,
-                page: page as u64,
-                expected: prefix_tag,
-            });
-        }
-        for &page in &lane.pages[restored..] {
-            checks.push(PageTagCheck {
-                row,
-                slot: lane.slot,
-                page: page as u64,
-                expected: lease_tag,
-            });
-        }
+        let (prefix, suffix) = lane.pages.split_at(restored);
+        spans.push((row, lane.slot, prefix, prefix_tag));
+        spans.push((row, lane.slot, suffix, lease_tag));
         row_to_live[row] = Some(index);
     }
+    let checks = spans.into_iter().flat_map(|(row, slot, pages, expected)| {
+        pages.iter().map(move |&page| PageTagCheck {
+            row,
+            slot,
+            page: page as u64,
+            expected,
+        })
+    });
     Ok((checks, row_to_live))
 }
 
@@ -168,15 +187,41 @@ impl Serving {
         budget: u32,
         page_base: i64,
     ) -> Result<i64, PrefixNoRow> {
+        // `--snapshot-overflow`: a full hot tier moves its LRU movable exact
+        // checkpoint out before the ring evicts or merges one.
+        self.demote_for_room();
         let mut released = Vec::new();
+        let mut victims = Vec::new();
         let (slot, removed) = self
-            .snapshot_ring(&mut released)
+            .snapshot_ring(&mut released, &mut victims)
             .fresh_slot(lives, lane, ids, budget, page_base);
-        self.clear_released_entries(released);
+        if slot.is_some_and(|row| (self.slot_lo..=self.slot_hi).contains(&row)) {
+            // One ring row handed out: the row account's allocation clock.
+            self.ring_alloc_clock += 1;
+        }
+        self.note_reply_releases(&victims, "ring");
+        self.note_reply_releases(&released, "ring");
+        // Copy a reclaimed leaf Before its reserved row is reused. A merge-away
+        // interior is in `released`, not here, and is not a standalone image.
+        self.park_policy_victims(&mut victims);
+        self.clear_released_entries_caused(victims, "ring");
+        self.clear_released_entries_caused(released, "ring");
         if removed > 0 {
             self.prefix_hook.invalidated(removed as u64);
         }
-        slot.ok_or(PrefixNoRow)
+        match slot {
+            Some(row) => Ok(row),
+            // `--snapshot-overflow` degrades instead of refusing: a hot tier
+            // every lane reserved or pinned runs the turn on its scratch row,
+            // as an alias conflict does, and stores no checkpoint for it.
+            None => match self.overflow.as_mut() {
+                Some(tier) => {
+                    tier.scratch_admissions += 1;
+                    Ok(scratch_snapshot_row(self.max_batch, lane))
+                }
+                None => Err(PrefixNoRow),
+            },
+        }
     }
 
     /// One real prefix decision for one real request.
@@ -244,7 +289,7 @@ impl Serving {
         allow_hit: bool,
         cohort: usize,
     ) -> Result<PrefixAdmission, PrefixNoRow> {
-        let result = self.prefix_admit_inner(
+        self.prefix_admit_with_cohort_arm(
             route,
             lives,
             lane,
@@ -257,27 +302,131 @@ impl Serving {
             ownership,
             fresh_page_base,
             allow_hit,
-            self.mtp && self.mtp_costs.mask_includes(cohort),
+            cohort,
+            false,
+        )
+    }
+
+    /// A request that will prefill dense ([`Self::prefills_dense`]) can reuse
+    /// a dense checkpoint even inside the cohort mask: it will never need a
+    /// speculative prefill's state block.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_admit_with_cohort_arm(
+        &mut self,
+        route: PrefixRoute,
+        lives: &[Live],
+        lane: usize,
+        ids: &[u32],
+        budget: u32,
+        streaming: bool,
+        reasoning_expected: bool,
+        images: &[ember_core::VisionInputs],
+        audio: bool,
+        ownership: PrefixOwnership,
+        fresh_page_base: i64,
+        allow_hit: bool,
+        cohort: usize,
+        dense_arm: bool,
+    ) -> Result<PrefixAdmission, PrefixNoRow> {
+        let owner = self.cache_events.begin_owner();
+        let mut result = self.prefix_admit_inner(
+            route,
+            lives,
+            lane,
+            ids,
+            budget,
+            streaming,
+            reasoning_expected,
+            images,
+            audio,
+            ownership,
+            fresh_page_base,
+            allow_hit,
+            self.mtp && self.mtp_costs.mask_includes(cohort) && !dense_arm,
             false,
         );
+        match result.as_mut() {
+            Ok(admission) => admission.cache_owner = owner,
+            Err(_) => self.cache_events.forget(owner),
+        }
+        self.cache_events.end_owner(owner);
         self.note_session_admission(ids, &result);
         result
+    }
+
+    /// Whether this request's prefill must take the dense ladder for a routing
+    /// reason admission and staging share: the catalog's captured speculative
+    /// sampler cannot execute the request's sampling words, or the request asks
+    /// for generation logprobs, whose rows only the dense launches write
+    /// (`mtp_request_eligible`, `mtp_lane_eligible`).
+    ///
+    /// A request that prefills dense is not a sidecar reader under the cohort
+    /// mask: the dense checkpoint it may restore is its own arm, not the `arm`
+    /// miss a sidecar prefiller must take.
+    pub(super) fn prefills_dense(
+        &self,
+        logprobs: bool,
+        sampling: &ember_core::stage::Sampling,
+    ) -> bool {
+        logprobs || !self.mtp_sampling_supported(sampling)
+    }
+
+    /// The resident session-cache lookup admission runs for an eligible
+    /// request. The live metadata key carries an empty token vector so admission
+    /// borrows `ids` directly without copying 170k-340k token IDs per rank, and
+    /// matches block chains directly over `self.cached` without rebuilding a
+    /// temporary `SessionIndex` `BTreeMap`.
+    pub(super) fn resident_prefix_lookup(
+        &mut self,
+        live_meta: &PackageIdentity,
+        live_tokens: &[u32],
+        chain: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
+        budget: u32,
+        dense_reader: bool,
+    ) -> PrefixLookup {
+        // Any entry this boot stored is restorable by any reader of it, so a
+        // lookup takes the boot's widest policy (`Serving::prefix_exact`).
+        let exact = self.prefix_exact(true);
+        if self.session_cache {
+            self.metrics.session_index_builds += 1;
+        }
+        let Some(boot) = self.prefix_boot.as_ref() else {
+            return PrefixLookup {
+                index: None,
+                reason: "identity",
+            };
+        };
+        admitted_lookup_with_tokens_for(
+            boot,
+            &self.cached,
+            live_meta,
+            live_tokens,
+            budget,
+            self.page_tokens,
+            dense_reader,
+            exact,
+            self.session_cache,
+            chain,
+        )
     }
 
     /// The single-request admission, with the request-level test switches
     /// (`--allow-test-requests`, `serve/test_requests.rs`).
     ///
     /// `test.bypasses_cache()` is PX3's `user_opt_out`: the policy decides
-    /// before any key lookup, so the request reads neither a resident entry nor
-    /// the disk tier. The fresh ticket it receives is closed by the finalizer
-    /// without a store (`publish_request_prefix`), so the request leaves no
-    /// entry behind either.
+    /// before any key lookup, so the request reads no resident entry. The
+    /// fresh ticket it receives is closed by the finalizer without a store
+    /// (`publish_request_prefix`), so the request leaves no entry behind
+    /// either.
     ///
     /// `dense_reader` keeps the cohort mask's ordinary term and clears it only
-    /// for a request forced onto the dense ladder: that request prefills
+    /// for a request that will prefill the dense ladder: that request prefills
     /// ordinary execution bytes, so a dense-staged entry is its own arm, not
-    /// the `arm` miss a sidecar prefiller must take. A request without the
-    /// switch keeps exactly the pre-existing mask result.
+    /// the `arm` miss a sidecar prefiller must take. Both routing facts clear
+    /// it ([`Self::prefills_dense`]): sampling the catalog's captured
+    /// speculative sampler cannot execute, and a generation-logprob request
+    /// whose rows only the dense launches write. A request that is neither
+    /// keeps exactly the pre-existing mask result.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prefix_admit_single(
         &mut self,
@@ -288,11 +437,15 @@ impl Serving {
         reasoning_expected: bool,
         images: &[ember_core::VisionInputs],
         audio: bool,
+        logprobs: bool,
         ownership: PrefixOwnership,
         allow_hit: bool,
         test: TestControls,
+        sampling: &ember_core::stage::Sampling,
     ) -> Result<PrefixAdmission, PrefixNoRow> {
-        let result = self.prefix_admit_inner(
+        let forced_dense = test.forces_dense() || self.prefills_dense(logprobs, sampling);
+        let owner = self.cache_events.begin_owner();
+        let mut result = self.prefix_admit_inner(
             route,
             &[],
             0,
@@ -305,9 +458,14 @@ impl Serving {
             ownership,
             0,
             allow_hit,
-            self.mtp && (1..=self.mtp_costs.cohort_mask_limit).contains(&1) && !test.forces_dense(),
+            self.mtp && (1..=self.mtp_costs.cohort_mask_limit).contains(&1) && !forced_dense,
             test.bypasses_cache(),
         );
+        match result.as_mut() {
+            Ok(admission) => admission.cache_owner = owner,
+            Err(_) => self.cache_events.forget(owner),
+        }
+        self.cache_events.end_owner(owner);
         self.note_session_admission(ids, &result);
         result
     }
@@ -319,6 +477,16 @@ impl Serving {
         result: &Result<PrefixAdmission, PrefixNoRow>,
     ) {
         if !self.session_cache {
+            return;
+        }
+        // A deferred host return is not a confirmed hit yet: the all-ready
+        // step plan may still demote it. Count the admission once, when the
+        // post-plan resident re-admission resolves it, so a promoted return is
+        // one hit and a refused one is one miss, never a double count.
+        if result
+            .as_ref()
+            .is_ok_and(|admission| admission.resume.prefix_slot == HOST_RETURN_PENDING_SLOT)
+        {
             return;
         }
         if let Ok(admission) = result {
@@ -438,11 +606,7 @@ impl Serving {
         // A live hit for an eligible request with complete identity and a whole,
         // page-covering cached span.
         if decision.is_eligible() {
-            // The boot identity must be complete before any lookup. The
-            // optional block index and the boot borrow live inside
-            // `resident_prefix_lookup`, so a disk restore can take `&mut self`
-            // between the two lookups without holding either across it.
-            if self.prefix_boot.is_none() {
+            let Some(boot) = self.prefix_boot.as_ref() else {
                 self.prefix_hook.note_refusal("identity");
                 let snapshot_slot =
                     self.fresh_snapshot_slot(lives, lane, ids, budget, fresh_page_base)?;
@@ -459,37 +623,129 @@ impl Serving {
                 ));
             };
             let render = prefix_render(reasoning_expected, &self.render);
-            // A re-sent conversation continues the previous render's whole-block
-            // prefix; build the live chain from it so this admission hashes only
-            // its own blocks (4.65 ms of whole-prompt hashing at 164k before
-            // this). The empty-token key carries the same domain as the live
-            // prompt's key, which is why it can supply the chain's domain. The
-            // persistent tier does not reuse it: its file names are world-level,
-            // so a memory miss rebuilds the span under the world package.
-            let chain = if self.session_cache {
-                self.prefix_boot.as_ref().map(|boot| {
-                    let domain = boot.key(Vec::new(), render).domain_digest();
-                    self.prompt_tokens
-                        .borrow_mut()
-                        .chain_for(ids, self.page_tokens.max(1), domain)
-                })
-            } else {
-                None
-            };
+            // Resident and parked candidates must pass exactly the same key
+            // and arm checks. Build the metadata key with an empty token vec
+            // and borrow `ids` directly so admission never copies 170k-340k
+            // prompt tokens per rank.
+            let live = boot.key(Vec::new(), render);
+            let mode = boot.mode;
+            let chain = self.session_cache.then(|| {
+                self.prompt_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .chain_for(ids, self.page_tokens.max(1), live.domain_digest())
+            });
             let mut lookup =
-                self.resident_prefix_lookup(ids, render, chain.clone(), budget, dense_reader);
-            // A memory miss is the one place the disk tier is read. Only a
-            // genuine no-candidate miss (`prefix`/`identity`) may restore: an
-            // `in_use`, `arm` or `mode` refusal names a resident entry this
-            // request cannot use, and restoring a second copy would churn the
-            // ring for a span the resident one already covers.
-            if lookup.index.is_none()
-                && allow_hit
-                && self.checkpoint_store.is_some()
-                && matches!(lookup.reason, "prefix" | "identity")
-                && self.restore_persisted_prefix(ids, render, lives, budget)
+                self.resident_prefix_lookup(&live, ids, chain.clone(), budget, dense_reader);
+            let floor = lookup.index.map_or(0, |i| self.cached[i].key.span());
+            // A post-plan promotion re-admits the entry `host_restore_finish`
+            // just published. Scanning the parked tier again could select a
+            // different, older image and start a second restore while the
+            // first entry is being pinned; the resident lookup above already
+            // names the only hit this admission may consume.
+            if let Some(live_chain) = chain
+                .as_ref()
+                .filter(|_| !self.suppress_host_candidate && floor < ids.len())
             {
-                lookup = self.resident_prefix_lookup(ids, render, chain, budget, dense_reader);
+                let exact = self.prefix_exact(true);
+                let candidate = self
+                    .host_candidates()
+                    .filter_map(|(id, entry)| {
+                        let span = entry.key.span();
+                        if span <= floor || span > ids.len() {
+                            return None;
+                        }
+                        // Reject unrelated sessions by their last whole block
+                        // before comparing potentially 100k shared token IDs.
+                        // Equality here is only a filter, never proof of a hit.
+                        if entry.chain.as_ref().is_some_and(|stored| {
+                            let blocks = stored.hashes();
+                            !blocks.is_empty()
+                                && live_chain.hashes().get(blocks.len() - 1) != blocks.last()
+                        }) {
+                            return None;
+                        }
+                        prefix_eligible_with_tokens(
+                            entry,
+                            &live,
+                            ids,
+                            ids.len(),
+                            self.page_tokens,
+                            mode,
+                            dense_reader,
+                            exact,
+                        )
+                        .ok()
+                        .and_then(|span| Some((span, id, entry.host_origin?, entry.arm)))
+                    })
+                    .max_by_key(|(span, _, _, _)| *span);
+                if let Some((span, id, origin, arm)) = candidate {
+                    let route = host_restore_route(
+                        self.host_restore_defer,
+                        self.host_candidate_bytes(id).unwrap_or(u64::MAX),
+                        self.host_restore_quantum(),
+                    );
+                    match route {
+                        HostRoute::Paced => {
+                            // A continuous join may not block the world on a
+                            // multi-quantum synchronous copy. Enqueue a
+                            // per-lane paced ticket; the scheduler feeds one
+                            // bounded quantum per real decode round in FIFO
+                            // order and the step plan's all-Ready vote
+                            // authorises promotion. The lane's sentinel slot
+                            // keeps every ordinary prefix path from naming a
+                            // row that is not published yet.
+                            if self.host_restore_begin(id, request_slot, lives) {
+                                return Ok(PrefixAdmission {
+                                    resume: crate::contract_stage::Resume {
+                                        prefix_len: span,
+                                        prefix_slot: HOST_RETURN_PENDING_SLOT,
+                                        snapshot_slot: HOST_RETURN_PENDING_SLOT,
+                                        generation: self.admission_epoch(request_slot),
+                                        page_base: fresh_page_base,
+                                    },
+                                    ticket: None,
+                                    view: Some(PrefixDecisionView::hit()),
+                                    checkpoint_arm: Some(arm),
+                                    host_origin: Some(origin),
+                                    cache_owner: 0,
+                                });
+                            }
+                            // A refused preparation can still have retired idle
+                            // entries trying to reserve pages. Its previous
+                            // resident deque index is no longer safe to consume.
+                            lookup = self.resident_prefix_lookup(
+                                &live,
+                                ids,
+                                chain.clone(),
+                                budget,
+                                dense_reader,
+                            );
+                        }
+                        HostRoute::Sync => {
+                            // Non-join admissions (wave start, single request,
+                            // C1) have no decoding peers to protect, and an
+                            // image within one paced quantum costs a join no
+                            // more than one paced slice. Either restores here,
+                            // beside any pending paced tickets.
+                            //
+                            // Even a failed upload may have reclaimed idle
+                            // entries. Never keep a deque index across the
+                            // reservation. The host record is only offered when
+                            // the world can vote on the same fenced origin; the
+                            // second lookup sees the restored entry or leaves
+                            // the miss it already had.
+                            self.host_restore(id, lives);
+                            lookup = self.resident_prefix_lookup(
+                                &live,
+                                ids,
+                                chain.clone(),
+                                budget,
+                                dense_reader,
+                            );
+                        }
+                    }
+                }
             }
             if let Some(reason) = self
                 .prefix_boot
@@ -512,6 +768,7 @@ impl Serving {
                         budget,
                         self.page_tokens,
                         self.backed_pages(),
+                        self.prefix_exact(true),
                     );
                     // The source's own snapshot state is what this restore
                     // reads: no destination page may alias it. A pooled entry
@@ -519,7 +776,7 @@ impl Serving {
                     // live lane only if both leases name the same id -- which
                     // the pool cannot grant twice. Checked before pinning so a
                     // rejected hit releases nothing.
-                    let source_pooled = !source.pages.is_empty();
+                    let source_pooled = source.pooled();
                     let source_state_conflicts = window.is_none_or(|window| {
                         if source_pooled {
                             // Dedicated snapshot rows have no KV alias, and the
@@ -548,10 +805,27 @@ impl Serving {
                     // pool-alias defence. A legacy source still needs the whole
                     // destination window checked against the wave (M3).
                     let lane_conflicts = if source_pooled {
-                        lives.iter().any(|lane| {
-                            !lane.pages.is_empty()
-                                && source.owns_any(live_owned_pages(lane, self.page_tokens))
-                        })
+                        let total_lane_pages: usize = lives
+                            .iter()
+                            .filter(|lane| !lane.pages.is_empty())
+                            .map(|lane| live_owned_pages(lane, self.page_tokens).len())
+                            .sum();
+                        if total_lane_pages == 0 || source.pages.is_empty() {
+                            false
+                        } else if source.pages.len().saturating_mul(total_lane_pages) <= 256 {
+                            lives.iter().any(|lane| {
+                                !lane.pages.is_empty()
+                                    && source.owns_any(live_owned_pages(lane, self.page_tokens))
+                            })
+                        } else {
+                            let owned = PageIdSet::from_slice(&source.pages);
+                            lives.iter().any(|lane| {
+                                !lane.pages.is_empty()
+                                    && live_owned_pages(lane, self.page_tokens)
+                                        .iter()
+                                        .any(|&page| owned.contains(page))
+                            })
+                        }
                     } else {
                         let live_windows: Vec<(i64, usize)> = lives
                             .iter()
@@ -613,7 +887,13 @@ impl Serving {
                             let (slot, page_base) = (entry.slot, window.page_base);
                             let len = entry.key.span();
                             let checkpoint_arm = entry.arm;
+                            let host_origin = entry.host_origin;
                             self.cached.push_front(entry);
+                            // A continued reply leaf frees its exact parent's
+                            // row before this turn takes its destination row.
+                            if !reuse_row {
+                                self.take_over_continued_reply(slot);
+                            }
                             let destination = if reuse_row {
                                 self.metrics.session_row_reuses += 1;
                                 Some(slot)
@@ -633,6 +913,8 @@ impl Serving {
                                     ticket: Some(ticket),
                                     view: Some(PrefixDecisionView::hit()),
                                     checkpoint_arm: Some(checkpoint_arm),
+                                    host_origin,
+                                    cache_owner: 0,
                                 });
                             }
                             // No alias row for the hit's destination: release the
@@ -781,6 +1063,7 @@ impl Serving {
     pub(super) fn snapshot_ring<'a>(
         &'a mut self,
         released: &'a mut Vec<CachedPrefix>,
+        park_victims: &'a mut Vec<CachedPrefix>,
     ) -> SnapshotRing<'a> {
         SnapshotRing {
             slot_lo: self.slot_lo,
@@ -793,6 +1076,7 @@ impl Serving {
             cached: &mut self.cached,
             reserved_snapshots: &mut self.reserved_snapshots,
             released,
+            park_victims,
         }
     }
 
@@ -806,15 +1090,23 @@ impl Serving {
         budget: u32,
         page_base: i64,
     ) -> Option<i64> {
+        self.demote_for_room();
         let mut released = Vec::new();
+        let mut victims = Vec::new();
         let (slot, removed) = self
-            .snapshot_ring(&mut released)
+            .snapshot_ring(&mut released, &mut victims)
             .alloc_for(lives, ids, budget, page_base);
-        self.clear_released_entries(released);
+        if slot.is_some_and(|row| (self.slot_lo..=self.slot_hi).contains(&row)) {
+            // One ring row handed out: the row account's allocation clock.
+            self.ring_alloc_clock += 1;
+        }
+        self.note_reply_releases(&victims, "ring");
+        self.note_reply_releases(&released, "ring");
+        // Park the reclaimed leaf before any later snapshot writes its row.
+        self.park_policy_victims(&mut victims);
+        self.clear_released_entries_caused(victims, "ring");
+        self.clear_released_entries_caused(released, "ring");
         if removed > 0 {
-            // Ring pressure, not capacity policy: the reused row's state was
-            // overwritten. Visible, never silent keeps it out of the
-            // eviction counter).
             self.prefix_hook.invalidated(removed as u64);
         }
         slot
@@ -852,7 +1144,8 @@ impl Serving {
             resume,
             ceiling,
         )?;
-        self.clear_released_entries(released);
+        self.note_reply_releases(&released, "lease");
+        self.clear_released_entries_caused(released, "lease");
         if invalidated > 0 {
             self.prefix_hook.invalidated(invalidated as u64);
         }
@@ -863,16 +1156,6 @@ impl Serving {
     /// maintenance kernel publishes a completion record only for a command whose epoch
     /// matches the row's, so a server that always sent 1 admitted its first request and
     /// none after it (every later launch reported `valid=0` and sampled nothing).
-    ///
-    /// `slot` is the **physical** request slot. `Generation[slot]` is the
-    /// device's per-slot epoch; the reference admission kernel requires
-    /// `epoch > Generation[slot]`
-    /// (`ignition/components/sampling.py::_admission_validate`), and a request
-    /// that fails is not written to the row. Its sampling prefill then
-    /// publishes nothing and the lane ends in the typed
-    /// `sampling_no_publication` frame. Every admission path
-    /// therefore calls this with the slot it was handed, never with a position
-    /// into the live-lane vector.
     pub(super) fn next_generation(&mut self, slot: i64) -> i64 {
         // The slot's row starts at generation 1, so its first request claims 1 -
         // not 2. A request whose generation does not match its row's is never
@@ -891,12 +1174,9 @@ impl Serving {
     /// advance the slot's last one is counted and named here instead of
     /// surfacing only as the client's typed `sampling_no_publication`: a
     /// position lookup that returns another lane's slot produced exactly this
-    /// .
+    ///
     pub(super) fn admission_epoch(&mut self, slot: i64) -> i64 {
         let epoch = self.next_generation(slot);
-        if std::env::var("EMBER_TRACE_ADMISSION").is_ok() {
-            serve_out!("[ admission ] slot={slot} epoch={epoch}");
-        }
         if let Some(previous) = self.last_admitted_epoch.insert(slot, epoch) {
             if epoch <= previous {
                 self.metrics.admission_generation_regressions = self
@@ -935,6 +1215,7 @@ impl Serving {
             .session_store_suppressed
             .entry(reason)
             .or_insert(0) += 1;
+        self.cache_events.last_store_suppressed = Some((reason, snapshot_slot));
         crate::serve_log::trace_store_suppressed(self.rank, self.generation, snapshot_slot, reason);
     }
 
@@ -962,7 +1243,7 @@ impl Serving {
     /// dense-staged entry is stored on every boot; a one-lane speculative
     /// admission that selects it is forced to the dense prefill by
     /// `ArmReason::DenseCheckpoint`, so the probe's span is restorable instead
-    /// of re-prefilled.
+    /// of re-prefilled (`prefix_eligible`).
     ///
     /// `dense_structural` is true when the store's multi-lane prefill ran
     /// dense by construction (`ArmReason::MultiLane`).
@@ -1043,13 +1324,6 @@ impl Serving {
                 }
                 self.alias_pages_cleared = self.alias_pages_cleared.saturating_add(cleared);
                 self.pages_cleared_on_reuse = self.pages_cleared_on_reuse.saturating_add(cleared);
-                if std::env::var("EMBER_TRACE_HYGIENE").is_ok() {
-                    serve_err!(
-                        "[hygiene] strict cleared {cleared} alias page(s) for snapshot row \
-                         {snapshot_slot} (alias total {})",
-                        self.alias_pages_cleared
-                    );
-                }
             }
             Err(error) => serve_err!(
                 "[  warn  ] Hygiene.  could not clear released snapshot alias {snapshot_slot}: {error:#}"
@@ -1113,7 +1387,7 @@ impl Serving {
         reasoning_expected: bool,
         has_media: bool,
         arm: StateArm,
-    ) {
+    ) -> bool {
         self.prefix_finish_hit_session_with_dense(
             ticket,
             prefix_len,
@@ -1128,7 +1402,7 @@ impl Serving {
             has_media,
             arm,
             false,
-        );
+        )
     }
 
     /// Confirm a completed full prefill. A suppressed store is still a
@@ -1149,6 +1423,23 @@ impl Serving {
         self.strict_release_alias(snapshot_slot);
     }
 
+    /// Abandon an admission owned by `lane_slot` without executing it. A
+    /// deferred host return aborts only `lane_slot`'s pending ticket, leaving
+    /// sibling lanes' tickets intact.
+    pub(super) fn prefix_abandon_lane(
+        &mut self,
+        lane_slot: i64,
+        ticket: Option<Ticket>,
+        prefix_slot: i64,
+        snapshot_slot: i64,
+    ) {
+        if prefix_slot == HOST_RETURN_PENDING_SLOT {
+            self.host_restore_abort_for(lane_slot);
+            return;
+        }
+        self.prefix_abandon(ticket, prefix_slot, snapshot_slot);
+    }
+
     /// Abandon an admission without executing it: a failure, a cancellation or
     /// a lease refusal. The ticket closes as a release, never as a hit or a
     /// miss, and both leases return.
@@ -1158,6 +1449,13 @@ impl Serving {
         prefix_slot: i64,
         snapshot_slot: i64,
     ) {
+        // Callers holding a `Live` lane route through `prefix_abandon_lane` so
+        // only that lane's paced ticket aborts. Keep a defensive fallback here
+        // for any caller without a lane slot.
+        if prefix_slot == HOST_RETURN_PENDING_SLOT {
+            self.host_restore_abort_all();
+            return;
+        }
         // A hit that moved its entry's own row never reaches the finalizer on
         // this path. The split snapshot may already have rewritten that row,
         // so the entry cannot stay advertised at the old span.
@@ -1213,6 +1511,7 @@ impl Serving {
             prefix_metrics_view_from(&self.cached, self.page_tokens, boot, &self.prefix_hook);
         view.snapshot_rows_reserved = self.reserved_snapshots.len() as u64;
         view.session_cache = self.session_cache && self.contract;
+        view.overflow = self.overflow_gauge();
         Some(view)
     }
 
@@ -1247,23 +1546,16 @@ impl Serving {
         // the pass moves without a wave, so the front appends its live values
         // when it answers (`serve/front.rs`). Every other counter only moves
         // when the dispatch thread handles a request, which republishes this.
-        let resident = EngramResidentCounters::default();
-        let text = metrics_body_serving(
+        let perf = self.perf_summary();
+        let input = MetricsSnapshotInput::capture(
             &self.metrics,
-            self.kv_pool.as_ref(),
-            prefix.as_ref(),
+            self.kv_pool.as_ref().map(PagePool::stats),
+            prefix,
             hygiene,
-            resident,
+            self.planner_summary.clone(),
+            Some(perf),
         );
-        let json = metrics_json_serving(
-            &self.metrics,
-            self.kv_pool.as_ref(),
-            prefix.as_ref(),
-            hygiene,
-            resident,
-        )
-        .to_string();
-        snapshot.publish(text, json);
+        snapshot.publish_deferred(input);
     }
 
     /// Count lanes the front classified into an admission cohort. `initial` is
@@ -1392,6 +1684,7 @@ pub(crate) fn allocate_snapshot_slot_where(
         reserved,
         usable,
         &mut Vec::new(),
+        &mut Vec::new(),
     )
 }
 
@@ -1402,4 +1695,36 @@ pub(crate) fn invalidate_prefix_cache_for_media(
     pages: usize,
 ) -> Result<usize> {
     invalidate_prefix_cache_for_media_releasing(cached, base, pages, &mut Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{host_restore_route, HostRoute};
+
+    #[test]
+    fn a_small_image_restores_synchronously_and_a_large_deferred_one_queues_paced() {
+        const QUANTUM: usize = 8 << 20;
+        let small = QUANTUM as u64;
+        let large = small + 1;
+        // (defer, image_bytes, quantum) -> route
+        let table = [
+            // One quantum or less: synchronous even while peers decode.
+            (false, small, QUANTUM, HostRoute::Sync),
+            (true, small, QUANTUM, HostRoute::Sync),
+            (true, 0, QUANTUM, HostRoute::Sync),
+            // Larger: synchronous when idle, paced (queued) while peers decode.
+            (false, large, QUANTUM, HostRoute::Sync),
+            (true, large, QUANTUM, HostRoute::Paced),
+            // No transfer engine: nothing counts as small.
+            (false, 0, 0, HostRoute::Sync),
+            (true, 0, 0, HostRoute::Paced),
+        ];
+        for (defer, bytes, quantum, want) in table {
+            assert_eq!(
+                host_restore_route(defer, bytes, quantum),
+                want,
+                "defer={defer} bytes={bytes} quantum={quantum}"
+            );
+        }
+    }
 }

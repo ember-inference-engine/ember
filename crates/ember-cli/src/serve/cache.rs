@@ -36,12 +36,15 @@ pub(crate) struct CachedPrefix {
     /// eviction, invalidation or pin release returns them exactly once. Its
     /// tag is the ownership epoch a dense row expects for this prefix half.
     pub(crate) lease: Option<ember_core::PageLease>,
-    /// Whole KV pages this entry's **stored prefix** covers:
-    /// `ceil(key.span() / page_tokens)`. This is the entry's entire KV
-    /// ownership. A legacy hit reads exactly `[page_base, page_base +
-    /// stored_pages`; a pooled hit reads exactly `pages`. A write outside those
-    /// ids cannot invalidate the entry, however much of the storing request's
-    /// answer window it touches.
+    /// Whole KV pages this entry's **stored prefix** owns: the floor of
+    /// `key.span() / page_tokens`. A span that ends inside a page (an
+    /// exact-end checkpoint under `--exact-continue`) keeps its partial tail
+    /// page in the snapshot row, not in a lease, so the entry owns only the
+    /// whole pages; a reader stages the tail page from its own suffix lease.
+    /// This is the entry's entire KV ownership. A legacy hit reads exactly
+    /// `[page_base, page_base + stored_pages)`; a pooled hit reads exactly
+    /// `pages`. A write outside those ids cannot invalidate the entry, however
+    /// much of the storing request's answer window it touches.
     pub(crate) stored_pages: usize,
     /// Whole request window (prompt + answer) the storing request owned. It is
     /// diagnostic and a sanity bound for `stored_pages`, not KV ownership: the
@@ -83,8 +86,12 @@ pub(crate) struct CachedPrefix {
     /// refused snapshot would return a reuse hit's pages under the lane still
     /// decoding from them.
     pub(crate) poisoned: bool,
-    /// Monotonic insertion order and last-use clock; the deterministic LRU order
-    ///  for capacity eviction.
+    /// Rank-independent identity of the fenced host image, if this residency
+    /// was established by an upload. A newly published row is a new origin.
+    pub(crate) host_origin: Option<[u8; 32]>,
+    /// Physical request slot and its generation at the committed snapshot.
+    /// Unattested (including locally refused) rows must not enter host RAM.
+    pub(crate) writer: Option<(i64, i64)>,
     pub(crate) seq: u64,
     pub(crate) last_used: u64,
     /// Wall-clock milliseconds at the checkpoint's last touch (store, hit or
@@ -128,9 +135,40 @@ pub(crate) struct ChainLink {
     /// the first successful store, which no later store, hit or eviction of a
     /// descendant may move or remove.
     pub(crate) parent: Option<i64>,
+    /// A `--reply-continue` decode-end leaf: the
+    /// first to retire under every pressure, never merged into, and cleared
+    /// once a later turn stores a child under it.
+    pub(crate) reply: bool,
+    pub(crate) stored_alloc: u64,
+    /// The boot's finished-turn clock at the same moment: the entry's age in
+    /// turns. `0` means unstamped, as `stored_alloc`.
+    pub(crate) stored_turns: u64,
+    /// Whether an exact child checkpoint has ever attached under this entry.
+    /// A second exact child sets `shared_or_forked`, distinguishing a real
+    /// fork or shared system-prompt head from a private linear turn chain.
+    pub(crate) had_child: bool,
+    /// Whether this entry has served concurrent shared readers or spawned
+    /// multiple branches. Always preserved across host-tier park/restore so
+    /// shared system prompts and fork points are never suppressed or pruned by
+    /// a single descendant's park.
+    pub(crate) shared_or_forked: bool,
 }
 
 impl CachedPrefix {
+    /// Whether this entry names pool page ids rather than a static base
+    /// window. An `--exact-continue` entry whose span ends inside its first
+    /// page owns no whole page (its row carries page 0), so the id list alone
+    /// cannot tell it from a static entry; its pool lease does.
+    pub(crate) fn pooled(&self) -> bool {
+        // A stripped host candidate owns no device ids and no lease but is
+        // still a pooled placement: its image is restored into a fresh pool
+        // lease. This matters for an exact checkpoint that ends inside its
+        // first page (`stored_pages == 0`), whose row carries that page.
+        !self.pages.is_empty()
+            || self.lease.is_some()
+            || (self.host_origin.is_some() && self.stored_pages == 0)
+    }
+
     /// Whether a second request may read this entry's prefix while the first
     /// request still holds it.
     ///
@@ -156,6 +194,9 @@ impl CachedPrefix {
     pub(crate) fn claim_reader(&mut self) {
         if self.in_use {
             self.shared_readers = self.shared_readers.saturating_add(1);
+            if let Some(link) = self.link.as_mut() {
+                link.shared_or_forked = true;
+            }
         } else {
             self.in_use = true;
             self.shared_readers = 0;
@@ -189,7 +230,7 @@ impl CachedPrefix {
         }
     }
 
-    /// Whether any id this entry owns falls in `[base, base + pages`.
+    /// Whether any id this entry owns falls in `[base, base + pages)`.
     pub(crate) fn owns_range(&self, base: i64, pages: usize) -> bool {
         if pages == 0 {
             return false;
@@ -243,8 +284,14 @@ impl CachedPrefix {
     pub(crate) fn owns_any(&self, ids: &[i32]) -> bool {
         if self.pages.is_empty() {
             ids.iter().any(|page| self.owns_page(i64::from(*page)))
-        } else {
+        } else if self.pages.len().saturating_mul(ids.len()) <= 256 {
             ids.iter().any(|page| self.pages.contains(page))
+        } else if self.pages.len() <= ids.len() {
+            let owned = PageIdSet::from_slice(&self.pages);
+            ids.iter().any(|&page| owned.contains(page))
+        } else {
+            let wanted = PageIdSet::from_slice(ids);
+            self.pages.iter().any(|&page| wanted.contains(page))
         }
     }
 
@@ -258,7 +305,7 @@ impl CachedPrefix {
     pub(crate) fn pages(&self, page_tokens: usize) -> u64 {
         debug_assert_eq!(
             self.stored_pages as u64,
-            (self.key.span() as u64).div_ceil(page_tokens.max(1) as u64),
+            (self.key.span() / page_tokens.max(1)) as u64,
             "stored_pages must be the whole pages of the advertised span"
         );
         match self.lease.as_ref() {
@@ -269,7 +316,7 @@ impl CachedPrefix {
 
     /// Whether this entry is a chain's immutable head.
     pub(crate) fn is_head(&self) -> bool {
-        matches!(self.link, Some(ChainLink { parent: None }))
+        matches!(self.link, Some(ChainLink { parent: None, .. }))
     }
 
     /// Whether this entry belongs to a parent-linked chain.
@@ -277,9 +324,137 @@ impl CachedPrefix {
         self.link.is_some()
     }
 
+    /// Whether this entry has ever served shared readers or forked into
+    /// multiple branches.
+    pub(crate) fn is_shared_or_forked(&self) -> bool {
+        self.link.is_some_and(|link| link.shared_or_forked)
+    }
+
     /// Slot of this entry's parent checkpoint, if it is a chain child.
     pub(crate) fn parent_slot(&self) -> Option<i64> {
         self.link.and_then(|link| link.parent)
+    }
+    /// The row-eviction account's kind (`reply_leaf`, `shared_head`,
+    /// `exact_boundary`; `None` outside a chain).
+    pub(crate) fn row_kind(&self) -> Option<&'static str> {
+        let link = self.link.as_ref()?;
+        Some(if link.reply {
+            "reply_leaf"
+        } else if link.parent.is_none() {
+            "shared_head"
+        } else {
+            "exact_boundary"
+        })
+    }
+
+    /// Whether a restore admitted from this entry since its store
+    /// (`last_used` past its own store sequence; an extension implies a hit).
+    pub(crate) fn was_hit(&self) -> bool {
+        self.last_used > self.seq
+    }
+
+    /// Age of this entry's row in ring allocations and finished turns, when
+    /// its store was stamped (`stored_alloc > 0`).
+    pub(crate) fn row_age(&self, alloc_clock: u64, turn_clock: u64) -> Option<(u64, u64)> {
+        let link = self.link.as_ref()?;
+        (link.stored_alloc > 0).then(|| {
+            (
+                alloc_clock.saturating_sub(link.stored_alloc),
+                turn_clock.saturating_sub(link.stored_turns),
+            )
+        })
+    }
+}
+
+/// Dense bitmap (with sparse fallback for huge/negative ids) for O(1)
+/// page-id membership checks during pooled hit admission and overlap tests.
+pub(crate) struct PageIdSet {
+    bits: Vec<u64>,
+    sparse: Option<std::collections::HashSet<i32>>,
+    neg: Vec<i32>,
+}
+
+impl PageIdSet {
+    pub(crate) fn from_slice(ids: &[i32]) -> Self {
+        const MAX_BITMAP_WORDS: usize = 1 << 20; // 64 Mi pages, 8 MiB of bits
+        let mut high: Option<u32> = None;
+        let mut neg: Vec<i32> = Vec::new();
+        for &id in ids {
+            if let Ok(u) = u32::try_from(id) {
+                high = Some(high.map_or(u, |seen| seen.max(u)));
+            } else {
+                neg.push(id);
+            }
+        }
+        let words = high.map_or(0, |h| h as usize / 64 + 1);
+        if words > MAX_BITMAP_WORDS {
+            let sparse: std::collections::HashSet<i32> = ids.iter().copied().collect();
+            return Self {
+                bits: Vec::new(),
+                sparse: Some(sparse),
+                neg: Vec::new(),
+            };
+        }
+        let mut bits = vec![0u64; words];
+        for &id in ids {
+            if let Ok(u) = u32::try_from(id) {
+                bits[u as usize / 64] |= 1u64 << (u % 64);
+            }
+        }
+        Self {
+            bits,
+            sparse: None,
+            neg,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, id: i32) -> bool {
+        if let Some(sparse) = self.sparse.as_ref() {
+            return sparse.contains(&id);
+        }
+        if let Ok(u) = u32::try_from(id) {
+            return self
+                .bits
+                .get(u as usize / 64)
+                .is_some_and(|&word| word & (1u64 << (u % 64)) != 0);
+        }
+        self.neg.contains(&id)
+    }
+}
+
+/// Compact child-index list for a parent slot in `cached`. Linear chains (the
+/// common case) hold one deque index inline with zero heap allocation; forks
+/// spill to a `Vec<usize>`.
+enum ChildIndices {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl ChildIndices {
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, index]),
+            Self::Many(list) => list.push(index),
+        }
+    }
+
+    fn single(&self) -> Option<usize> {
+        match *self {
+            Self::One(index) => Some(index),
+            Self::Many(_) => None,
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(usize)) {
+        match self {
+            Self::One(index) => f(*index),
+            Self::Many(list) => {
+                for &index in list {
+                    f(index);
+                }
+            }
+        }
     }
 }
 
@@ -314,7 +489,7 @@ pub(crate) fn slots_with_children(
 /// Parent slot -> child slots, in deque order. Used where an operation needs
 /// the children of a handful of chain members without scanning the deque for
 /// each one.
-fn children_by_parent(
+pub(crate) fn children_by_parent(
     cached: &std::collections::VecDeque<CachedPrefix>,
 ) -> std::collections::HashMap<i64, Vec<i64>> {
     let mut children: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
@@ -354,6 +529,9 @@ fn chain_root_in(
 pub(crate) fn slots_with_live_subtree(
     cached: &std::collections::VecDeque<CachedPrefix>,
 ) -> Vec<i64> {
+    if !cached.iter().any(|entry| entry.in_use) {
+        return Vec::new();
+    }
     let parents = slot_parents(cached);
     let mut blocked = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -392,12 +570,6 @@ pub(crate) fn cache_entry_active(entry: &CachedPrefix, now_ms: u64) -> bool {
 }
 
 /// The idle cache entry a pressure eviction takes next.
-///
-/// Order is `(active, last_used, seq, slot)`: an entry outside the active
-/// window is taken before any active one, and within each class the
-/// deterministic LRU order applies. A pinned entry (`in_use`) is
-/// never a victim: a live request is reading its prefix, and the pool rule
-/// never preempts a running request.
 pub(crate) fn idle_victim_index(
     cached: &std::collections::VecDeque<CachedPrefix>,
     now_ms: u64,
@@ -407,10 +579,12 @@ pub(crate) fn idle_victim_index(
         .iter()
         .enumerate()
         // Leaves first: a chain parent's pages back its descendants, so an
-        // idle parent is not a victim until the last child has retired.
+        // idle parent is not a victim until the last child has retired. A
+        // reply leaf goes before any exact boundary.
         .filter(|(_, entry)| !entry.in_use && !children.contains(&entry.slot))
         .min_by_key(|(_, entry)| {
             (
+                !entry.is_reply(),
                 cache_entry_active(entry, now_ms),
                 entry.last_used,
                 entry.seq,
@@ -418,6 +592,133 @@ pub(crate) fn idle_victim_index(
             )
         })
         .map(|(index, _)| index)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct IdleVictimKey {
+    not_reply: bool,
+    active: bool,
+    last_used: u64,
+    seq: u64,
+    slot: i64,
+    index: usize,
+}
+
+/// Remove idle leaf victims in exact [`idle_victim_index`] priority order until
+/// their dropped leases return at least `need_pages` pages or no unpinned leaf
+/// remains.
+///
+/// Builds child counts and parent links in one pass and drives incremental leaf
+/// unlocking with a min-heap (`O(N + K log N)` and one deque partition instead
+/// of `O(K * N)` repeated scans). Returns `None` only when `cached` contains
+/// duplicate `slot` values (unreachable in serving, possible in synthetic
+/// fixtures) so the caller can fall back to single-victim removal.
+pub(crate) fn take_idle_victims_for_pages(
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    need_pages: usize,
+    now_ms: u64,
+) -> Option<Vec<CachedPrefix>> {
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap};
+
+    let len = cached.len();
+    if need_pages == 0 || len == 0 {
+        return Some(Vec::new());
+    }
+
+    let mut slot_to_idx: HashMap<i64, usize> = HashMap::with_capacity(len);
+    for (index, entry) in cached.iter().enumerate() {
+        if slot_to_idx.insert(entry.slot, index).is_some() {
+            return None;
+        }
+    }
+
+    let mut child_count = vec![0u32; len];
+    let mut parent_idx = vec![usize::MAX; len];
+    for (index, entry) in cached.iter().enumerate() {
+        if let Some(parent_slot) = entry.parent_slot() {
+            if let Some(&pidx) = slot_to_idx.get(&parent_slot) {
+                parent_idx[index] = pidx;
+                child_count[pidx] = child_count[pidx].saturating_add(1);
+            }
+        }
+    }
+
+    let mut heap: BinaryHeap<Reverse<IdleVictimKey>> = BinaryHeap::with_capacity(len);
+    for (index, entry) in cached.iter().enumerate() {
+        if !entry.in_use && child_count[index] == 0 {
+            heap.push(Reverse(IdleVictimKey {
+                not_reply: !entry.is_reply(),
+                active: cache_entry_active(entry, now_ms),
+                last_used: entry.last_used,
+                seq: entry.seq,
+                slot: entry.slot,
+                index,
+            }));
+        }
+    }
+
+    let mut rank = vec![usize::MAX; len];
+    let mut removed_count = 0usize;
+    let mut sole_removed = usize::MAX;
+    let mut freed_pages = 0usize;
+    while freed_pages < need_pages {
+        let Some(Reverse(victim)) = heap.pop() else {
+            break;
+        };
+        let idx = victim.index;
+        rank[idx] = removed_count;
+        sole_removed = idx;
+        removed_count += 1;
+        freed_pages = freed_pages.saturating_add(
+            cached[idx]
+                .lease
+                .as_ref()
+                .map_or(0, ember_core::PageLease::len),
+        );
+        let pidx = parent_idx[idx];
+        if pidx != usize::MAX {
+            child_count[pidx] -= 1;
+            if child_count[pidx] == 0 && !cached[pidx].in_use {
+                let parent = &cached[pidx];
+                heap.push(Reverse(IdleVictimKey {
+                    not_reply: !parent.is_reply(),
+                    active: cache_entry_active(parent, now_ms),
+                    last_used: parent.last_used,
+                    seq: parent.seq,
+                    slot: parent.slot,
+                    index: pidx,
+                }));
+            }
+        }
+    }
+
+    if removed_count == 0 {
+        return Some(Vec::new());
+    }
+    if removed_count == 1 {
+        return Some(vec![cached
+            .remove(sole_removed)
+            .expect("selected victim index is in bounds")]);
+    }
+
+    let old = std::mem::take(cached);
+    cached.reserve(len - removed_count);
+    let mut slots: Vec<Option<CachedPrefix>> = (0..removed_count).map(|_| None).collect();
+    for (idx, entry) in old.into_iter().enumerate() {
+        let r = rank[idx];
+        if r == usize::MAX {
+            cached.push_back(entry);
+        } else {
+            slots[r] = Some(entry);
+        }
+    }
+    Some(
+        slots
+            .into_iter()
+            .map(|slot| slot.expect("every eviction rank was filled"))
+            .collect(),
+    )
 }
 
 /// How the boot obtained [`PrefixBoot::content_id`].
@@ -449,15 +750,6 @@ impl ContentOrigin {
 /// the recipe's complete continuation state (state + saved hidden vector), and
 /// ordinary execution omits those draft-state updates. Two boots whose physical
 /// layouts agree can therefore still disagree about what a restored row means.
-///
-/// Hyperflare separates exactly this axis in its prefix store: the host
-/// namespace is `model identity || continuation-state mode`, where the mode is
-/// ordinary execution, learned speculation or copy speculation, while the token
-/// prefix key keeps the model identity alone
-///
-/// . Draft limits, concurrency and the
-/// verification policy do not change the mode, so an arm switch inside one boot
-/// keeps hitting the same entries.
 ///
 /// Ember's key is one `PackageIdentity`, so the mode rides in its namespace:
 /// a speculation-capable boot appends [`CONTINUATION_NAMESPACE_SUFFIX`], a dense
@@ -505,8 +797,6 @@ pub(crate) struct PrefixBoot {
     pub(crate) adapter: AdapterIdentity,
     /// The Engram arm that produced this boot's KV image.
     pub(crate) engram: EngramIdentity,
-    /// Whole KV pages this boot mapped, when it mapped a page plane. This is the
-    ///  byte/page capacity, not a guessed bound.
     pub(crate) capacity_pages: Option<u64>,
     pub(crate) page_bytes: u64,
 }
@@ -588,17 +878,17 @@ impl PrefixBoot {
     /// without the mapped weights plan.
     ///
     /// `weights` is [`prefix_model_digest`] over the boot's mapped plan
-    /// allocations, which differ per rank of a tensor-parallel world. The
-    /// persistent checkpoint tier names one shard per span for the whole world,
-    /// so its file name and chain use this value; the per-rank domain stays in
-    /// the shard's header and is checked there. Tokens are excluded from the
-    /// domain, so an empty span is the same domain as the live prompt's.
+    /// allocations, which differ per rank of a tensor-parallel world. The host
+    /// tier's image origin is one stamp for the whole world, so it uses this
+    /// value; the per-rank domain stays in the resident key and is checked
+    /// before a restore. Tokens are excluded from the domain, so an empty span
+    /// is the same domain as the live prompt's.
     pub(crate) fn world_domain_digest(&self, render: RenderIdentity) -> [u8; 32] {
         self.package_key(Vec::new(), render).domain_digest()
     }
 
-    /// Every package fact both [`Self::key`] and [`Self::world_domain_digest`]
-    /// share, before the mapped weights identity.
+    /// Every package fact [`Self::key`] carries before the mapped weights
+    /// identity.
     fn package_key(&self, tokens: Vec<u32>, render: RenderIdentity) -> PackageIdentity {
         let mut key = PackageIdentity::new(PrefixIdentity {
             tokens,
@@ -711,6 +1001,10 @@ pub(crate) struct PrefixAdmission {
     /// dense; the admission records it so the arm chooser can keep that
     /// promise (`Serve::prefill_stage_ladder`).
     pub(crate) checkpoint_arm: Option<crate::prefix_cache::StateArm>,
+    pub(crate) host_origin: Option<[u8; 32]>,
+    /// The residency-ledger owner this admission's ops were recorded under.
+    /// `0` when the ledger is off (fixtures/followers).
+    pub(crate) cache_owner: u64,
 }
 
 /// The one place a request row generation advances. The row starts at 1, so
@@ -744,6 +1038,8 @@ pub(crate) fn fresh_prefix_admission(
         ticket,
         view,
         checkpoint_arm: None,
+        host_origin: None,
+        cache_owner: 0,
     }
 }
 
@@ -900,15 +1196,6 @@ pub(crate) fn generation_route(method: &str, path: &str) -> bool {
 
 /// Whether the dispatch seam must refuse one job that reached a rank's own port
 /// without the world front's wave tag.
-///
-/// Only a generation route can enter the world's ordered launch stream, so only
-/// it is the untagged cohort: its launch identities carry
-/// `UNTAGGED_WAVE`, which no tagged wave can pair, and the gate parks until the
-/// deadline. A non-generation route launches nothing, takes no gate entry and no
-/// plan key, and is served on the rank as before — the world front reads
-/// `/internal/record`, `/v1/models`, `/metrics` and `/health` from exactly
-/// these ports, and a rank that refused them would abort the world on the first
-/// successful cohort.
 pub(crate) fn refuses_untagged(degree: usize, method: &str, path: &str) -> bool {
     degree > 1 && generation_route(method, path)
 }
@@ -1036,31 +1323,33 @@ pub(crate) fn select_prefix(
     select_prefix_preferred(cached, live, prompt_len, budget, page_tokens, reader, None)
 }
 
-/// [`select_prefix`] for an admission that carries `dense_reader`: under the
-/// cohort mask its prefill must stage a sidecar, so a dense-staged entry is a
-/// miss ([`prefix_eligible_for`]). With the mask off the argument is false and
-/// the ordinary rule applies.
-pub(crate) fn select_prefix_for(
-    cached: &std::collections::VecDeque<CachedPrefix>,
-    live: &PackageIdentity,
-    prompt_len: usize,
-    budget: u32,
-    page_tokens: usize,
-    reader: crate::prefix_cache::ContinuationMode,
-    dense_reader: bool,
-) -> PrefixLookup {
-    select_prefix_preferred_for(
-        cached,
-        live,
-        prompt_len,
-        budget,
-        page_tokens,
-        reader,
-        dense_reader,
-        None,
-    )
+/// Which exact-prefix policy one lookup or store runs under.
+///
+/// `Off` is the default boot. `Resume` is `--exact-resume`: a
+/// page-aligned prompt end may be checkpointed and a whole-prompt entry is a
+/// full hit. `Continue` is `--exact-continue` with the request's render
+/// evidence (`Serving::prefix_exact`): entry spans and stored prompt ends may
+/// also sit inside a page, because the checkpoint row carries the partial tail
+/// page and a reader stages that page from its own suffix lease
+/// (`compose_pool_window`), never from the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefixExact {
+    Off,
+    Resume,
+    Continue,
 }
 
+impl PrefixExact {
+    /// A whole-prompt entry may be admitted as a full hit.
+    pub(crate) fn full_hit(self) -> bool {
+        self != PrefixExact::Off
+    }
+
+    /// Entry spans and prompt-end boundaries may fall inside a page.
+    pub(crate) fn unaligned(self) -> bool {
+        self == PrefixExact::Continue
+    }
+}
 /// Whether one resident entry may restore `live`.
 ///
 /// `Err` is the first refusal code, in the same order the linear scan reports.
@@ -1084,16 +1373,58 @@ pub(crate) fn prefix_eligible(
     page_tokens: usize,
     reader: crate::prefix_cache::ContinuationMode,
 ) -> Result<usize, Option<&'static str>> {
-    prefix_eligible_for(entry, live, prompt_len, page_tokens, reader, false)
+    prefix_eligible_for(
+        entry,
+        live,
+        prompt_len,
+        page_tokens,
+        reader,
+        false,
+        PrefixExact::Off,
+    )
 }
 
+/// `prefix_eligible` with the admission's reader facts. `exact`
+/// (`Serving::prefix_exact`) also admits an entry whose span is the whole
+/// prompt: its key must then equal the live key exactly
+/// (`PackageIdentity::compare`) and, unless unaligned ends are allowed
+/// (`--exact-continue`), its span must end on a page, so the restore copies
+/// whole pages and the resume graph samples from the row's saved prompt-end
+/// state. An unaligned partial hit is admissible for the same reason: the row
+/// carries the partial tail page, and the reader stages page `floor(span/page)`
+/// from its own suffix lease.
+#[cfg(test)]
 pub(crate) fn prefix_eligible_for(
     entry: &CachedPrefix,
     live: &PackageIdentity,
     prompt_len: usize,
     page_tokens: usize,
+    reader: crate::prefix_cache::ContinuationMode,
+    dense_reader: bool,
+    exact: PrefixExact,
+) -> Result<usize, Option<&'static str>> {
+    prefix_eligible_with_tokens(
+        entry,
+        live,
+        live.prefix.tokens.as_slice(),
+        prompt_len,
+        page_tokens,
+        reader,
+        dense_reader,
+        exact,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefix_eligible_with_tokens(
+    entry: &CachedPrefix,
+    live_meta: &PackageIdentity,
+    live_tokens: &[u32],
+    prompt_len: usize,
+    page_tokens: usize,
     _reader: crate::prefix_cache::ContinuationMode,
     dense_reader: bool,
+    exact: PrefixExact,
 ) -> Result<usize, Option<&'static str>> {
     // A refused restore poisoned this entry and another reader still pins its
     // pages, so the pages cannot be dropped yet; no admission may select it.
@@ -1112,11 +1443,18 @@ pub(crate) fn prefix_eligible_for(
     // continued (a pinned `in_use` or other-arm `arm` refusal). The scan still
     // keeps every shorter checkpoint, so a lineage's head serves a replay of
     // its first turn after the conversation has grown past it; `hit_is_whole`
-    // below is what requires the suffix token.
-    if len >= prompt_len {
+    // below is what requires the suffix token. A full hit is the one exception:
+    // a span equal to the prompt needs no suffix token.
+    let whole_prompt = exact.full_hit() && len == prompt_len;
+    if len > prompt_len || (len == prompt_len && !whole_prompt) {
         return Err(None);
     }
-    match entry.key.continues(live) {
+    let key = if whole_prompt {
+        entry.key.compare_with_tokens(live_meta, live_tokens)
+    } else {
+        entry.key.continues_with_tokens(live_meta, live_tokens)
+    };
+    match key {
         KeyCheck::Match => {}
         KeyCheck::Miss(field) | KeyCheck::Unknown(field) => return Err(Some(field.code())),
     }
@@ -1147,8 +1485,20 @@ pub(crate) fn prefix_eligible_for(
         return Err(Some("in_use"));
     }
     let stored = entry.stored_pages;
-    if !ember_core::stage::hit_is_whole(len as u64, prompt_len, page_tokens as u64, false)
-        || stored == 0
+    let whole = if exact.unaligned() {
+        // The row carries the partial tail page and the reader stages that
+        // page from its own suffix lease (`compose_pool_window`), so a span
+        // inside a page is as restorable as a whole-page one.
+        page_tokens > 0
+    } else if whole_prompt {
+        page_tokens > 0 && len.is_multiple_of(page_tokens)
+    } else {
+        ember_core::stage::hit_is_whole(len as u64, prompt_len, page_tokens as u64, false)
+    };
+    // `stored == 0` is an entry whose span ends inside its first page: only an
+    // unaligned pooled entry may be one, and its row carries that page.
+    if !whole
+        || (stored == 0 && !(exact.unaligned() && (entry.pooled() || entry.host_origin.is_some())))
         || stored > entry.page_count
     {
         return Err(Some("identity"));
@@ -1179,20 +1529,150 @@ pub(crate) fn select_prefix_preferred(
         page_tokens,
         reader,
         false,
+        PrefixExact::Off,
         preferred,
     )
 }
 
+/// Chunked exact longest-common-prefix length over `u32` token slices.
+#[inline]
+fn common_prefix_u32(left: &[u32], right: &[u32]) -> usize {
+    let limit = left.len().min(right.len());
+    let mut offset = 0;
+    while offset + 32 <= limit {
+        if left[offset..offset + 32] != right[offset..offset + 32] {
+            break;
+        }
+        offset += 32;
+    }
+    while offset < limit && left[offset] == right[offset] {
+        offset += 1;
+    }
+    offset
+}
+
+/// Find the longest block-chain candidate directly over `cached` without
+/// allocating a temporary [`crate::session_cache::SessionIndex`] `BTreeMap`.
+///
+/// Mirrors `SessionIndex::match_longest(live_chain, 0)` tie-breaking
+/// (`(matched_blocks, entry.last_used, deque_index)`) while pruning entries in
+/// O(1) via cumulative block digests. The returned index is only a fast-path
+/// hint; `select_prefix_preferred_with_tokens` still runs the full PX1 key and
+/// wholeness checks.
+pub(crate) fn preferred_chain_match(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    live_chain: &crate::session_cache::BlockChain,
+) -> Option<usize> {
+    let live_blocks = live_chain.blocks();
+    let cap = live_chain.max_hit_blocks();
+    if live_blocks == 0 || cap == 0 {
+        return None;
+    }
+    let block_tokens = live_chain.block_tokens();
+    let domain = live_chain.domain();
+    let live_hashes = live_chain.hashes();
+    let mut best: Option<(usize, usize, u64, usize)> = None;
+    for (idx, entry) in cached.iter().enumerate() {
+        let Some(chain) = entry.chain.as_ref() else {
+            continue;
+        };
+        if chain.block_tokens() != block_tokens || chain.domain() != domain {
+            continue;
+        }
+        let max_possible = chain.blocks().min(cap);
+        if max_possible == 0 {
+            continue;
+        }
+        let entry_hashes = chain.hashes();
+        if let Some((_, best_matched, best_used, best_idx)) = best {
+            if max_possible < best_matched {
+                continue;
+            }
+            let tie_wins = (entry.last_used, idx) > (best_used, best_idx);
+            if max_possible == best_matched && !tie_wins {
+                continue;
+            }
+            // Cumulative SHA-256 chain hashes: a mismatch at `probe` proves
+            // `common_blocks <= probe` in a single 16-byte compare.
+            let probe = if tie_wins {
+                best_matched - 1
+            } else {
+                best_matched
+            };
+            if entry_hashes[probe] != live_hashes[probe] {
+                continue;
+            }
+        }
+        let matched = if entry_hashes[max_possible - 1] == live_hashes[max_possible - 1] {
+            max_possible
+        } else {
+            // Binary-search the first differing cumulative step in O(log B).
+            let mut lo = 0usize;
+            let mut hi = max_possible - 1;
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                if entry_hashes[mid] == live_hashes[mid] {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        if matched == 0 {
+            continue;
+        }
+        let replace = best.is_none_or(|(_, best_matched, best_used, best_idx)| {
+            (matched, entry.last_used, idx) > (best_matched, best_used, best_idx)
+        });
+        if replace {
+            best = Some((idx, matched, entry.last_used, idx));
+        }
+    }
+    best.map(|(idx, _, _, _)| idx)
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_prefix_preferred_for(
     cached: &std::collections::VecDeque<CachedPrefix>,
     live: &PackageIdentity,
     prompt_len: usize,
+    budget: u32,
+    page_tokens: usize,
+    reader: crate::prefix_cache::ContinuationMode,
+    dense_reader: bool,
+    exact: PrefixExact,
+    preferred: Option<usize>,
+) -> PrefixLookup {
+    select_prefix_preferred_with_tokens(
+        cached,
+        live,
+        live.prefix.tokens.as_slice(),
+        prompt_len,
+        budget,
+        page_tokens,
+        reader,
+        dense_reader,
+        exact,
+        preferred,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_prefix_preferred_with_tokens(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    live_meta: &PackageIdentity,
+    live_tokens: &[u32],
+    prompt_len: usize,
     _budget: u32,
     page_tokens: usize,
     reader: crate::prefix_cache::ContinuationMode,
     dense_reader: bool,
+    exact: PrefixExact,
     preferred: Option<usize>,
+    live_chain: Option<&crate::session_cache::BlockChain>,
 ) -> PrefixLookup {
     let mut best: Option<(usize, usize)> = None;
     // A miss's reason must describe the entry the request actually continued,
@@ -1201,15 +1681,27 @@ pub(crate) fn select_prefix_preferred_for(
     let mut refusal: Option<(usize, u8, &'static str)> = None;
     {
         let mut consider = |entry: &CachedPrefix, reason: &'static str| {
-            let common = entry
-                .key
-                .prefix
-                .tokens
-                .iter()
-                .zip(live.prefix.tokens.iter())
-                .take_while(|(cached, live)| cached == live)
-                .count();
+            let et = entry.key.prefix.tokens.as_slice();
             let rank = refusal_rank(reason);
+            // Exact O(1) lower-bound filter: if `et` cannot reach `best_common`
+            // (or strictly exceed it when `rank <= best_rank`), skip the prefix
+            // scan completely without altering refusal tie-breaking.
+            if let Some((best_common, best_rank, _)) = refusal {
+                if rank <= best_rank {
+                    if et.len() <= best_common
+                        || live_tokens.len() <= best_common
+                        || et[best_common] != live_tokens[best_common]
+                    {
+                        return;
+                    }
+                } else if et.len() < best_common
+                    || live_tokens.len() < best_common
+                    || (best_common > 0 && et[best_common - 1] != live_tokens[best_common - 1])
+                {
+                    return;
+                }
+            }
+            let common = common_prefix_u32(et, live_tokens);
             if refusal
                 .is_none_or(|(best_common, best_rank, _)| (common, rank) > (best_common, best_rank))
             {
@@ -1218,13 +1710,15 @@ pub(crate) fn select_prefix_preferred_for(
         };
         if let Some(index) = preferred {
             if let Some(entry) = cached.get(index) {
-                match prefix_eligible_for(
+                match prefix_eligible_with_tokens(
                     entry,
-                    live,
+                    live_meta,
+                    live_tokens,
                     prompt_len,
                     page_tokens,
                     reader,
                     dense_reader,
+                    exact,
                 ) {
                     Ok(len) => best = Some((index, len)),
                     Err(Some(reason)) => consider(entry, reason),
@@ -1233,14 +1727,53 @@ pub(crate) fn select_prefix_preferred_for(
             }
         }
         for (index, entry) in cached.iter().enumerate() {
-            match prefix_eligible_for(entry, live, prompt_len, page_tokens, reader, dense_reader) {
+            if preferred == Some(index) {
+                continue;
+            }
+            if let Some((_, longest)) = best {
+                // Once an eligible hit is found, refusal tracking is unused
+                // and only a strictly longer span can replace `best`.
+                if entry.key.span() <= longest {
+                    continue;
+                }
+                // Reject longer entries from unrelated conversations in O(1)
+                // by their last whole-block hash before comparing tokens.
+                if let (Some(lc), Some(ec)) = (live_chain, entry.chain.as_ref()) {
+                    let blocks = ec.blocks();
+                    if blocks > 0
+                        && ec.block_tokens() == lc.block_tokens()
+                        && ec.domain() == lc.domain()
+                        && lc.hashes().get(blocks - 1) != ec.hashes().last()
+                    {
+                        continue;
+                    }
+                }
+            }
+            match prefix_eligible_with_tokens(
+                entry,
+                live_meta,
+                live_tokens,
+                prompt_len,
+                page_tokens,
+                reader,
+                dense_reader,
+                exact,
+            ) {
                 Ok(len) => {
-                    // A tie keeps the first entry, matching the pre-index scan.
+                    // A tie keeps the preferred entry (checked above) or the
+                    // first eligible entry, matching the pre-index scan.
                     if best.is_none_or(|(_, longest)| len > longest) {
                         best = Some((index, len));
                     }
                 }
-                Err(Some(reason)) => consider(entry, reason),
+                Err(Some(reason)) => {
+                    // A hit discards `refusal`, so skip the O(prefix_len)
+                    // longest-common-prefix miss-reason scan once any eligible
+                    // entry has been found.
+                    if best.is_none() {
+                        consider(entry, reason);
+                    }
+                }
                 Err(None) => {}
             }
         }
@@ -1306,17 +1839,6 @@ pub(crate) fn storable_span(
 /// (`ember_core::dsml::RenderedPrompt::replay_end`, carried through
 /// tokenization). Two endings prove why the marker is outside it:
 ///
-/// * the next turn re-renders the assistant message from the client's history,
-///   and Ember's recipe emits the **closed** marker there
-///   (`</think>`) while the generation prompt opened the block (`<think>`),
-///   when the client dropped `reasoning_content` client 18.14.2's default for a
-///   non-loopback provider); a renderer that follows the official replay bytes
-///   also emits the closed marker at the position of the open one;
-/// * `tool_choice: "required"` (or a named choice) appends a forced call-block
-///   prefix after the marker (`dsml::encode_text`), so the last prompt token is
-///   neither the marker nor the header, and a fixed reserve derived from the
-///   header position would overshoot.
-///
 /// The **generated tokens are never a prefix**: the sampled stream began with
 /// reasoning even when the next render jumps straight to the closed marker,
 /// and a tool-call turn is re-rendered with a blank line before the call block.
@@ -1355,21 +1877,64 @@ pub(crate) fn session_prompt_span(
 /// later boundary is refused (`None`), never silently shortened: shortening
 /// would advertise a span whose row holds a longer state, and the restore would
 /// prefill tokens the state already consumed.
+#[cfg(test)]
 pub(crate) fn session_store_tokens(
     ids: &[u32],
     boundary: usize,
     session_boundary: usize,
     page_tokens: usize,
 ) -> Option<Vec<u32>> {
+    session_store_tokens_at(
+        ids,
+        boundary,
+        session_boundary,
+        page_tokens,
+        PrefixExact::Off,
+    )
+}
+
+/// [`session_store_tokens`] with the boot's exact-prefix policy.
+///
+/// `exact` also accepts `boundary == ids.len()`: the ladder snapshotted the
+/// prompt's own end (`mtp_store_boundary`), so the row holds exactly the whole
+/// prompt and the span is token-exact. Under `--exact-continue` that end may
+/// sit inside a page - the row carries the partial tail page - so the
+/// page-multiple check is waived only for a prompt end the policy vouches
+/// for. No generated token is ever part of it.
+/// Span length version of [`session_store_tokens_at`] that avoids an
+/// intermediate `Vec<u32>` copy when the caller only needs a borrowed slice
+/// `&ids[..span]`.
+pub(crate) fn session_store_span_at(
+    ids_len: usize,
+    boundary: usize,
+    session_boundary: usize,
+    page_tokens: usize,
+    exact: PrefixExact,
+) -> Option<usize> {
     let page = page_tokens.max(1);
+    let prompt_end = exact != PrefixExact::Off && boundary == ids_len;
+    // Only `--exact-continue` stores an unaligned span, and only at the end.
+    let unaligned_end = exact.unaligned() && prompt_end;
     if boundary == 0
-        || boundary > session_boundary
-        || !boundary.is_multiple_of(page)
-        || boundary >= ids.len()
+        || (boundary > session_boundary && !prompt_end)
+        || (!boundary.is_multiple_of(page) && !unaligned_end)
+        || (boundary >= ids_len && !prompt_end)
     {
         return None;
     }
-    Some(ids[..boundary].to_vec())
+    Some(boundary)
+}
+
+#[cfg(test)]
+pub(crate) fn session_store_tokens_at(
+    ids: &[u32],
+    boundary: usize,
+    session_boundary: usize,
+    page_tokens: usize,
+    exact: PrefixExact,
+) -> Option<Vec<u32>> {
+    session_store_span_at(ids.len(), boundary, session_boundary, page_tokens, exact)
+        .map(|span| ids[..span].to_vec())
 }
 
 /// Whether `entry` is a copy of the conversation `key` continues.
@@ -1383,10 +1948,9 @@ pub(crate) fn same_session_lineage(
     key: &PackageIdentity,
     tokens: &[u32],
 ) -> bool {
-    entry.key.domain_digest() == key.domain_digest()
-        && entry.key.prefix.render == key.prefix.render
-        && entry.key.span() <= tokens.len()
-        && tokens.starts_with(entry.key.prefix.tokens.as_slice())
+    entry.key.span() <= tokens.len()
+        && entry.key.same_domain(key)
+        && crate::prefix_cache::fast_starts_with_u32(tokens, entry.key.prefix.tokens.as_slice())
 }
 
 /// Remove every superseded copy of a lineage before a new entry is inserted.
@@ -1587,26 +2151,37 @@ pub(crate) fn chain_parent_slot(
     tokens: &[u32],
     arm: crate::prefix_cache::StateArm,
 ) -> Option<i64> {
-    cached
-        .iter()
-        .filter(|entry| {
-            entry.in_chain()
-                && !entry.poisoned
-                && entry.lease.is_some()
-                && !entry.pages.is_empty()
-                && entry.key.span() < tokens.len()
-                && entry.key.span() < key.span()
-                // A speculative row may only continue a speculative row: the
-                // row it stages is the speculative prefill's block base, and a
-                // dense row's draft regions were never written. A dense store
-                // may continue either arm: a dense reader consumes only the
-                // ordinary-execution bytes, which both rows hold.
-                && (arm == crate::prefix_cache::StateArm::Dense
-                    || entry.arm == crate::prefix_cache::StateArm::Speculative)
-                && same_session_lineage(entry, key, tokens)
-        })
-        .max_by_key(|entry| (entry.key.span(), entry.last_used, entry.seq))
-        .map(|entry| entry.slot)
+    let max_span = tokens.len().min(key.span());
+    let mut best: Option<(usize, u64, u64, i64)> = None;
+    for entry in cached {
+        if !entry.in_chain()
+            || entry.poisoned
+            // A leased entry is pooled even with no whole page (an exact
+            // end inside page 0).
+            || entry.lease.is_none()
+            // A speculative row may only continue a speculative row: the
+            // row it stages is the speculative prefill's block base, and a
+            // dense row's draft regions were never written. A dense store
+            // may continue either arm: a dense reader consumes only the
+            // ordinary-execution bytes, which both rows hold.
+            || (arm != crate::prefix_cache::StateArm::Dense
+                && entry.arm != crate::prefix_cache::StateArm::Speculative)
+        {
+            continue;
+        }
+        let span = entry.key.span();
+        if span >= max_span {
+            continue;
+        }
+        let rank = (span, entry.last_used, entry.seq);
+        if best.is_some_and(|(b_span, b_used, b_seq, _)| rank <= (b_span, b_used, b_seq)) {
+            continue;
+        }
+        if same_session_lineage(entry, key, tokens) {
+            best = Some((span, entry.last_used, entry.seq, entry.slot));
+        }
+    }
+    best.map(|(_, _, _, slot)| slot)
 }
 
 /// The slots of every resident entry this store must not retire: the parent it
@@ -1636,73 +2211,19 @@ fn chain_ancestors(cached: &std::collections::VecDeque<CachedPrefix>, parent: i6
 ///
 /// A pinned interior and an interior with two children are left alone: the
 /// first is being read now, the second is the join point of two forks.
-fn merge_oldest_interior(
+/// Merge the interior at deque index `index` into its sole child at
+/// `child_index`, moving ownership and releasing the interior row.
+fn merge_interior_indices(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
-    branch: i64,
-    protect: &[i64],
-    now_ms: u64,
+    index: usize,
+    child_index: usize,
     released: &mut Vec<CachedPrefix>,
 ) -> bool {
-    let children = children_by_parent(cached);
-    let mut best: Option<(bool, u64, u64, i64, i64)> = None;
-    for index in chain_branch_members(cached, branch) {
-        let entry = &cached[index];
-        if entry.in_use || entry.is_head() || entry.lease.is_none() || protect.contains(&entry.slot)
-        {
-            continue;
-        }
-        let slot = entry.slot;
-        let Some(kids) = children.get(&slot) else {
-            continue;
-        };
-        if kids.len() != 1 {
-            continue;
-        }
-        let child = kids[0];
-        let key = (
-            cache_entry_active(entry, now_ms),
-            entry.last_used,
-            entry.seq,
-            slot,
-            child,
-        );
-        if best.is_none_or(|current| (key.0, key.1, key.2) < (current.0, current.1, current.2)) {
-            best = Some(key);
-        }
-    }
-    let Some((_, _, _, slot, _)) = best else {
-        return false;
-    };
-    merge_interior_slot(cached, slot, released)
-}
-
-/// Merge the checkpoint at `slot` into its only child. The child already names
-/// every page the interior does (its composed list includes all ancestors), so
-/// the merge moves only ownership: the child's lease absorbs the interior's
-/// lease, the child is re-linked to the interior's parent, and the interior's
-/// row is released. Returns false when the slots no longer agree.
-fn merge_interior_slot(
-    cached: &mut std::collections::VecDeque<CachedPrefix>,
-    slot: i64,
-    released: &mut Vec<CachedPrefix>,
-) -> bool {
-    let children = children_by_parent(cached);
-    let Some(kids) = children.get(&slot) else {
-        return false;
-    };
-    if kids.len() != 1 {
+    if index == child_index || index >= cached.len() || child_index >= cached.len() {
         return false;
     }
-    let child = kids[0];
-    let Some(index) = cached.iter().position(|entry| entry.slot == slot) else {
-        return false;
-    };
     let parent = cached[index].parent_slot();
     let Some(mut lease) = cached[index].lease.take() else {
-        return false;
-    };
-    let Some(child_index) = cached.iter().position(|entry| entry.slot == child) else {
-        cached[index].lease = Some(lease);
         return false;
     };
     let Some(child_lease) = cached[child_index].lease.as_mut() else {
@@ -1713,10 +2234,65 @@ fn merge_interior_slot(
         cached[index].lease = Some(lease);
         return false;
     }
-    cached[child_index].link = Some(ChainLink { parent });
+    // The merged child is exact: a ring or budget merge never takes an
+    // interior whose only child is a reply, the fold of a continued reply
+    // merges the reply into an exact child, and the takeover
+    // (`take_over_continued_reply`) makes the reply child itself the exact
+    // boundary. It keeps its own store stamps: the merge moves the interior's
+    // ownership into a row the child already held.
+    let child_link = cached[child_index].link;
+    let (stored_alloc, stored_turns, had_child, shared_or_forked) =
+        child_link.map_or((0, 0, false, false), |link| {
+            (
+                link.stored_alloc,
+                link.stored_turns,
+                link.had_child,
+                link.shared_or_forked,
+            )
+        });
+    cached[child_index].link = Some(ChainLink {
+        parent,
+        reply: false,
+        stored_alloc,
+        stored_turns,
+        had_child,
+        shared_or_forked,
+    });
     let removed = cached.remove(index).expect("the interior index is live");
     released.push(removed);
     true
+}
+
+/// Merge the checkpoint at `slot` into its only child. The child already names
+/// every page the interior does (its composed list includes all ancestors), so
+/// the merge moves only ownership: the child's lease absorbs the interior's
+/// lease, the child is re-linked to the interior's parent, and the interior's
+/// row is released. Returns false when the slots no longer agree.
+pub(crate) fn merge_interior_slot(
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    slot: i64,
+    released: &mut Vec<CachedPrefix>,
+) -> bool {
+    let mut index: Option<usize> = None;
+    let mut child_index: Option<usize> = None;
+    let mut child_count = 0usize;
+    for (at, entry) in cached.iter().enumerate() {
+        if index.is_none() && entry.slot == slot {
+            index = Some(at);
+        }
+        if entry.parent_slot() == Some(slot) {
+            child_count += 1;
+            if child_count == 1 {
+                child_index = Some(at);
+            } else {
+                return false;
+            }
+        }
+    }
+    let (Some(index), Some(child_index)) = (index, child_index) else {
+        return false;
+    };
+    merge_interior_indices(cached, index, child_index, released)
 }
 
 /// Reclaim one row of a full snapshot ring without losing any session's
@@ -1739,10 +2315,25 @@ pub(crate) fn reclaim_interior_row(
     usable: &mut impl FnMut(i64) -> bool,
     released: &mut Vec<CachedPrefix>,
 ) -> bool {
-    let children = children_by_parent(cached);
-    let parents = slot_parents(cached);
-    let mut best: Option<(u64, u64, i64)> = None;
-    for entry in cached.iter() {
+    let mut slot_meta: std::collections::HashMap<i64, (Option<i64>, bool)> =
+        std::collections::HashMap::with_capacity(cached.len());
+    let mut children: std::collections::HashMap<i64, ChildIndices> =
+        std::collections::HashMap::with_capacity(cached.len());
+    for (index, entry) in cached.iter().enumerate() {
+        let is_reply = entry.is_reply();
+        slot_meta
+            .entry(entry.slot)
+            .and_modify(|(_, reply)| *reply |= is_reply)
+            .or_insert_with(|| (entry.parent_slot(), is_reply));
+        if let Some(parent) = entry.parent_slot() {
+            children
+                .entry(parent)
+                .and_modify(|kids| kids.push(index))
+                .or_insert(ChildIndices::One(index));
+        }
+    }
+    let mut best: Option<(u64, u64, usize, usize)> = None;
+    for (index, entry) in cached.iter().enumerate() {
         if entry.in_use
             || entry.is_head()
             || entry.lease.is_none()
@@ -1753,74 +2344,219 @@ pub(crate) fn reclaim_interior_row(
         {
             continue;
         }
-        let Some(kids) = children.get(&entry.slot) else {
+        let Some(child_index) = children.get(&entry.slot).and_then(ChildIndices::single) else {
             continue;
         };
-        if kids.len() != 1 {
+        let child_slot = cached[child_index].slot;
+        if slot_meta
+            .get(&child_slot)
+            .is_some_and(|&(_, is_reply)| is_reply)
+        {
             continue;
         }
         // A branch root's parent is a head; the ladder replays the first turn.
-        if parents
+        if slot_meta
             .get(&entry.slot)
-            .copied()
-            .flatten()
-            .is_some_and(|parent| parents.get(&parent).copied().flatten().is_none())
+            .and_then(|&(parent, _)| parent)
+            .is_some_and(|parent| {
+                slot_meta
+                    .get(&parent)
+                    .and_then(|&(grandparent, _)| grandparent)
+                    .is_none()
+            })
         {
             continue;
         }
         if reserved.contains(&entry.slot) || !usable(entry.slot) {
             continue;
         }
-        let key = (entry.last_used, entry.seq, entry.slot);
-        if best.is_none_or(|current| (key.0, key.1) < (current.0, current.1)) {
-            best = Some(key);
+        if best.is_some_and(|(used, seq, _, _)| (entry.last_used, entry.seq) >= (used, seq)) {
+            continue;
         }
+        best = Some((entry.last_used, entry.seq, index, child_index));
     }
-    let Some((_, _, slot)) = best else {
+    let Some((_, _, index, child_index)) = best else {
         return false;
     };
-    merge_interior_slot(cached, slot, released)
+    merge_interior_indices(cached, index, child_index, released)
 }
 
-/// Retire one checkpoint of `branch` to make room: an interior merge first,
-/// then the least-recently used leaf that is neither the branch root nor the
-/// checkpoint being stored (`protect`). Both steps prefer a checkpoint outside
-/// [`CACHE_ACTIVE_WINDOW_MS`]. Returns false when every candidate is pinned or
-/// protected.
-fn retire_chain_checkpoint(
+/// Enforce the per-branch checkpoint budget for the newly stored `slot`,
+/// building the parent/child graph once per retirement instead of repeating
+/// full-store `HashMap` allocations across `chain_branch_root`,
+/// `chain_branch_members`, `reply_leaf_victim`, `merge_oldest_interior`, and
+/// `merge_interior_slot`.
+#[allow(clippy::too_many_arguments)]
+fn enforce_branch_budget(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
-    branch: i64,
-    protect: &[i64],
+    slot: i64,
+    limit: usize,
     now_ms: u64,
     released: &mut Vec<CachedPrefix>,
-) -> bool {
-    if merge_oldest_interior(cached, branch, protect, now_ms, released) {
-        return true;
+    hook: &mut ServingPrefixHook,
+) {
+    loop {
+        let mut slot_to_idx: std::collections::HashMap<i64, usize> =
+            std::collections::HashMap::with_capacity(cached.len());
+        let mut reply_slots: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut children: std::collections::HashMap<i64, ChildIndices> =
+            std::collections::HashMap::with_capacity(cached.len());
+        for (index, entry) in cached.iter().enumerate() {
+            slot_to_idx.entry(entry.slot).or_insert(index);
+            if entry.is_reply() {
+                reply_slots.insert(entry.slot);
+            }
+            if let Some(parent) = entry.parent_slot() {
+                children
+                    .entry(parent)
+                    .and_modify(|kids| kids.push(index))
+                    .or_insert(ChildIndices::One(index));
+            }
+        }
+        // Locate the branch root (first checkpoint below the shared head).
+        let mut current = slot;
+        let mut branch: Option<i64> = None;
+        for _ in 0..cached.len().saturating_add(1) {
+            let Some(&cur_idx) = slot_to_idx.get(&current) else {
+                break;
+            };
+            match cached[cur_idx].parent_slot() {
+                None => break,
+                Some(parent) => {
+                    let parent_has_parent = slot_to_idx
+                        .get(&parent)
+                        .and_then(|&p_idx| cached[p_idx].parent_slot())
+                        .is_some();
+                    if !parent_has_parent {
+                        branch = Some(current);
+                        break;
+                    }
+                    current = parent;
+                }
+            }
+        }
+        let Some(branch) = branch else {
+            return;
+        };
+        let Some(&branch_idx) = slot_to_idx.get(&branch) else {
+            return;
+        };
+        // Collect this branch's subtree indices in O(branch_size) and sort into
+        // deque order so tie-breaking matches `chain_branch_members`.
+        let mut seen_slots = std::collections::HashSet::new();
+        seen_slots.insert(branch);
+        let mut members = vec![branch_idx];
+        let mut pending = vec![branch];
+        while let Some(member_slot) = pending.pop() {
+            if let Some(kids) = children.get(&member_slot) {
+                kids.for_each(|child_idx| {
+                    let child_slot = cached[child_idx].slot;
+                    if seen_slots.insert(child_slot) {
+                        members.push(child_idx);
+                        pending.push(child_slot);
+                    }
+                });
+            }
+        }
+        if members.len() <= limit {
+            return;
+        }
+        members.sort_unstable();
+        let protect = [branch, slot];
+
+        // 1. Reply leaf first.
+        let reply_victim = members
+            .iter()
+            .copied()
+            .filter(|&index| {
+                let entry = &cached[index];
+                entry.is_reply()
+                    && !entry.in_use
+                    && !protect.contains(&entry.slot)
+                    && !children.contains_key(&entry.slot)
+            })
+            .min_by_key(|&index| {
+                (
+                    cached[index].last_used,
+                    cached[index].seq,
+                    cached[index].slot,
+                )
+            });
+        let retired = if let Some(index) = reply_victim {
+            released.push(cached.remove(index).expect("the reply index is live"));
+            true
+        } else {
+            // 2. Oldest mergeable interior checkpoint.
+            let mut best_interior: Option<(bool, u64, u64, usize, usize)> = None;
+            for &index in &members {
+                let entry = &cached[index];
+                if entry.in_use
+                    || entry.is_head()
+                    || entry.lease.is_none()
+                    || protect.contains(&entry.slot)
+                {
+                    continue;
+                }
+                let Some(child_idx) = children.get(&entry.slot).and_then(ChildIndices::single)
+                else {
+                    continue;
+                };
+                if reply_slots.contains(&cached[child_idx].slot) {
+                    continue;
+                }
+                let key = (
+                    cache_entry_active(entry, now_ms),
+                    entry.last_used,
+                    entry.seq,
+                );
+                if best_interior.is_none_or(|cur| key < (cur.0, cur.1, cur.2)) {
+                    best_interior = Some((key.0, key.1, key.2, index, child_idx));
+                }
+            }
+            if let Some((_, _, _, index, child_idx)) = best_interior {
+                merge_interior_indices(cached, index, child_idx, released)
+            } else {
+                // 3. Oldest unpinned, unprotected leaf.
+                let leaf_victim = members
+                    .iter()
+                    .copied()
+                    .filter(|&index| {
+                        let entry = &cached[index];
+                        !entry.in_use
+                            && !entry.is_head()
+                            && !protect.contains(&entry.slot)
+                            && !children.contains_key(&entry.slot)
+                    })
+                    .min_by_key(|&index| {
+                        (
+                            cache_entry_active(&cached[index], now_ms),
+                            cached[index].last_used,
+                            cached[index].seq,
+                            cached[index].slot,
+                        )
+                    });
+                if let Some(index) = leaf_victim {
+                    released.push(cached.remove(index).expect("the leaf index is live"));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !retired {
+            return;
+        }
+        if released.last().is_some_and(CachedPrefix::is_reply) {
+            hook.reply_evicted("budget");
+        }
+        hook.evicted();
+        // One retirement shrinks the branch by exactly one entry; when that
+        // satisfies `limit` (the steady-state single-turn store), exit without
+        // rebuilding the store index.
+        if members.len() - 1 <= limit {
+            return;
+        }
     }
-    let children = slots_with_children(cached);
-    let victim = chain_branch_members(cached, branch)
-        .into_iter()
-        .filter(|&index| {
-            let entry = &cached[index];
-            !entry.in_use
-                && !entry.is_head()
-                && !protect.contains(&entry.slot)
-                && !children.contains(&entry.slot)
-        })
-        .min_by_key(|&index| {
-            (
-                cache_entry_active(&cached[index], now_ms),
-                cached[index].last_used,
-                cached[index].seq,
-                cached[index].slot,
-            )
-        });
-    let Some(index) = victim else {
-        return false;
-    };
-    let removed = cached.remove(index).expect("the leaf index is live");
-    released.push(removed);
-    true
 }
 
 /// Store one checkpoint as a head or as a child of `parent_slot`.
@@ -1851,6 +2587,9 @@ fn retire_chain_checkpoint(
 /// `now_ms` stamps the new checkpoint and orders the capacity and budget
 /// victims: a checkpoint outside [`CACHE_ACTIVE_WINDOW_MS`] is taken before a
 /// recently used one.
+/// [`insert_checkpoint_releasing_with_victims`] with the policy victims folded
+/// back into `released`, the signature the CPU fixtures use.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_checkpoint_releasing(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
@@ -1871,14 +2610,144 @@ pub(crate) fn insert_checkpoint_releasing(
     hook: &mut ServingPrefixHook,
     released: &mut Vec<CachedPrefix>,
 ) -> StoreOutcome {
+    let mut victims = Vec::new();
+    let outcome = insert_checkpoint_releasing_with_victims(
+        cached,
+        page_tokens,
+        capacity_pages,
+        now_ms,
+        key,
+        slot,
+        parent_slot,
+        page_base,
+        page_ids,
+        lease,
+        lease_offset,
+        page_count,
+        arm,
+        budget,
+        next_seq,
+        hook,
+        released,
+        &mut victims,
+    );
+    released.extend(victims);
+    outcome
+}
+
+/// Build the stored [`crate::session_cache::BlockChain`] for `key`, reusing a
+/// verified prebuilt chain or extending a verified parent prefix chain instead
+/// of re-hashing every whole block from block 0 through SHA-256.
+fn build_or_extend_chain(
+    page: usize,
+    key: &PackageIdentity,
+    parent: Option<(&[u32], &crate::session_cache::BlockChain)>,
+    prebuilt: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
+) -> std::sync::Arc<crate::session_cache::BlockChain> {
+    let page = page.max(1);
+    let digest = key.domain_digest();
+    let tokens = key.prefix.tokens.as_slice();
+    if let Some(chain) = prebuilt {
+        if chain.block_tokens() == page
+            && chain.domain() == digest
+            && chain.tokens() == tokens.len()
+        {
+            return chain;
+        }
+    }
+    if let Some((parent_tokens, parent_chain)) = parent {
+        let covered = parent_chain.covered_tokens();
+        if parent_chain.block_tokens() == page
+            && parent_chain.domain() == digest
+            && covered <= parent_tokens.len()
+            && covered <= tokens.len()
+            && crate::prefix_cache::fast_slice_eq_u32(&parent_tokens[..covered], &tokens[..covered])
+        {
+            if let Some(extended) = parent_chain.extend(tokens) {
+                return std::sync::Arc::new(extended);
+            }
+        }
+    }
+    std::sync::Arc::new(crate::session_cache::BlockChain::new(page, digest, tokens))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_checkpoint_releasing_with_victims(
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    page_tokens: usize,
+    capacity_pages: Option<u64>,
+    now_ms: u64,
+    key: PackageIdentity,
+    slot: i64,
+    parent_slot: Option<i64>,
+    page_base: i64,
+    page_ids: Vec<i32>,
+    lease: Option<&mut ember_core::PageLease>,
+    lease_offset: usize,
+    page_count: usize,
+    arm: crate::prefix_cache::StateArm,
+    budget: usize,
+    next_seq: &mut u64,
+    hook: &mut ServingPrefixHook,
+    released: &mut Vec<CachedPrefix>,
+    victims: &mut Vec<CachedPrefix>,
+) -> StoreOutcome {
+    insert_checkpoint_releasing_with_victims_and_chain(
+        cached,
+        page_tokens,
+        capacity_pages,
+        now_ms,
+        key,
+        slot,
+        parent_slot,
+        page_base,
+        page_ids,
+        lease,
+        lease_offset,
+        page_count,
+        arm,
+        budget,
+        next_seq,
+        hook,
+        released,
+        victims,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_checkpoint_releasing_with_victims_and_chain(
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    page_tokens: usize,
+    capacity_pages: Option<u64>,
+    now_ms: u64,
+    key: PackageIdentity,
+    slot: i64,
+    parent_slot: Option<i64>,
+    page_base: i64,
+    page_ids: Vec<i32>,
+    lease: Option<&mut ember_core::PageLease>,
+    lease_offset: usize,
+    page_count: usize,
+    arm: crate::prefix_cache::StateArm,
+    budget: usize,
+    next_seq: &mut u64,
+    hook: &mut ServingPrefixHook,
+    released: &mut Vec<CachedPrefix>,
+    victims: &mut Vec<CachedPrefix>,
+    prebuilt_chain: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
+) -> StoreOutcome {
     let span = key.span();
     let page = page_tokens.max(1);
     if span == 0 {
         return StoreOutcome::EmptySpan;
     }
-    if !span.is_multiple_of(page) {
-        return StoreOutcome::NotAWholeSpan;
-    }
+    // The entry owns the whole pages of its span, `floor(span / page)`. An
+    // exact-end checkpoint (`--exact-continue`) may end inside a page: the
+    // snapshot row carries the partial tail page and the reader stages that
+    // page from its own lease, so `page_ids` names exactly the whole pages and
+    // the lane's partial page returns to the pool with the request. Page-
+    // aligned callers keep the old arithmetic unchanged.
     let new_pages = span / page;
     if page_ids.len() != new_pages {
         return StoreOutcome::Rejected(crate::prefix_cache::CacheError::ChainLink);
@@ -1889,13 +2758,17 @@ pub(crate) fn insert_checkpoint_releasing(
     // so this is the defensive path). A live reader anywhere in that subtree
     // still refuses: its restore or decode may read the pages. Done first so
     // index arithmetic below sees the post-replacement deque.
-    if slots_with_live_subtree(cached).contains(&slot) {
-        return StoreOutcome::Rejected(crate::prefix_cache::CacheError::PinDuringEviction { slot });
-    }
-    let replaced = take_with_descendants(cached, |entry| entry.slot == slot);
-    if !replaced.is_empty() {
-        hook.invalidated(replaced.len() as u64);
-        released.extend(replaced);
+    if cached.iter().any(|entry| entry.slot == slot) {
+        if slots_with_live_subtree(cached).contains(&slot) {
+            return StoreOutcome::Rejected(crate::prefix_cache::CacheError::PinDuringEviction {
+                slot,
+            });
+        }
+        let replaced = take_with_descendants(cached, |entry| entry.slot == slot);
+        if !replaced.is_empty() {
+            hook.invalidated(replaced.len() as u64);
+            released.extend(replaced);
+        }
     }
     let parent = parent_slot.and_then(|wanted| {
         cached
@@ -1909,8 +2782,9 @@ pub(crate) fn insert_checkpoint_releasing(
     let parent_span = parent.map_or(0, |index| cached[index].key.span());
     if let Some(index) = parent {
         let entry = &cached[index];
+        // A leased parent may own no whole page: an exact end inside page 0
+        // (`--exact-continue`), whose row carries that page.
         if entry.lease.is_none()
-            || entry.pages.is_empty()
             || !entry.in_chain()
             || parent_span >= span
             || key.prefix.tokens[..parent_span] != entry.key.prefix.tokens[..]
@@ -1936,18 +2810,14 @@ pub(crate) fn insert_checkpoint_releasing(
         "a speculative checkpoint cannot descend from a dense row"
     );
     let owned_pages = new_pages - parent_pages;
-    if owned_pages == 0 {
+    // An aligned child always owns at least one page past its parent. An
+    // exact-end child (`--exact-continue`) whose turn stayed inside the
+    // parent's partial page owns none: its new tokens live in its row's tail
+    // page, which every reader stages from its own lease. It still holds an
+    // (empty) tail lease, so it can be a parent and merges like any interior.
+    if owned_pages == 0 && span.is_multiple_of(page) {
         return StoreOutcome::Rejected(crate::prefix_cache::CacheError::ChainLink);
     }
-    // Capacity victims must not be an ancestor of this checkpoint: its
-    // advertised span names their pages. The budget's merge may take any
-    // interior in this conversation's branch (including this checkpoint's
-    // direct parent, whose lease then moves into this child); the shared head
-    // and the branch root are protected separately below.
-    let protect = match parent {
-        Some(index) => chain_ancestors(cached, cached[index].slot),
-        None => Vec::new(),
-    };
     // The request's lease is validated before the first capacity removal: a
     // refused store must not have shrunk the cache for a request that then
     // falls back to a full prefill. The split itself stays below, so a refusal
@@ -1977,13 +2847,20 @@ pub(crate) fn insert_checkpoint_releasing(
         }
         let resident: u64 = cached.iter().map(|entry| entry.pages(page)).sum();
         let mut projected = resident.saturating_add(owned_pages as u64);
-        let mut victims: Vec<i64> = Vec::new();
+        let mut victim_slots: Vec<i64> = Vec::new();
         if projected > capacity {
+            // Capacity victims must not be an ancestor of this checkpoint: its
+            // advertised span names their pages. Only compute the ancestor set
+            // when capacity pressure actually requires eviction.
+            let protect = match parent {
+                Some(index) => chain_ancestors(cached, cached[index].slot),
+                None => Vec::new(),
+            };
             // An entry outside the active window is taken before any active
             // one; within each class the deterministic LRU key orders the
             // leaves. A short list is the typed pinned-capacity refusal.
             let children = slots_with_children(cached);
-            let mut candidates: Vec<(bool, u64, u64, i64, u64)> = cached
+            let mut candidates: Vec<(bool, bool, u64, u64, i64, u64)> = cached
                 .iter()
                 .filter(|entry| {
                     !entry.in_use
@@ -1992,6 +2869,7 @@ pub(crate) fn insert_checkpoint_releasing(
                 })
                 .map(|entry| {
                     (
+                        !entry.is_reply(),
                         cache_entry_active(entry, now_ms),
                         entry.last_used,
                         entry.seq,
@@ -2000,16 +2878,16 @@ pub(crate) fn insert_checkpoint_releasing(
                     )
                 })
                 .collect();
-            candidates.sort_by_key(|(active, last_used, seq, slot, _)| {
-                (*active, *last_used, *seq, *slot)
+            candidates.sort_by_key(|(exact, active, last_used, seq, slot, _)| {
+                (*exact, *active, *last_used, *seq, *slot)
             });
-            victims.clear();
-            for (_, _, _, slot, pages) in candidates {
+            victim_slots.clear();
+            for (_, _, _, _, slot, pages) in candidates {
                 if projected <= capacity {
                     break;
                 }
                 projected = projected.saturating_sub(pages);
-                victims.push(slot);
+                victim_slots.push(slot);
             }
             if projected > capacity {
                 return StoreOutcome::Rejected(
@@ -2017,10 +2895,41 @@ pub(crate) fn insert_checkpoint_releasing(
                 );
             }
         }
-        for victim in victims {
-            if let Some(index) = cached.iter().position(|entry| entry.slot == victim) {
-                let removed = cached.remove(index).expect("the leaf index is live");
-                released.push(removed);
+        if victim_slots.len() <= 1 {
+            for victim in victim_slots {
+                if let Some(index) = cached.iter().position(|entry| entry.slot == victim) {
+                    let removed = cached.remove(index).expect("the leaf index is live");
+                    if removed.is_reply() {
+                        hook.reply_evicted("capacity");
+                    }
+                    victims.push(removed);
+                    hook.evicted();
+                }
+            }
+        } else {
+            let mut order: std::collections::HashMap<i64, usize> =
+                std::collections::HashMap::with_capacity(victim_slots.len());
+            for (pos, &victim) in victim_slots.iter().enumerate() {
+                order.entry(victim).or_insert(pos);
+            }
+            let mut extracted: Vec<Option<CachedPrefix>> =
+                (0..victim_slots.len()).map(|_| None).collect();
+            let old = std::mem::take(cached);
+            cached.reserve(old.len().saturating_sub(victim_slots.len()));
+            for entry in old {
+                if let Some(&pos) = order.get(&entry.slot) {
+                    if extracted[pos].is_none() {
+                        extracted[pos] = Some(entry);
+                        continue;
+                    }
+                }
+                cached.push_back(entry);
+            }
+            for removed in extracted.into_iter().flatten() {
+                if removed.is_reply() {
+                    hook.reply_evicted("capacity");
+                }
+                victims.push(removed);
                 hook.evicted();
             }
         }
@@ -2091,16 +3000,38 @@ pub(crate) fn insert_checkpoint_releasing(
         composed.extend_from_slice(&page_ids[parent_pages..]);
         composed
     };
+    // The row-account stamps (`stored_alloc`/`stored_turns`) are the store
+    // caller's: it owns the boot's ring-allocation and finished-turn clocks.
     let link = Some(ChainLink {
         parent: parent.map(|index| cached[index].slot),
+        reply: false,
+        stored_alloc: 0,
+        stored_turns: 0,
+        had_child: false,
+        shared_or_forked: false,
     });
+    // A reply leaf a later turn continues is an ordinary turn boundary now;
+    // the caller folds it into this child once the hit's pin is returned
+    // (`fold_continued_reply`), so it does not count against the budget.
+    let continued_reply = parent.is_some_and(|index| cached[index].is_reply());
+    if let Some(link) = parent.and_then(|index| cached[index].link.as_mut()) {
+        link.reply = false;
+        if link.had_child {
+            link.shared_or_forked = true;
+        } else {
+            link.had_child = true;
+        }
+    }
     *next_seq += 1;
     let seq = *next_seq;
-    let chain = std::sync::Arc::new(crate::session_cache::BlockChain::new(
-        page,
-        key.domain_digest(),
-        key.prefix.tokens.as_slice(),
-    ));
+    let parent_prefix = parent.and_then(|index| {
+        let entry = &cached[index];
+        entry
+            .chain
+            .as_deref()
+            .map(|chain| (entry.key.prefix.tokens.as_slice(), chain))
+    });
+    let chain = build_or_extend_chain(page, &key, parent_prefix, prebuilt_chain);
     cached.push_front(CachedPrefix {
         key,
         slot,
@@ -2114,6 +3045,8 @@ pub(crate) fn insert_checkpoint_releasing(
         shared_readers: 0,
         row_reuse_inflight: false,
         poisoned: false,
+        host_origin: None,
+        writer: None,
         seq,
         last_used: seq,
         last_active_ms: now_ms,
@@ -2125,15 +3058,16 @@ pub(crate) fn insert_checkpoint_releasing(
     // than the budget, so retire its oldest mergeable interior (or leaf) after
     // the new one is resident. The shared head is not a member, and the branch
     // root and this new tail are protected; a sibling branch is never a
-    // candidate.
-    if let Some(branch) = chain_branch_root(cached, slot) {
-        let protect = [branch, slot];
-        while chain_branch_members(cached, branch).len() > budget {
-            if !retire_chain_checkpoint(cached, branch, &protect, now_ms, released) {
-                break;
-            }
-            hook.evicted();
-        }
+    // candidate. A head (`parent.is_none()`) is never in a branch.
+    if parent.is_some() {
+        enforce_branch_budget(
+            cached,
+            slot,
+            budget + usize::from(continued_reply),
+            now_ms,
+            released,
+            hook,
+        );
     }
     StoreOutcome::Stored
 }
@@ -2145,44 +3079,87 @@ pub(crate) fn take_with_descendants(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
     mut select: impl FnMut(&CachedPrefix) -> bool,
 ) -> Vec<CachedPrefix> {
-    let mut removed: Vec<CachedPrefix> = Vec::new();
-    let mut dropped_slots: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    let mut kept = std::collections::VecDeque::with_capacity(cached.len());
-    while let Some(entry) = cached.pop_front() {
-        if select(&entry)
-            || entry
-                .parent_slot()
-                .is_some_and(|p| dropped_slots.contains(&p))
+    let len = cached.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut seeds: Vec<usize> = Vec::new();
+    for (index, entry) in cached.iter().enumerate() {
+        if select(entry) {
+            seeds.push(index);
+        }
+    }
+    if seeds.is_empty() {
+        return Vec::new();
+    }
+    // Common single-leaf fast path: avoid allocating any graph maps or moving
+    // the rest of the deque when the sole matched entry has no resident child.
+    if seeds.len() == 1 {
+        let idx = seeds[0];
+        let matched_slot = cached[idx].slot;
+        if !cached
+            .iter()
+            .any(|entry| entry.parent_slot() == Some(matched_slot))
         {
-            dropped_slots.insert(entry.slot);
-            removed.push(entry);
+            return vec![cached.remove(idx).expect("seed index is live")];
+        }
+    }
+    let mut children: std::collections::HashMap<i64, ChildIndices> =
+        std::collections::HashMap::with_capacity(len);
+    for (index, entry) in cached.iter().enumerate() {
+        if let Some(parent) = entry.parent_slot() {
+            children
+                .entry(parent)
+                .and_modify(|kids| kids.push(index))
+                .or_insert(ChildIndices::One(index));
+        }
+    }
+    // 0-1 BFS computes the exact removal pass of every dropped entry in O(C):
+    // a descendant appearing after its parent in deque order (`child > parent`)
+    // drops in the same pass (weight 0), while one preceding its parent
+    // (`child < parent`) drops in the next pass (weight 1). Sorting dropped
+    // entries by `(pass, index)` reproduces the multi-pass removal order
+    // identically in a single deque partition.
+    let mut best_pass = vec![u32::MAX; len];
+    let mut queue: std::collections::VecDeque<(u32, usize)> =
+        std::collections::VecDeque::with_capacity(seeds.len());
+    for idx in seeds {
+        best_pass[idx] = 0;
+        queue.push_back((0, idx));
+    }
+    let mut removed_count = 0usize;
+    while let Some((pass, idx)) = queue.pop_front() {
+        if pass > best_pass[idx] {
+            continue;
+        }
+        removed_count += 1;
+        if let Some(kids) = children.get(&cached[idx].slot) {
+            kids.for_each(|child_idx| {
+                let next_pass = if child_idx > idx { pass } else { pass + 1 };
+                if next_pass < best_pass[child_idx] {
+                    best_pass[child_idx] = next_pass;
+                    if next_pass == pass {
+                        queue.push_front((next_pass, child_idx));
+                    } else {
+                        queue.push_back((next_pass, child_idx));
+                    }
+                }
+            });
+        }
+    }
+    let old = std::mem::take(cached);
+    cached.reserve(len.saturating_sub(removed_count));
+    let mut dropped: Vec<(u32, usize, CachedPrefix)> = Vec::with_capacity(removed_count);
+    for (idx, entry) in old.into_iter().enumerate() {
+        let pass = best_pass[idx];
+        if pass != u32::MAX {
+            dropped.push((pass, idx, entry));
         } else {
-            kept.push_back(entry);
+            cached.push_back(entry);
         }
     }
-    *cached = kept;
-    // A descendant may precede its parent in deque order; repeat until stable.
-    loop {
-        let mut again = std::collections::VecDeque::with_capacity(cached.len());
-        let mut changed = false;
-        while let Some(entry) = cached.pop_front() {
-            if entry
-                .parent_slot()
-                .is_some_and(|p| dropped_slots.contains(&p))
-            {
-                dropped_slots.insert(entry.slot);
-                removed.push(entry);
-                changed = true;
-            } else {
-                again.push_back(entry);
-            }
-        }
-        *cached = again;
-        if !changed {
-            break;
-        }
-    }
-    removed
+    dropped.sort_unstable_by_key(|&(pass, idx, _)| (pass, idx));
+    dropped.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
 /// What one grow-in-place extension did.
@@ -2362,7 +3339,18 @@ pub(crate) fn extend_prefix_in_place_with_dense(
         return ExtensionOutcome::refused("lease_append");
     }
     let entry = &mut cached[index];
-    entry.key = key;
+    let old_chain = entry.chain.take();
+    let old_key = std::mem::replace(&mut entry.key, key);
+    let new_chain = build_or_extend_chain(
+        page,
+        &entry.key,
+        old_chain
+            .as_deref()
+            .map(|chain| (old_key.prefix.tokens.as_slice(), chain)),
+        None,
+    );
+    entry.host_origin = None;
+    entry.writer = None;
     entry.arm = arm;
     entry.stored_pages = new_pages;
     entry
@@ -2377,20 +3365,28 @@ pub(crate) fn extend_prefix_in_place_with_dense(
     *next_seq += 1;
     entry.last_used = *next_seq;
     entry.last_active_ms = now_ms;
-    entry.chain = Some(std::sync::Arc::new(crate::session_cache::BlockChain::new(
-        page,
-        entry.key.domain_digest(),
-        entry.key.prefix.tokens.as_slice(),
-    )));
+    entry.chain = Some(new_chain);
     // Drop unpinned predecessor copies after the extension commits. The long
     // entry keeps its new snapshot slot; every predecessor slot is distinct.
-    let mut index = 0;
-    while index < cached.len() {
-        if cached[index].slot != snapshot_slot && predecessors.contains(&cached[index].slot) {
-            released.push(cached.remove(index).expect("index is live"));
-        } else {
-            index += 1;
+    if !predecessors.is_empty() {
+        let pred_set: Option<std::collections::HashSet<i64>> =
+            (predecessors.len() > 4).then(|| predecessors.iter().copied().collect());
+        let mut kept = std::collections::VecDeque::with_capacity(
+            cached.len().saturating_sub(predecessors.len()),
+        );
+        for item in cached.drain(..) {
+            let is_pred = item.slot != snapshot_slot
+                && match pred_set.as_ref() {
+                    Some(set) => set.contains(&item.slot),
+                    None => predecessors.contains(&item.slot),
+                };
+            if is_pred {
+                released.push(item);
+            } else {
+                kept.push_back(item);
+            }
         }
+        *cached = kept;
     }
     ExtensionOutcome {
         extended: true,
@@ -2413,37 +3409,7 @@ pub(crate) fn admitted_lookup(
     budget: u32,
     page_tokens: usize,
 ) -> PrefixLookup {
-    admitted_lookup_for(boot, cached, ids, render, budget, page_tokens, false)
-}
-
-/// [`admitted_lookup`] for an admission that carries `dense_reader`: under the
-/// cohort mask its prefill must stage a sidecar, so a dense-staged entry is a
-/// miss ([`prefix_eligible_for`]). With the mask off the ordinary rule applies.
-pub(crate) fn admitted_lookup_for(
-    boot: &PrefixBoot,
-    cached: &std::collections::VecDeque<CachedPrefix>,
-    ids: &[u32],
-    render: RenderIdentity,
-    budget: u32,
-    page_tokens: usize,
-    dense_reader: bool,
-) -> PrefixLookup {
-    if let Some(reason) = boot.unknown_reason() {
-        return PrefixLookup {
-            index: None,
-            reason,
-        };
-    }
-    let live = boot.key(ids.to_vec(), render);
-    select_prefix_for(
-        cached,
-        &live,
-        ids.len(),
-        budget,
-        page_tokens,
-        boot.mode,
-        dense_reader,
-    )
+    admitted_lookup_with_session(boot, cached, ids, render, budget, page_tokens, None)
 }
 
 /// [`admitted_lookup`] with the session block index as a candidate source.
@@ -2465,11 +3431,11 @@ pub(crate) fn admitted_lookup_with_session(
     admitted_lookup_with_session_for(
         boot,
         cached,
-        ids,
-        render,
+        &boot.key(ids.to_vec(), render),
         budget,
         page_tokens,
         false,
+        PrefixExact::Off,
         session,
         None,
     )
@@ -2485,15 +3451,16 @@ pub(crate) fn admitted_lookup_with_session(
 /// that as a debug invariant. `None` builds it from scratch (the tests); the
 /// serving path passes the chain `PromptTokenCache::chain_for` built, which is
 /// also a fresh build on a cold prompt.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admitted_lookup_with_session_for(
     boot: &PrefixBoot,
     cached: &std::collections::VecDeque<CachedPrefix>,
-    ids: &[u32],
-    render: RenderIdentity,
+    live: &PackageIdentity,
     budget: u32,
     page_tokens: usize,
     dense_reader: bool,
+    exact: PrefixExact,
     session: Option<&mut crate::session_cache::SessionIndex>,
     chain: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
 ) -> PrefixLookup {
@@ -2503,34 +3470,91 @@ pub(crate) fn admitted_lookup_with_session_for(
             reason,
         };
     }
-    let live = boot.key(ids.to_vec(), render);
+    let ids = live.prefix.tokens.as_slice();
+    let mut resolved_chain = chain;
     let preferred = match session {
         Some(index) => {
             let chain_page = page_tokens.max(1);
-            let chain = chain.unwrap_or_else(|| {
+            let live_chain = resolved_chain.get_or_insert_with(|| {
                 std::sync::Arc::new(crate::session_cache::BlockChain::new(
                     chain_page,
                     live.domain_digest(),
                     ids,
                 ))
             });
-            debug_assert_eq!(chain.block_tokens(), chain_page);
-            debug_assert_eq!(chain.domain(), live.domain_digest());
+            debug_assert_eq!(live_chain.block_tokens(), chain_page);
+            debug_assert_eq!(live_chain.domain(), live.domain_digest());
             index
-                .match_longest(&chain, 0)
+                .match_longest(live_chain, 0)
                 .and_then(|hit| cached.iter().position(|entry| entry.slot == hit.id as i64))
         }
         None => None,
     };
-    select_prefix_preferred_for(
+    select_prefix_preferred_with_tokens(
         cached,
-        &live,
+        live,
+        ids,
         ids.len(),
         budget,
         page_tokens,
         boot.mode,
         dense_reader,
+        exact,
         preferred,
+        resolved_chain.as_deref(),
+    )
+}
+
+/// Zero-copy serving lookup using borrowed prompt tokens and direct block-chain
+/// matching over `cached`, avoiding both `ids.to_vec()` and temporary
+/// `SessionIndex` `BTreeMap` allocation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admitted_lookup_with_tokens_for(
+    boot: &PrefixBoot,
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    live_meta: &PackageIdentity,
+    live_tokens: &[u32],
+    budget: u32,
+    page_tokens: usize,
+    dense_reader: bool,
+    exact: PrefixExact,
+    session_cache: bool,
+    chain: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
+) -> PrefixLookup {
+    if let Some(reason) = boot.unknown_reason() {
+        return PrefixLookup {
+            index: None,
+            reason,
+        };
+    }
+    let mut resolved_chain = chain;
+    let preferred = if session_cache {
+        let chain_page = page_tokens.max(1);
+        let live_chain = resolved_chain.get_or_insert_with(|| {
+            std::sync::Arc::new(crate::session_cache::BlockChain::new(
+                chain_page,
+                live_meta.domain_digest(),
+                live_tokens,
+            ))
+        });
+        debug_assert_eq!(live_chain.block_tokens(), chain_page);
+        debug_assert_eq!(live_chain.domain(), live_meta.domain_digest());
+        preferred_chain_match(cached, live_chain)
+    } else {
+        None
+    };
+    select_prefix_preferred_with_tokens(
+        cached,
+        live_meta,
+        live_tokens,
+        live_tokens.len(),
+        budget,
+        page_tokens,
+        boot.mode,
+        dense_reader,
+        exact,
+        preferred,
+        resolved_chain.as_deref(),
     )
 }
 
@@ -2552,14 +3576,13 @@ pub(crate) fn store_key(
     ))
 }
 
-/// Insert one stored span, enforcing capacity in whole KV pages.
 ///
 /// A previous entry naming the same snapshot row loses its state to this
 /// request's snapshot: that is an ownership invalidation, counted in
 /// `invalidations`, not a policy eviction. A capacity victim is the
-/// least-recently used unpinned entry; a pinned-only candidate set refuses the
-/// store instead of over-committing. Capacity removals are evictions and are
-/// counted as such.
+/// least-recently used unpinned **leaf**; a pinned-only (or all-parent)
+/// candidate set refuses the store instead of over-committing. Capacity
+/// removals are evictions and are counted as such.
 /// Insert one stored span and drop any entry this store invalidates. The test
 /// helper keeps the historical signature; production calls
 /// [`insert_prefix_releasing`] so the dropped entries can be cleared first.
@@ -2596,6 +3619,18 @@ pub(crate) fn insert_prefix(
     )
 }
 
+/// Insert one span at `now_ms`, enforcing capacity in whole KV pages.
+///
+/// Capacity victims are idle **leaves** in `(active, last_used, seq, slot)`
+/// order. [`slots_with_children`] excludes a chain parent: its pages back
+/// every descendant's composed page list, and dropping its lease returns ids a
+/// surviving child still names. The parent becomes a candidate again once its
+/// last child leaves, on a later insert (this pass keeps the candidate set it
+/// chose, like `insert_checkpoint_releasing`). When no idle leaf can make room
+/// the store is refused with `PinDuringEviction` rather than over-committing.
+/// [`insert_prefix_releasing_at_with_victims`] with the policy victims folded
+/// back into `released`, the signature the CPU fixtures use.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_prefix_releasing_at(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
@@ -2613,11 +3648,98 @@ pub(crate) fn insert_prefix_releasing_at(
     hook: &mut ServingPrefixHook,
     released: &mut Vec<CachedPrefix>,
 ) -> StoreOutcome {
+    let mut victims = Vec::new();
+    let outcome = insert_prefix_releasing_at_with_victims(
+        cached,
+        page_tokens,
+        capacity_pages,
+        now_ms,
+        key,
+        slot,
+        page_base,
+        page_ids,
+        lease,
+        page_count,
+        arm,
+        next_seq,
+        hook,
+        released,
+        &mut victims,
+    );
+    released.extend(victims);
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_prefix_releasing_at_with_victims(
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    page_tokens: usize,
+    capacity_pages: Option<u64>,
+    now_ms: u64,
+    key: PackageIdentity,
+    slot: i64,
+    page_base: i64,
+    page_ids: Vec<i32>,
+    lease: Option<&mut ember_core::PageLease>,
+    page_count: usize,
+    arm: crate::prefix_cache::StateArm,
+    next_seq: &mut u64,
+    hook: &mut ServingPrefixHook,
+    released: &mut Vec<CachedPrefix>,
+    victims: &mut Vec<CachedPrefix>,
+) -> StoreOutcome {
+    insert_prefix_releasing_at_with_victims_and_chain(
+        cached,
+        page_tokens,
+        capacity_pages,
+        now_ms,
+        key,
+        slot,
+        page_base,
+        page_ids,
+        lease,
+        page_count,
+        arm,
+        next_seq,
+        hook,
+        released,
+        victims,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_prefix_releasing_at_with_victims_and_chain(
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    page_tokens: usize,
+    capacity_pages: Option<u64>,
+    now_ms: u64,
+    key: PackageIdentity,
+    slot: i64,
+    page_base: i64,
+    page_ids: Vec<i32>,
+    lease: Option<&mut ember_core::PageLease>,
+    page_count: usize,
+    arm: crate::prefix_cache::StateArm,
+    next_seq: &mut u64,
+    hook: &mut ServingPrefixHook,
+    released: &mut Vec<CachedPrefix>,
+    victims: &mut Vec<CachedPrefix>,
+    prebuilt_chain: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
+) -> StoreOutcome {
     let span = key.span();
     if span == 0 {
         return StoreOutcome::EmptySpan;
     }
-    let pages = (span as u64).div_ceil(page_tokens.max(1) as u64);
+    // A pooled entry owns the whole pages of its span (`floor`), matching
+    // `insert_checkpoint_releasing`; the legacy static slice keeps the ceil
+    // form its contiguous `page_base..+stored_pages` arithmetic was written
+    // for, and every span it stores is page-aligned today anyway.
+    let pages = if page_ids.is_empty() && lease.is_none() {
+        (span as u64).div_ceil(page_tokens.max(1) as u64)
+    } else {
+        (span / page_tokens.max(1)) as u64
+    };
     // A pooled store keeps exactly the leading ids of the lease that backs it.
     // The checks happen before eviction or any other mutation, so a short or
     // mismatched lease leaves both the cache and the request's lease untouched.
@@ -2657,56 +3779,95 @@ pub(crate) fn insert_prefix_releasing_at(
     if slots_with_live_subtree(cached).contains(&slot) {
         return StoreOutcome::Rejected(crate::prefix_cache::CacheError::PinDuringEviction { slot });
     }
-    let dropped = take_matching(cached, |entry| entry.slot == slot);
-    let invalidated = dropped.len();
-    released.extend(dropped);
-    if invalidated > 0 {
-        hook.invalidated(invalidated as u64);
+    if cached.iter().any(|entry| entry.slot == slot) {
+        let dropped = take_matching(cached, |entry| entry.slot == slot);
+        let invalidated = dropped.len();
+        released.extend(dropped);
+        if invalidated > 0 {
+            hook.invalidated(invalidated as u64);
+        }
     }
     // Choose every victim first, then remove them. A refused store must not
     // have evicted the entries it needed to make room: the old loop removed
     // one unpinned entry per iteration and could still return
     // `PinDuringEviction`, leaving the cache smaller for a request that was
     // answered from a full prefill.
-    let mut victims: Vec<usize> = Vec::new();
+    let mut capacity_slots: Vec<usize> = Vec::new();
     if let Some(capacity) = capacity_pages {
         let resident: u64 = cached.iter().map(|entry| entry.pages(page_tokens)).sum();
         let mut projected = resident;
-        let mut candidates: Vec<(bool, u64, u64, i64, usize)> = cached
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| !entry.in_use)
-            .map(|(index, entry)| {
-                (
-                    cache_entry_active(entry, now_ms),
-                    entry.last_used,
-                    entry.seq,
-                    entry.slot,
-                    index,
-                )
-            })
-            .collect();
-        candidates
-            .sort_by_key(|(active, last_used, seq, slot, _)| (*active, *last_used, *seq, *slot));
-        for (_, _, _, _, index) in candidates {
-            if projected.saturating_add(pages) <= capacity {
-                break;
-            }
-            projected = projected.saturating_sub(cached[index].pages(page_tokens));
-            victims.push(index);
-        }
         if projected.saturating_add(pages) > capacity {
-            return StoreOutcome::Rejected(crate::prefix_cache::CacheError::PinDuringEviction {
-                slot,
+            // Leaves only: an interior checkpoint's pages back its descendants'
+            // composed page lists, so removing it returns ids a surviving child
+            // still names to the pool. Its last child leaving makes it a leaf for
+            // a later insert; this pass does not re-derive the set.
+            let children = slots_with_children(cached);
+            let mut candidates: Vec<(bool, u64, u64, i64, usize)> = cached
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !entry.in_use && !children.contains(&entry.slot))
+                .map(|(index, entry)| {
+                    (
+                        cache_entry_active(entry, now_ms),
+                        entry.last_used,
+                        entry.seq,
+                        entry.slot,
+                        index,
+                    )
+                })
+                .collect();
+            candidates.sort_by_key(|(active, last_used, seq, slot, _)| {
+                (*active, *last_used, *seq, *slot)
             });
+            for (_, _, _, _, index) in candidates {
+                if projected.saturating_add(pages) <= capacity {
+                    break;
+                }
+                projected = projected.saturating_sub(cached[index].pages(page_tokens));
+                capacity_slots.push(index);
+            }
+            if projected.saturating_add(pages) > capacity {
+                return StoreOutcome::Rejected(
+                    crate::prefix_cache::CacheError::PinDuringEviction { slot },
+                );
+            }
         }
     }
-    // The candidate list is in LRU order, not deque order. Remove by descending
-    // index so every saved index still names its original entry.
-    victims.sort_unstable();
-    for index in victims.into_iter().rev() {
-        released.push(cached.remove(index).expect("victim index is live"));
+    // The candidate list is in LRU order, not deque order. Partition in a single
+    // pass and emit victims in descending original index order to match the
+    // exact hook/victim sequence of descending `VecDeque::remove`.
+    if capacity_slots.len() == 1 {
+        let removed = cached
+            .remove(capacity_slots[0])
+            .expect("victim index is live");
+        if removed.is_reply() {
+            hook.reply_evicted("capacity");
+        }
+        victims.push(removed);
         hook.evicted();
+    } else if capacity_slots.len() > 1 {
+        capacity_slots.sort_unstable();
+        let mut kept = std::collections::VecDeque::with_capacity(
+            cached.len().saturating_sub(capacity_slots.len()),
+        );
+        let mut removed_asc = Vec::with_capacity(capacity_slots.len());
+        let mut cursor = 0usize;
+        for (idx, item) in cached.drain(..).enumerate() {
+            if cursor < capacity_slots.len() && capacity_slots[cursor] == idx {
+                removed_asc.push(item);
+                cursor += 1;
+            } else {
+                kept.push_back(item);
+            }
+        }
+        *cached = kept;
+        for removed in removed_asc.into_iter().rev() {
+            if removed.is_reply() {
+                hook.reply_evicted("capacity");
+            }
+            victims.push(removed);
+            hook.evicted();
+        }
     }
     // Split only after capacity admission passed: if the store is refused the
     // request keeps its whole lease and nothing was moved.
@@ -2724,11 +3885,7 @@ pub(crate) fn insert_prefix_releasing_at(
     };
     *next_seq += 1;
     let seq = *next_seq;
-    let chain = std::sync::Arc::new(crate::session_cache::BlockChain::new(
-        page_tokens.max(1),
-        key.domain_digest(),
-        key.prefix.tokens.as_slice(),
-    ));
+    let chain = build_or_extend_chain(page_tokens.max(1), &key, None, prebuilt_chain);
     cached.push_front(CachedPrefix {
         key,
         slot,
@@ -2742,6 +3899,8 @@ pub(crate) fn insert_prefix_releasing_at(
         shared_readers: 0,
         row_reuse_inflight: false,
         poisoned: false,
+        host_origin: None,
+        writer: None,
         seq,
         last_used: seq,
         last_active_ms: now_ms,
@@ -2867,6 +4026,9 @@ pub(crate) fn prefix_metrics_view_from(
         session_cache: false,
         resident_tokens,
         sessions,
+        // The pure view has no tier; the production caller fills this from
+        // `Serving::overflow`.
+        overflow: None,
     }
 }
 
@@ -2943,6 +4105,9 @@ pub(crate) fn release_lease_pairs(
 /// Returns how many entries were removed, so the caller can move the PX2
 /// `invalidations` counter.
 pub(crate) fn retire_poisoned(cached: &mut std::collections::VecDeque<CachedPrefix>) -> usize {
+    if !cached.iter().any(|entry| entry.poisoned) {
+        return 0;
+    }
     // A poisoned checkpoint whose last reader left is dropped together with
     // its descendants: a child names its ancestors' pages, so it cannot outlive
     // the lease that owns them. A descendant may still be pinned (a shared
@@ -3070,14 +4235,6 @@ pub(crate) fn abandon_prefix_admission(
 /// Abandon a wave that was already admitted: give back every live lane's
 /// leases, answer its clients, and fail every queued, held and deferred row
 /// with the wave's error.
-///
-/// At the head (`6d805ac`) a decode-step failure returned through
-/// `?`: every live lane kept its source prefix pinned and its snapshot row
-/// reserved, its client got no response, and the next request could answer
-/// `503 page_lease_busy` or `503 snapshot_capacity` until restart. added the
-/// lane-lease release; this seam also answers the wave's rows. `held` rows still
-/// own a pending-job permit (the permit is released when the row leaves the
-/// queue for admission), so the abort releases those too.
 pub(crate) fn release_lane_admissions(
     lives: &mut [Live],
     cached: &mut std::collections::VecDeque<CachedPrefix>,
@@ -3183,6 +4340,11 @@ pub(crate) fn decode_or_abandon(
     joining: &mut Vec<Live>,
     deferred: &mut DeferredWave,
     held: &mut std::collections::VecDeque<Job>,
+    // The failed wave's promote seam: a wave-scoped decode failure rehomes the
+    // announced join cohorts no rank adopted instead of answering their rows
+    // with this wave's error. `None` is wave mode (and every non-world boot).
+    admission: Option<&crate::continuous::WorldAdmission>,
+    queue: &mut crate::admission::Queue<Job>,
     cached: &mut std::collections::VecDeque<CachedPrefix>,
     reserved_snapshots: &mut std::collections::BTreeSet<i64>,
     hook: &mut ServingPrefixHook,
@@ -3193,6 +4355,25 @@ pub(crate) fn decode_or_abandon(
     match decode(lives) {
         Ok(done) => Ok(done),
         Err(e) => {
+            // The wave failed at a launch. A wholly unadopted join cohort is
+            // still the front's request: move it to the next initial wave and
+            // requeue its held rows before this abort answers them.
+            if let Some(admission) = admission {
+                if !shutdown::requested() && !wave_error_aborts_world(&e) {
+                    let promoted = admission.promote_pending_joins(WAVE_ENDED_JOIN_REASON);
+                    if !promoted.is_empty() {
+                        let mut keep = std::collections::VecDeque::with_capacity(held.len());
+                        for job in std::mem::take(held) {
+                            if job.wave.is_some_and(|tag| promoted.contains(&tag.id)) {
+                                queue.push(job.enqueued_at, job);
+                            } else {
+                                keep.push_back(job);
+                            }
+                        }
+                        *held = keep;
+                    }
+                }
+            }
             // A joiner may have read a rank-local fact after the boundary
             // plan was submitted and before this decode failed. It is still
             // in `joining`; the abort is its terminal authority too, so it
@@ -3220,16 +4401,23 @@ pub(crate) fn decode_or_abandon(
 /// The page ids a first-use clear owns: every id after the whole pages the
 /// cached prefix already owns.
 pub(crate) fn strict_window_ids(prefix_len: usize, page_tokens: usize, window: &[i32]) -> &[i32] {
-    // The cache entry owns ceil(prefix / page) whole pages: a prefix that ends
-    // inside a page still owns that page's earlier KV bytes, so the clear must
-    // start at the next page, not at the page containing the last cached token.
-    let restored = prefix_len.div_ceil(page_tokens.max(1));
+    // The entry owns `floor(prefix / page)` whole pages. A prefix that ends
+    // inside a page stages that page from the request's own suffix lease
+    // (`compose_pool_window`), so the clear must start at it - floor, not
+    // ceil: ceil would skip the lease page the restore graph then writes the
+    // row's tail into. The clear runs at staging, before any launch, so it can
+    // never wipe a page the restore already filled.
+    let restored = prefix_len / page_tokens.max(1);
     let start = restored.min(window.len());
     &window[start..]
 }
 
-/// The device half of a lease clear: fence, memset every id in every plane,
+/// The device half of a lease clear: enqueue clears for every id in every plane,
 /// fence, and report the unique page count.
+///
+/// Devices supporting stream-ordered async clears (`cuMemsetD8Async`) queue
+/// directly on `stream` behind prior work and require only one trailing fence on
+/// `stream` (`[stream]` instead of `[stream, 0]`).
 pub(crate) fn strict_clear_ids_with<D: crate::session::KvClearDevice + ?Sized>(
     device: &D,
     stream: u64,
@@ -3238,6 +4426,13 @@ pub(crate) fn strict_clear_ids_with<D: crate::session::KvClearDevice + ?Sized>(
 ) -> Result<u64> {
     if ids.is_empty() {
         return Ok(0);
+    }
+    if device.supports_async_clear() {
+        let cleared = crate::session::clear_kv_page_ids_on_with(device, stream, planes, ids)?;
+        device
+            .fence_stream(stream)
+            .context("fencing a strict KV clear")?;
+        return Ok(cleared);
     }
     device
         .fence_stream(stream)
@@ -3260,17 +4455,7 @@ pub(crate) fn strict_clear_window_with<D: crate::session::KvClearDevice + ?Sized
     window: &[i32],
 ) -> Result<u64> {
     let ids = strict_window_ids(prefix_len, page_tokens, window);
-    if ids.is_empty() {
-        return Ok(0);
-    }
-    device
-        .fence_stream(stream)
-        .context("fencing a strict KV clear")?;
-    let cleared = crate::session::clear_kv_page_ids_with(device, planes, ids)?;
-    device
-        .fence_stream(0)
-        .context("fencing a strict KV clear")?;
-    Ok(cleared)
+    strict_clear_ids_with(device, stream, planes, ids)
 }
 
 /// The device half of `Serving::strict_clear_span`.
@@ -3288,6 +4473,14 @@ pub(crate) fn strict_clear_span_with<D: crate::session::KvClearDevice + ?Sized>(
         .map_err(|_| anyhow::anyhow!("a strict KV clear names a negative page base"))?;
     let pages = u64::try_from(pages)
         .map_err(|_| anyhow::anyhow!("strict KV clear page count overflows u64"))?;
+    if device.supports_async_clear() {
+        let cleared =
+            crate::session::clear_kv_page_span_on_with(device, stream, planes, first, pages)?;
+        device
+            .fence_stream(stream)
+            .context("fencing a strict KV clear")?;
+        return Ok(cleared);
+    }
     device
         .fence_stream(stream)
         .context("fencing a strict KV clear")?;
@@ -3314,11 +4507,20 @@ pub(crate) fn strict_release_alias_with<D: crate::session::KvClearDevice + ?Size
     if alias.is_empty() || cached.iter().any(|entry| entry.names_alias(&alias)) {
         return Ok(0);
     }
-    let ids: Vec<i32> = alias.map(|page| page as i32).collect();
+    let first = u64::from(alias.start);
+    let pages = u64::from(alias.end - alias.start);
+    if device.supports_async_clear() {
+        let cleared =
+            crate::session::clear_kv_page_span_on_with(device, stream, planes, first, pages)?;
+        device
+            .fence_stream(stream)
+            .context("fencing a released snapshot alias")?;
+        return Ok(cleared);
+    }
     device
         .fence_stream(stream)
         .context("fencing a released snapshot alias")?;
-    let cleared = crate::session::clear_kv_page_ids_with(device, planes, &ids)?;
+    let cleared = crate::session::clear_kv_page_span_with(device, planes, first, pages)?;
     device
         .fence_stream(0)
         .context("fencing a released snapshot alias")?;
@@ -3344,11 +4546,11 @@ pub(crate) fn release_lane_pages_with<D: crate::session::KvClearDevice + ?Sized>
         release_leased_pages_with(device, stream, planes, pool, pages_cleared_on_reuse, lease);
         return;
     }
-    let restored = lane
-        .resume
-        .prefix_len
-        .div_ceil(page_tokens.max(1))
-        .min(lane.pages.len());
+    // A static lane's restored half is the entry's whole pages, `floor`
+    // (static restores are page-aligned; the floor keeps the arithmetic
+    // consistent with `strict_window_ids` for a hypothetical unaligned one).
+    let page = page_tokens.max(1);
+    let restored = (lane.resume.prefix_len / page).min(lane.pages.len());
     let ids = lane.pages[restored..].to_vec();
     if ids.is_empty() {
         return;
@@ -3396,1135 +4598,7 @@ pub(crate) fn release_leased_pages_with<D: crate::session::KvClearDevice + ?Size
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::prefix_cache::ContinuationMode;
-    use crate::serve::tests::{
-        cached, continuation_hit_serving, declare_restore_graph, identity_for, store_pooled_entry,
-        synthetic_span, test_boot,
-    };
-
-    /// A speculative store must not choose a dense-staged checkpoint as its
-    /// chain parent.
-    ///
-    /// The row a speculative prefill stages is the speculative block base; a
-    /// dense row's draft regions were never written. Linking the two trips
-    /// `insert_checkpoint_releasing`'s arm invariant, so the parent search must
-    /// skip a dense row for a speculative store. A dense store may still
-    /// continue either arm: it consumes only the ordinary-execution bytes both
-    /// rows hold.
-    #[test]
-    fn a_speculative_store_never_chains_under_a_dense_row() {
-        const PAGE: usize = 16;
-        #[allow(clippy::too_many_arguments)]
-        fn store(
-            cached: &mut std::collections::VecDeque<CachedPrefix>,
-            pool: &PagePool,
-            boot: &PrefixBoot,
-            tokens: &[u32],
-            slot: i64,
-            parent: Option<i64>,
-            arm: crate::prefix_cache::StateArm,
-            seq: &mut u64,
-            hook: &mut ServingPrefixHook,
-            released: &mut Vec<CachedPrefix>,
-        ) {
-            assert!(tokens.len().is_multiple_of(PAGE));
-            let mut lease = pool.lease(tokens.len() / PAGE).expect("the window lease");
-            let page_ids: Vec<i32> = lease.pages().iter().map(|id| *id as i32).collect();
-            let offset = parent
-                .and_then(|slot| cached.iter().find(|entry| entry.slot == slot))
-                .map_or(0, |entry| entry.stored_pages);
-            let key = boot.key(
-                tokens.to_vec(),
-                prefix_render(false, &ember_core::RenderOptions::default()),
-            );
-            assert_eq!(
-                insert_checkpoint_releasing(
-                    cached,
-                    PAGE,
-                    None,
-                    0,
-                    key,
-                    slot,
-                    parent,
-                    0,
-                    page_ids,
-                    Some(&mut lease),
-                    offset,
-                    tokens.len(),
-                    arm,
-                    CHECKPOINTS_PER_CONVERSATION,
-                    seq,
-                    hook,
-                    released,
-                ),
-                StoreOutcome::Stored
-            );
-        }
-
-        let pool = PagePool::new(16);
-        let boot = test_boot(0x11, PAGE as u32);
-        let mut cached = std::collections::VecDeque::new();
-        let mut hook = ServingPrefixHook::new();
-        let mut seq = 0u64;
-        let mut released = Vec::new();
-        let dense_head: Vec<u32> = (0..32).collect();
-        let dense_child: Vec<u32> = (0..48).collect();
-        let spec_head: Vec<u32> = (0..16).collect();
-        store(
-            &mut cached,
-            &pool,
-            &boot,
-            &dense_head,
-            1,
-            None,
-            crate::prefix_cache::StateArm::Dense,
-            &mut seq,
-            &mut hook,
-            &mut released,
-        );
-        store(
-            &mut cached,
-            &pool,
-            &boot,
-            &dense_child,
-            2,
-            Some(1),
-            crate::prefix_cache::StateArm::Dense,
-            &mut seq,
-            &mut hook,
-            &mut released,
-        );
-        store(
-            &mut cached,
-            &pool,
-            &boot,
-            &spec_head,
-            3,
-            None,
-            crate::prefix_cache::StateArm::Speculative,
-            &mut seq,
-            &mut hook,
-            &mut released,
-        );
-        let next: Vec<u32> = (0..64).collect();
-        let key = boot.key(
-            next.clone(),
-            prefix_render(false, &ember_core::RenderOptions::default()),
-        );
-        assert_eq!(
-            chain_parent_slot(&cached, &key, &next, crate::prefix_cache::StateArm::Dense),
-            Some(2),
-            "a dense store takes the longest predecessor, whatever its arm"
-        );
-        assert_eq!(
-            chain_parent_slot(
-                &cached,
-                &key,
-                &next,
-                crate::prefix_cache::StateArm::Speculative
-            ),
-            Some(3),
-            "a speculative store skips the longer dense row for its own arm"
-        );
-        released.extend(cached.drain(..).filter(|entry| entry.slot == 3));
-        assert_eq!(
-            chain_parent_slot(
-                &cached,
-                &key,
-                &next,
-                crate::prefix_cache::StateArm::Speculative
-            ),
-            None,
-            "with no same-arm predecessor a speculative store starts its own chain"
-        );
-    }
-
-    /// A capacity eviction takes a checkpoint outside the active window before
-    /// one a conversation touched a moment ago, even when the LRU clock says
-    /// the cold entry is newer.
-    #[test]
-    fn a_capacity_eviction_takes_a_cold_checkpoint_before_a_hot_one() {
-        const PAGE: usize = 16;
-        let pool = PagePool::new(8);
-        let boot = test_boot(0x11, PAGE as u32);
-        let mut cached = std::collections::VecDeque::new();
-        let mut hook = ServingPrefixHook::new();
-        let mut seq = 0u64;
-        let mut released = Vec::new();
-        let mut store = |tokens: &[u32], slot: i64, now_ms: u64| {
-            let key = boot.key(
-                tokens.to_vec(),
-                prefix_render(false, &ember_core::RenderOptions::default()),
-            );
-            let mut lease = pool.lease(1).expect("one page");
-            let pages: Vec<i32> = lease.pages().iter().map(|id| *id as i32).collect();
-            assert_eq!(
-                insert_checkpoint_releasing(
-                    &mut cached,
-                    PAGE,
-                    None,
-                    now_ms,
-                    key,
-                    slot,
-                    None,
-                    0,
-                    pages,
-                    Some(&mut lease),
-                    0,
-                    1,
-                    crate::prefix_cache::StateArm::Dense,
-                    CHECKPOINTS_PER_CONVERSATION,
-                    &mut seq,
-                    &mut hook,
-                    &mut released,
-                ),
-                StoreOutcome::Stored
-            );
-        };
-        store(&(0..16).collect::<Vec<u32>>(), 1, 1_000);
-        store(&(100..116).collect::<Vec<u32>>(), 2, 99_500);
-        // `cached[0]` is the hot entry and `cached[1]` the cold one. The hot
-        // entry is older in the LRU clock; only the activity window
-        // distinguishes them, and the cold one must be the victim.
-        cached[0].last_used = 1;
-        cached[1].last_used = 100;
-        assert!(cache_entry_active(&cached[0], 100_000));
-        assert!(!cache_entry_active(&cached[1], 100_000));
-
-        let now_ms = 100_000;
-        let key = boot.key(
-            (200..216).collect::<Vec<u32>>(),
-            prefix_render(false, &ember_core::RenderOptions::default()),
-        );
-        let mut lease = pool.lease(1).expect("one page");
-        let pages: Vec<i32> = lease.pages().iter().map(|id| *id as i32).collect();
-        released.clear();
-        assert_eq!(
-            insert_checkpoint_releasing(
-                &mut cached,
-                PAGE,
-                Some(2),
-                now_ms,
-                key,
-                3,
-                None,
-                0,
-                pages,
-                Some(&mut lease),
-                0,
-                1,
-                crate::prefix_cache::StateArm::Dense,
-                CHECKPOINTS_PER_CONVERSATION,
-                &mut seq,
-                &mut hook,
-                &mut released,
-            ),
-            StoreOutcome::Stored
-        );
-        assert_eq!(
-            released.iter().map(|entry| entry.slot).collect::<Vec<_>>(),
-            vec![1],
-            "the cold checkpoint is the victim, not the hot one"
-        );
-        let slots: Vec<i64> = cached.iter().map(|entry| entry.slot).collect();
-        assert!(
-            slots.contains(&2),
-            "the recently active checkpoint survives"
-        );
-    }
-
-    /// The per-branch budget merges a cold interior checkpoint before a hot
-    /// one, even when the hot interior is older in the LRU clock, and never
-    /// touches a sibling branch under the same shared head.
-    #[test]
-    fn the_branch_budget_merges_a_cold_interior_before_a_hot_one() {
-        const PAGE: usize = 16;
-        const BUDGET: usize = 4;
-        let pool = PagePool::new(64);
-        let boot = test_boot(0x11, PAGE as u32);
-        let mut cached: std::collections::VecDeque<CachedPrefix> =
-            std::collections::VecDeque::new();
-        let mut hook = ServingPrefixHook::new();
-        let mut seq = 0u64;
-        let mut released = Vec::new();
-        #[allow(clippy::too_many_arguments)]
-        fn store(
-            cached: &mut std::collections::VecDeque<CachedPrefix>,
-            pool: &PagePool,
-            boot: &PrefixBoot,
-            tokens: &[u32],
-            slot: i64,
-            parent: Option<i64>,
-            now_ms: u64,
-            budget: usize,
-            seq: &mut u64,
-            hook: &mut ServingPrefixHook,
-            released: &mut Vec<CachedPrefix>,
-        ) {
-            let key = boot.key(
-                tokens.to_vec(),
-                prefix_render(false, &ember_core::RenderOptions::default()),
-            );
-            let mut lease = pool.lease(tokens.len() / PAGE).expect("the span's pages");
-            let pages: Vec<i32> = lease.pages().iter().map(|id| *id as i32).collect();
-            let offset = parent
-                .and_then(|slot| cached.iter().find(|entry| entry.slot == slot))
-                .map_or(0, |entry| entry.stored_pages);
-            assert_eq!(
-                insert_checkpoint_releasing(
-                    cached,
-                    PAGE,
-                    None,
-                    now_ms,
-                    key,
-                    slot,
-                    parent,
-                    0,
-                    pages,
-                    Some(&mut lease),
-                    offset,
-                    tokens.len() / PAGE,
-                    crate::prefix_cache::StateArm::Dense,
-                    budget,
-                    seq,
-                    hook,
-                    released,
-                ),
-                StoreOutcome::Stored
-            );
-        }
-        let head: Vec<u32> = (0..16).collect();
-        let span = |extra: u32, pages: u32| {
-            let mut tokens = head.clone();
-            tokens.extend(extra..extra + pages * 16);
-            tokens
-        };
-        let a0 = span(0, 1);
-        let a1 = span(0, 2);
-        let a2 = span(0, 3);
-        let a3 = span(0, 4);
-        let a4 = span(0, 5);
-        let b0 = span(100, 1);
-        let b1 = span(100, 2);
-        store(
-            &mut cached,
-            &pool,
-            &boot,
-            &head,
-            1,
-            None,
-            1_000,
-            BUDGET,
-            &mut seq,
-            &mut hook,
-            &mut released,
-        );
-        for (tokens, slot, parent) in [
-            (&a0, 2, 1),
-            (&a1, 3, 2),
-            (&a2, 4, 3),
-            (&a3, 5, 4),
-            (&b0, 6, 1),
-            (&b1, 7, 6),
-        ] {
-            store(
-                &mut cached,
-                &pool,
-                &boot,
-                tokens,
-                slot,
-                Some(parent),
-                1_000,
-                BUDGET,
-                &mut seq,
-                &mut hook,
-                &mut released,
-            );
-        }
-        // Branch A is slots 2..=5 (four members, at its budget); branch B is
-        // 6..=7. Slot 3 is hot, slot 4 is cold, slot 5 is hot. The next A store
-        // leaves A one over budget, so the cold interior merges into its only
-        // child. Branch B is a sibling and is not a candidate.
-        for (slot, last_used) in [(3, 100), (4, 1), (5, 50)] {
-            let at = cached
-                .iter()
-                .position(|entry| entry.slot == slot)
-                .expect("the branch slot is resident");
-            cached[at].last_used = last_used;
-        }
-        released.clear();
-        store(
-            &mut cached,
-            &pool,
-            &boot,
-            &a4,
-            8,
-            Some(5),
-            99_900,
-            BUDGET,
-            &mut seq,
-            &mut hook,
-            &mut released,
-        );
-        assert_eq!(cached.len(), BUDGET + 3, "head + A's four + B's two");
-        assert_eq!(
-            released.iter().map(|entry| entry.slot).collect::<Vec<_>>(),
-            vec![4],
-            "the cold interior in A merges; hot A and sibling B survive"
-        );
-        for slot in [2, 3, 5, 6, 7, 8] {
-            assert!(
-                cached.iter().any(|entry| entry.slot == slot),
-                "slot {slot} survives"
-            );
-        }
-    }
-
-    /// A shared preamble's budget grows with its branches: four sessions that
-    /// adopt one 4,096-token head each keep three turn checkpoints, where the
-    /// flat eight-checkpoint budget would evict most of them.
-    #[test]
-    fn a_shared_preamble_keeps_each_branch_checkpoint() {
-        const PAGE: usize = 128;
-        const HEAD: usize = 4_096;
-        const BUDGET: usize = 8;
-        let pool = PagePool::new(512);
-        let boot = test_boot(0x11, PAGE as u32);
-        let mut cached: std::collections::VecDeque<CachedPrefix> =
-            std::collections::VecDeque::new();
-        let mut hook = ServingPrefixHook::new();
-        let mut seq = 0u64;
-        let mut released = Vec::new();
-        let head: Vec<u32> = (0..HEAD as u32).collect();
-        let mut store = |tokens: &[u32], slot: i64, parent: Option<i64>, now_ms: u64| {
-            let key = boot.key(
-                tokens.to_vec(),
-                prefix_render(false, &ember_core::RenderOptions::default()),
-            );
-            let mut lease = pool.lease(tokens.len() / PAGE).expect("the span's pages");
-            let pages: Vec<i32> = lease.pages().iter().map(|id| *id as i32).collect();
-            let offset = parent
-                .and_then(|slot| cached.iter().find(|entry| entry.slot == slot))
-                .map_or(0, |entry| entry.stored_pages);
-            assert_eq!(
-                insert_checkpoint_releasing(
-                    &mut cached,
-                    PAGE,
-                    None,
-                    now_ms,
-                    key,
-                    slot,
-                    parent,
-                    0,
-                    pages,
-                    Some(&mut lease),
-                    offset,
-                    tokens.len() / PAGE,
-                    crate::prefix_cache::StateArm::Dense,
-                    BUDGET,
-                    &mut seq,
-                    &mut hook,
-                    &mut released,
-                ),
-                StoreOutcome::Stored
-            );
-        };
-        store(&head, 1, None, 1_000);
-        let mut last_slots = Vec::new();
-        for branch in 0..4i64 {
-            let base = HEAD as u32 + (branch as u32) * 1_000;
-            for turn in 0..3i64 {
-                let slot = 10 + branch * 3 + turn;
-                let parent = if turn == 0 { Some(1) } else { Some(slot - 1) };
-                let mut tokens = head.clone();
-                tokens.extend(base..base + (turn as u32 + 1) * PAGE as u32);
-                store(&tokens, slot, parent, 2_000 + turn as u64);
-                if turn == 2 {
-                    last_slots.push(slot);
-                }
-            }
-        }
-        assert_eq!(
-            cached.len(),
-            13,
-            "the shared preamble keeps four branches of three checkpoints"
-        );
-        for slot in last_slots {
-            assert!(
-                cached.iter().any(|entry| entry.slot == slot),
-                "branch checkpoint {slot} survives the budget"
-            );
-        }
-    }
-
-    /// A shorter store beside a longer resident checkpoint is a new reusable
-    /// boundary, not an equal-span duplicate.
-    ///
-    /// The C4 warm pass can have a conversation's later-boundary checkpoint
-    /// resident when an earlier turn's store runs (a replay, a fork, or the
-    /// other lane's turn. The old `entry.span() >= stored` test suppressed the
-    /// shorter store, so the earlier prompt had no checkpoint even though its
-    /// span was cached; `client-05#t2` after `client-05#t3` is that case. A prompt
-    /// ending at the shorter span must restore it, while a longer prompt still
-    /// takes the longer checkpoint.
-    #[test]
-    fn a_shorter_store_beside_a_longer_checkpoint_is_kept() {
-        const PAGE: usize = 16;
-        let mut serving = continuation_hit_serving(PAGE, 8);
-        declare_restore_graph(&mut serving);
-        let boot = serving.prefix_boot.clone().expect("prefix boot");
-        let render = prefix_render(false, &serving.render);
-        let long: Vec<u32> = (0..64).collect();
-        let long_key = boot.key(long[..48].to_vec(), render);
-        let mut long_lease = serving
-            .kv_pool
-            .as_ref()
-            .expect("pool")
-            .lease(4)
-            .expect("long pages");
-        let long_pages: Vec<i32> = long_lease
-            .pages()
-            .iter()
-            .take(3)
-            .map(|id| *id as i32)
-            .collect();
-        let mut released = Vec::new();
-        assert_eq!(
-            insert_checkpoint_releasing(
-                &mut serving.cached,
-                PAGE,
-                None,
-                0,
-                long_key,
-                1,
-                None,
-                0,
-                long_pages,
-                Some(&mut long_lease),
-                0,
-                4,
-                StateArm::Dense,
-                8,
-                &mut serving.prefix_seq,
-                &mut serving.prefix_hook,
-                &mut released,
-            ),
-            StoreOutcome::Stored
-        );
-        assert_eq!(serving.cached[0].key.span(), 48);
-
-        let mut short_lease = serving
-            .kv_pool
-            .as_ref()
-            .expect("pool")
-            .lease(4)
-            .expect("short pages");
-        let short_pages: Vec<i32> = short_lease
-            .pages()
-            .iter()
-            .take(2)
-            .map(|id| *id as i32)
-            .collect();
-        assert!(
-            serving.prefix_store(
-                &long,
-                32,
-                32,
-                false,
-                2,
-                0,
-                &short_pages,
-                Some(&mut short_lease),
-                4,
-                StateArm::Dense,
-                &[],
-                false,
-            ),
-            "the shorter span stored beside the longer checkpoint"
-        );
-        assert_eq!(
-            serving
-                .metrics
-                .session_store_suppressed
-                .get("equal_span")
-                .copied()
-                .unwrap_or(0),
-            0,
-            "only an exact-span store is an equal-span duplicate"
-        );
-        assert_eq!(serving.cached.len(), 2, "the longer checkpoint survived");
-
-        let short_prompt: Vec<u32> = (0..40).collect();
-        let short_hit = serving
-            .prefix_admit(
-                PrefixRoute::ChatCompletions,
-                &[],
-                0,
-                &short_prompt,
-                8,
-                false,
-                false,
-                &[],
-                false,
-                PrefixOwnership::Single,
-                0,
-                true,
-            )
-            .expect("the short prompt admits");
-        assert_eq!(short_hit.resume.prefix_len, 32);
-        serving.prefix_finish_hit(
-            short_hit.ticket,
-            short_hit.resume.prefix_len,
-            short_hit.resume.prefix_slot,
-            short_hit.resume.snapshot_slot,
-        );
-
-        let long_prompt: Vec<u32> = (0..64).collect();
-        let long_hit = serving
-            .prefix_admit(
-                PrefixRoute::ChatCompletions,
-                &[],
-                0,
-                &long_prompt,
-                8,
-                false,
-                false,
-                &[],
-                false,
-                PrefixOwnership::Single,
-                0,
-                true,
-            )
-            .expect("the long prompt admits");
-        assert_eq!(long_hit.resume.prefix_len, 48);
-    }
-
-    /// A dense-staged checkpoint is restored under the dense arm.
-    ///
-    /// The continuation namespace is a boot fact, so both arms of one `--mtp`
-    /// boot key the same entry — and the default one-lane schedule serves the
-    /// first turn dense and the second speculative. What they stage differs: the
-    /// dense arm runs ordinary execution (`Placement::execution_rows = 1`, no
-    /// draft state), and the speculative restore reads the row as the
-    /// continuation prefill wrote it. The admission therefore names the row's
-    /// arm (`checkpoint_arm`), and the arm chooser forces the prefill dense
-    /// (`ArmReason::DenseCheckpoint`) instead of refusing the checkpoint.
-    #[test]
-    fn a_dense_arm_checkpoint_restores_under_the_dense_checkpoint_arm() {
-        let page = 16usize;
-        let mut serving = continuation_hit_serving(page, 4);
-        declare_restore_graph(&mut serving);
-        let first: Vec<u32> = (0..80).collect();
-        let store = serving.mtp_store_boundary(first.len(), synthetic_span(first.len(), page), 0);
-        let _lease = store_pooled_entry(
-            &mut serving,
-            first[..store].to_vec(),
-            1,
-            store,
-            8,
-            StateArm::Dense,
-        );
-        let next: Vec<u32> = (0..96).collect();
-        let hit = serving
-            .prefix_admit(
-                PrefixRoute::ChatCompletions,
-                &[],
-                0,
-                &next,
-                8,
-                false,
-                false,
-                &[],
-                false,
-                PrefixOwnership::Single,
-                0,
-                true,
-            )
-            .expect("the dense continuation admits");
-        assert_eq!(hit.resume.prefix_len, store, "the dense row restores");
-        assert_eq!(
-            hit.checkpoint_arm,
-            Some(StateArm::Dense),
-            "the hit names the arm the prefill must run"
-        );
-        serving.prefix_finish_hit(
-            hit.ticket,
-            hit.resume.prefix_len,
-            hit.resume.prefix_slot,
-            hit.resume.snapshot_slot,
-        );
-
-        // The same span staged by the speculative arm is a second candidate.
-        // Selection keeps the first on a tie, and the freshly stored entry is
-        // at the head of the deque, so a speculative admission now names it.
-        let _lease = store_pooled_entry(
-            &mut serving,
-            first[..store].to_vec(),
-            2,
-            store,
-            8,
-            StateArm::Speculative,
-        );
-        let hit = serving
-            .prefix_admit(
-                PrefixRoute::ChatCompletions,
-                &[],
-                0,
-                &next,
-                8,
-                false,
-                false,
-                &[],
-                false,
-                PrefixOwnership::Single,
-                0,
-                true,
-            )
-            .expect("the continuation admits");
-        assert_eq!(hit.resume.prefix_len, store);
-        assert_eq!(
-            hit.resume.prefix_slot, 2,
-            "the speculative-staged entry is the first same-span candidate"
-        );
-        assert_eq!(hit.checkpoint_arm, Some(StateArm::Speculative));
-    }
-
-    /// An `--mtp` boot stores a one-lane dense probe's checkpoint.
-    ///
-    /// The row holds ordinary-execution bytes; a one-lane admission that
-    /// selects it is forced to the dense prefill (`ArmReason::DenseCheckpoint`),
-    /// so the probe's span is not lost. The dense store attaches as a child of
-    /// the shorter speculative entry (the conversation's head), not as a
-    /// replacement for it.
-    #[test]
-    fn a_dense_arm_store_is_kept_for_the_dense_checkpoint_arm() {
-        let page = 16usize;
-        let ids: Vec<u32> = (0..64).collect();
-        let span = synthetic_span(ids.len(), page);
-        assert_eq!(span, 48, "the fixture needs a whole page and a suffix");
-        let suppressed = |serving: &Serving, reason: &str| {
-            serving
-                .metrics
-                .session_store_suppressed
-                .get(reason)
-                .copied()
-                .unwrap_or(0)
-        };
-        let mut serving = continuation_hit_serving(page, 4);
-        declare_restore_graph(&mut serving);
-        // The conversation's head is a chain checkpoint: the dense probe must
-        // attach under it, not replace it.
-        let key = serving
-            .prefix_boot
-            .as_ref()
-            .expect("prefix boot")
-            .key(ids[..32].to_vec(), prefix_render(false, &serving.render));
-        let mut head_lease = serving
-            .kv_pool
-            .as_ref()
-            .expect("pool")
-            .lease(8)
-            .expect("head pages");
-        let head_pages: Vec<i32> = head_lease
-            .pages()
-            .iter()
-            .take(2)
-            .map(|id| *id as i32)
-            .collect();
-        let mut released = Vec::new();
-        assert_eq!(
-            insert_checkpoint_releasing(
-                &mut serving.cached,
-                page,
-                None,
-                0,
-                key,
-                1,
-                None,
-                0,
-                head_pages,
-                Some(&mut head_lease),
-                0,
-                8,
-                StateArm::Speculative,
-                8,
-                &mut serving.prefix_seq,
-                &mut serving.prefix_hook,
-                &mut released,
-            ),
-            StoreOutcome::Stored,
-            "the conversation's speculative head stores"
-        );
-        assert_eq!(serving.cached[0].key.span(), 32);
-        let mut lease = serving
-            .kv_pool
-            .as_ref()
-            .expect("pool")
-            .lease(4)
-            .expect("suffix pages");
-        let pages: Vec<i32> = lease.pages().iter().take(3).map(|id| *id as i32).collect();
-        let dense = serving.prefix_store(
-            &ids,
-            span,
-            span,
-            false,
-            2,
-            0,
-            &pages,
-            Some(&mut lease),
-            4,
-            StateArm::Dense,
-            &[],
-            false,
-        );
-        assert!(dense, "a one-lane dense probe stores its checkpoint");
-        assert_eq!(suppressed(&serving, "dense_arm"), 0);
-        assert_eq!(
-            serving.cached.len(),
-            2,
-            "the shorter head and the dense child"
-        );
-        assert_eq!(serving.cached[0].key.span(), 48);
-        assert_eq!(serving.cached[0].arm, StateArm::Dense);
-
-        // A one-lane admission reads the dense checkpoint and names the arm
-        // its prefill must run.
-        let next: Vec<u32> = (0..80).collect();
-        let hit = serving
-            .prefix_admit(
-                PrefixRoute::ChatCompletions,
-                &[],
-                0,
-                &next,
-                8,
-                false,
-                false,
-                &[],
-                false,
-                PrefixOwnership::Single,
-                0,
-                true,
-            )
-            .expect("the continuation admits");
-        assert_eq!(hit.resume.prefix_len, 48);
-        assert_eq!(hit.checkpoint_arm, Some(StateArm::Dense));
-        serving.prefix_finish_hit(
-            hit.ticket,
-            hit.resume.prefix_len,
-            hit.resume.prefix_slot,
-            hit.resume.snapshot_slot,
-        );
-
-        // The speculative arm's own store at the same span is a second
-        // checkpoint under the same head: the dense row cannot serve a
-        // speculative prefill without forcing it dense, so the chain keeps one
-        // child per arm.
-        let mut lease = serving
-            .kv_pool
-            .as_ref()
-            .expect("pool")
-            .lease(4)
-            .expect("suffix pages");
-        let pages: Vec<i32> = lease.pages().iter().take(3).map(|id| *id as i32).collect();
-        let spec = serving.prefix_store(
-            &ids,
-            span,
-            span,
-            false,
-            3,
-            0,
-            &pages,
-            Some(&mut lease),
-            4,
-            StateArm::Speculative,
-            &[],
-            false,
-        );
-        assert!(spec, "the speculative arm stores its own span");
-        assert_eq!(serving.cached.len(), 3, "head plus one child per arm");
-        assert_eq!(serving.cached[0].key.span(), 48);
-        assert_eq!(serving.cached[0].arm, StateArm::Speculative);
-    }
-
-    /// A checkpoint longer than the prompt is skipped, not scored as the miss
-    /// reason. Its common prefix is the whole prompt, so `refusal_rank` would
-    /// let its generic `prefix` out-rank the pinned entry the request actually
-    /// continues.
-    #[test]
-    fn a_longer_checkpoint_does_not_stamp_the_miss_reason() {
-        let page = 16usize;
-        let boot = test_boot(0x11, page as u32);
-        let live_tokens: Vec<u32> = (0..32).collect();
-        let live = identity_for(&boot, &live_tokens);
-        let longer = cached(&(0..48).collect::<Vec<u32>>(), 9, 0, 4);
-        let matching = CachedPrefix {
-            in_use: true,
-            ..cached(&live_tokens[..16], 10, 32, 4)
-        };
-        let entries = std::collections::VecDeque::from([longer, matching]);
-        let lookup = select_prefix(
-            &entries,
-            &live,
-            live_tokens.len(),
-            8,
-            page,
-            ContinuationMode::Ordinary,
-        );
-        assert_eq!(lookup.index, None);
-        assert_eq!(
-            lookup.reason, "in_use",
-            "the longer checkpoint's whole-prompt common prefix must not out-rank the pin"
-        );
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod planner_reference_tests {
-    //! The linear scans replaced O(n²) walks; these references are the old
-    //! walks, verbatim, so a refactor that changes a complete choice, a tie or
-    //! a removal order fails here instead of only in a timing table.
-
-    use super::*;
-    use crate::serve::tests::{cached_for, test_boot};
-
-    fn reference_idle_victim(
-        cached: &std::collections::VecDeque<CachedPrefix>,
-        now_ms: u64,
-    ) -> Option<usize> {
-        cached
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                !entry.in_use
-                    && !cached
-                        .iter()
-                        .any(|other| other.parent_slot() == Some(entry.slot))
-            })
-            .min_by_key(|(_, entry)| {
-                (
-                    cache_entry_active(entry, now_ms),
-                    entry.last_used,
-                    entry.seq,
-                    entry.slot,
-                )
-            })
-            .map(|(index, _)| index)
-    }
-
-    fn reference_chain_root(
-        cached: &std::collections::VecDeque<CachedPrefix>,
-        slot: i64,
-    ) -> Option<i64> {
-        let mut current = slot;
-        for _ in 0..cached.len().saturating_add(1) {
-            let entry = cached.iter().find(|entry| entry.slot == current)?;
-            match entry.parent_slot() {
-                Some(parent) => current = parent,
-                None => return Some(current),
-            }
-        }
-        None
-    }
-
-    fn reference_chain_members(
-        cached: &std::collections::VecDeque<CachedPrefix>,
-        slot: i64,
-    ) -> Vec<usize> {
-        let Some(root) = reference_chain_root(cached, slot) else {
-            return Vec::new();
-        };
-        cached
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| reference_chain_root(cached, entry.slot) == Some(root))
-            .map(|(index, _)| index)
-            .collect()
-    }
-
-    fn reference_live_subtree(cached: &std::collections::VecDeque<CachedPrefix>) -> Vec<i64> {
-        let mut blocked = Vec::new();
-        for entry in cached.iter().filter(|entry| entry.in_use) {
-            let mut current = Some(entry.slot);
-            while let Some(slot) = current {
-                if blocked.contains(&slot) {
-                    break;
-                }
-                blocked.push(slot);
-                current = cached
-                    .iter()
-                    .find(|entry| entry.slot == slot)
-                    .and_then(CachedPrefix::parent_slot);
-            }
-        }
-        blocked
-    }
-
-    fn reference_take_with_descendants(
-        cached: &mut std::collections::VecDeque<CachedPrefix>,
-        mut select: impl FnMut(&CachedPrefix) -> bool,
-    ) -> Vec<CachedPrefix> {
-        let mut removed: Vec<CachedPrefix> = Vec::new();
-        let mut dropped_slots: Vec<i64> = Vec::new();
-        let mut kept = std::collections::VecDeque::with_capacity(cached.len());
-        while let Some(entry) = cached.pop_front() {
-            if select(&entry)
-                || entry
-                    .parent_slot()
-                    .is_some_and(|parent| dropped_slots.contains(&parent))
-            {
-                dropped_slots.push(entry.slot);
-                removed.push(entry);
-            } else {
-                kept.push_back(entry);
-            }
-        }
-        *cached = kept;
-        loop {
-            let mut again = std::collections::VecDeque::with_capacity(cached.len());
-            let mut changed = false;
-            while let Some(entry) = cached.pop_front() {
-                if entry
-                    .parent_slot()
-                    .is_some_and(|parent| dropped_slots.contains(&parent))
-                {
-                    dropped_slots.push(entry.slot);
-                    removed.push(entry);
-                    changed = true;
-                } else {
-                    again.push_back(entry);
-                }
-            }
-            *cached = again;
-            if !changed {
-                break;
-            }
-        }
-        removed
-    }
-
-    /// A chain store whose children can precede their parents in deque order,
-    /// with duplicate `last_used` values, active and idle entries, and two
-    /// pinned subtrees.
-    fn fixture() -> std::collections::VecDeque<CachedPrefix> {
-        let boot = test_boot(0x11, 16);
-        let parents = [
-            None,
-            Some(1),
-            Some(2),
-            Some(3),
-            Some(1),
-            None,
-            Some(6),
-            Some(7),
-            None,
-            Some(9),
-            Some(10),
-            Some(11),
-        ];
-        // 4 before 3, 8 before 7, 12 before 11: the descendant-precedes-parent
-        // order the second removal pass exists for.
-        let order = [1, 2, 4, 3, 5, 6, 8, 7, 9, 10, 12, 11];
-        let mut cached = std::collections::VecDeque::new();
-        for slot in order {
-            let tokens: Vec<u32> = (0..32).map(|at| (slot as u32) * 100 + at).collect();
-            let mut entry = cached_for(&boot, &tokens, slot, 0, 8);
-            entry.link = Some(ChainLink {
-                parent: parents[slot as usize - 1],
-            });
-            entry.last_used = (slot % 3) as u64;
-            entry.seq = (slot % 4) as u64;
-            entry.last_active_ms = if slot % 4 == 0 { 950 } else { 0 };
-            entry.in_use = matches!(slot, 3 | 7);
-            cached.push_back(entry);
-        }
-        cached
-    }
-
-    #[test]
-    fn linear_chain_scans_keep_every_complete_choice_and_tie() {
-        let cached = fixture();
-        for now in [0u64, 1_000] {
-            assert_eq!(
-                idle_victim_index(&cached, now).map(|index| cached[index].slot),
-                reference_idle_victim(&cached, now).map(|index| cached[index].slot),
-                "victim choice changed at now_ms={now}"
-            );
-        }
-        for slot in 1..=12 {
-            assert_eq!(
-                chain_root(&cached, slot),
-                reference_chain_root(&cached, slot)
-            );
-            assert_eq!(
-                chain_members(&cached, slot),
-                reference_chain_members(&cached, slot),
-                "member order changed for slot {slot}"
-            );
-        }
-        assert_eq!(
-            slots_with_live_subtree(&cached),
-            reference_live_subtree(&cached),
-            "a pinned subtree lost or gained a slot"
-        );
-
-        let boot = test_boot(0x11, 16);
-        let hook = ServingPrefixHook::new();
-        let view = prefix_metrics_view_from(&cached, 16, &boot, &hook);
-        let mut resident_tokens = 0u64;
-        for entry in &cached {
-            let inherited = entry
-                .parent_slot()
-                .and_then(|slot| cached.iter().find(|parent| parent.slot == slot))
-                .map_or(0, |parent| parent.key.span().min(entry.key.span()));
-            resident_tokens += (entry.key.span() - inherited) as u64;
-        }
-        assert_eq!(view.entries, cached.len() as u64);
-        assert_eq!(view.resident_tokens, resident_tokens);
-        let mut sessions: Vec<(i64, u64)> = cached
-            .iter()
-            .map(|entry| (entry.slot, entry.key.span() as u64))
-            .collect();
-        sessions.sort_by_key(|(slot, _)| *slot);
-        assert_eq!(view.sessions, sessions);
-    }
-
-    #[test]
-    fn linear_removal_keeps_the_old_removal_order() {
-        for (selected, expected) in [
-            (3i64, vec![3i64, 4]),
-            (2, vec![2, 3, 4]),
-            (6, vec![6, 7, 8]),
-            (1, vec![1, 2, 3, 5, 4]),
-        ] {
-            let mut fast = fixture();
-            let mut reference = fixture();
-            let fast_removed = take_with_descendants(&mut fast, |entry| entry.slot == selected);
-            let reference_removed =
-                reference_take_with_descendants(&mut reference, |entry| entry.slot == selected);
-            assert_eq!(
-                fast_removed
-                    .iter()
-                    .map(|entry| entry.slot)
-                    .collect::<Vec<_>>(),
-                expected,
-                "fixture expectation for slot {selected}"
-            );
-            assert_eq!(
-                fast_removed
-                    .iter()
-                    .map(|entry| entry.slot)
-                    .collect::<Vec<_>>(),
-                reference_removed
-                    .iter()
-                    .map(|entry| entry.slot)
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                fast.iter().map(|entry| entry.slot).collect::<Vec<_>>(),
-                reference.iter().map(|entry| entry.slot).collect::<Vec<_>>()
-            );
-        }
-    }
-}
+mod planner_reference_tests;

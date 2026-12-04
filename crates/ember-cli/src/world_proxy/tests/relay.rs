@@ -32,7 +32,7 @@ pub(super) fn a_four_rank_initial_text_difference_aborts() {
     )
     .expect("continuous dispatch");
     let response = read_client(clients.into_iter().next().unwrap());
-    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_retryable_abort(&response);
     assert!(
         !response.contains("WRONG"),
         "no model text may be published: {response}"
@@ -41,12 +41,6 @@ pub(super) fn a_four_rank_initial_text_difference_aborts() {
     assert!(reason.contains("rank 3"), "{reason}");
 }
 
-/// The four-rank buffered case is about: every body agrees, but rank
-/// 3's own lane record differs. The cohort's records, not the shared
-/// `/internal/record` table (all four ranks answer the same table digest
-/// here), must abort the world before the publish loop; without that read
-/// the agreeing bodies publish `200` even though the committed rows
-/// diverge.
 #[test]
 pub(super) fn a_four_rank_buffered_initial_divergent_cohort_record_aborts() {
     const OK: &str = "{\"id\":\"cmpl-ember-aa\",\"choices\":[{\"text\":\" OK\"}]}";
@@ -73,7 +67,7 @@ pub(super) fn a_four_rank_buffered_initial_divergent_cohort_record_aborts() {
     )
     .expect("continuous dispatch");
     let response = read_client(clients.into_iter().next().unwrap());
-    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_retryable_abort(&response);
     assert!(response.contains("rank_world_disagrees"), "{response}");
     assert!(
         !response.contains("\"choices\""),
@@ -84,6 +78,64 @@ pub(super) fn a_four_rank_buffered_initial_divergent_cohort_record_aborts() {
         .expect("a divergent cohort record must abort the world");
     assert!(reason.contains("rank 3"), "{reason}");
     assert!(reason.contains("cohort lane record"), "{reason}");
+}
+
+/// A continuous `Initial` cohort whose `/internal/lane` witness *read* fails
+/// after every lane answered 200 with agreeing bodies fails only that cohort:
+/// the lane gets the retryable typed 503, no text is published, the world
+/// stays up, and the front writes no rank record.
+#[test]
+pub(super) fn a_continuous_cohort_record_read_failure_fails_the_initial_cohort() {
+    const OK: &str = "{\"id\":\"cmpl-ember-aa\",\"choices\":[{\"text\":\" OK\"}]}";
+    let (port0, _) = rows_rank(OK, None, &[1], "aa");
+    let port1 = failing_lane_record_rank(OK, "application/json", "aa");
+    let ports = [port0, port1];
+    let world = RankWorld::new(world_gpus(2)).unwrap();
+    let admission = world.admission();
+    assert_eq!(
+        admission.announce_cohort(1, 1, &[false]).unwrap(),
+        crate::continuous::CohortKind::Initial
+    );
+    let (wave, mut clients) = wave_clients(1);
+    dispatch_wave_continuous(
+        wave,
+        &ports,
+        &world,
+        &admission,
+        1,
+        crate::continuous::CohortKind::Initial,
+    )
+    .expect("continuous dispatch");
+    let response = read_client(clients.remove(0));
+    assert!(
+        response.starts_with("HTTP/1.1 503 Service Unavailable"),
+        "{response}"
+    );
+    assert!(response.contains("Retry-After: 1"), "{response}");
+    assert!(response.contains("rank_world_wave_failed"), "{response}");
+    assert!(
+        !response.contains("\"choices\""),
+        "no model text may be published: {response}"
+    );
+    assert!(
+        world.abort_reason().is_none(),
+        "a cohort witness read failure must not abort the world: {:?}",
+        world.abort_reason()
+    );
+    assert_eq!(
+        world.wave_failure(1),
+        None,
+        "a front record read failure writes no rank record"
+    );
+    // The outside request is byte-identical to a never-failed control.
+    let control = RankWorld::new(world_gpus(2)).unwrap();
+    let control_ports = [fake_rank(OK, "aa"), fake_rank(OK, "aa")];
+    let outside = drive_on(&world, &ports, "GET", "/v1/models", "");
+    let control_outside = drive_on(&control, &control_ports, "GET", "/v1/models", "");
+    assert_eq!(
+        outside, control_outside,
+        "an outside request must not observe the failed cohort"
+    );
 }
 
 /// A clean buffered initial cohort reads one witness per rank, computed
@@ -132,6 +184,66 @@ pub(super) fn a_clean_buffered_initial_reads_one_cohort_witness() {
             counts.generations.load(Ordering::SeqCst),
             1,
             "rank {rank} must receive its lane once"
+        );
+    }
+    assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
+}
+
+/// A cohort the front announced as a join may have been promoted to the next
+/// initial wave when its original wave failed without adopting a lane. The
+/// front re-reads the coordinator after the ranks answer: the re-run reads the
+/// initial cohort witness (rank 0 publishes the body) even though the dispatch
+/// was started with `Join`.
+#[test]
+pub(super) fn a_promoted_join_is_classified_as_the_initial_cohort_after_it_runs() {
+    const OK: &str = "{\"id\":\"cmpl-ember-aa\",\"choices\":[{\"text\":\" OK\"}]}";
+    let (port0, counts0) = rows_rank(OK, None, &[1, 2, 3], "aa");
+    let (port1, counts1) = rows_rank(OK, None, &[1, 2, 3], "aa");
+    let (port2, counts2) = rows_rank(OK, None, &[1, 2, 3], "aa");
+    let (port3, counts3) = rows_rank(OK, None, &[1, 2, 3], "aa");
+    let ports = [port0, port1, port2, port3];
+    let counts = [counts0, counts1, counts2, counts3];
+    let world = running_world(4, 10);
+    let admission = world.admission();
+    assert_eq!(
+        admission.announce_cohort(11, 1, &[false]).unwrap(),
+        crate::continuous::CohortKind::Join,
+        "announced while every rank runs: the front dispatches it as a join"
+    );
+    assert_eq!(
+        admission.promote_pending_joins("the running wave ended"),
+        std::collections::BTreeSet::from([11]),
+        "the failed wave promotes the unadopted cohort"
+    );
+    assert_eq!(
+        admission.cohort_kind(11),
+        Some(crate::continuous::CohortKind::Initial)
+    );
+    let (wave, clients) = wave_clients(11);
+    // The dispatch thread captured `Join` when it announced; the coordinator
+    // holds the reclassification the ranks made while it waited.
+    dispatch_wave_continuous(
+        wave,
+        &ports,
+        &world,
+        &admission,
+        11,
+        crate::continuous::CohortKind::Join,
+    )
+    .expect("continuous dispatch");
+    let response = read_client(clients.into_iter().next().unwrap());
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains(" OK"), "{response}");
+    for (rank, counts) in counts.iter().enumerate() {
+        assert_eq!(
+            counts.cohort_reads.load(Ordering::SeqCst),
+            1,
+            "rank {rank} must answer the initial cohort witness for the promoted re-run"
+        );
+        assert_eq!(
+            counts.records.load(Ordering::SeqCst),
+            0,
+            "rank {rank} must not read the moving whole-table digest"
         );
     }
     assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
@@ -260,7 +372,7 @@ pub(super) fn a_four_rank_join_text_difference_aborts() {
     )
     .expect("continuous join dispatch");
     let responses: Vec<String> = clients.into_iter().map(read_client).collect();
-    assert!(responses[0].starts_with("HTTP/1.1 502"), "{}", responses[0]);
+    assert_retryable_abort(&responses[0]);
     assert!(
         responses.iter().all(|response| !response.contains("WRONG")),
         "no model text may be published: {responses:?}"
@@ -270,11 +382,6 @@ pub(super) fn a_four_rank_join_text_difference_aborts() {
     assert!(reason.contains("lane 1"), "{reason}");
 }
 
-/// Masked-difference reproducer: rank 1 differs only in
-/// metadata and rank 3 rendered different text on the same join lane.
-/// Classifying only the first differing rank kept the world up while rank
-/// 3 had sampled different tokens. Every differing rank is classified now,
-/// so rank 3's text difference aborts.
 #[test]
 pub(super) fn a_four_rank_join_classifies_every_differing_rank() {
     const OK: &str = "{\"id\":\"cmpl-ember-aa\",\"choices\":[{\"text\":\" OK\"}]}";
@@ -304,10 +411,13 @@ pub(super) fn a_four_rank_join_classifies_every_differing_rank() {
     )
     .expect("continuous join dispatch");
     let responses: Vec<String> = clients.into_iter().map(read_client).collect();
+    for response in &responses {
+        assert_retryable_abort(response);
+    }
     assert!(
         responses
             .iter()
-            .all(|response| response.starts_with("HTTP/1.1 502")),
+            .all(|response| !response.contains("rank_world_unverified")),
         "a masked text difference aborts every lane: {responses:?}"
     );
     assert!(
@@ -351,12 +461,9 @@ pub(super) fn a_four_rank_join_lane_record_disagreement_aborts() {
     )
     .expect("continuous join dispatch");
     let responses: Vec<String> = clients.into_iter().map(read_client).collect();
-    assert!(
-        responses
-            .iter()
-            .all(|response| response.starts_with("HTTP/1.1 502")),
-        "the differing record aborts the world: {responses:?}"
-    );
+    for response in &responses {
+        assert_retryable_abort(response);
+    }
     let reason = world.abort_reason().expect("the world aborted");
     assert!(reason.contains("rank 3"), "{reason}");
     assert!(reason.contains("lane 1"), "{reason}");
@@ -475,9 +582,6 @@ pub(super) fn a_join_sample_ignores_metadata_and_catches_text_and_token_ids() {
         ),
         "a body that drops the published ids is not the same sample"
     );
-    // The two reproducers: identical rendered text does
-    // not make a different `finish_reason`, usage, tool name or unnamed
-    // renderer key metadata.
     assert!(
         !sampled_content_agrees(
             br#"{"choices":[{"text":" OK","finish_reason":"stop"}],"usage":{"completion_tokens":2}}"#,
@@ -570,7 +674,6 @@ pub(super) fn a_streaming_request_in_continuous_mode_keeps_the_relay() {
                 world,
                 IncomingSink::Bounded(tx),
                 None,
-                CONTINUOUS_ACCEPT_POLL,
                 Arc::new(AcceptedConnections::default()),
             )
         });
@@ -600,7 +703,6 @@ pub(super) fn a_streaming_request_in_continuous_mode_keeps_the_relay() {
     );
 }
 
-/// Wave mode keeps the streaming request intact unchanged.
 #[test]
 pub(super) fn a_streaming_request_in_wave_mode_stays_a_relay() {
     let world = RankWorld::new(world_gpus(1)).unwrap();
@@ -616,7 +718,6 @@ pub(super) fn a_streaming_request_in_wave_mode_stays_a_relay() {
                 world,
                 IncomingSink::Unbounded(tx),
                 None,
-                WAVE_ACCEPT_POLL,
                 Arc::new(AcceptedConnections::default()),
             )
         });
@@ -639,6 +740,34 @@ pub(super) fn a_streaming_request_in_wave_mode_stays_a_relay() {
     assert!(value.get("stream_options").is_some());
 }
 
+/// An empty accept waits on listener readiness; the next accept consumes
+/// that arrival without another park. Neither fact is a latency bound.
+#[test]
+pub(super) fn an_arrival_wakes_the_parked_accept_loop() {
+    use super::super::admission::{accept_or_park, wait_readable};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut client = None;
+    let idle = accept_or_park(&listener, |socket, _| {
+        assert!(!wait_readable(socket, Duration::ZERO)?);
+        let stream = TcpStream::connect(address)?;
+        assert!(wait_readable(socket, Duration::ZERO)?);
+        client = Some(stream);
+        Ok(true)
+    })
+    .unwrap();
+    assert!(idle.is_none());
+    let peer = accept_or_park(&listener, |_, _| panic!("ready backlog parked again"))
+        .unwrap()
+        .expect("the arrival is accepted");
+    assert_eq!(
+        peer.peer_addr().unwrap(),
+        client.unwrap().local_addr().unwrap()
+    );
+    assert!(!wait_readable(&listener, Duration::ZERO).unwrap());
+}
+
 /// The gather's arrival is the head, not the completed request: a
 /// generation head is announced while its body is still on the wire and
 /// the announcement is retired when the request is queued.
@@ -659,7 +788,6 @@ pub(super) fn a_head_is_announced_before_its_body_and_retired_at_the_handoff() {
                 world,
                 IncomingSink::Unbounded(tx),
                 Some(heads),
-                WAVE_ACCEPT_POLL,
                 Arc::new(AcceptedConnections::default()),
             )
         });
@@ -707,7 +835,6 @@ pub(super) fn a_body_read_failure_retires_the_head_announcement() {
                 world,
                 IncomingSink::Unbounded(tx),
                 Some(heads),
-                WAVE_ACCEPT_POLL,
                 Arc::new(AcceptedConnections::default()),
             )
         });
@@ -753,7 +880,6 @@ pub(super) fn an_oversized_body_is_answered_413_at_the_accept_loop() {
                 world,
                 IncomingSink::Unbounded(tx),
                 None,
-                WAVE_ACCEPT_POLL,
                 Arc::new(AcceptedConnections::default()),
             )
         });
@@ -778,82 +904,81 @@ pub(super) fn an_oversized_body_is_answered_413_at_the_accept_loop() {
     assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
 }
 
-/// A long-lived world front must not retain one exited worker handle per
-/// accepted connection. The registry exists only so `stop` can wake and
-/// join the workers that are still parked; a finished handle otherwise
-/// keeps its thread stack until it is joined or dropped. Ten thousand
-/// sequential connections must leave the registry at the live set plus a
-/// constant 64-handle slack for exits the next spawn has not reaped, not at
-/// the connection count; `read_to_end` can return before a thread exits.
+/// One live worker survives every reap. Once a short worker exits, the next
+/// spawn must replace its finished handle, not accumulate another. Exercise
+/// that same transition past the old 64-handle slack without any TCP churn.
 #[test]
 pub(super) fn a_long_lived_front_does_not_retain_finished_connection_workers() {
-    const CONNECTIONS: usize = 10_000;
+    const SLACK: usize = 64;
+    let connections = AcceptedConnections::default();
+    let (release, parked) = std::sync::mpsc::channel::<()>();
+    connections.spawn(move || {
+        let _ = parked.recv();
+    });
+    let (done, completed) = std::sync::mpsc::channel();
+    for i in 0..=SLACK {
+        let done = done.clone();
+        connections.spawn(move || done.send(i).unwrap());
+        assert_eq!(completed.recv_timeout(Duration::from_secs(5)).unwrap(), i);
+        // A send precedes thread exit. Observe the actual JoinHandle finish
+        // before scheduling another spawn, so only the parked worker is live.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while connections.worker_counts().1 > 1 {
+            assert!(Instant::now() < deadline, "worker {i} did not exit");
+            std::thread::yield_now();
+        }
+        assert_eq!(connections.worker_counts(), (2, 1), "after worker {i}");
+    }
+    drop(release);
+    connections.stop();
+    assert_eq!(connections.worker_counts(), (0, 0));
+}
+
+/// A real accept worker is parked on an incomplete HTTP body. The front
+/// exits on world abort; stopping its registry wakes and joins the worker,
+/// which owes this client the typed abort rather than EOF.
+#[test]
+pub(super) fn stopping_the_front_joins_the_parked_http_worker() {
     let world = RankWorld::new(world_gpus(1)).unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client
+        .write_all(b"POST /v1/completions HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\n")
+        .unwrap();
     let (tx, _rx) = std::sync::mpsc::channel();
     let connections = Arc::new(AcceptedConnections::default());
-    {
+    let heads = Arc::new(HeadArrivals::default());
+    let front = {
         let world = Arc::clone(&world);
         let connections = Arc::clone(&connections);
+        let heads = Arc::clone(&heads);
         std::thread::spawn(move || {
             accept_loop(
                 listener,
                 Vec::new(),
                 world,
                 IncomingSink::Unbounded(tx),
-                None,
-                Duration::from_micros(50),
+                Some(heads),
                 connections,
             )
-        });
-    }
-    let request = b"GET /internal/probe HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
-    for accepted in 0..CONNECTIONS {
-        let mut client = TcpStream::connect(address).expect("connect");
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
-        client.write_all(request).expect("write");
-        let mut response = Vec::new();
-        client.read_to_end(&mut response).expect("read");
-        let response = String::from_utf8_lossy(&response);
-        assert!(
-            response.starts_with("HTTP/1.1") && response.contains("not_found"),
-            "the probe is answered by the front: {response}"
-        );
-        drop(client);
-        // The client has read the answer, so the worker has returned (or
-        // is returning). This connection's spawn reaped every handle that
-        // was already finished; only live workers may accumulate.
-        let (tracked, live) = connections.worker_counts();
-        assert!(
-            tracked <= live + 64,
-            "after {accepted} connections the registry tracks {tracked} handles for \
-                 {live} live workers"
-        );
-    }
-    // Let the last worker exit, then prove the steady state is at most the
-    // final worker's handle (which `stop` joins).
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let (tracked, live) = connections.worker_counts();
-        if live == 0 {
-            assert!(
-                tracked <= 64,
-                "the registry retained {tracked} handles with no live workers"
-            );
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the last {live} connection workers did not exit"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+        })
+    };
+    wait_for_outstanding(&heads, 1);
+    world.abort(0, "parked worker test");
+    front.join().expect("accept loop joins on abort");
+    let before_stop = (heads.outstanding(), connections.worker_counts());
     connections.stop();
+    assert_eq!(before_stop, (1, (1, 1)), "one body was parked at stop");
+    assert_eq!(heads.outstanding(), 0);
     assert_eq!(connections.worker_counts(), (0, 0));
-    assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+    assert!(response.contains("rank_world_aborted"), "{response}");
 }
 
 /// Wait up to five seconds for the accept seam's announcement count.
@@ -954,11 +1079,16 @@ pub(super) fn a_streaming_join_relays_sse_and_publishes_one_done() {
 /// holds one wave while serving another concurrently.
 #[test]
 pub(super) fn a_running_streaming_lane_is_unaffected_by_a_join() {
-    let gate: StreamGate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gate = Arc::new(AnswerGate::default());
     let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let port0 =
-        gated_streaming_rank(SSE_FRAMES, "aa", 11, Arc::clone(&gate), started_tx.clone());
-    let port1 = gated_streaming_rank(SSE_FRAMES, "aa", 11, Arc::clone(&gate), started_tx);
+    let port0 = gated_streaming_rank(
+        SSE_FRAMES,
+        "aa",
+        Some(11),
+        Arc::clone(&gate),
+        started_tx.clone(),
+    );
+    let port1 = gated_streaming_rank(SSE_FRAMES, "aa", Some(11), Arc::clone(&gate), started_tx);
     let ports = [port0, port1];
     let world = continuous_running_world(10);
     let admission = world.admission();
@@ -980,6 +1110,8 @@ pub(super) fn a_running_streaming_lane_is_unaffected_by_a_join() {
             .expect("first continuous stream dispatch");
             clients.into_iter().next().unwrap()
         });
+        // Unblock the scoped dispatch on assertion failure as well.
+        let _release = ReleaseOnDrop(Arc::clone(&gate));
         // Both ranks have the first cohort's header and first block on the
         // wire; its relay is now waiting for the rest.
         for _ in 0..2 {
@@ -1007,11 +1139,7 @@ pub(super) fn a_running_streaming_lane_is_unaffected_by_a_join() {
         let second = read_client(clients.into_iter().next().unwrap());
         assert_eq!(second.matches("data: [DONE]").count(), 1, "{second}");
         assert!(second.ends_with(SSE_FRAMES), "{second}");
-        {
-            let (lock, released) = &*gate;
-            *lock.lock().unwrap() = true;
-            released.notify_all();
-        }
+        gate.release();
         let first_client = first.join().expect("first dispatch thread");
         let first_response = read_client(first_client);
         assert!(
@@ -1079,15 +1207,17 @@ pub(super) fn non_chat_streaming_continuous_lanes_stay_buffered() {
     for _ in 0..2 {
         let (server, client) = pair();
         wave.push(Incoming {
-            stream: ClientStream::Tcp(server),
+            stream: ClientStream::tcp(server, false),
             request: Request {
                 method: "POST".into(),
-                path: "/v1/responses".into(),
+                path: "/api/generate".into(),
                 headers: Vec::new(),
                 body: STREAMING.as_bytes().to_vec(),
                 stream: true,
             },
             head_at: Instant::now(),
+            _lane: crate::serve::drain::Lane::untracked(),
+            capture: None,
         });
         clients.push(client);
     }
@@ -1126,18 +1256,18 @@ pub(super) fn non_chat_streaming_continuous_lanes_stay_buffered() {
 /// consume a pipelined byte.
 #[test]
 pub(super) fn peer_closed_distinguishes_an_open_client_from_a_closed_one() {
-    let (server, client) = pair();
+    let (mut server, mut client) = pair();
+    server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     assert!(!peer_closed(&server), "an open client is not canceled");
+    client.write_all(b"x").unwrap();
     drop(client);
-    let mut closed = false;
-    for _ in 0..200 {
-        if peer_closed(&server) {
-            closed = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(closed, "a closed client is observed");
+    let mut byte = [0];
+    assert_eq!(server.peek(&mut byte).unwrap(), 1);
+    assert!(!peer_closed(&server), "a pending byte is not EOF");
+    server.read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"x", "the cancellation probe did not consume the byte");
+    assert_eq!(server.peek(&mut byte).unwrap(), 0, "wait for the peer FIN");
+    assert!(peer_closed(&server), "a closed client is observed");
 }
 
 /// A lane whose SSE stream started and then lost its commit must carry
@@ -1184,6 +1314,7 @@ pub(super) fn publish_stream_error_writes_one_terminal_frame() {
         error: None,
         started,
         held_commit: Vec::new(),
+        next_sequence: 0,
         broken,
         failed_frame: false,
     };
@@ -1191,14 +1322,17 @@ pub(super) fn publish_stream_error_writes_one_terminal_frame() {
         StreamLane {
             client: &mut started_sink,
             request: &request,
+            capture: None,
         },
         StreamLane {
             client: &mut broken_sink,
             request: &request,
+            capture: None,
         },
         StreamLane {
             client: &mut fresh_sink,
             request: &request,
+            capture: None,
         },
     ];
     let mut relays = [relay(true, false), relay(true, true), relay(false, false)];
@@ -1259,10 +1393,12 @@ pub(super) fn publish_stream_error_writes_one_terminal_frame() {
         StreamLane {
             client: &mut messages_started,
             request: &messages,
+            capture: None,
         },
         StreamLane {
             client: &mut messages_fresh,
             request: &messages,
+            capture: None,
         },
     ];
     let mut messages_relays = [relay(true, false), relay(false, false)];
@@ -1300,4 +1436,348 @@ pub(super) fn publish_stream_error_writes_one_terminal_frame() {
         !fresh.contains("rank_world_error"),
         "the front's envelope has no place on this surface: {fresh}"
     );
+}
+
+/// The abort publish is the streaming lane's retryable seam. Before this
+/// change an unstarted lane got `502` with no retry header; it now gets
+/// `503` + `Retry-After: 1` in its own envelope, while a started lane keeps
+/// exactly one terminal error frame (never a second status line).
+#[test]
+pub(super) fn an_aborted_stream_lane_is_retryable_before_it_starts() {
+    let request = Request {
+        method: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        headers: Vec::new(),
+        body: br#"{"stream":true}"#.to_vec(),
+        stream: true,
+    };
+    let relay = |started: bool| LaneRelay {
+        responses: Vec::new(),
+        error: None,
+        started,
+        held_commit: Vec::new(),
+        next_sequence: 0,
+        broken: false,
+        failed_frame: false,
+    };
+    let mut started_sink = TestSink::default();
+    let mut fresh_sink = TestSink::default();
+    let mut lanes = [
+        StreamLane {
+            client: &mut started_sink,
+            request: &request,
+            capture: None,
+        },
+        StreamLane {
+            client: &mut fresh_sink,
+            request: &request,
+            capture: None,
+        },
+    ];
+    let mut relays = [relay(true), relay(false)];
+    publish_aborted_stream_error(
+        &mut lanes,
+        &mut relays,
+        "rank_world_aborted",
+        "rank 1 did not answer",
+    );
+    let started = String::from_utf8(started_sink.bytes()).expect("utf-8 frame");
+    assert_eq!(
+        started.matches("data: {\"error\"").count(),
+        1,
+        "one terminal frame: {started}"
+    );
+    assert!(
+        !started.contains("HTTP/1.1"),
+        "no second status line on a started lane: {started}"
+    );
+    let fresh = String::from_utf8(fresh_sink.bytes()).expect("utf-8 error");
+    assert_retryable_abort(&fresh);
+    assert!(fresh.contains("\"code\":\"rank_world_aborted\""), "{fresh}");
+
+    // The Anthropic lane keeps its own envelope and the same retry signal.
+    let messages = Request {
+        method: "POST".into(),
+        path: "/v1/messages".into(),
+        headers: Vec::new(),
+        body: br#"{"stream":true}"#.to_vec(),
+        stream: true,
+    };
+    let mut messages_sink = TestSink::default();
+    let mut messages_lanes = [StreamLane {
+        client: &mut messages_sink,
+        request: &messages,
+        capture: None,
+    }];
+    let mut messages_relays = [relay(false)];
+    publish_aborted_stream_error(
+        &mut messages_lanes,
+        &mut messages_relays,
+        "rank_world_aborted",
+        "rank 1 did not answer",
+    );
+    let fresh = String::from_utf8(messages_sink.bytes()).expect("utf-8 error");
+    assert_retryable_abort(&fresh);
+    assert!(
+        fresh.contains("{\"type\":\"error\",\"error\":{\"type\":\"api_error\""),
+        "the Anthropic envelope: {fresh}"
+    );
+}
+
+#[test]
+pub(super) fn a_draining_world_front_refuses_new_lanes_and_relays_health() {
+    if !crate::serve::shutdown::test_clock::isolated_drain_test() {
+        return;
+    }
+    const DRAIN_SECS: u64 = 3600;
+    static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static DRAIN: crate::serve::drain::Drain = crate::serve::drain::Drain::new(&PENDING);
+    DRAIN.register_gauge(Arc::new(std::sync::atomic::AtomicU64::new(1)));
+    DRAIN.configure(Duration::from_secs(DRAIN_SECS));
+    DRAIN.set_keys(Arc::new(crate::serve::api_keys::ApiKeys::from_plain("k-1")));
+    let world = RankWorld::new(world_gpus(1)).unwrap();
+    world.use_drain(&DRAIN);
+    let (rank, seen) = recording_rank("{\"status\":\"ok\"}", "aa");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let world = Arc::clone(&world);
+        std::thread::spawn(move || {
+            accept_loop(
+                listener,
+                vec![rank],
+                world,
+                IncomingSink::Unbounded(tx),
+                None,
+                Arc::new(AcceptedConnections::default()),
+            )
+        });
+    }
+    let exchange = |request: &str| {
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        let raw = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body) = raw.split_once("\r\n\r\n").expect("a head block");
+        (head.to_string(), body.to_string())
+    };
+    let retry_after = |head: &str| {
+        head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("retry-after")
+                .then(|| value.trim().parse::<u64>().expect("seconds"))
+        })
+    };
+    let health = "GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+
+    let (head, body) = exchange(health);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let serving: serde_json::Value = serde_json::from_str(&body).expect("health JSON");
+    assert_eq!(
+        serving["status"], "ok",
+        "the ranks' field is relayed: {body}"
+    );
+    assert_eq!(serving["state"], "serving");
+    assert_eq!(serving["active_requests"], 1);
+    assert_eq!(retry_after(&head), None);
+
+    let admin = |authorization: &str| {
+        exchange(&format!(
+            "POST /admin/drain HTTP/1.1\r\nHost: test\r\n{authorization}\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+    };
+    let (head, _) = admin("Authorization: Bearer k-2\r\n");
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(!DRAIN.draining(), "a refused admin call must not drain");
+    let (head, body) = admin("Authorization: Bearer k-1\r\n");
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    let accepted: serde_json::Value = serde_json::from_str(&body).expect("admin JSON");
+    assert_eq!(accepted["state"], "draining");
+    assert_eq!(accepted["retry_after_s"], DRAIN_SECS);
+
+    let generation = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    let (head, body) = exchange(&format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{generation}",
+        generation.len()
+    ));
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert_eq!(retry_after(&head), Some(DRAIN_SECS), "{head}");
+    let refusal: serde_json::Value = serde_json::from_str(&body).expect("refusal JSON");
+    assert_eq!(
+        refusal["error"]["code"],
+        crate::serve::drain::CODE,
+        "{body}"
+    );
+    // `exchange` read through EOF: the worker no longer owns this client,
+    // so it cannot subsequently hand the lane to the cohort queue.
+    assert!(
+        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "a refused lane must never reach the cohort queue"
+    );
+
+    let (head, body) = exchange(health);
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert_eq!(retry_after(&head), Some(DRAIN_SECS), "{head}");
+    let draining: serde_json::Value = serde_json::from_str(&body).expect("health JSON");
+    assert_eq!(draining["retry_after_s"], DRAIN_SECS, "{body}");
+    assert_eq!(
+        draining["status"], "ok",
+        "the ranks still serve admitted lanes: {body}"
+    );
+    assert_eq!(draining["state"], "draining", "{body}");
+    assert_eq!(
+        draining["error"]["code"],
+        crate::serve::drain::CODE,
+        "{body}"
+    );
+    assert_eq!(draining["active_requests"], 1);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .all(|body| !body.contains("messages")),
+        "no rank saw the refused generation"
+    );
+    assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
+}
+
+///
+/// Before this change the abort branches of `run_wave` and `run_continuous`
+/// returned without touching `deferred` or the accept channel: the queues were
+/// dropped and each client's read ended at EOF with no status line. The abort
+/// drain answers both queues with the dispatched-lane contract (`502
+/// rank_world_aborted` and the reason), in each route's own envelope.
+#[test]
+pub(super) fn an_aborted_world_answers_queued_lanes_typed_per_envelope() {
+    let reason = "rank 2: wave 7 failed: fake rank failure";
+    let (plain, plain_sink) = incoming("/v1/completions");
+    let (messages, messages_sink) = incoming("/v1/messages");
+    let mut deferred = std::collections::VecDeque::from([plain]);
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    tx.send(messages).expect("queue one lane");
+    drop(tx);
+
+    assert_eq!(drain_aborted_lanes(&mut deferred, &rx, reason), 2);
+    assert!(deferred.is_empty());
+
+    let plain = String::from_utf8(plain_sink.bytes()).expect("plain lane bytes");
+    assert_retryable_abort(&plain);
+    let (_, body) = plain.split_once("\r\n\r\n").expect("plain head");
+    let refusal: serde_json::Value = serde_json::from_str(body).expect("plain JSON");
+    assert_eq!(refusal["error"]["code"], "rank_world_aborted", "{body}");
+    assert_eq!(refusal["error"]["message"], reason, "{body}");
+
+    let messages = String::from_utf8(messages_sink.bytes()).expect("messages lane bytes");
+    assert_retryable_abort(&messages);
+    let (_, body) = messages.split_once("\r\n\r\n").expect("messages head");
+    let refusal: serde_json::Value = serde_json::from_str(body).expect("messages JSON");
+    assert_eq!(refusal["type"], "error", "{body}");
+    assert_eq!(refusal["error"]["message"], reason, "{body}");
+    assert!(
+        refusal["error"].get("code").is_none(),
+        "the Anthropic envelope has no wire code: {body}"
+    );
+    assert!(
+        !messages.contains("rank_world_error"),
+        "the front's envelope has no place on this surface: {messages}"
+    );
+}
+
+#[test]
+pub(super) fn relay_lane_poll_forwards_sse_and_cancels_stalled_peers_immediately() {
+    assert!(header_is_event_stream(
+        "HTTP/1.1 200 OK\r\ncontent-type: Text/Event-Stream; charset=utf-8\r\n"
+    ));
+    assert!(!header_is_event_stream(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+    ));
+    assert_eq!(find_double_newline(b"a\nb\n\nc"), Some(3));
+    assert_eq!(find_double_newline(b"\n\n"), Some(0));
+    assert_eq!(find_double_newline(b"a\nb\n"), None);
+
+    // 4-rank SSE relay forwards rank 0 live, holds [DONE], and collects all 4 responses.
+    let raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+        SSE_FRAMES
+    );
+    let raw_bytes = Arc::new(raw.into_bytes());
+    let mut streams = Vec::with_capacity(4);
+    let mut writers = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let (mut tx, rx) = pair();
+        let payload = Arc::clone(&raw_bytes);
+        writers.push(std::thread::spawn(move || {
+            let mid = payload.len() / 2;
+            tx.write_all(&payload[..mid]).unwrap();
+            tx.write_all(&payload[mid..]).unwrap();
+        }));
+        streams.push(rx);
+    }
+    let mut client = Vec::new();
+    let relay = relay_lane(
+        streams,
+        &[18080, 18081, 18082, 18083],
+        Some(StreamCommit::Done),
+        true,
+        &mut client,
+    );
+    for w in writers {
+        w.join().unwrap();
+    }
+    assert!(relay.error.is_none(), "{:?}", relay.error);
+    assert!(relay.started);
+    assert!(!relay.broken);
+    assert_eq!(relay.responses.len(), 4);
+    assert_eq!(relay.held_commit, b"data: [DONE]\n\n");
+    let mut full = client;
+    full.extend_from_slice(&relay.held_commit);
+    assert_eq!(full, *raw_bytes);
+
+    // Keep every rank open: a broken client must close even the silent peers
+    // without a rank response, rank timeout, or peer-initiated shutdown.
+    struct BrokenClient;
+    impl Write for BrokenClient {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "client gone",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut streams = Vec::with_capacity(4);
+    let mut hold_peers = Vec::new();
+    let (mut tx0, rx0) = pair();
+    tx0.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        .unwrap();
+    streams.push(rx0);
+    hold_peers.push(tx0);
+    for _ in 1..4 {
+        let (tx, rx) = pair();
+        hold_peers.push(tx);
+        streams.push(rx);
+    }
+    let cancel = std::thread::spawn(move || {
+        relay_lane(
+            streams,
+            &[18080, 18081, 18082, 18083],
+            Some(StreamCommit::Done),
+            true,
+            &mut BrokenClient,
+        )
+    });
+    for (rank, peer) in hold_peers.iter_mut().enumerate() {
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0, "rank {rank} must see EOF");
+    }
+    assert!(cancel.join().unwrap().broken);
 }

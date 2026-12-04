@@ -1,28 +1,6 @@
 //! CPU cost of the resident checkpoint planner.
 //!
-//! The ticket this harness answers is "snapshot planning must not be
-//! super-linear in the number of resident checkpoints". The serving store is
-//! bounded today by the package's snapshot ring (192 rows in the DSV41
-//! package), but the planner must stay honest if a package declares more. The
-//! harness builds the real geometry (128-token pages, eight checkpoints per
-//! conversation, each checkpoint a parent-linked child) at 100, 1,000, 5,000
-//! and 20,000 entries and times every planner call on the request path:
-//! admission (index rebuild + lookup), restore choice, publish (parent search +
-//! checkpoint insert), ring allocation, eviction and the per-wave metrics view.
-//!
 //! Run with:
-//!
-//! ```text
-//! RUST_MIN_STACK=33554432 cargo test --bin ember --release \
-//!     cache_planning_cost_at_four_store_sizes -- --ignored --nocapture
-//! ```
-//!
-//! The rows print as CSV; each call is repeated and the smallest sample is
-//! reported, because the harness itself allocates between samples and a cold
-//! page fault is not a planner cost. `publish`/`slot` mutate the store, so they
-//! are timed once per size. No assertion is made on wall time: the test asserts
-//! the fixture is the shape the numbers claim (entry count, chain depth, pages)
-//! and prints the table for the ticket.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::time::Instant;
@@ -132,12 +110,21 @@ fn build(n: usize) -> Fixture {
                 shared_readers: 0,
                 row_reuse_inflight: false,
                 poisoned: false,
+                host_origin: None,
+                writer: None,
                 seq: next_seq,
                 last_used: next_seq,
                 last_active_ms: 0,
                 arm: StateArm::Dense,
                 chain: Some(std::sync::Arc::new(BlockChain::new(page, domain, &tokens))),
-                link: Some(ChainLink { parent }),
+                link: Some(ChainLink {
+                    parent,
+                    reply: false,
+                    stored_alloc: 0,
+                    stored_turns: 0,
+                    had_child: false,
+                    shared_or_forked: false,
+                }),
             });
             next_seq += 1;
             previous_span = span;
@@ -222,11 +209,11 @@ fn lookup_us(fixture: &mut Fixture, ids: &[u32]) -> f64 {
             let lookup = super::cache::admitted_lookup_with_session_for(
                 &fixture.boot,
                 &fixture.cached,
-                ids,
-                test_render(),
+                &fixture.boot.key(ids.to_vec(), test_render()),
                 0,
                 PAGE_TOKENS,
                 false,
+                super::cache::PrefixExact::Off,
                 Some(&mut index),
                 None,
             );
@@ -241,11 +228,11 @@ fn miss_lookup_us(fixture: &mut Fixture) -> f64 {
     let lookup = super::cache::admitted_lookup_with_session_for(
         &fixture.boot,
         &fixture.cached,
-        &fixture.miss,
-        test_render(),
+        &fixture.boot.key(fixture.miss.clone(), test_render()),
         0,
         PAGE_TOKENS,
         false,
+        super::cache::PrefixExact::Off,
         Some(&mut index),
         None,
     );
@@ -256,11 +243,11 @@ fn miss_lookup_us(fixture: &mut Fixture) -> f64 {
             let _ = super::cache::admitted_lookup_with_session_for(
                 &fixture.boot,
                 &fixture.cached,
-                &fixture.miss,
-                test_render(),
+                &fixture.boot.key(fixture.miss.clone(), test_render()),
                 0,
                 PAGE_TOKENS,
                 false,
+                super::cache::PrefixExact::Off,
                 Some(&mut index),
                 None,
             );
@@ -352,6 +339,7 @@ fn slot_alloc_us(fixture: &mut Fixture, reserved_all: bool) -> f64 {
         BTreeSet::new()
     };
     let mut released = Vec::new();
+    let mut victims = Vec::new();
     let mut ring = SnapshotRing {
         slot_lo,
         slot_hi,
@@ -363,6 +351,7 @@ fn slot_alloc_us(fixture: &mut Fixture, reserved_all: bool) -> f64 {
         cached: &mut fixture.cached,
         reserved_snapshots: &mut reserved,
         released: &mut released,
+        park_victims: &mut victims,
     };
     let started = Instant::now();
     let slot = ring.alloc_with_windows(Vec::new(), 900_000, 64);

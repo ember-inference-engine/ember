@@ -59,7 +59,7 @@ fn graph(name: &str, kind: u64) -> GraphContract {
 }
 
 /// A graph with the given operation and no field-2 inputs: the shape
-/// packager gives its audio towers.
+/// packaged gives its audio towers.
 fn bare(name: &str, kind: u64) -> GraphContract {
     GraphContract {
         pending_token: None,
@@ -118,12 +118,6 @@ fn package(graphs: Vec<GraphContract>, audio: Option<AudioCapacity>) -> PackageC
 /// The dense staging is Flare's dense staging: one state row per request,
 /// not the catalogue-wide eight that the packed-speculative graphs declare.
 ///
-/// Official Flare's live dense arm stages `request_state_rows`
-/// `[1, 0 x 7]` at row 0 (Init, left in place by
-/// `Prefill lanes [(0, 116)]`) and `[2, 0 x 7]` at row 1
-/// (`Prefill lanes [(1, 1)]` and `[(1, 116)]`),.
-/// The proposed `[1, 2,..., 8]` block does not exist on the dense
-/// path and does not fix row 0; this test pins the measured layout.
 #[test]
 fn dense_decode_stages_one_state_row_per_request_like_flare() {
     let mut dense = graph("decode2", 5);
@@ -660,7 +654,7 @@ fn audio_named_graphs_are_version_checked_only_with_a_surface() {
 }
 
 /// A text ladder must never choose an audio tower as its decode graph.
-/// packager labels `audio64..750` kind `Decode`; `audio64` has twin key
+/// packaged labels `audio64..750` kind `Decode`; `audio64` has twin key
 /// `(64, 0)`, so it beats `decode128` and is the only *plain* decode in a
 /// package that ships just `decode1-no-mtp`. Staging it would launch the
 /// audio tower with no inputs and sample from it.

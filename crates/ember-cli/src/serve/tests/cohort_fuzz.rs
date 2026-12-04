@@ -1,36 +1,3 @@
-//! Randomised four-rank cohort-mask schedules.
-//!
-//! One seed is one schedule: four real [`Serving`] ranks share one real
-//! [`crate::rank_group::RankWorld`] board and gate, mask policy on, and every
-//! wave draws its live lanes from {8, 12, 16, 24, 32}. Lanes join and finish
-//! between waves, each rank observes its own acceptance rings, its own round
-//! times and its own admission wait, and each lane draws an acceptance from 0
-//! to 7 accepted drafts.
-//!
-//! The assertion is the one exists for: after the boundary and its
-//! fallback round, every rank must carry the **same** graph and the **same**
-//! ordered lane slots. A masked multi-lane boundary that carries no exact
-//! round is the fail-closed path production takes when the world has no plan;
-//! the harness reports it too, because a valid random schedule must not reach
-//! it.
-//!
-//! Ignored by default: it is an exploration/fuzz harness, not the PR gate. Run
-//! it by hand with a seed range:
-//!
-//! ```text
-//! SIM4_COHORT_FUZZ_SEEDS=0-9999 the cohort fuzzer
-//! ```
-//!
-//! Scope: the harness asserts the world's carried decision and the gate
-//! identity every rank derives from it. It does not stage a device graph;
-//! the `ml9_post_join_skewed_ranks_choose_one_exact_graph_and_mask` and the
-//! SIM4 tests cover the executor seam.
-//!
-//! `SIM4_COHORT_FUZZ_WAVES` bounds one schedule's waves (default 6).
-//! `SIM4_COHORT_FUZZ_REPORT=1` prints every distinct mismatch and keeps going;
-//! without it the first mismatch panics with the seed, the wave and all four
-//! ranks' choices and inputs.
-
 use super::*;
 use crate::mtp_serve::{
     AcceptanceProfile, DenseFallbackPolicy, NamedSpecGraph, RoundCosts, RoundKind,
@@ -45,7 +12,6 @@ use std::time::{Duration, Instant};
 /// and admit a fresh one; a retired lane is never reused, so the pool needs
 /// headroom above the widest live wave (32).
 const LANE_POOL: usize = 48;
-/// The live counts the ticket names.
 const LANE_COUNTS: [usize; 5] = [8, 12, 16, 24, 32];
 /// Captured drafts per lane.
 const DRAFTS: usize = 7;
@@ -341,7 +307,7 @@ fn catalog() -> SpeculativeCatalog {
         "packed-speculative16x8-drafts7-tokens128",
         "packed-speculative32x8-drafts7-tokens256",
     ];
-    catalog.graphs = names
+    let mut graphs: Vec<_> = names
         .into_iter()
         .map(|name| NamedSpecGraph {
             name: name.into(),
@@ -350,9 +316,8 @@ fn catalog() -> SpeculativeCatalog {
             ..template.clone()
         })
         .collect();
-    catalog
-        .graphs
-        .sort_by_key(|graph| (graph.graph.batch, graph.graph.width));
+    graphs.sort_by_key(|graph| (graph.graph.batch, graph.graph.width));
+    catalog.graphs = graphs.into();
     catalog
 }
 
@@ -389,8 +354,6 @@ fn reset_serving(s: &mut Serving, world: Arc<crate::rank_group::RankWorld>, gene
     s.projected_wide = None;
     s.prepared_step_plan = None;
     s.launch_fingerprint = None;
-    s.stretch_step = 0;
-    s.stretch_steps = 1;
     s.spec_prepared_step_used = false;
     s.planned_prefill_slots.clear();
     s.mtp_round_costs = RoundCosts::new();
@@ -484,8 +447,8 @@ fn rank_costs(
     let mut rng = Rng::new(seed ^ ((rank as u64) << 40) ^ ((wave as u64) << 8) ^ 0xc057);
     let now = Instant::now();
     let mut samples = Vec::new();
-    let mut costs = RoundCosts::new();
-    for named in &catalog.graphs {
+    let mut costs = RoundCosts::new().freeze_at(now);
+    for named in catalog.graphs() {
         let count = rng.range(0, 9);
         for _ in 0..count {
             let age = if rng.chance(20) {
@@ -508,9 +471,6 @@ fn rank_costs(
     (costs, samples)
 }
 
-/// A rank-local event delay. The ticket asks every rank-local event to carry
-/// its own delay; the schedule already varies the observation ages and the
-/// sidecar arrival, this adds the thread arrival order.
 fn rank_delay(seed: u64, rank: usize, wave: usize, event: u64) {
     let mut rng = Rng::new(seed ^ ((rank as u64) << 48) ^ ((wave as u64) << 24) ^ event);
     let micros = rng.range(0, 120);
@@ -862,7 +822,6 @@ struct Stats {
     steady_waves: u64,
     local_disagreements: u64,
     packed_groups: u64,
-    /// Waves at each ticket width, in `LANE_COUNTS` order.
     live_counts: [u64; LANE_COUNTS.len()],
     graphs: std::collections::BTreeMap<String, u64>,
 }

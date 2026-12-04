@@ -31,46 +31,63 @@ pub(crate) const STREAM_RESUME_UNSUPPORTED: &str =
 /// seams (the first wave in `handle_batch` and `admit_one` for later arrivals)
 /// call this, so neither can tokenize or lease a request the single path would
 /// refuse. `None` means the request was answered and must not take a lane.
-///
-/// Every answer is written in `protocol`'s envelope: a chat row keeps the
-///  body it has always had here, and a Messages or Responses row gets the
-/// envelope its single path uses (`protocols::authorize` for `x-api-key`, a
-/// `reply_protocol_error` for the rest), so batching a row cannot change the
-/// error a client sees. The body is decoded exactly as `handle` decodes it: a
-/// gzip row now reaches `chat_input` instead of failing as invalid JSON.
-pub(crate) fn prepare_batch_request(
+#[allow(clippy::too_many_arguments)]
+fn check_batch_access(
     conn: &mut NetConn,
     metrics: &mut Metrics,
+    path: &str,
     headers: &str,
     body: &[u8],
-    api_key: Option<&str>,
+    api_keys: Option<&super::api_keys::ApiKeys>,
     context_dead: bool,
     protocol: WireProtocol,
-) -> Option<serde_json::Value> {
-    if let Some(key) = api_key {
+) -> bool {
+    if let Some(keys) = api_keys {
         if protocol == WireProtocol::Chat {
             let presented = header_value(headers, "authorization")
                 .and_then(|v| v.strip_prefix("Bearer ").map(str::trim));
-            if presented != Some(key) {
-                reply_error(
-                    conn,
-                    metrics,
-                    "401 Unauthorized",
-                    "missing or wrong bearer token",
-                    "invalid_request_error",
-                    "unauthorized",
-                );
-                return None;
+            match presented.and_then(|token| keys.check(token)) {
+                // The matched name rides the connection into the lane's sink,
+                // so the wave finalizer attributes this row's usage to it.
+                Some(name) => conn.token = Some(name),
+                None => {
+                    record_unauthorized(metrics);
+                    reply_error(
+                        conn,
+                        metrics,
+                        "401 Unauthorized",
+                        "missing or wrong bearer token",
+                        "invalid_request_error",
+                        "unauthorized",
+                    );
+                    return false;
+                }
             }
-        } else if let Err(body) = protocols::authorize(
-            protocol,
-            Some(key),
-            header_value(headers, "authorization"),
-            header_value(headers, "x-api-key"),
-        ) {
-            record_error(conn, metrics);
-            conn.write_error("401 Unauthorized", &body.to_string());
-            return None;
+        } else {
+            match protocols::authorize(
+                protocol,
+                Some(keys),
+                header_value(headers, "authorization"),
+                header_value(headers, "x-api-key"),
+            ) {
+                Ok(name) => conn.token = name,
+                Err(body) => {
+                    record_error(conn, metrics);
+                    record_unauthorized(metrics);
+                    conn.write_error("401 Unauthorized", &body.to_string());
+                    return false;
+                }
+            }
+        }
+    }
+    if crate::rank_group::installed().is_none() {
+        if let Some(journal) = &metrics.journal {
+            conn.direct = Some(journal::direct::Direct::new(
+                journal,
+                path,
+                headers,
+                body.to_vec(),
+            ));
         }
     }
     if context_dead {
@@ -94,9 +111,19 @@ pub(crate) fn prepare_batch_request(
                 Some("context_dead"),
             );
         }
-        return None;
+        return false;
     }
-    let body = match crate::http_body::decode(body, headers, MAX_REQUEST_BODY_BYTES) {
+    true
+}
+
+fn decode_batch_request(
+    conn: &mut NetConn,
+    metrics: &mut Metrics,
+    headers: &str,
+    body: &[u8],
+    protocol: WireProtocol,
+) -> Option<serde_json::Value> {
+    let body = match crate::http_body::decode_cow(body, headers, MAX_REQUEST_BODY_BYTES) {
         Ok(decoded) => decoded,
         Err(error) => {
             reply_protocol_error(
@@ -161,11 +188,43 @@ pub(crate) fn prepare_batch_request(
     Some(req)
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_batch_request(
+    conn: &mut NetConn,
+    metrics: &mut Metrics,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    api_keys: Option<&super::api_keys::ApiKeys>,
+    context_dead: bool,
+    protocol: WireProtocol,
+) -> Option<serde_json::Value> {
+    if !check_batch_access(
+        conn,
+        metrics,
+        path,
+        headers,
+        body,
+        api_keys,
+        context_dead,
+        protocol,
+    ) {
+        return None;
+    }
+    decode_batch_request(conn, metrics, headers, body, protocol)
+}
+
 /// One admitted batch row: the internal chat request the wave runs and the
 /// reply shape its socket answers with.
 pub(crate) struct BatchLane {
     /// The internal chat request the wave admits.
     pub(crate) input: ChatInput,
+    /// The client's session header (`X-Session-Id`), carried from the wave row so the finished lane's
+    /// request-log record can group by it. The single path reads the same
+    /// header at admission; before this the wave path dropped it and every
+    /// packed request logged `session: null`.
+    pub(crate) session: Option<String>,
     /// The body the lane's reply transforms read. A chat lane keeps the client's
     /// body; a Messages or Responses lane carries the canonical chat body its
     /// request was normalized into.
@@ -262,25 +321,19 @@ pub(crate) fn reject_lane_plan(
 /// and `responses_chat_body` are the same normalizations the single path uses,
 /// so a lane and a single request render the same prompt from the same body.
 /// `None` means the row was answered and must not take a lane.
-pub(crate) fn prepare_batch_lane(
+#[allow(clippy::too_many_arguments)]
+fn prepare_batch_lane_local(
     serving: &mut Serving,
     conn: &mut NetConn,
     headers: &str,
     body: &[u8],
     path: &str,
+    shape: BatchShape,
+    protocol: WireProtocol,
+    stamp: RequestStamp,
+    session: Option<String>,
 ) -> Option<BatchLane> {
-    let shape = BatchShape::from_path(path)?;
-    let protocol = shape.protocol();
-    let stamp = RequestStamp::from_headers(headers);
-    let mut req = prepare_batch_request(
-        conn,
-        &mut serving.metrics,
-        headers,
-        body,
-        serving.api_key.as_deref(),
-        serving.context_dead,
-        protocol,
-    )?;
+    let mut req = decode_batch_request(conn, &mut serving.metrics, headers, body, protocol)?;
     match shape {
         BatchShape::Chat => {
             let input = match chat_input(serving, &serving.tokenizer, &req, path) {
@@ -293,6 +346,7 @@ pub(crate) fn prepare_batch_lane(
             };
             Some(BatchLane {
                 input,
+                session,
                 req,
                 reply: LaneReply::Chat,
                 stamp,
@@ -336,6 +390,7 @@ pub(crate) fn prepare_batch_lane(
             };
             Some(BatchLane {
                 input,
+                session,
                 req: canonical,
                 reply: LaneReply::Messages { plan, stream: None },
                 stamp,
@@ -352,12 +407,245 @@ pub(crate) fn prepare_batch_lane(
                 };
             Some(BatchLane {
                 input,
+                session,
                 req: canonical,
                 reply: LaneReply::Responses { plan, stream: None },
                 stamp,
             })
         }
     }
+}
+
+/// Project a prepared batch request body for multi-rank sharing after prompt
+/// tokenization has finished.
+///
+/// Post-prep serving (`stop_strings`, `RequestShape::from_body`, tool-plan
+/// reply parsing, thinking controls) reads only the compact control keys; only
+/// replay failure-bundle capture (`serving.capture.is_some()`) needs the full
+/// prompt payload (`messages`/`input`/`images`/`prompt`/`instructions`/`audio`).
+/// Dropping those large payload arrays when capture is off avoids cloning
+/// multi-megabyte prompt DOMs across all TP ranks and frees them immediately.
+pub(crate) fn compact_shared_req(req: &serde_json::Value, keep_payload: bool) -> serde_json::Value {
+    if keep_payload {
+        return req.clone();
+    }
+    let Some(map) = req.as_object() else {
+        return req.clone();
+    };
+    let mut compact = serde_json::Map::with_capacity(map.len());
+    for (key, value) in map {
+        if matches!(
+            key.as_str(),
+            "messages" | "input" | "images" | "prompt" | "instructions" | "audio"
+        ) {
+            continue;
+        }
+        compact.insert(key.clone(), value.clone());
+    }
+    serde_json::Value::Object(compact)
+}
+
+/// Side-effect-free parallel shard pre-preparation for a multi-rank cohort.
+///
+/// Called by each TP rank on its `idx % degree == rank` slice before the
+/// deterministic `0..N` admission loop so all ranks decode JSON, normalize
+/// messages, render templates, and BPE-encode concurrently instead of
+/// serializing on rank 0. Never writes to any socket or mutates `metrics`:
+/// any auth gate, decode error, non-shareable grammar, or missing stamp simply
+/// leaves the entry uncached so the normal `0..N` loop handles it identically
+/// in exact original order.
+pub(crate) fn pre_prepare_batch_lane_for_cache(
+    serving: &Serving,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    headers: &str,
+) {
+    if serving.context_dead || serving.api_keys.is_some() {
+        return;
+    }
+    let Some(world) = serving.rank_world().filter(|w| w.degree() > 1) else {
+        return;
+    };
+    let Some(shape) = BatchShape::from_path(path) else {
+        return;
+    };
+    if !batchable_chat_request(serving.contract, method, path)
+        || batch_lane_refusal(shape, path, headers)
+    {
+        return;
+    }
+    if shape == BatchShape::Messages && !serving.files.is_empty() {
+        return;
+    }
+    let stamp = RequestStamp::from_headers(headers);
+    let Some(stamp_key) = stamp.witness_key() else {
+        return;
+    };
+    let Some(guard) = world
+        .batch_prep()
+        .try_claim_shard((stamp_key, path.to_string()))
+    else {
+        return;
+    };
+    let Ok(decoded) = crate::http_body::decode_cow(body, headers, MAX_REQUEST_BODY_BYTES) else {
+        return;
+    };
+    let Ok(req) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
+        return;
+    };
+    if requests_stream_resume(headers, &req) {
+        return;
+    }
+    let prepared: Option<(
+        serde_json::Value,
+        ChatInput,
+        crate::rank_group::SharedLaneReply,
+    )> = match shape {
+        BatchShape::Chat => chat_input(serving, &serving.tokenizer, &req, path)
+            .ok()
+            .map(|input| (req, input, crate::rank_group::SharedLaneReply::Chat)),
+        BatchShape::Messages => {
+            let deepseek_surface = path.starts_with("/anthropic/");
+            messages_plan_stamped(&req, &stamp, deepseek_surface)
+                .ok()
+                .and_then(|plan| {
+                    let mut canonical = protocols::messages_chat_body(&plan.request);
+                    TestControls::carry(&req, &mut canonical);
+                    chat_input(serving, &serving.tokenizer, &canonical, "/v1/messages")
+                        .ok()
+                        .map(|input| {
+                            (
+                                canonical,
+                                input,
+                                crate::rank_group::SharedLaneReply::Messages(plan),
+                            )
+                        })
+                })
+        }
+        BatchShape::Responses => responses_input(serving, &serving.tokenizer, &req, &stamp)
+            .ok()
+            .map(|(canonical, input, plan)| {
+                (
+                    canonical,
+                    input,
+                    crate::rank_group::SharedLaneReply::Responses(plan),
+                )
+            }),
+    };
+    let Some((req, input, reply)) = prepared else {
+        return;
+    };
+    if input.grammar.is_some() {
+        return;
+    }
+    let keep_payload = serving.capture.is_some();
+    let shared_req = compact_shared_req(&req, keep_payload);
+    guard.publish(
+        std::sync::Arc::new(crate::rank_group::SharedBatchPrep {
+            req: shared_req,
+            input,
+            reply,
+        }),
+        world.degree(),
+    );
+}
+
+pub(crate) fn prepare_batch_lane(
+    serving: &mut Serving,
+    conn: &mut NetConn,
+    headers: &str,
+    body: &[u8],
+    path: &str,
+) -> Option<BatchLane> {
+    let shape = BatchShape::from_path(path)?;
+    let protocol = shape.protocol();
+    let stamp = RequestStamp::from_headers(headers);
+    let session = crate::serve_log::session_header(headers).map(str::to_string);
+    if !check_batch_access(
+        conn,
+        &mut serving.metrics,
+        path,
+        headers,
+        body,
+        serving.api_keys.as_deref(),
+        serving.context_dead,
+        protocol,
+    ) {
+        return None;
+    }
+
+    let shareable = shape != BatchShape::Messages || serving.files.is_empty();
+    if shareable {
+        if let (Some(world), Some(stamp_key)) = (
+            serving.rank_world().filter(|w| w.degree() > 1),
+            stamp.witness_key(),
+        ) {
+            match world.batch_prep().acquire((stamp_key, path.to_string())) {
+                crate::rank_group::BatchPrepTicket::Hit(shared) => {
+                    if let Some(input) = shared.input.try_clone_without_grammar() {
+                        let reply = match &shared.reply {
+                            crate::rank_group::SharedLaneReply::Chat => LaneReply::Chat,
+                            crate::rank_group::SharedLaneReply::Messages(plan) => {
+                                LaneReply::Messages {
+                                    plan: plan.clone(),
+                                    stream: None,
+                                }
+                            }
+                            crate::rank_group::SharedLaneReply::Responses(plan) => {
+                                LaneReply::Responses {
+                                    plan: plan.clone(),
+                                    stream: None,
+                                }
+                            }
+                        };
+                        return Some(BatchLane {
+                            input,
+                            session,
+                            req: shared.req.clone(),
+                            reply,
+                            stamp,
+                        });
+                    }
+                }
+                crate::rank_group::BatchPrepTicket::Leader(guard) => {
+                    let mut lane = prepare_batch_lane_local(
+                        serving, conn, headers, body, path, shape, protocol, stamp, session,
+                    )?;
+                    if let Some(input) = lane.input.try_clone_without_grammar() {
+                        let reply = match &lane.reply {
+                            LaneReply::Chat => crate::rank_group::SharedLaneReply::Chat,
+                            LaneReply::Messages { plan, .. } => {
+                                crate::rank_group::SharedLaneReply::Messages(plan.clone())
+                            }
+                            LaneReply::Responses { plan, .. } => {
+                                crate::rank_group::SharedLaneReply::Responses(plan.clone())
+                            }
+                        };
+                        let keep_payload = serving.capture.is_some();
+                        let shared_req = compact_shared_req(&lane.req, keep_payload);
+                        if !keep_payload {
+                            lane.req = shared_req.clone();
+                        }
+                        guard.publish(
+                            std::sync::Arc::new(crate::rank_group::SharedBatchPrep {
+                                req: shared_req,
+                                input,
+                                reply,
+                            }),
+                            world.degree().saturating_sub(1),
+                        );
+                    }
+                    return Some(lane);
+                }
+                crate::rank_group::BatchPrepTicket::Bypass => {}
+            }
+        }
+    }
+
+    prepare_batch_lane_local(
+        serving, conn, headers, body, path, shape, protocol, stamp, session,
+    )
 }
 
 /// The request's stop strings: `stop` accepts one string or an array of them.
@@ -381,7 +669,7 @@ pub(crate) fn structured_stop_refusal(constrained: bool, stops: &[String]) -> Op
 /// Parse `stop_token_ids` and `stop_token_sequences` into the official
 /// `TokenStops` shape: `stop_token_ids` contributes one one-element sequence
 /// each, and `stop_token_sequences` contributes its arrays
-/// (`helios/src/server/protocol/decode.rs:434-443`). A wrong type is a 400, not
+///. A wrong type is a 400, not
 /// a silently dropped control.
 pub(crate) fn request_token_stops(req: &serde_json::Value) -> Result<Vec<Vec<u32>>, String> {
     let mut sequences: Vec<Vec<u32>> = Vec::new();
@@ -474,10 +762,6 @@ pub(crate) fn stop_control_errors(
 /// The Chat and Completions routes read `stop` only. `stop_sequences` is the
 /// Messages field: the official chat decoder picks `stop` for every other
 /// protocol and never looks at the alias
-/// (`helios/src/server/protocol/decode.rs:429-433`), so a chat body carrying
-/// `stop_sequences` renders the same prompt and cuts nothing. Token stops are
-/// the control and are refused by the routes' control lists, not validated
-/// here.
 pub(crate) fn validate_stop_surface(req: &serde_json::Value, grammar: bool) -> Result<()> {
     let strings = match req.get("stop") {
         None | Some(serde_json::Value::Null) => Vec::new(),
@@ -551,14 +835,6 @@ pub(crate) fn cut_at_stop<'a>(stops: &[String], text: &'a str) -> Option<&'a str
 impl Serving {
     /// A mid-wave prefill that failed **after** the lane read a rank-local
     /// world fact is adopted, not answered.
-    ///
-    /// The failure is stored only as this lane's local status; the pending
-    /// fact is the world's. The boundary plan reports the fact, retires the
-    /// lane on every rank and installs the rank-independent
-    /// [`WorldRestoreRefused`] (a restore/init fact) over any suffix-local
-    /// error. Dropping the lane here — the pre-fix shape — took the fact with
-    /// it, so the peers retired the slot as `Lost` while this rank closed its
-    /// client with no terminal frame.
     pub(crate) fn settle_mid_wave_failure(
         &mut self,
         mut lane: Live,
@@ -591,7 +867,8 @@ impl Serving {
             self.settle_mid_wave_failure(lane, error, lives, first_error);
             return;
         }
-        self.prefix_abandon(
+        self.prefix_abandon_lane(
+            lane.slot,
             lane.prefix_ticket,
             lane.resume.prefix_slot,
             lane.resume.snapshot_slot,
@@ -610,17 +887,6 @@ impl Serving {
     }
 
     /// Serve one wave, and leave it with no launch in flight.
-    ///
-    /// A plan may name one launch for the *next* step: the successor prefetch.
-    /// When the plan that ends the wave names no launch at all (the replay-6
-    /// `step 330` empty plan), the enqueued graph has no step of its own in this
-    /// wave. It must still be consumed here, on the production drain path, with
-    /// no live row: its completion event, Engram ticket and host staging frame
-    /// belong to this wave. Carrying the record across the wave boundary made the
-    /// rank's last gate entry that `decode1` while a peer had already entered the
-    /// next cohort's entry, and the next wave's first boundary paid a wasted
-    /// drain (no commit, no prefetch). Every rank must leave a wave with the same
-    /// launch stream behind it:.
     pub(crate) fn handle_batch(
         &mut self,
         jobs: Vec<BatchRow>,
@@ -647,6 +913,40 @@ impl Serving {
         outcome
     }
 
+    /// The boundary's post-submit done sweep. A client-gone lane whose
+    /// successor is already queued is held for the next plan: reaping it here
+    /// would drop the queued-stage vote its peers still reach. Every other
+    /// done lane keeps the old finalizer.
+    pub(crate) fn sweep_done_lanes(
+        &mut self,
+        lives: &mut Vec<Live>,
+        first_error: &mut Option<anyhow::Error>,
+    ) {
+        if !lives.iter().any(|lane| lane.done) {
+            return;
+        }
+        let queued_slot = self
+            .spec_queue
+            .round
+            .as_ref()
+            .and_then(|round| round.slots.first().copied());
+        let mut keep = Vec::with_capacity(lives.len());
+        for lane in std::mem::take(lives) {
+            if !lane.done {
+                keep.push(lane);
+                continue;
+            }
+            let queued_here =
+                queued_slot.is_some_and(|slot| usize::try_from(lane.slot).ok() == Some(slot));
+            if lane.gone && queued_here {
+                keep.push(lane);
+            } else if let Some(held) = self.finish_lane(lane, first_error) {
+                keep.push(held);
+            }
+        }
+        *lives = keep;
+    }
+
     /// Consume the successor launch a plan named for a step this wave never
     /// runs. There is no live row to read: the wait is the ownership boundary,
     /// and `finish_engram_after` consumes the launch's ticket so the next wave's
@@ -663,7 +963,7 @@ impl Serving {
             }
         }
         // A queued speculative round has no lane left to commit into.
-        self.discard_queued_round();
+        self.discard_queued_round("wave_end");
         // A wave boundary is not a round interval: the next wave's first
         // round is cold, whatever ran before it.
         self.spec_ready_at = None;
@@ -703,29 +1003,13 @@ impl Serving {
         first_error: &mut Option<anyhow::Error>,
     ) {
         self.fence_all_inflight();
-        if std::env::var("EMBER_TRACE_BATCH").is_ok() {
+        if self.trace_batch {
             serve_out!("[ batch ] deferred drain rows {}", deferred.len());
         }
         self.run_deferred(deferred, first_error);
     }
 
     /// The physical state row a lane's compact slot addresses.
-    ///
-    /// The producer's state rows are one-based: `_save_hidden` selects
-    /// `(slot > 0)` and writes `Destination + slot * DS`, so row 0 is never a
-    /// request row (`ignition/components/state.py`), and the signed package's
-    /// prefill stage does not accept row 0. A per-lane `decode1`
-    /// launch stages the lane's own row at compact index 0
-    /// (`request_state_rows[0][0] = slot + 1`).
-    ///
-    /// An ABI-6 boot is numbered as Flare numbers every request:
-    /// `1 + slot * execution_rows` (`helios/src/scheduler.rs`, and the dense
-    /// host staging in `ignition/direct/packing.py`). That is not only the
-    /// speculative launch's block base: a dense joiner takes the same stride,
-    /// so it cannot write inside a live speculative lane's block. On a block
-    /// boot this function numbers every dense lane and is the same base row
-    /// the speculative launch stages; a second `1 + slot` assignment for a
-    /// dense lane is the earlier check-373 state corruption.
     ///
     /// This column is the only boot-flag difference a multi-lane dense step's
     /// staged frame has from a default boot's: the graph, its build key and
@@ -839,16 +1123,29 @@ impl Serving {
                 )? as u64;
             }
         }
-        let conflicts: Vec<usize> = (0..lives.len())
-            .filter(|&index| {
-                let slot = lives[index].resume.snapshot_slot;
-                self.snapshot_alias(slot).is_some_and(|alias| {
-                    lives.iter().any(|lane| {
-                        range_overlaps_alias(lane.resume.page_base, lane.pages.len(), &alias)
-                    }) || alias_overlaps_entry_pages(&self.cached, &alias)
-                })
-            })
-            .collect();
+        let mut live_spans: Option<Vec<(u64, u64)>> = None;
+        let mut resident_pages: Option<ResidentPages> = None;
+        let mut conflicts = Vec::new();
+        for (index, lane) in lives.iter().enumerate() {
+            let Some(alias) = self.snapshot_alias(lane.resume.snapshot_slot) else {
+                continue;
+            };
+            let spans = live_spans.get_or_insert_with(|| {
+                coalesce_page_windows(
+                    lives
+                        .iter()
+                        .map(|other| (other.resume.page_base, other.pages.len())),
+                )
+            });
+            if spans_overlap_alias(spans, &alias) {
+                conflicts.push(index);
+                continue;
+            }
+            let occupied = resident_pages.get_or_insert_with(|| ResidentPages::build(&self.cached));
+            if occupied.overlaps_alias(&alias) {
+                conflicts.push(index);
+            }
+        }
         assign_replacement_scratch_rows(
             lives,
             conflicts,
@@ -861,35 +1158,14 @@ impl Serving {
         // first `restored` ids (the entry's prefix bytes); every id after them
         // is newly owned and may hold a previous request's tail or padding.
         if self.hygiene == KvHygiene::Strict {
-            self.s
-                .cuda
-                .stream_sync(self.stream)
-                .context("fencing batch strict KV clears")?;
-            let page_tokens = self.page_tokens.max(1);
-            for lane in lives.iter_mut() {
-                let restored = lane
-                    .resume
-                    .prefix_len
-                    .div_ceil(page_tokens)
-                    .min(lane.pages.len());
-                if let Some(lease) = lane.pool_lease.as_mut() {
-                    let ids = lane.pages[restored..].to_vec();
-                    let cleared =
-                        crate::session::clear_kv_page_ids(&self.s.cuda, &self.kv_planes, &ids)?;
-                    self.s
-                        .cuda
-                        .stream_sync(0)
-                        .context("fencing batch strict KV clears")?;
-                    lease.mark_cleared();
-                    self.pages_cleared_on_reuse =
-                        self.pages_cleared_on_reuse.saturating_add(cleared);
-                } else {
-                    self.strict_clear_span(
-                        lane.resume.page_base.saturating_add(restored as i64),
-                        lane.pages.len().saturating_sub(restored),
-                    )?;
-                }
-            }
+            let cleared = strict_clear_batch_lanes_with(
+                &self.s.cuda,
+                self.stream,
+                &self.kv_planes,
+                self.page_tokens,
+                lives,
+            )?;
+            self.pages_cleared_on_reuse = self.pages_cleared_on_reuse.saturating_add(cleared);
         }
         if self.kv_pool.is_none() {
             invalidated +=
@@ -907,11 +1183,11 @@ impl Serving {
                 )? as u64;
             }
         }
-        self.clear_released_entries(released);
+        self.clear_released_entries_caused(released, "batch_release");
         if invalidated > 0 {
             self.prefix_hook.invalidated(invalidated);
         }
-        if std::env::var("EMBER_TRACE_BATCH").is_ok() {
+        if self.trace_batch {
             for lane in lives.iter() {
                 serve_out!(
                     "[ batch ] lease id={} slot={} prefix={} base={} pages={} state={} snapshot={}",
@@ -927,6 +1203,119 @@ impl Serving {
         }
         Ok(())
     }
+}
+
+/// The device half of batch wave strict first-use KV clearing (`stage_batch`).
+///
+/// Every lane keeps its first `ceil(prefix_len / page_tokens)` restored pages;
+/// every page after them is newly owned by this wave. On devices supporting
+/// stream-ordered async clears (`cuMemsetD8Async`), all newly owned pages across
+/// every live lane are coalesced into one sorted pass queued directly on
+/// `stream` — eliminating the per-wave pre-clear drain and per-lane default
+/// stream fences (`33–65 -> 0` host syncs per 32-lane wave) because CUDA FIFO
+/// executes the memsets strictly after prior waves and before this wave's
+/// launches on `stream`.
+pub(crate) fn strict_clear_batch_lanes_with<D: crate::session::KvClearDevice + ?Sized>(
+    device: &D,
+    stream: u64,
+    planes: &[crate::session::KvPlane],
+    page_tokens: usize,
+    lives: &mut [Live],
+) -> Result<u64> {
+    if lives.is_empty() {
+        return Ok(0);
+    }
+    if planes.is_empty() {
+        for lane in lives.iter_mut() {
+            if let Some(lease) = lane.pool_lease.as_mut() {
+                lease.mark_cleared();
+            }
+        }
+        return Ok(0);
+    }
+    let page_tokens = page_tokens.max(1);
+    if device.supports_async_clear() {
+        let mut all_ids: Vec<i32> = Vec::new();
+        let mut overflow_spans: Vec<(u64, u64)> = Vec::new();
+        for lane in lives.iter() {
+            let restored = lane
+                .resume
+                .prefix_len
+                .div_ceil(page_tokens)
+                .min(lane.pages.len());
+            if lane.pool_lease.is_some() {
+                all_ids.extend_from_slice(&lane.pages[restored..]);
+            } else {
+                let count = lane.pages.len().saturating_sub(restored);
+                if count == 0 {
+                    continue;
+                }
+                let first =
+                    u64::try_from(lane.resume.page_base.saturating_add(restored as i64).max(0))
+                        .map_err(|_| {
+                            anyhow::anyhow!("a strict KV clear names a negative page base")
+                        })?;
+                let end = first
+                    .checked_add(count as u64)
+                    .ok_or_else(|| anyhow::anyhow!("strict KV clear span overflows"))?;
+                if end <= (i32::MAX as u64) + 1 {
+                    all_ids.reserve(count);
+                    for page in first..end {
+                        all_ids.push(page as i32);
+                    }
+                } else {
+                    overflow_spans.push((first, count as u64));
+                }
+            }
+        }
+        let mut total_cleared = 0u64;
+        if !all_ids.is_empty() {
+            total_cleared = total_cleared.saturating_add(
+                crate::session::clear_kv_page_ids_on_with(device, stream, planes, &all_ids)?,
+            );
+        }
+        for &(first, count) in &overflow_spans {
+            total_cleared = total_cleared.saturating_add(
+                crate::session::clear_kv_page_span_on_with(device, stream, planes, first, count)?,
+            );
+        }
+        for lane in lives.iter_mut() {
+            if let Some(lease) = lane.pool_lease.as_mut() {
+                lease.mark_cleared();
+            }
+        }
+        return Ok(total_cleared);
+    }
+    device
+        .fence_stream(stream)
+        .context("fencing batch strict KV clears")?;
+    let mut total_cleared = 0u64;
+    for lane in lives.iter_mut() {
+        let restored = lane
+            .resume
+            .prefix_len
+            .div_ceil(page_tokens)
+            .min(lane.pages.len());
+        if let Some(lease) = lane.pool_lease.as_mut() {
+            let ids = lane.pages[restored..].to_vec();
+            let cleared = crate::session::clear_kv_page_ids_with(device, planes, &ids)?;
+            device
+                .fence_stream(0)
+                .context("fencing batch strict KV clears")?;
+            lease.mark_cleared();
+            total_cleared = total_cleared.saturating_add(cleared);
+        } else {
+            let cleared = strict_clear_span_with(
+                device,
+                stream,
+                planes,
+                lane.resume.page_base.saturating_add(restored as i64),
+                lane.pages.len().saturating_sub(restored),
+            )?;
+            total_cleared = total_cleared.saturating_add(cleared);
+        }
+    }
+    Ok(total_cleared)
 }
 
 impl Serving {
@@ -948,6 +1337,22 @@ impl Serving {
             deterministic_order(&mut jobs, |row| {
                 deterministic_request_key(&row.path, &row.body)
             });
+        }
+        if jobs.len() > 1 {
+            if let Some(degree) = self.rank_world().map(|w| w.degree()).filter(|&d| d > 1) {
+                for (idx, row) in jobs.iter().enumerate() {
+                    if idx % degree == self.rank {
+                        self.note_plan_progress();
+                        pre_prepare_batch_lane_for_cache(
+                            self,
+                            &row.method,
+                            &row.path,
+                            &row.body,
+                            &row.headers,
+                        );
+                    }
+                }
+            }
         }
         let mut lives: Vec<Live> = Vec::new();
         let mut remaining = jobs.into_iter();
@@ -1021,6 +1426,7 @@ impl Serving {
             };
             let BatchLane {
                 input,
+                session,
                 req,
                 reply,
                 stamp,
@@ -1072,6 +1478,11 @@ impl Serving {
                 }
                 continue;
             }
+            // A row that reaches this point is admitted to the model on this
+            // wave: offer the body to the capture collector before the sampling,
+            // context and placement checks can refuse it. A row routed to
+            // `handle` above (deferred, tower) is captured there instead.
+            self.capture_request(&method, &path, &body, &headers);
             // A package whose decode graph stages one shared sampling block cannot
             // honor this request's settings next to the lanes already admitted:
             // refuse it here, while a status line is still answerable, instead of
@@ -1113,6 +1524,7 @@ impl Serving {
             let lane = candidates.len();
             candidates.push(WaveCandidate {
                 stamp,
+                session,
                 conn,
                 req,
                 input,
@@ -1195,6 +1607,18 @@ impl Serving {
                 // admitted fails at this same gate vote, before its step-0
                 // round, so the two never wait on different plan keys.
                 let vote = self.vote_wave(BatchFingerprint::refused(cohort_lanes));
+                // A refusal every rank agreed to is a pre-launch decision: the
+                // gates released, no lane launched, and the rank-local cause
+                // (page window vs snapshot ring) can differ in its body across
+                // ranks. Record the wave so the front answers that wave typed
+                // instead of aborting on the difference. A refused-vs-admitted
+                // vote is a real desync and goes to the abort branch below.
+                if let (true, Some(world)) = (vote.is_ok(), self.rank_world()) {
+                    world.fail_wave(
+                        ctx.map_or(self.generation, |ctx| ctx.wave),
+                        format!("{error:#}"),
+                    );
+                }
                 for mut candidate in unadmitted {
                     note_failure(
                         &mut candidate.conn,
@@ -1320,16 +1744,29 @@ impl Serving {
                 // world-minimum pool capacity and the same restore (the
                 // admission plan), so they refuse together before the cohort
                 // vote. Anything else is a staging fault and still fails the
-                // world closed.
-                return Err(match error.downcast_ref::<KvPoolExhausted>() {
-                    Some(_) => BatchFailure::Lane(error),
-                    None => BatchFailure::Wave(error),
+                // world closed. Record the wave like the admission refusal so
+                // a rank-local shortfall message cannot abort the front.
+                let exhausted = error.downcast_ref::<KvPoolExhausted>().is_some();
+                if let (true, Some(world)) = (exhausted, self.rank_world()) {
+                    world.fail_wave(
+                        ctx.map_or(self.generation, |ctx| ctx.wave),
+                        format!("{error:#}"),
+                    );
+                }
+                return Err(if exhausted {
+                    BatchFailure::Lane(error)
+                } else {
+                    BatchFailure::Wave(error)
                 });
             }
         }
         let admit_us = batch_start.elapsed().as_micros();
-        if std::env::var("EMBER_TRACE_BATCH").is_ok() {
-            let reuse = self.prompt_tokens.borrow().stats();
+        if self.trace_batch {
+            let reuse = self
+                .prompt_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stats();
             serve_out!(
                 "[ admit ] token reuse hits={} misses={} reused_tokens={} encoded_tokens={} \
                  render_hits={} render_reused_bytes={} (cumulative)",
@@ -1349,9 +1786,7 @@ impl Serving {
         }
         let stage_us = stage_start.elapsed().as_micros();
         // One boot-time cohort decision. A `batch_capacity: 1` package logs
-        // the refusal and the serial ladder below runs exactly as before; a
-        // wide package can stage the first packed frame under
-        // EMBER_COHORT_DRYRUN=1 before any executor is enabled.
+        // the refusal and the serial ladder below runs exactly as before.
         self.note_cohort(&lives);
         let prepare_start = std::time::Instant::now();
         let cohort = lives.len().max(1);
@@ -1428,7 +1863,7 @@ impl Serving {
         let mut world_idle_before = false;
         loop {
             // A stop abandons the wave as a unit, before the next launch
-            // . The flag used to be checked only at the four
+            //. The flag used to be checked only at the four
             // dispatch seams and the boundary renders, so a wave that was
             // already decoding kept launching: on the world-less
             // `--admission wave` path nothing fails the next step (no plan
@@ -1459,10 +1894,16 @@ impl Serving {
                 );
                 return Err(BatchFailure::Wave(error));
             }
+            // A continuous wave can run for hours without returning to the
+            // dispatch loop; take the deferred overflow host rows here too.
+            // No host row exists before they land, so no copy in flight can
+            // name one.
+            self.adopt_deferred_host_rows();
             // G0: one observation per continuous boundary, from its first host
             // work (admission, plan, staging) to its decode launch. The wave's
             // own first step was observed before this loop; every later
             // boundary starts here.
+            self.acct(RoundSpan::Admission);
             let boundary_started = std::time::Instant::now();
             let boundary_prefill_before = self.prefill_launches;
             // A drained world is the one boundary on which a parked media or
@@ -1494,7 +1935,7 @@ impl Serving {
                 // A parked media/non-chat row is a world fact: publish it
                 // before the boundary so every rank withholds the next join
                 // cohort and the running set can drain. This is the bound that
-                // does not need the arrival stream to go quiet known risk
+                // does not need the arrival stream to go quiet (FLIPCHECK
                 // risk 5): the cohort present when the row parked is finite,
                 // and it is the only set the single path waits on.
                 ctx.admission.set_deferred(ctx.rank, !deferred.is_empty());
@@ -1504,21 +1945,19 @@ impl Serving {
             // sources: jobs admitted before this wave came from the admission
             // queue, later arrivals from the reader channel; the helper tags
             // both, so a mid-wave arrival is not left without its wave slot.
-            pull_held_jobs(
-                &mut held,
-                queue,
-                work,
-                ctx.and_then(|ctx| ctx.admission.outstanding_initial()),
-            );
+            // Every announced initial wave stays queued, not just the front: a
+            // failed wave may have promoted join cohorts behind an explicit
+            // next initial, and the failing wave's abort must not own any of
+            // them.
+            let initial_waves = ctx
+                .map(|ctx| ctx.admission.initial_waves())
+                .unwrap_or_default();
+            pull_held_jobs(&mut held, queue, work, &initial_waves);
             // A proposal the world never names is returned to the held queue
             // after a bounded age; its slot/page lease must not pin a lane the
             // board keeps refusing.
             self.expire_prepared_joins(&mut held, boundary_step);
 
-            // Lanes admitted together at this boundary. The outer dispatch loop
-            // records its own launch; a cohort that fills slots freed by
-            // finishing lanes is the wave this decode step runs, and the gate's
-            // R2.3/R2.4 ledger must see it.
             let mut admitted_here = 0usize;
             let mut oldest_admitted: Option<std::time::Instant> = None;
             // A prepared proposal is a queued request the board has not named
@@ -1543,17 +1982,12 @@ impl Serving {
             // for wave N: the peer group waited out the 30 s plan timeout and
             // the continuous front stopped.
             //
-            // `admission_join_active` is a rank-local sample (this rank's
-            // `joining` plus the front's live counter, taken before the
-            // blocking call), so it may gate only a fence that is safe without
-            // agreement. `boundary_fences_join` is that fence: it drops the
-            // armed successor only when no live lane reads it. Otherwise the
-            // rank that sampled the announcement would drop the launch and
-            // take a synchronous 'vote'/'Launch' its peers do not the
-            // vote-barrier abort); the sibling `prefill_joiner_turns` keeps the
-            // launch for a live lane and defers the join one step.
             self.admission_join_active = ctx
                 .is_some_and(|ctx| !joining.is_empty() || sampled_pending_joins(ctx.admission) > 0);
+            // A continuous boundary replaces this with the admission decision's
+            // world fact (`continuous_boundary`); wave mode keeps the local
+            // flag, which on one rank is the only view.
+            self.world_join_pending = self.admission_join_active;
 
             if let Some(ctx) = ctx {
                 if boundary_fences_join(
@@ -1580,7 +2014,10 @@ impl Serving {
                         // A stream sync cannot be woken by the stop. On the
                         // SIGINT path the rank goes straight to its drain.
                         if !shutdown::requested() {
-                            if let Err(sync) = self.sync_serving_stream() {
+                            if let Err(sync) = self.sync_serving_stream_at(
+                                "batch boundary abort drain",
+                                super::stall::RoundShape::default(),
+                            ) {
                                 serve_err!(
                                     "[  warn  ] admission abort could not drain the serving \
                                      stream: {sync:#}"
@@ -1588,6 +2025,10 @@ impl Serving {
                                 self.context_dead = true;
                             }
                         }
+                        // A wave-scoped failure rehomes every announced join
+                        // cohort no rank adopted before this abort answers its
+                        // held rows.
+                        self.promote_failed_wave(&mut held, Some(ctx), queue, &e);
                         lives.append(&mut joining);
                         let dead = self.context_dead;
                         self.abandon_wave_and_clear(
@@ -1620,6 +2061,7 @@ impl Serving {
                     && free_slot_for_lanes(&lives, self.max_batch).is_some();
                 self.admission_join_active =
                     behind_queue && !(held.is_empty() && page_wait.is_empty());
+                self.world_join_pending = self.admission_join_active;
                 loop {
                     if behind_queue {
                         break;
@@ -1682,7 +2124,10 @@ impl Serving {
                             // so drain it and the stream before the release.
                             self.fence_all_inflight();
                             if !shutdown::requested() {
-                                if let Err(sync) = self.sync_serving_stream() {
+                                if let Err(sync) = self.sync_serving_stream_at(
+                                    "batch admission abort drain",
+                                    super::stall::RoundShape::default(),
+                                ) {
                                     serve_err!(
                                         "[  warn  ] admission abort could not drain the serving \
                                          stream: {sync:#}"
@@ -1690,6 +2135,7 @@ impl Serving {
                                     self.context_dead = true;
                                 }
                             }
+                            self.promote_failed_wave(&mut held, ctx, queue, &e);
                             let dead = self.context_dead;
                             self.abandon_wave_and_clear(
                                 &mut lives,
@@ -1702,8 +2148,17 @@ impl Serving {
                             return Err(BatchFailure::Wave(e));
                         }
                         Ok(Some(BatchAdmission::Lane(mut lane))) => {
+                            // This row joined the running wave after its cohort
+                            // was admitted, so the cohort loop's call above
+                            // never saw it. A lane is the one admission result
+                            // that is served here: `Wait` may still be
+                            // admitted later (and captured then), `Deferred`
+                            // reaches `handle`, `Refused` is answered by
+                            // admission.
+                            self.capture_request(&method, &path, &body, &headers);
                             if let Err(e) = self.stage_batch(std::slice::from_mut(&mut lane)) {
-                                self.prefix_abandon(
+                                self.prefix_abandon_lane(
+                                    lane.slot,
                                     lane.prefix_ticket,
                                     lane.resume.prefix_slot,
                                     lane.resume.snapshot_slot,
@@ -1728,14 +2183,9 @@ impl Serving {
                             // The joiner's own prefill is one lane wide; the
                             // old `.max(1) + 1` counted an empty world as two
                             // lanes and forced every lone admission dense
-                            // .
+                            //
                             let cohort = lives.len() + 1;
                             if let Err(e) = self.prepare_live(&mut lane, cohort) {
-                                // A failure on the refused state's suffix is
-                                // not this rank's answer: a fact-holding lane
-                                // is adopted and the boundary plan applies
-                                // it. Dropping it here would take the fact
-                                // with it.
                                 self.settle_mid_wave_prepare_error(
                                     lane,
                                     e,
@@ -1754,7 +2204,7 @@ impl Serving {
                             );
                             let at = queued_at.unwrap_or_else(std::time::Instant::now);
                             oldest_admitted = Some(oldest_admitted.map_or(at, |old| old.min(at)));
-                            if std::env::var("EMBER_TRACE_BATCH").is_ok() {
+                            if self.trace_batch {
                                 serve_out!(
                                     "[ batch ] continuous admit slot {slot} prompt {} budget {} \
                                  state={} snapshot={}",
@@ -1778,16 +2228,20 @@ impl Serving {
                     }
                 }
             }
+            self.acct(RoundSpan::Pages);
             // Lease the next page of every live pooled lane before the plan
             // decides the step. A rank that cannot fund a lane reports it; the
             // plan ends that lane on every rank at this boundary, so no rank
             // removes a lane its peers still launch.
-            let pool_exhausted = self.grow_planned_stretch_pages(&mut lives, joining.len());
+            let pool_exhausted = self.grow_planned_decode_pages(&mut lives);
             // The plan retires lanes one rank no longer holds and installs the
             // leader's timing table. Retirement runs every boundary, prefetch
             // in flight or not: this step's launches already exclude the lane,
             // and `finish_lane` fences the previous plan's successor before the
             // lane's pages are returned.
+            self.acct(RoundSpan::Plan);
+            let plan_clock = self.c1_trace_clock(lives.len());
+            let boundary_clock = self.step_log.is_some().then(std::time::Instant::now);
             let step_plan = match self.submit_step_plan(
                 &lives,
                 &joining,
@@ -1799,7 +2253,10 @@ impl Serving {
                 Err(e) => {
                     self.fence_all_inflight();
                     if !shutdown::requested() {
-                        if let Err(sync) = self.sync_serving_stream() {
+                        if let Err(sync) = self.sync_serving_stream_at(
+                            "batch plan abort drain",
+                            super::stall::RoundShape::default(),
+                        ) {
                             serve_err!(
                                 "[  warn  ] plan abort could not drain the serving stream: \
                                  {sync:#}"
@@ -1807,6 +2264,7 @@ impl Serving {
                             self.context_dead = true;
                         }
                     }
+                    self.promote_failed_wave(&mut held, ctx, queue, &e);
                     lives.append(&mut joining);
                     let dead = self.context_dead;
                     self.abandon_wave_and_clear(
@@ -1820,6 +2278,11 @@ impl Serving {
                     return Err(BatchFailure::Wave(e));
                 }
             };
+            self.note_boundary_plan(plan_clock);
+            self.acct(RoundSpan::Retire);
+            self.boundary_plan_us = boundary_clock.map_or(0, |start| {
+                crate::serve::round_trace::micros(start, std::time::Instant::now())
+            });
             // The next iteration's deferred drain is gated on *this* plan's
             // world-wide idle bit: every rank reported no live lane, so a
             // parked single-path row can own the device at the next boundary
@@ -1840,28 +2303,24 @@ impl Serving {
             // it (the same success) or retired it (the same typed world
             // refusal). Finishing it before the plan answered this socket
             // while the peers answered the retirement.
-            let mut keep = Vec::with_capacity(lives.len());
-            for lane in std::mem::take(&mut lives) {
-                if lane.done {
-                    // A lane whose fact was not in this plan (or arrived
-                    // after it) stays live for the next one.
-                    if let Some(held) = self.finish_lane(lane, &mut first_error) {
-                        keep.push(held);
-                    }
-                } else {
-                    keep.push(lane);
-                }
-            }
-            lives = keep;
+            self.sweep_done_lanes(&mut lives, &mut first_error);
+            // A lone speculative lane's successor page, funded from the
+            // plan's world-minimum free count so every rank grows the same
+            // page row or none. Retirements above only return pages.
+            self.prefund_planned_c1_successor(
+                &mut lives,
+                joining.len(),
+                &step_plan,
+                &pool_exhausted,
+            );
             if !stale_resync {
                 boundary_step = boundary_step.saturating_add(1);
             }
             // Every admitted joiner advances within one modeled stall
             // budget. If no lane is decoding, the drained fast path runs
             // every stored ladder whole, exactly as a wave would.
-            let mut prefill_deferred = false;
+            self.acct(RoundSpan::Prefill);
             if ctx.is_some() {
-                let prefill_before = self.prefill_launches;
                 if let Err(e) = self.prefill_joiner_turns(
                     &mut joining,
                     &mut lives,
@@ -1870,7 +2329,10 @@ impl Serving {
                 ) {
                     self.fence_all_inflight();
                     if !shutdown::requested() {
-                        if let Err(sync) = self.sync_serving_stream() {
+                        if let Err(sync) = self.sync_serving_stream_at(
+                            "batch prefill abort drain",
+                            super::stall::RoundShape::default(),
+                        ) {
                             serve_err!(
                                 "[  warn  ] prefill abort could not drain the serving stream: \
                                  {sync:#}"
@@ -1878,6 +2340,7 @@ impl Serving {
                             self.context_dead = true;
                         }
                     }
+                    self.promote_failed_wave(&mut held, ctx, queue, &e);
                     lives.append(&mut joining);
                     let dead = self.context_dead;
                     self.abandon_wave_and_clear(
@@ -1890,16 +2353,10 @@ impl Serving {
                     );
                     return Err(BatchFailure::Wave(e));
                 }
-                // A planned turn list the prefetch guard deferred launched no
-                // rung, so this boundary must keep the pre-change one-step
-                // sequence: the share is priced on the rung, and no rung ran.
-                let planned = step_plan
-                    .work
-                    .as_ref()
-                    .is_some_and(|work| !work.prefill.is_empty());
-                prefill_deferred = planned && self.prefill_launches == prefill_before;
             }
+            self.acct(RoundSpan::Loop);
             trace_continuous_cohort(
+                self.self_test.as_ref().is_some_and(|state| state.armed()),
                 lives.len(),
                 admitted_here,
                 queued_before,
@@ -1922,6 +2379,7 @@ impl Serving {
             // zero live lanes and is the next initial wave. A stale `set_live`
             // from the top of this iteration therefore cannot strand
             // `leave_wave`.
+            self.acct(RoundSpan::FinishWave);
             if wave_is_idle(
                 self.world,
                 lives.is_empty()
@@ -1938,6 +2396,11 @@ impl Serving {
             }
 
             if lives.is_empty() {
+                // No local launch ran, so this iteration is not a peer decode
+                // round whatever the other ranks did. Move one bounded slice
+                // as uncredited drain progress: the ticket advances, but an
+                // empty local loop can never inflate `slices`/`peer_rounds`.
+                self.advance_host_return_uncredited(&lives);
                 // No active work and no queued job this boundary: return to the
                 // outer admission loop. Deferred non-batch work is handled below.
                 // A parked row is not "no work": with no live lane its window
@@ -1997,6 +2460,7 @@ impl Serving {
                 }
                 continue;
             }
+            self.acct(RoundSpan::Loop);
             // Growth is planned at the boundary: `grow_planned_decode_pages`
             // (below, before `submit_step_plan`) leases the pages the step needs
             // while `self.cached` is still live, so its idle-prefix eviction is
@@ -2021,109 +2485,79 @@ impl Serving {
                     &STEP_PREFILL_TURN_BUCKETS,
                 );
             }
-            // The boundary's join rungs are followed by the decoding lanes'
-            // share of steps before the next boundary. Unset, a boundary that
-            // planned no rung, a planned turn list the prefetch guard deferred
-            // (`prefill_deferred`), or a plan whose only decoding lane is
-            // speculative (its round graph is the leader-only width
-            // controller's, so a stretch step could not be world-planned) is
-            // exactly one step: the pre-change sequence. A drained plan carries
-            // no live lane, so the empty branch above has already continued.
-            // The plan's count is a world value; the page guard below can only
-            // shorten it, on the rank whose unfunded lane would otherwise grow
-            // a page.
-            let decode_steps = boundary_decode_steps(step_plan.work.as_ref(), prefill_deferred);
             // The single-lane speculative round prepares the *next* boundary
-            // while this one runs. That is only the next boundary when this
-            // boundary runs exactly one decode step, no joiner is being
-            // adopted, and the step counter actually advanced; otherwise the
-            // round keeps today's post-sync board order.
+            // while this one runs. That is only the next boundary when no
+            // joiner is being adopted and the step counter actually advanced;
+            // otherwise the round keeps today's post-sync board order.
             self.spec_next_step = None;
             self.spec_next_pool.clear();
-            if decode_steps == 1
-                && !stale_resync
-                && joining.is_empty()
-                && !self.admission_join_active
-            {
+            // `world_join_pending`, not the pre-boundary sample: the step is
+            // an input of the lone lane's pipelining vote.
+            if !stale_resync && joining.is_empty() && !self.world_join_pending {
                 self.spec_next_step = Some(boundary_step);
                 self.spec_next_pool = pool_exhausted.clone();
             }
-            let settled_sentinel = self.stretch_settled_sentinel(decode_steps);
-            for step in 0..decode_steps {
-                if step > 0
-                    && (lives.is_empty()
-                        || shutdown::requested()
-                        || !self.stretch_step_funded(&lives, settled_sentinel))
-                {
-                    // The boundary funded the stretch's pages; a joiner adopted
-                    // after that funding needs a page here. Page growth is a
-                    // world-planned decision at the next boundary, never the
-                    // rank-local `grow_decode_pages` seam.
-                    break;
-                }
-                let context_dead = self.context_dead;
-                let mut cached = std::mem::take(&mut self.cached);
-                let mut reserved_snapshots = std::mem::take(&mut self.reserved_snapshots);
-                let mut prefix_hook = std::mem::take(&mut self.prefix_hook);
-                let mut metrics = std::mem::take(&mut self.metrics);
-                // `decode_step` is a closure over `self`, so the abort's grant list
-                // travels by value like the fields above; the take allocates
-                // nothing and the restore follows the call.
-                let cors_origins = std::mem::take(&mut self.cors_origins);
-                let decoded = decode_or_abandon(
-                    |lives| self.decode_step_and_fence(lives, trace_step),
-                    &mut lives,
-                    &mut joining,
-                    &mut deferred,
-                    &mut held,
-                    &mut cached,
-                    &mut reserved_snapshots,
-                    &mut prefix_hook,
-                    &mut metrics,
-                    context_dead,
-                    &cors_origins,
-                );
-                self.cors_origins = cors_origins;
-                self.cached = cached;
-                self.reserved_snapshots = reserved_snapshots;
-                self.prefix_hook = prefix_hook;
-                // `decode_step` runs with `self.metrics` moved out (the take above),
-                // so every observation the step makes lands on the temporary. Merge
-                // the fields a step can write before restoring the persistent
-                // instance, or `/metrics` silently loses them:
-                //
-                // * `offline_completions` — a mid-stream cancel counted by
-                //   `cancel_gone_lane`; a batch-lane disconnect must be visible at
-                //   `/metrics`, not only in the offline-completion log line.
-                // * `decode_lanes` — G0's `ember_decode_lanes`, one sample per
-                //   successful dense step from `observe_dense_step`. Without this
-                //   merge the histogram reads 0 on the wave path, because the
-                //   driver always runs a step with the metrics moved out.
-                // * the three sampled step-timeline histograms and their gauge.
-                //
-                // Anything else a step starts writing must be merged here too.
-                merge_step_metrics(&mut metrics, &self.metrics);
-                self.metrics = metrics;
-                let done = match decoded {
-                    Ok(done) => done,
-                    Err(error) => {
-                        // `abandon_wave` already returned every lane's pin and
-                        // reservation; the lanes are still here, so clear the
-                        // device bytes they owned before they drop.
-                        for prepared in std::mem::take(&mut self.prepared_joins) {
-                            self.retire_prepared_join(prepared, &format!("{error:#}"));
-                        }
-                        self.clear_abandoned_lanes(&mut lives);
-                        return Err(BatchFailure::Wave(error));
+            let context_dead = self.context_dead;
+            // Reset the one gauge that the former temporary `Metrics`
+            // overwrote unconditionally, then run the decode step directly
+            // on `self` without constructing, moving, merging, and dropping
+            // a ~34 KiB `Metrics::default()` on every decode step.
+            self.metrics.decode_step_lanes = 0;
+            let step_result = self.decode_step_and_fence(&mut lives, trace_step);
+            let done = match step_result {
+                Ok(done) => done,
+                Err(error) => {
+                    // The abort answers every lane; a round a lane still
+                    // owes its client goes out first, as it does when
+                    // publication is inline.
+                    if let Err(e) = self.settle_owed_publications(&mut lives) {
+                        serve_err!(
+                            "[  warn  ] a deferred publication failed before the \
+                             wave abort: {e:#}"
+                        );
                     }
-                };
-                trace_step += 1;
-                for lane in done {
-                    if let Some(held) = self.finish_done_lane(lane, &mut first_error) {
-                        lives.push(held);
+                    let Err(error) = decode_or_abandon(
+                        |_| Err(error),
+                        &mut lives,
+                        &mut joining,
+                        &mut deferred,
+                        &mut held,
+                        ctx.map(|ctx| ctx.admission),
+                        queue,
+                        &mut self.cached,
+                        &mut self.reserved_snapshots,
+                        &mut self.prefix_hook,
+                        &mut self.metrics,
+                        context_dead,
+                        &self.cors_origins,
+                    ) else {
+                        unreachable!("decode_or_abandon called with Err always returns Err");
+                    };
+                    // `abandon_wave` already requeued the promoted held
+                    // rows and returned every other lane's pin and
+                    // reservation. The prepared proposals are still here:
+                    // requeue the promoted cohort's, retire the rest.
+                    self.promote_failed_wave(&mut held, ctx, queue, &error);
+                    for prepared in std::mem::take(&mut self.prepared_joins) {
+                        self.retire_prepared_join(prepared, &format!("{error:#}"));
                     }
+                    self.host_restore_abort_all();
+                    self.clear_abandoned_lanes(&mut lives);
+                    return Err(BatchFailure::Wave(error));
                 }
-            }
+            };
+            trace_step += 1;
+            // A lane-local failure waits for the next boundary plan on a
+            // multi-rank world (`settle_decoded_lanes` parks it in
+            // `joining`); answering it here would write this rank's cause
+            // while its peers write the plan's terminal.
+            self.settle_decoded_lanes(done, &mut lives, &mut joining, &mut first_error);
+            // One bounded host-return slice at most, on a real local round
+            // that just launched and finished. `trace_step` is the existing
+            // monotonic launch counter; the tier credits a peer round only
+            // on a distinct token, so the receipt cannot count scheduler
+            // iterations twice. The slice is fenced before this returns.
+            self.advance_host_return(trace_step as u64, &lives);
         }
         // A prepared join the wave never named cannot outlive it: its client
         // is answered with the wave's typed end rather than left connected.
@@ -2144,7 +2578,7 @@ impl Serving {
             );
         }
         let decode_us = decode_start.elapsed().as_micros() as u64;
-        if std::env::var("EMBER_PROFILE_PREFILL").is_ok() {
+        if super::profile_prefill_enabled() {
             serve_out!(
                 "[ batchprof ] admit_us={admit_us} stage_us={stage_us} prepare_us={prepare_us} \
                  decode_us={decode_us} total_us={}",
@@ -2155,5 +2589,64 @@ impl Serving {
             Some(e) => Err(BatchFailure::Lane(e)),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_shared_req_preserves_control_fields_and_respects_capture() {
+        let req = serde_json::json!({
+            "model": "dsv41",
+            "messages": [{"role": "user", "content": "very long prompt"}],
+            "input": [{"role": "user", "content": "responses input"}],
+            "images": ["data:image/png;base64,AAAA"],
+            "prompt": "raw prompt",
+            "instructions": "system instructions",
+            "audio": "base64audio",
+            "stream": true,
+            "max_tokens": 512,
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "stop": ["END", "HALT"],
+            "ignore_eos": false,
+            "thinking": true,
+            "tool_choice": "auto",
+            "tools": [{"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}}]
+        });
+
+        let compact = compact_shared_req(&req, false);
+        for dropped in [
+            "messages",
+            "input",
+            "images",
+            "prompt",
+            "instructions",
+            "audio",
+        ] {
+            assert!(
+                compact.get(dropped).is_none(),
+                "{dropped} should be dropped when capture is off"
+            );
+        }
+        assert_eq!(stop_strings(&compact), stop_strings(&req));
+        assert_eq!(
+            format!(
+                "{:?}",
+                crate::serve_log::RequestShape::from_body("chat-completions", &compact, None)
+            ),
+            format!(
+                "{:?}",
+                crate::serve_log::RequestShape::from_body("chat-completions", &req, None)
+            )
+        );
+        assert_eq!(compact.get("tools"), req.get("tools"));
+        assert_eq!(compact.get("thinking"), req.get("thinking"));
+
+        // Capture-enabled boots keep the full payload intact for replay bundles.
+        let full = compact_shared_req(&req, true);
+        assert_eq!(full, req);
     }
 }

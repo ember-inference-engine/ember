@@ -196,9 +196,6 @@ pub(crate) fn reject_chat_input(conn: &mut NetConn, metrics: &mut Metrics, err: 
     }
 }
 
-/// Answer with the envelope of the wire family, optionally with a typed code.
-/// Used by the routes whose clients parse Flare's envelopes rather than ember's
-///  vocabulary; the existing OpenAI routes keep `reply_error`.
 pub(crate) fn reply_protocol_error(
     conn: &mut NetConn,
     metrics: &mut Metrics,
@@ -225,10 +222,6 @@ pub(crate) fn http_code(status: &str) -> u16 {
         .unwrap_or(500)
 }
 
-/// Refuse a generation request in the envelope its route uses. Chat keeps the
-///  body; Completions uses the same OpenAI envelope with its typed code;
-/// Messages uses the Anthropic `{"type":"error",...}` body (its `code` argument
-/// is ignored by `reply_protocol_error`).
 pub(crate) fn reply_capacity_error(
     conn: &mut NetConn,
     metrics: &mut Metrics,
@@ -258,9 +251,6 @@ pub(crate) fn reply_capacity_error(
     }
 }
 
-/// Refuse one generation request in the envelope its route uses: chat keeps the
-///  body and its typed code, and every protocol route gets the same
-/// status, message and code through [`reply_protocol_error`].
 ///
 /// The batch seams answer a row before it has a lane, so they cannot use the
 /// lane sink; this is their one refusal writer for everything that is not a
@@ -316,7 +306,7 @@ pub(crate) fn status_line(status: u16) -> &'static str {
 }
 
 /// The `x-request-id` a generation response carries. The official runtime
-/// always mints one (`helios/src/server/http.rs:39-43`); this server also
+/// always mints one; this server also
 /// echoes a client-supplied visible-ASCII id so a caller that already tagged
 /// the request keeps its correlation key. An absent or malformed header gets
 /// the same `{prefix}-ember-{token}` identity the renderers use.
@@ -342,7 +332,7 @@ pub(crate) fn generation_request_id(headers: &str, path: &str) -> String {
 }
 
 /// The methods the official router defines for one path
-/// (`helios/src/server.rs:417-425`, `server/models.rs:151-161`). `HEAD` is part
+///. `HEAD` is part
 /// of a `get` route in axum. `None` means the path is not a route here, so a
 /// request keeps its existing 404 rather than inventing a 405.
 pub(crate) fn allowed_methods(path: &str) -> Option<&'static str> {
@@ -354,7 +344,7 @@ pub(crate) fn allowed_methods(path: &str) -> Option<&'static str> {
         | "/api/chat"
         | "/api/generate" => Some("POST"),
         "/v1/responses" => Some("GET, HEAD, POST"),
-        "/v1/models" | "/health" | "/metrics" => Some("GET, HEAD"),
+        "/v1/models" | "/health" | "/metrics" | "/v1/ember/digest" => Some("GET, HEAD"),
         "/api/tags" => Some("GET, HEAD"),
         "/api/show" => Some("POST"),
         "/internal/record" | "/internal/lane" => Some("GET, HEAD"),
@@ -382,6 +372,9 @@ pub(crate) fn cors_headers(origin: &str) -> String {
 /// cannot get a grant on `/health` but silence on `/v1/models` from the same
 /// list.
 pub(crate) fn cors_origin_for<'a>(origins: &[String], headers: &'a str) -> Option<&'a str> {
+    if origins.is_empty() {
+        return None;
+    }
     let origin = header_value(headers, "origin")?;
     origins
         .iter()
@@ -427,7 +420,9 @@ pub(crate) fn write_cors_preflight(conn: &mut NetConn, origin: &str) {
 
 /// DeepSeek's Anthropic-compatible surface serves the same handlers under an
 /// extra `/anthropic` prefix, and its key probe is `GET /models` (not
-/// `/v1/models`) — those are the paths chat-demo builds from `apiOrigin`. Map
+/// `/v1/models`) — those are the paths chat-demo builds from `apiOrigin`. The
+/// hosted API's own base URL carries no `/v1` (`base_url="https://api.deepseek.com"`
+/// posts `/chat/completions`), so that spelling names the same handler too. Map
 /// them onto the one implementation so the protocol, auth, admission and
 /// response code cannot drift between two spellings.
 pub(crate) fn canonical_route(path: &str) -> &str {
@@ -435,6 +430,7 @@ pub(crate) fn canonical_route(path: &str) -> &str {
         "/anthropic/v1/messages" => "/v1/messages",
         "/anthropic/v1/messages/count_tokens" => "/v1/messages/count_tokens",
         "/models" | "/anthropic/v1/models" => "/v1/models",
+        "/chat/completions" => "/v1/chat/completions",
         _ => path,
     }
 }
@@ -491,8 +487,7 @@ pub(crate) fn percent_decode(value: &str) -> String {
 ///
 /// The reason is part of `/health`: a client that waits for `graphs_ready`
 /// needs to know whether the boot is still seeding (`Deferred`), or whether a
-/// graph will build on the request path (`Memory`, `Probe`, `Build`) or was
-/// deliberately kept lazy (`OptOut`).
+/// graph will build on the request path (`Memory`, `Probe`, `Build`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeedRefusal {
     /// The deferred tier has not run yet.
@@ -504,8 +499,6 @@ pub(crate) enum SeedRefusal {
     Probe = 2,
     /// The graph could not be instantiated.
     Build = 3,
-    /// `EMBER_NO_GRAPH_SEED` kept every catalogue graph lazy.
-    OptOut = 4,
 }
 
 impl SeedRefusal {
@@ -515,7 +508,6 @@ impl SeedRefusal {
             Self::Memory => "memory",
             Self::Probe => "probe",
             Self::Build => "build",
-            Self::OptOut => "opt-out",
         }
     }
 
@@ -524,7 +516,6 @@ impl SeedRefusal {
             1 => Self::Memory,
             2 => Self::Probe,
             3 => Self::Build,
-            4 => Self::OptOut,
             _ => Self::Deferred,
         }
     }
@@ -536,7 +527,6 @@ impl SeedRefusal {
             "memory" => Self::Memory,
             "probe" => Self::Probe,
             "build" => Self::Build,
-            "opt-out" => Self::OptOut,
             _ => Self::Deferred,
         }
     }
@@ -549,7 +539,6 @@ impl SeedRefusal {
                 SeedRefusal::Memory => 4,
                 SeedRefusal::Probe => 3,
                 SeedRefusal::Build => 2,
-                SeedRefusal::OptOut => 1,
                 SeedRefusal::Deferred => 0,
             }
         }
@@ -586,13 +575,17 @@ impl GraphsReady {
 
 /// The catalogue seed's shared status.
 ///
-/// `ready` is derived from `lazy`, never stored: a report cannot say ready
-/// while a catalogue graph is still lazy. The dispatch thread writes the counts
-/// (`Serving::seed_catalogue`), the front and the dispatch handler read them.
+/// Both counts live in one `u64` — `seeded` in the high 32 bits, `lazy` in the
+/// low 32 — so one `set` publishes one pair and one `report` reads one pair:
+/// `seeded + lazy` is always the plan total the world front compares exactly
+/// across ranks, never one pass's seeded count beside another pass's lazy
+/// count. `ready` is derived from `lazy`, never stored: a report cannot say
+/// ready while a catalogue graph is still lazy. The dispatch thread writes the
+/// counts (`Serving::seed_catalogue`), the front and the dispatch handler read
+/// them.
 #[derive(Debug)]
 pub(crate) struct GraphSeedStatus {
-    seeded: std::sync::atomic::AtomicU64,
-    lazy: std::sync::atomic::AtomicU64,
+    counts: std::sync::atomic::AtomicU64,
     reason: std::sync::atomic::AtomicU8,
 }
 
@@ -601,8 +594,7 @@ impl Default for GraphSeedStatus {
     /// cannot report ready on an uninitialised status.
     fn default() -> Self {
         Self {
-            seeded: std::sync::atomic::AtomicU64::new(0),
-            lazy: std::sync::atomic::AtomicU64::new(1),
+            counts: std::sync::atomic::AtomicU64::new(Self::pack(0, 1)),
             reason: std::sync::atomic::AtomicU8::new(SeedRefusal::Deferred as u8),
         }
     }
@@ -612,8 +604,7 @@ impl GraphSeedStatus {
     #[cfg(test)]
     pub(crate) fn complete() -> Self {
         Self {
-            seeded: std::sync::atomic::AtomicU64::new(0),
-            lazy: std::sync::atomic::AtomicU64::new(0),
+            counts: std::sync::atomic::AtomicU64::new(Self::pack(0, 0)),
             reason: std::sync::atomic::AtomicU8::new(SeedRefusal::Deferred as u8),
         }
     }
@@ -622,16 +613,32 @@ impl GraphSeedStatus {
     #[cfg(test)]
     pub(crate) fn new(total: u64) -> Self {
         Self {
-            seeded: std::sync::atomic::AtomicU64::new(0),
-            lazy: std::sync::atomic::AtomicU64::new(total),
+            counts: std::sync::atomic::AtomicU64::new(Self::pack(0, total)),
             reason: std::sync::atomic::AtomicU8::new(SeedRefusal::Deferred as u8),
         }
     }
 
+    /// Pack a catalogue pair into the one word `set` publishes. A count that
+    /// cannot fit its half is a plan bug, not a value to truncate: refuse the
+    /// pair instead of silently wrapping it into the other count.
+    fn pack(seeded: u64, lazy: u64) -> u64 {
+        const HALF: u64 = u32::MAX as u64;
+        assert!(
+            seeded <= HALF && lazy <= HALF,
+            "catalogue seed counts {seeded} seeded + {lazy} lazy do not fit two u32 halves"
+        );
+        (seeded << 32) | lazy
+    }
+
     pub(crate) fn set(&self, seeded: u64, lazy: u64, reason: SeedRefusal) {
         use std::sync::atomic::Ordering;
-        self.seeded.store(seeded, Ordering::Release);
-        self.lazy.store(lazy, Ordering::Release);
+        // One store publishes both counts. Two separate stores let a report
+        // (the rank's `/health` probe, or a world front merging it) pair this
+        // pass's seeded count with the previous pass's lazy count, changing
+        // the sum the world front treats as the plan total and aborting the
+        // whole world.
+        self.counts
+            .store(Self::pack(seeded, lazy), Ordering::Release);
         self.reason.store(reason as u8, Ordering::Release);
     }
 
@@ -641,8 +648,12 @@ impl GraphSeedStatus {
 
     pub(crate) fn report(&self) -> GraphsReady {
         use std::sync::atomic::Ordering;
-        let lazy = self.lazy.load(Ordering::Acquire);
-        let seeded = self.seeded.load(Ordering::Acquire);
+        // One load is one `set`'s pair; the reason stays a separate load
+        // because readiness is derived from `lazy` alone and the reason only
+        // annotates a still-lazy pass.
+        let counts = self.counts.load(Ordering::Acquire);
+        let seeded = counts >> 32;
+        let lazy = counts & u64::from(u32::MAX);
         let reason = self.reason();
         GraphsReady {
             ready: lazy == 0,
@@ -656,15 +667,6 @@ impl GraphSeedStatus {
 /// The reference's `/health` success body, plus this boot's Engram warm state
 /// and graph readiness.
 ///
-/// `status` and the 200 stay exactly as the reference had them: neither the
-/// warm nor the graph seed gates the 200. Readiness is instead the conjunction
-/// of `engram_warm.state` being terminal (`done`/`off`/`skipped`) and
-/// `graphs_ready`; a client that needs a first token without a first-use graph
-/// build waits for both in the 200 body instead of inferring readiness from
-/// `status`. The `settle` step of the engine comparison client is that client: it
-/// requires every `/health` signal the body publishes, so `warm done` with
-/// `graphs_ready:false` still holds the measured cells.
-///
 /// `graphs_ready` covers the catalogue seed plan only. The decode rungs are
 /// built by the decode ladder on first use (or stay lazy under its own
 /// switches), are not in that plan, and are deliberately not counted, so a
@@ -674,9 +676,10 @@ impl GraphSeedStatus {
 /// front merges the rank bodies (seeded = min, lazy = max, ready = all ready)
 /// and cannot do that from a body that drops its counts when ready. The reason
 /// is `none` on a complete pass and the worst local refusal otherwise.
-pub(crate) fn health_ok_body_with(
+pub(crate) fn health_ok_body_with_self_test(
     resident: crate::engram_resident::EngramResidentCounters,
     graphs: GraphsReady,
+    self_test: Option<&crate::serve::self_test::SelfTest>,
 ) -> String {
     serde_json::json!({
         "status": "ok",
@@ -685,8 +688,18 @@ pub(crate) fn health_ok_body_with(
         "graphs_seeded": graphs.seeded,
         "graphs_lazy": graphs.lazy,
         "graphs_lazy_reason": graphs.reason,
+        "self_test": crate::serve::self_test::health_object(self_test),
     })
     .to_string()
+}
+
+/// [`health_ok_body_with_self_test`] without a boot self-test state.
+#[cfg(test)]
+pub(crate) fn health_ok_body_with(
+    resident: crate::engram_resident::EngramResidentCounters,
+    graphs: GraphsReady,
+) -> String {
+    health_ok_body_with_self_test(resident, graphs, None)
 }
 
 /// [`health_ok_body_with`] over the process-wide warm view.
@@ -696,8 +709,16 @@ pub(crate) fn health_ok_body_with(
 /// poll front's own thread and must not walk a mapped plane's page tables.
 /// `state` is live; `resident_bytes` is as of the pass's last published
 /// sample.
-pub(crate) fn health_ok_body(graphs: GraphsReady) -> String {
-    health_ok_body_with(crate::engram_resident::published_counters(), graphs)
+/// [`health_ok_body`] with the boot's own self-test state.
+pub(crate) fn health_ok_body_self_test(
+    graphs: GraphsReady,
+    self_test: Option<&crate::serve::self_test::SelfTest>,
+) -> String {
+    health_ok_body_with_self_test(
+        crate::engram_resident::published_counters(),
+        graphs,
+        self_test,
+    )
 }
 
 /// The one summary line a catalogue tier prints.
@@ -992,36 +1013,86 @@ pub(crate) fn safe_request_message(err: &anyhow::Error) -> String {
     }
 }
 
-/// A native tool stream that cannot produce a successful terminal. It is not a
-/// generic internal error: the already-published ToolBegin/argument fragments
-/// need a named terminal frame, and the message is the parser's typed phrase.
-#[derive(Debug)]
-pub(crate) struct NativeStreamFailure(pub(crate) String);
+/// A native tool turn that must fail explicitly: a forced `tool_choice` the
+/// output did not satisfy, or a malformed frame naming a declared tool. The
+/// request was well formed and the model ran, so this is neither a client
+/// syntax error nor a server fault:
+///
+/// - a forced-choice failure answers `422` with `tool_choice_unsatisfied` or
+///   `invalid_tool_call`;
+/// - a declared malformed frame answers `500`
+///   `native_tool_frame_malformed`, the reference engine's status and the one
+///   agents retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NativeToolRefusal {
+    pub(crate) code: &'static str,
+    /// The HTTP status the client sees. A forced choice is `422`; a malformed
+    /// frame naming a declared tool is `500`, the status the reference engine
+    /// uses and the one agent clients retry.
+    pub(crate) status: u16,
+    pub(crate) message: String,
+    /// The visible completion at the seam that refused. The bundle records
+    /// this even when the caller has no token vector (a feed refusal inside a
+    /// streaming sink).
+    pub(crate) raw_completion: Option<String>,
+}
 
-impl NativeStreamFailure {
-    /// The typed failure a stop/EOS inside an emitted native call produces.
-    /// The request still completed its prefill, the client keeps its deltas and
-    /// reads a typed terminal, and the prompt boundary is a usable checkpoint
-    /// (`finish_lane_inner`). A token cap is not this failure: both finalizers
-    /// answer it with `length` and the partial call the stream published.
-    pub(crate) fn is_incomplete_tool_call(&self) -> bool {
-        self.0 == "incomplete emitted tool call"
+impl NativeToolRefusal {
+    /// A required or named choice that ended without a completed call.
+    pub(crate) fn unsatisfied() -> Self {
+        Self {
+            code: "tool_choice_unsatisfied",
+            status: 422,
+            message: "required tool choice was not satisfied: the model did not produce a \
+                      completed tool call"
+                .to_owned(),
+            raw_completion: None,
+        }
+    }
+
+    /// A forced-choice refusal, named by its phrase: a required or selected
+    /// choice that was not satisfied is `tool_choice_unsatisfied`; a call to
+    /// an undeclared name under a forced choice is `invalid_tool_call`.
+    pub(crate) fn parse(message: &str) -> Self {
+        if message.starts_with("required tool choice was not satisfied") {
+            return Self::unsatisfied();
+        }
+        let code = if message.starts_with("tool_choice selects") {
+            "tool_choice_unsatisfied"
+        } else {
+            "invalid_tool_call"
+        };
+        Self {
+            code,
+            status: 422,
+            message: format!("native tool call parse failed: {message}"),
+            raw_completion: None,
+        }
+    }
+
+    pub(crate) fn frame(message: impl Into<String>) -> Self {
+        Self {
+            code: "native_tool_frame_malformed",
+            status: 500,
+            message: format!("native tool call frame is malformed: {}", message.into()),
+            raw_completion: None,
+        }
+    }
+
+    /// The request-log class for a terminal native tool error.
+    pub(crate) fn error_class(&self) -> &'static str {
+        "native_tool_parse"
     }
 }
 
-impl std::fmt::Display for NativeStreamFailure {
+impl std::fmt::Display for NativeToolRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for NativeStreamFailure {}
+impl std::error::Error for NativeToolRefusal {}
 
-/// A lane ended at the plan's boundary because another rank lost it. It is not
-/// a generic internal error: the client's stream is about to be closed by the
-/// world, and the terminal frame must name the retirement so a truncated answer
-/// is never published as a success. owns the terminal-frame shape; this
-/// is the typed cause it carries.
 #[derive(Debug)]
 pub(crate) struct LaneRetired {
     pub(crate) slot: i64,
@@ -1037,7 +1108,7 @@ impl std::fmt::Display for LaneRetired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the request was retired at step boundary: another rank lost lane {}",
+            "the request was retired at step boundary: a rank lost lane {}",
             self.slot
         )
     }
@@ -1045,20 +1116,23 @@ impl std::fmt::Display for LaneRetired {
 
 impl std::error::Error for LaneRetired {}
 
-/// The typed device suppression carried by a failed speculative round, if any.
-///
-/// Both serving paths preserve the type: `ServingLane::commit` keeps the
-/// `RoundFault` in the anyhow chain, and the batch attaches the whole
-/// `WaveRefusal`. Searching both keeps the mapping in one place.
-pub(crate) fn suppressed_round(err: &anyhow::Error) -> Option<ember_core::mtp::RoundFault> {
-    if let Some(fault) = err.downcast_ref::<ember_core::mtp::RoundFault>() {
-        if matches!(fault, ember_core::mtp::RoundFault::Suppressed { .. }) {
-            return Some(*fault);
-        }
-    }
-    err.downcast_ref::<crate::mtp_batch::WaveRefusal>()
-        .and_then(|refusal| refusal.round_fault().copied())
-        .filter(|fault| matches!(fault, ember_core::mtp::RoundFault::Suppressed { .. }))
+/// Only these two speculative faults have a lane-level service response.
+/// Keep a device rejection distinct from a suppressed row with no error code:
+/// the former has terminal device state and must not take a width-one retry.
+fn speculative_service_refusal(
+    err: &anyhow::Error,
+) -> Option<(&'static str, ember_core::mtp::RoundFault)> {
+    use ember_core::mtp::RoundFault;
+    let fault = err.downcast_ref::<RoundFault>().or_else(|| {
+        err.downcast_ref::<crate::mtp_batch::WaveRefusal>()?
+            .round_fault()
+    })?;
+    let code = match fault {
+        RoundFault::Device { code: 6 } => "invalid_speculation",
+        RoundFault::Suppressed { .. } => "speculative_round_suppressed",
+        _ => return None,
+    };
+    Some((code, *fault))
 }
 
 /// Map a handler failure to the public status and body. A dead CUDA context is
@@ -1070,18 +1144,20 @@ pub(crate) fn error_response(err: &anyhow::Error, context_dead: bool) -> (&'stat
 
 /// The `Retry-After` a typed retryable refusal must carry.
 ///
-/// Only a plan-boundary timeout is retryable today: the world is alive, the
-/// failed wave published no partial success, and the next wave is a fresh
-/// round. One second is the admission queue's own retry scale (the 429 path
-/// uses the same value).
+/// A plan-boundary timeout, a gate timeout, a wave-scoped gate failure and a
+/// wave-scoped plan refusal are retryable: the failed wave published no
+/// partial success, and the next wave is a fresh round. One second is the
+/// admission queue's own retry scale (the 429 path uses the same value).
 pub(crate) fn retry_after_for(err: &anyhow::Error) -> Option<u64> {
+    let gate = err.downcast_ref::<ember_cuda::LaunchGateError>();
     if err
         .downcast_ref::<crate::launch_plan::PlanTimeout>()
         .is_some()
-        || matches!(
-            err.downcast_ref::<ember_cuda::LaunchGateError>(),
-            Some(ember_cuda::LaunchGateError::TimedOut { .. })
-        )
+        || matches!(gate, Some(ember_cuda::LaunchGateError::TimedOut { .. }))
+        || gate.is_some_and(ember_cuda::LaunchGateError::wave_scoped)
+        || err
+            .downcast_ref::<crate::launch_plan::StepFailure>()
+            .is_some_and(crate::launch_plan::StepFailure::wave_scoped)
     {
         Some(1)
     } else {
@@ -1140,6 +1216,25 @@ pub(crate) fn error_response_for(
                 .to_string(),
         )
     } else if err
+        .downcast_ref::<ember_cuda::LaunchGateError>()
+        .is_some_and(ember_cuda::LaunchGateError::wave_scoped)
+    {
+        // The ranks disagreed at one launch barrier before any of them
+        // launched it. Every rank fails this same wave with this same error
+        // (the body is byte-identical across ranks) and the next wave opens a
+        // fresh barrier, so the world is alive and a retry is a new wave.
+        (
+            "503 Service Unavailable",
+            protocol
+                .failure(
+                    503,
+                    "launch_gate_wave_failed",
+                    "the ranks disagreed at a launch barrier before launching it; this wave \
+                     was failed and the server keeps serving; retry the request",
+                )
+                .to_string(),
+        )
+    } else if err
         .downcast_ref::<crate::launch_plan::PlanTimeout>()
         .is_some()
     {
@@ -1157,6 +1252,21 @@ pub(crate) fn error_response_for(
                     "plan_boundary_timeout",
                     "the launch plan boundary made no progress; the wave was abandoned \
                      before it could complete; retry the request",
+                )
+                .to_string(),
+        )
+    } else if err
+        .downcast_ref::<crate::launch_plan::StepFailure>()
+        .is_some_and(crate::launch_plan::StepFailure::wave_scoped)
+    {
+        (
+            "503 Service Unavailable",
+            protocol
+                .failure(
+                    503,
+                    "plan_step_refused",
+                    "the ranks could not agree this wave's launch plan; this wave was \
+                     failed and the server keeps serving; retry the request",
                 )
                 .to_string(),
         )
@@ -1216,35 +1326,29 @@ pub(crate) fn error_response_for(
                 .failure(500, "page_tag_mismatch", mismatch)
                 .to_string(),
         )
-    } else if let Some(native) = err.downcast_ref::<NativeStreamFailure>() {
+    } else if let Some(refusal) = err.downcast_ref::<NativeToolRefusal>() {
         (
-            "500 Internal Server Error",
+            status_line(refusal.status),
             protocol
-                .failure(500, "incomplete_tool_call", native.0.as_str())
+                .failure(refusal.status, refusal.code, refusal.message.as_str())
                 .to_string(),
         )
     } else if let Some(retired) = err.downcast_ref::<LaneRetired>() {
         // The plan ended this lane because a peer lost it. Every rank that
-        // still held the lane answers with the same typed terminal, so the
-        // world front never sees one rank's error frame next to another rank's
-        // truncated success.
+        // still held the lane answers with the same typed terminal — the rank
+        // whose own failure caused the retirement included — so the world
+        // front never sees one rank's error frame next to another rank's
+        // truncated success or retirement.
         (
             "503 Service Unavailable",
             protocol
                 .failure(503, "lane_retired", retired.to_string())
                 .to_string(),
         )
-    } else if let Some(suppressed) = suppressed_round(err) {
-        // A device suppression carries no error code and advanced nothing. It
-        // is retried at width one at the round seam; when that retry is also
-        // suppressed, name the typed condition and a retryable status instead
-        // of the generic 500 and a fabricated `device error 0`.
-        let message = suppressed.to_string();
+    } else if let Some((code, fault)) = speculative_service_refusal(err) {
         (
             "503 Service Unavailable",
-            protocol
-                .failure(503, "speculative_round_suppressed", &message)
-                .to_string(),
+            protocol.failure(503, code, fault).to_string(),
         )
     } else if let Some(logprob) = err.downcast_ref::<LogprobHttpError>() {
         (
@@ -1276,6 +1380,20 @@ pub(crate) fn error_response_for(
                     http_code(grammar.status()),
                     grammar.code(),
                     grammar.message(),
+                )
+                .to_string(),
+        )
+    } else if let Some(refusal) = err.downcast_ref::<SamplingRefusal>() {
+        // A request refusal raised after admission (the one-request path's
+        // `SINGLE_PATH_REFUSAL`) is still the client's request error, never
+        // the generic 500.
+        (
+            refusal.status(),
+            protocol
+                .failure(
+                    http_code(refusal.status()),
+                    refusal.code(),
+                    refusal.message(),
                 )
                 .to_string(),
         )
@@ -1317,38 +1435,51 @@ pub(crate) fn require_declared_window(contract: bool, declared: u64) -> Result<(
     Ok(())
 }
 
+/// Borrowed counterpart of [`decode_graph_for`] avoiding a `String` allocation
+/// when the caller only inspects the graph name.
+pub(crate) fn decode_graph_name_for(
+    model: &ember_core::ModelContract,
+    lanes: usize,
+) -> Option<&str> {
+    let mut best: Option<(usize, &str)> = None;
+    let mut has_numeric = false;
+    let mut first_decode: Option<&str> = None;
+    for g in &model.graphs {
+        let Some(rest) = g.name.strip_prefix("decode") else {
+            continue;
+        };
+        if first_decode.is_none() {
+            first_decode = Some(g.name.as_str());
+        }
+        if let Ok(n) = rest.parse::<usize>() {
+            has_numeric = true;
+            if n >= lanes
+                && best.is_none_or(|(best_n, best_name)| (n, g.name.as_str()) < (best_n, best_name))
+            {
+                best = Some((n, g.name.as_str()));
+            }
+        }
+    }
+    if let Some((_, name)) = best {
+        return Some(name);
+    }
+    // Numeric graphs exist but none covers this wave: refuse rather than stage
+    // more rows into a narrower graph (the P0 uncomputed-lane corruption).
+    if has_numeric {
+        return None;
+    }
+    // A package may name its decode walk `decode`, `decode_step`, ...; the old
+    // code took the first such name. Keep that fallback only when no numeric
+    // `decodeN` exists, because its width is not knowable from the name.
+    first_decode
+}
+
 /// The package's decode graph for a lane count: the smallest declared `decodeN`
 /// with `N >= lanes`, else the largest. `decode1` bakes one lane, so a batch run
 /// through it leaves every later lane uncomputed (a lane repeating its first
 /// token, P0 batch corruption).
 pub(crate) fn decode_graph_for(model: &ember_core::ModelContract, lanes: usize) -> Option<String> {
-    let mut graphs: Vec<(usize, String)> = model
-        .graphs
-        .iter()
-        .filter_map(|g| {
-            g.name
-                .strip_prefix("decode")
-                .and_then(|n| n.parse::<usize>().ok())
-                .map(|n| (n, g.name.clone()))
-        })
-        .collect();
-    graphs.sort();
-    if let Some((_, name)) = graphs.iter().find(|(n, _)| *n >= lanes) {
-        return Some(name.clone());
-    }
-    // Numeric graphs exist but none covers this wave: refuse rather than stage
-    // more rows into a narrower graph (the P0 uncomputed-lane corruption).
-    if !graphs.is_empty() {
-        return None;
-    }
-    // A package may name its decode walk `decode`, `decode_step`,...; the old
-    // code took the first such name. Keep that fallback only when no numeric
-    // `decodeN` exists, because its width is not knowable from the name.
-    model
-        .graphs
-        .iter()
-        .find(|g| g.name.starts_with("decode"))
-        .map(|g| g.name.clone())
+    decode_graph_name_for(model, lanes).map(str::to_owned)
 }
 
 /// The widest numeric decode graph the package declares, or None when its decode

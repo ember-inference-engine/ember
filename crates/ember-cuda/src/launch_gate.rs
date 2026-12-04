@@ -1,0 +1,2061 @@
+//! The lockstep launch gate every rank of a same-process world waits on before
+//! each graph launch.
+
+use crate::{BatchFingerprint, SpinBudget, FNV1A_OFFSET, FNV1A_PRIME};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Two-stage bounded adaptive spin before parking on the condvar, shaped by
+/// the gate's [`SpinBudget`] (`EMBER_BARRIER_TIGHT_US` / `EMBER_BARRIER_SPIN_US`,
+/// 25 µs / 200 µs by default):
+/// 1. Tight `spin_loop` up to `spin.tight` catches lockstep arrivals on
+///    dedicated TP cores in nanoseconds with zero syscalls.
+/// 2. Cooperative `yield_now` up to `spin.total` avoids burning CPU on
+///    oversubscribed cores while still re-syncing after a brief preemption
+///    (~60-120 us condvar wake tail) instead of falling into a sustained
+///    futex-convoy loop.
+///
+/// The tight phase reads the clock once every `SPIN_CHECK_STRIDE` iterations.
+const SPIN_CHECK_STRIDE: u32 = 32;
+const GATE_FLAG_ABORTED: u64 = 1 << 0;
+const GATE_FLAG_FAILED: u64 = 1 << 1;
+const GATE_GEN_SHIFT: u32 = 2;
+
+/// Process-unique monotonic identifier for [`LaunchGate`] instances so a
+/// rank-local [`MailboxSmCache`] cannot alias across gate lifetimes.
+static NEXT_LAUNCH_GATE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Cache-line padded per-rank launch-gate wait split in nanoseconds, preventing
+/// false sharing across concurrent TP ranks exiting the same barrier.
+#[repr(align(64))]
+struct PaddedSplitNs {
+    wait: AtomicU64,
+    wake: AtomicU64,
+    /// How many times this rank fell through to the condvar (vote and
+    /// copy fence). Spin-only waits never count.
+    parks: AtomicU64,
+}
+
+/// Lock-free wake state published under `LaunchGate::state` mutex so spinning
+/// peers observe clean releases without re-acquiring the mutex or waking via
+/// futex.
+#[repr(align(64))]
+struct GateFastState {
+    /// Packed `(generation << 2) | (FAILED ? 2 : 0) | (ABORTED ? 1 : 0)`.
+    word: AtomicU64,
+    /// Nanoseconds since `LaunchGate::origin` when the previous generation
+    /// released cleanly. Immutable until every rank exits that generation.
+    released_at_ns: AtomicU64,
+    /// `released_peer` for the previous cleanly released generation.
+    released_peer: AtomicBool,
+    /// Monotonic epoch incremented on each completed `copy_barrier`.
+    copy_epoch: AtomicU64,
+}
+
+/// What one gated launch is: the wave (or single-request) generation, the
+/// graph, and this rank's lifetime ordinal of gate entries.
+///
+/// The gate used to compare only [`BatchFingerprint`], which names the lane
+/// count and the decode groups. Two ranks that arrived with *different work*
+/// under the same lane count therefore released each other: a rank that made
+/// one extra maintenance launch (a session-cache snapshot) paired it with a
+/// peer's decode launch, the peers then blocked in a collective for a rank
+/// that had already moved on, and the lone rank parked at the next barrier
+/// until the deadline. The identity is compared on entry, so the barrier where
+/// the two ranks disagree fails typed and at once and names both launches.
+///
+/// `ordinal` is a lifetime counter of every entry, votes included: a rank that
+/// skips or adds one entry shifts every later ordinal, so the first barrier the
+/// divergent ranks share is the one that refuses them. The ordinal is
+/// deliberately not per-wave; a divergence in one wave must not cancel out in
+/// the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchIdentity {
+    generation: u64,
+    ordinal: u64,
+    graph: GraphLabel,
+}
+
+/// The longest graph name the identity keeps for the error message. Equality
+/// uses the digest, so a longer name still compares exactly; only the printed
+/// copy is truncated.
+const GRAPH_DISPLAY_BYTES: usize = 32;
+
+/// A graph name reduced to a digest for equality and a bounded copy for the
+/// message, so building an identity allocates nothing on the launch path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GraphLabel {
+    digest: u64,
+    bytes: [u8; GRAPH_DISPLAY_BYTES],
+    len: u8,
+}
+
+impl LaunchIdentity {
+    /// The launch `graph` of wave/request `generation` at this rank's `ordinal`
+    /// gate entry.
+    pub fn new(generation: u64, ordinal: u64, graph: &str) -> Self {
+        Self {
+            generation,
+            ordinal,
+            graph: GraphLabel::new(graph),
+        }
+    }
+
+    /// The wave or single-request generation this launch belongs to.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// This rank's lifetime count of gate entries, votes included.
+    pub fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
+
+    /// The graph name this entry names, truncated for display.
+    fn graph(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.graph.bytes[..self.graph.len as usize])
+    }
+}
+
+impl GraphLabel {
+    fn new(graph: &str) -> Self {
+        let bytes = graph.as_bytes();
+        let len = bytes.len().min(GRAPH_DISPLAY_BYTES);
+        let mut copy = [0u8; GRAPH_DISPLAY_BYTES];
+        copy[..len].copy_from_slice(&bytes[..len]);
+        Self {
+            digest: fnv1a_name(bytes),
+            bytes: copy,
+            len: len as u8,
+        }
+    }
+}
+
+/// FNV-1a over a graph name, the same fixed function the group digest uses.
+fn fnv1a_name(name: &[u8]) -> u64 {
+    let mut hash = FNV1A_OFFSET;
+    for byte in name {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+impl std::fmt::Display for LaunchIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "wave {} entry {} '{}'",
+            self.generation,
+            self.ordinal,
+            self.graph()
+        )
+    }
+}
+
+/// A typed launch-gate failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchGateError {
+    /// The gate was failed explicitly; every current and future wait returns
+    /// this reason.
+    Aborted(String),
+    /// A wait exceeded its deadline and poisoned the gate. `states` is what
+    /// each rank of the world last entered, so the one occurrence is
+    /// self-explaining: it names the launch the waiting rank sits at and the
+    /// launch every silent rank was last seen at.
+    TimedOut {
+        waiting: usize,
+        degree: usize,
+        timeout: Duration,
+        /// The rank whose wait expired.
+        rank: usize,
+        /// The launch that rank is waiting at.
+        at: LaunchIdentity,
+        /// Every rank's last entered launch, indexed by rank.
+        states: Vec<(usize, Option<LaunchIdentity>)>,
+    },
+    /// Two ranks arrived for the same generation with different batch shapes.
+    /// Every rank of the generation returns it; it fails only that generation
+    /// ([`LaunchGateError::wave_scoped`]).
+    ShapeMismatch {
+        expected: BatchFingerprint,
+        actual: BatchFingerprint,
+        generation: u64,
+    },
+    /// A rank arrived at a barrier holding a different launch than the rank
+    /// already waiting there: a different wave/request generation, a different
+    /// graph, or a different ordinal (one rank skipped or added an entry).
+    /// Every rank of the generation returns it. Only a different graph at the
+    /// same wave and ordinal fails just that generation; a different wave or
+    /// ordinal poisons the gate.
+    IdentityMismatch {
+        /// The rank that arrived with `actual`.
+        rank: usize,
+        /// The launch the barrier already holds.
+        expected: LaunchIdentity,
+        /// The launch `rank` arrived with.
+        actual: LaunchIdentity,
+    },
+}
+
+impl std::fmt::Display for LaunchGateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Aborted(reason) => write!(f, "launch gate aborted: {reason}"),
+            Self::TimedOut {
+                waiting,
+                degree,
+                timeout,
+                rank,
+                at,
+                states,
+            } => {
+                write!(
+                    f,
+                    "launch gate timed out after {timeout:?}: only {waiting} of {degree} ranks \
+                     reached the launch barrier; rank {rank} waiting at {at}; rank states:"
+                )?;
+                for (other, state) in states {
+                    match state {
+                        Some(identity) => write!(f, " rank {other} at {identity}")?,
+                        None => write!(f, " rank {other} has not entered the gate")?,
+                    }
+                    if *other == *rank {
+                        write!(f, " (waiting)")?;
+                    }
+                    if *other + 1 < states.len() {
+                        write!(f, ";")?;
+                    }
+                }
+                Ok(())
+            }
+            Self::ShapeMismatch {
+                expected,
+                actual,
+                generation,
+            } => write!(
+                f,
+                "launch gate shape mismatch in generation {generation}: expected {expected}, \
+                 actual {actual}"
+            ),
+            Self::IdentityMismatch {
+                rank,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "launch gate identity mismatch: rank {rank} arrived at {actual} while the \
+                 barrier already holds {expected}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LaunchGateError {}
+
+impl LaunchGateError {
+    /// Whether this failure fails only the wave whose entry it names.
+    ///
+    /// A shape mismatch, and an identity mismatch at the same wave and ordinal
+    /// (only the graph differs), are found at the barrier before any rank is
+    /// released from it. Every rank made the same entries up to this one, none
+    /// launched this one, and the gate keeps the generation open until every
+    /// rank has taken the same failed entry, so every rank's ordinal stays
+    /// aligned and the next wave opens a fresh generation. The world may fail
+    /// that wave alone.
+    ///
+    /// A timeout, an abort, and an identity whose wave or ordinal differs (the
+    /// ranks' entry histories have already diverged) stay terminal.
+    pub fn wave_scoped(&self) -> bool {
+        match self {
+            Self::ShapeMismatch { .. } => true,
+            Self::IdentityMismatch {
+                expected, actual, ..
+            } => expected.generation == actual.generation && expected.ordinal == actual.ordinal,
+            Self::Aborted(_) | Self::TimedOut { .. } => false,
+        }
+    }
+}
+
+/// A bounded, reusable lockstep gate for graph launches.
+///
+/// Every rank in a same-process world waits here immediately before
+/// `cuGraphLaunch`. The gate releases when all `degree` ranks have arrived, so a
+/// rank cannot launch its graph while a peer is still staging an earlier one.
+/// It is reusable: one wait per launch generation, in order.
+///
+/// Every entry carries a [`LaunchIdentity`] (wave/request generation, graph,
+/// lifetime ordinal) and a [`BatchFingerprint`] (lane count, decode groups).
+/// The first arrival records both; a later arrival with a different *identity*
+/// fails the generation with a typed `IdentityMismatch`, and one with the same
+/// identity but a different *shape* fails it with `ShapeMismatch`. Either way
+/// the already-waiting ranks wake at once and the error names both arrivals,
+/// instead of pairing unlike launches and parking the world until the deadline.
+///
+/// A wave-scoped failure ([`LaunchGateError::wave_scoped`]) fails only its
+/// generation: every rank takes the failed entry once and returns the same
+/// error, and the last one to take it skips the generation, so the next wave
+/// opens a fresh barrier. A rank that took the entry and comes back before its
+/// peers did waits for the generation to close. A rank that arrives at a
+/// failed generation with a different wave or ordinal poisons the gate.
+/// Every other failure poisons the gate for good.
+///
+/// `abort` wakes every waiter with an error, so a rank that fails while its
+/// peers wait produces a typed refusal on every rank instead of a hang. A wait
+/// also has a deadline; exceeding it is an error, never a silent release. The
+/// deadline is a boot setting ([`LaunchGate::new`]) so a serving boot can use
+/// tens of seconds instead of the old hard-coded 600.
+///
+/// A timeout **poisons** the gate: the waiting count is decremented and the gate
+/// records the timeout as its abort cause, so every later wait returns an error
+/// and a partially filled barrier can never be completed by a later rank.
+/// Without that, one timed-out waiter followed by a single arriving rank would
+/// satisfy `waiting >= degree` and release a world that never met. The timeout
+/// error also carries every rank's last entered launch, so one occurrence names
+/// where each rank was instead of only how many arrived.
+pub struct LaunchGate {
+    id: u64,
+    degree: usize,
+    /// The deadline a plain [`LaunchGate::wait`] uses.
+    timeout: Duration,
+    pub(crate) copy_timeout: Duration,
+    on_copy_fault: Option<fn(&str)>,
+    origin: Instant,
+    /// The spin before a vote or copy fence parks.
+    spin: SpinBudget,
+    /// Each rank's last released wait split in ns, `(entry -> release,
+    /// release -> this rank's wake)`. Cache-line padded and stored lock-free
+    /// so `last_wait_ns` and concurrent peer exits never share a cache line.
+    split_ns: Box<[PaddedSplitNs]>,
+    fast: GateFastState,
+    state: Mutex<GateState>,
+    cv: Condvar,
+    // A mailbox can arm before a sibling builds its graph. Only a complete
+    // peer-free census permits an upload that depends on this graph running.
+    copy_catalog: Mutex<HashMap<String, Vec<Option<bool>>>>,
+    copy_catalog_version: AtomicU64,
+    copy_fault: AtomicBool,
+}
+
+/// Rank-local lock-free cache of [`LaunchGate::mailbox_needs_sm`] keyed by
+/// `(gate_id, copy_catalog_version)`.
+///
+/// The copy-graph census only changes when a rank registers a graph at boot or
+/// lazy build (`note_copy_graph`), whereas `prepare_mailbox_copy` runs on every
+/// Engram launch. Checking one `Acquire` version load and a single-entry hot
+/// graph slot avoids locking `LaunchGate::copy_catalog` on steady decode rounds
+/// while immediately observing every catalog update.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[derive(Default)]
+pub struct MailboxSmCache {
+    gate_id: u64,
+    version: u64,
+    last_graph: Option<String>,
+    last_needs_sm: bool,
+    entries: HashMap<String, bool>,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl MailboxSmCache {
+    pub fn needs_sm(&mut self, gate: &LaunchGate, graph: &str) -> bool {
+        let gate_id = gate.id();
+        let version = gate.copy_catalog_version();
+        if self.gate_id == gate_id && self.version == version {
+            if self.last_graph.as_deref() == Some(graph) {
+                return self.last_needs_sm;
+            }
+            if let Some(&needs_sm) = self.entries.get(graph) {
+                self.set_last(graph, needs_sm);
+                return needs_sm;
+            }
+        } else {
+            self.gate_id = gate_id;
+            self.entries.clear();
+            self.last_graph = None;
+        }
+        let (snap_version, needs_sm) = gate.mailbox_needs_sm_versioned(graph);
+        if snap_version != self.version {
+            self.entries.clear();
+            self.last_graph = None;
+            self.version = snap_version;
+        }
+        self.entries.insert(graph.to_owned(), needs_sm);
+        self.set_last(graph, needs_sm);
+        needs_sm
+    }
+
+    fn set_last(&mut self, graph: &str, needs_sm: bool) {
+        match &mut self.last_graph {
+            Some(buf) => {
+                buf.clear();
+                buf.push_str(graph);
+            }
+            None => self.last_graph = Some(graph.to_owned()),
+        }
+        self.last_needs_sm = needs_sm;
+    }
+}
+
+/// What the first arrival of the current generation recorded.
+#[derive(Clone, Copy)]
+struct Arrival {
+    identity: LaunchIdentity,
+    shape: BatchFingerprint,
+}
+
+struct GateState {
+    generation: u64,
+    waiting: usize,
+    parked_waiters: usize,
+    aborted: Option<LaunchGateError>,
+    /// The current generation's wave-scoped failure, open until every rank has
+    /// taken it.
+    failed: Option<FailedGeneration>,
+    arrival: Option<Arrival>,
+    peer_arrived: bool,
+    released_peer: bool,
+    copy_waiting: usize,
+    copy_parked: usize,
+    copy_epoch: u64,
+    /// Each rank's last entered launch. Kept across generations so a timeout
+    /// can name where every rank of the world is, not only how many arrived.
+    at: Vec<Option<LaunchIdentity>>,
+    /// When the last arriver released the previous generation. A waiter of
+    /// that generation reads it before any later release: the next
+    /// generation needs this waiter's own arrival.
+    released_at: Option<Instant>,
+}
+
+/// The current generation, failed before any rank was released from it. It
+/// is always the current generation: the gate cannot advance until every rank
+/// has taken it.
+struct FailedGeneration {
+    error: LaunchGateError,
+    /// The entry the barrier held: every rank must take the failed entry at
+    /// this wave and ordinal.
+    at: LaunchIdentity,
+    /// The ranks that took the failed entry so far.
+    consumed: Vec<bool>,
+}
+
+impl LaunchGate {
+    /// A gate for `degree` ranks whose plain waits expire after `timeout`.
+    pub fn new(degree: usize, timeout: Duration) -> Arc<Self> {
+        Self::with_copy_policy(degree, timeout, Duration::from_secs(30), None)
+    }
+
+    /// A serving world supplies its device-progress bound and fault-stop hook.
+    /// Neither a slow device nor its cleanup is bounded by a rank-arrival timer.
+    pub fn with_copy_policy(
+        degree: usize,
+        timeout: Duration,
+        copy_timeout: Duration,
+        on_copy_fault: Option<fn(&str)>,
+    ) -> Arc<Self> {
+        Self::with_spin(
+            degree,
+            timeout,
+            copy_timeout,
+            on_copy_fault,
+            SpinBudget::barrier(),
+        )
+    }
+
+    /// [`Self::with_copy_policy`] with an explicit spin budget instead of the
+    /// process's `EMBER_BARRIER_*` switches.
+    pub fn with_spin(
+        degree: usize,
+        timeout: Duration,
+        copy_timeout: Duration,
+        on_copy_fault: Option<fn(&str)>,
+        spin: SpinBudget,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id: NEXT_LAUNCH_GATE_ID.fetch_add(1, Ordering::Relaxed),
+            degree,
+            timeout,
+            copy_timeout,
+            on_copy_fault,
+            origin: Instant::now(),
+            spin,
+            split_ns: (0..degree)
+                .map(|_| PaddedSplitNs {
+                    wait: AtomicU64::new(0),
+                    wake: AtomicU64::new(0),
+                    parks: AtomicU64::new(0),
+                })
+                .collect(),
+            fast: GateFastState {
+                word: AtomicU64::new(0),
+                released_at_ns: AtomicU64::new(0),
+                released_peer: AtomicBool::new(false),
+                copy_epoch: AtomicU64::new(0),
+            },
+            copy_catalog: Mutex::new(HashMap::new()),
+            copy_catalog_version: AtomicU64::new(0),
+            copy_fault: AtomicBool::new(false),
+            state: Mutex::new(GateState {
+                generation: 0,
+                waiting: 0,
+                parked_waiters: 0,
+                aborted: None,
+                failed: None,
+                arrival: None,
+                peer_arrived: false,
+                released_peer: false,
+                copy_waiting: 0,
+                copy_parked: 0,
+                copy_epoch: 0,
+                at: vec![None; degree],
+                released_at: None,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Publish `(generation, failed, aborted)` atomically while holding
+    /// `self.state`.
+    #[inline]
+    fn publish_fast(&self, state: &GateState) {
+        let mut flags = 0u64;
+        if state.aborted.is_some() {
+            flags |= GATE_FLAG_ABORTED;
+        }
+        if state.failed.is_some() {
+            flags |= GATE_FLAG_FAILED;
+        }
+        self.fast.word.store(
+            (state.generation << GATE_GEN_SHIFT) | flags,
+            Ordering::Release,
+        );
+    }
+
+    /// The deadline a plain [`wait`](Self::wait) uses.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// `rank`'s last released gate wait, `(to the last arrival, from that
+    /// arrival to this rank's wake)`, in nanoseconds. A failed or aborted
+    /// entry leaves the previous value; an out-of-range rank reads `(0, 0)`.
+    pub fn last_wait_ns(&self, rank: usize) -> (u64, u64) {
+        self.split_ns
+            .get(rank)
+            .map(|slot| {
+                (
+                    slot.wait.load(Ordering::Relaxed),
+                    slot.wake.load(Ordering::Relaxed),
+                )
+            })
+            .unwrap_or((0, 0))
+    }
+
+    /// Process-unique identifier of this gate instance.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Monotonic version incremented whenever `note_copy_graph` changes the
+    /// copy-graph census.
+    pub fn copy_catalog_version(&self) -> u64 {
+        self.copy_catalog_version.load(Ordering::Acquire)
+    }
+
+    /// How many times `rank` has parked on the gate's condvar (vote and copy
+    /// fence) since the gate was built; an out-of-range rank reads 0.
+    pub fn parks(&self, rank: usize) -> u64 {
+        self.split_ns
+            .get(rank)
+            .map_or(0, |slot| slot.parks.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn note_park(&self, rank: usize) {
+        if let Some(slot) = self.split_ns.get(rank) {
+            slot.parks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn note_copy_graph(&self, rank: usize, graph: &str, peer: bool) {
+        let mut catalog = self.copy_catalog.lock().unwrap_or_else(|e| e.into_inner());
+        let ranks = catalog
+            .entry(graph.to_owned())
+            .or_insert_with(|| vec![None; self.degree]);
+        let next = Some(peer || ranks[rank] == Some(true));
+        if ranks[rank] != next {
+            ranks[rank] = next;
+            self.copy_catalog_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn mailbox_needs_sm(&self, graph: &str) -> bool {
+        self.copy_catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(graph)
+            .is_none_or(|ranks| ranks.iter().any(|r| *r != Some(false)))
+    }
+
+    /// Snapshot `(copy_catalog_version, mailbox_needs_sm(graph))` under the
+    /// same lock so a rank-local [`MailboxSmCache`] cannot pair an older
+    /// verdict with a newer version.
+    pub fn mailbox_needs_sm_versioned(&self, graph: &str) -> (u64, bool) {
+        let catalog = self.copy_catalog.lock().unwrap_or_else(|e| e.into_inner());
+        let version = self.copy_catalog_version.load(Ordering::Acquire);
+        let needs_sm = catalog
+            .get(graph)
+            .is_none_or(|ranks| ranks.iter().any(|r| *r != Some(false)));
+        (version, needs_sm)
+    }
+
+    pub fn copy_faulted(&self) -> bool {
+        self.copy_fault.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn fail_copy(&self, cause: String) {
+        // The callback can abort this world. Never hold the gate lock across
+        // it; arm the process stop before waking a peer into launch cleanup.
+        if let Some(stop) = self.on_copy_fault {
+            stop(&cause);
+        }
+        self.copy_fault.store(true, Ordering::Release);
+        self.abort(cause);
+    }
+
+    /// OR the exec flags: source and destination ranks need not have symmetric
+    /// binds. Each rank owns its CUDA submission thread. No rank submits until
+    /// all prior DMA has finished; none resumes host transfers until all graphs
+    /// finish. No mutex is held across a collective or a device wait.
+    pub fn launch<T>(
+        &self,
+        rank: usize,
+        id: LaunchIdentity,
+        shape: BatchFingerprint,
+        peer: bool,
+        drain_copies: impl FnOnce() -> anyhow::Result<()>,
+        submit: impl FnOnce() -> anyhow::Result<T>,
+        drain_graph: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<T> {
+        if !self.vote(rank, id, shape, self.timeout, peer)? {
+            return submit();
+        }
+        let result: anyhow::Result<T> = (|| {
+            drain_copies()?;
+            self.copy_barrier(rank, id, false)?;
+            let value = submit()?;
+            drain_graph()?;
+            self.copy_barrier(rank, id, true)?;
+            Ok(value)
+        })();
+        if let Err(e) = &result {
+            if matches!(e.downcast_ref(), Some(LaunchGateError::TimedOut { .. })) {
+                // Pre-submit rendezvous: no graph was released. Keep the
+                // typed launch timeout; any rank with unretired DMA requests
+                // its own fault stop from the stream drain.
+                self.copy_fault.store(true, Ordering::Release);
+            } else {
+                self.fail_copy(format!("rank {rank} peer-copy epoch {id}: {e}"));
+            }
+        }
+        result
+    }
+
+    // These two internal rendezvous are not model launches. Keep them out of
+    // the public generation count, identity and host-arrival timing. A fast
+    // rank cannot advance the epoch twice without the slow rank's next arrival.
+    fn copy_barrier(&self, rank: usize, id: LaunchIdentity, submitted: bool) -> anyhow::Result<()> {
+        let entered = Instant::now();
+        let deadline = entered + self.copy_timeout;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
+        if let Some(error) = &state.aborted {
+            return Err(error.clone().into());
+        }
+        let epoch = state.copy_epoch;
+        state.copy_waiting += 1;
+        if state.copy_waiting == self.degree {
+            state.copy_waiting = 0;
+            state.copy_epoch += 1;
+            self.fast
+                .copy_epoch
+                .store(state.copy_epoch, Ordering::Release);
+            let wake_cv = state.copy_parked > 0;
+            drop(state);
+            if wake_cv {
+                self.cv.notify_all();
+            }
+            return Ok(());
+        }
+        if !self.copy_timeout.is_zero() && !self.spin.is_zero() {
+            drop(state);
+            let tight_until = (entered + self.spin.tight).min(deadline);
+            let spin_until = (entered + self.spin.total).min(deadline);
+            let mut iter = 0u32;
+            let mut yielding = false;
+            loop {
+                if self.fast.copy_epoch.load(Ordering::Acquire) != epoch {
+                    if (self.fast.word.load(Ordering::Acquire) & GATE_FLAG_ABORTED) != 0 {
+                        break;
+                    }
+                    return Ok(());
+                }
+                if (self.fast.word.load(Ordering::Acquire) & GATE_FLAG_ABORTED) != 0 {
+                    break;
+                }
+                if yielding {
+                    if Instant::now() >= spin_until {
+                        break;
+                    }
+                    std::thread::yield_now();
+                } else {
+                    iter = iter.wrapping_add(1);
+                    if (iter & (SPIN_CHECK_STRIDE - 1)) == 0 {
+                        let now = Instant::now();
+                        if now >= spin_until {
+                            break;
+                        }
+                        if now >= tight_until {
+                            yielding = true;
+                            std::thread::yield_now();
+                            continue;
+                        }
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+            state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
+        }
+        if let Some(error) = &state.aborted {
+            return Err(error.clone().into());
+        }
+        if state.copy_epoch != epoch {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            state.copy_parked += 1;
+            self.note_park(rank);
+            let (mut next, _) = self
+                .cv
+                .wait_timeout_while(state, remaining, |s| {
+                    s.copy_epoch == epoch && s.aborted.is_none()
+                })
+                .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
+            next.copy_parked -= 1;
+            state = next;
+        }
+        if let Some(error) = &state.aborted {
+            return Err(error.clone().into());
+        }
+        if state.copy_epoch == epoch {
+            let error = if submitted {
+                LaunchGateError::Aborted(format!(
+                    "unproven device completion at peer-copy fence {id}"
+                ))
+            } else {
+                LaunchGateError::TimedOut {
+                    waiting: state.copy_waiting,
+                    degree: self.degree,
+                    timeout: self.copy_timeout,
+                    rank,
+                    at: id,
+                    states: state.at.iter().copied().enumerate().collect(),
+                }
+            };
+            state.aborted = Some(error.clone());
+            self.publish_fast(&state);
+            self.cv.notify_all();
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Wait for every rank at this launch with the gate's configured deadline.
+    pub fn wait(
+        &self,
+        rank: usize,
+        identity: LaunchIdentity,
+        shape: BatchFingerprint,
+    ) -> anyhow::Result<()> {
+        self.wait_within(rank, identity, shape, self.timeout)
+    }
+
+    /// Wait for every rank at this launch, expiring after `timeout`.
+    ///
+    /// The first arrival records `identity` and `shape` for the generation. A
+    /// later arrival with a different identity fails the generation with
+    /// `IdentityMismatch`; one with the same identity and a different shape
+    /// fails it with `ShapeMismatch`. Both return immediately: the
+    /// already-waiting ranks wake and return the same typed error instead of
+    /// waiting out the deadline, and a rank that arrives at the failed
+    /// generation later returns it too.
+    pub fn wait_within(
+        &self,
+        rank: usize,
+        identity: LaunchIdentity,
+        shape: BatchFingerprint,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        self.vote(rank, identity, shape, timeout, false).map(|_| ())
+    }
+
+    fn vote(
+        &self,
+        rank: usize,
+        identity: LaunchIdentity,
+        shape: BatchFingerprint,
+        timeout: Duration,
+        peer: bool,
+    ) -> anyhow::Result<bool> {
+        let entered = std::time::Instant::now();
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
+        if rank >= self.degree {
+            anyhow::bail!(
+                "rank {rank} entered the launch gate of a {} rank world",
+                self.degree
+            );
+        }
+        let deadline = entered + timeout;
+        // A rank that already took a failed generation's entry and comes back
+        // before every peer took theirs waits for the generation to close: it
+        // must not open the next generation while a peer can still arrive at
+        // the failed one.
+        loop {
+            if let Some(error) = &state.aborted {
+                return Err(error.clone().into());
+            }
+            if !state
+                .failed
+                .as_ref()
+                .is_some_and(|failed| failed.consumed[rank])
+            {
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(self
+                    .poison_timeout(&mut state, rank, identity, timeout, false)
+                    .into());
+            }
+            #[cfg(test)]
+            crate::wait_observer::parking();
+            state.parked_waiters += 1;
+            self.note_park(rank);
+            state = self
+                .cv
+                .wait_timeout(state, deadline - now)
+                .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?
+                .0;
+            state.parked_waiters -= 1;
+        }
+        state.at[rank] = Some(identity);
+        if let Some(error) = self.take_failed(&mut state, rank, identity) {
+            return Err(error.into());
+        }
+        match state.arrival {
+            Some(arrival) if arrival.identity != identity => {
+                let error = LaunchGateError::IdentityMismatch {
+                    rank,
+                    expected: arrival.identity,
+                    actual: identity,
+                };
+                return Err(self
+                    .fail_generation(&mut state, rank, arrival.identity, error)
+                    .into());
+            }
+            Some(arrival) if arrival.shape != shape => {
+                let error = LaunchGateError::ShapeMismatch {
+                    expected: arrival.shape,
+                    actual: shape,
+                    generation: state.generation,
+                };
+                return Err(self
+                    .fail_generation(&mut state, rank, arrival.identity, error)
+                    .into());
+            }
+            Some(_) => {}
+            None => {
+                state.arrival = Some(Arrival { identity, shape });
+            }
+        }
+        let generation = state.generation;
+        state.peer_arrived |= peer;
+        state.waiting += 1;
+        if state.waiting >= self.degree {
+            state.waiting = 0;
+            state.generation += 1;
+            state.arrival = None;
+            state.released_peer = std::mem::take(&mut state.peer_arrived);
+            let released = Instant::now();
+            state.released_at = Some(released);
+            self.fast.released_at_ns.store(
+                nanos(released.saturating_duration_since(self.origin)),
+                Ordering::Relaxed,
+            );
+            self.fast
+                .released_peer
+                .store(state.released_peer, Ordering::Relaxed);
+            self.publish_fast(&state);
+            let wake_cv = state.parked_waiters > 0;
+            let released_peer = state.released_peer;
+            drop(state);
+            if wake_cv {
+                self.cv.notify_all();
+            }
+            self.split_ns[rank].wait.store(
+                nanos(released.saturating_duration_since(entered)),
+                Ordering::Relaxed,
+            );
+            self.split_ns[rank].wake.store(0, Ordering::Relaxed);
+            return Ok(released_peer);
+        }
+        if !timeout.is_zero() && !self.spin.is_zero() {
+            drop(state);
+            let tight_until = (entered + self.spin.tight).min(deadline);
+            let spin_until = (entered + self.spin.total).min(deadline);
+            let mut iter = 0u32;
+            let mut yielding = false;
+            loop {
+                let word = self.fast.word.load(Ordering::Acquire);
+                if (word & GATE_FLAG_ABORTED) != 0 {
+                    break;
+                }
+                if (word >> GATE_GEN_SHIFT) != generation {
+                    // Generation `generation` released cleanly; `released_at_ns`
+                    // and `released_peer` stay immutable until this rank exits
+                    // and re-enters the next generation.
+                    let now = Instant::now();
+                    let entered_ns = nanos(entered.saturating_duration_since(self.origin));
+                    let now_ns = nanos(now.saturating_duration_since(self.origin));
+                    let rel_ns = self.fast.released_at_ns.load(Ordering::Relaxed);
+                    let released_peer = self.fast.released_peer.load(Ordering::Relaxed);
+                    self.split_ns[rank]
+                        .wait
+                        .store(rel_ns.saturating_sub(entered_ns), Ordering::Relaxed);
+                    self.split_ns[rank]
+                        .wake
+                        .store(now_ns.saturating_sub(rel_ns), Ordering::Relaxed);
+                    return Ok(released_peer);
+                }
+                if (word & GATE_FLAG_FAILED) != 0 {
+                    break;
+                }
+                if yielding {
+                    if Instant::now() >= spin_until {
+                        break;
+                    }
+                    std::thread::yield_now();
+                } else {
+                    iter = iter.wrapping_add(1);
+                    if (iter & (SPIN_CHECK_STRIDE - 1)) == 0 {
+                        let now = Instant::now();
+                        if now >= spin_until {
+                            break;
+                        }
+                        if now >= tight_until {
+                            yielding = true;
+                            std::thread::yield_now();
+                            continue;
+                        }
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+            state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
+        }
+        loop {
+            if let Some(error) = state.aborted.clone() {
+                leave_waiting(&mut state);
+                return Err(error.into());
+            }
+            if state.generation != generation {
+                let now = Instant::now();
+                let released = state.released_at.unwrap_or(now);
+                let released_peer = state.released_peer;
+                drop(state);
+                self.split_ns[rank].wait.store(
+                    nanos(released.saturating_duration_since(entered)),
+                    Ordering::Relaxed,
+                );
+                self.split_ns[rank].wake.store(
+                    nanos(now.saturating_duration_since(released)),
+                    Ordering::Relaxed,
+                );
+                return Ok(released_peer);
+            }
+            if state.failed.is_some() {
+                // A peer failed this generation while this rank waited at it.
+                leave_waiting(&mut state);
+                if let Some(error) = self.take_failed(&mut state, rank, identity) {
+                    return Err(error.into());
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(self
+                    .poison_timeout(&mut state, rank, identity, timeout, true)
+                    .into());
+            }
+            #[cfg(test)]
+            crate::wait_observer::parking();
+            state.parked_waiters += 1;
+            self.note_park(rank);
+            state = self
+                .cv
+                .wait_timeout(state, deadline - now)
+                .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?
+                .0;
+            state.parked_waiters -= 1;
+        }
+    }
+
+    /// Fail the current generation with a barrier disagreement. Called with
+    /// the state lock held: the disagreeing arrival never enters the barrier,
+    /// and every already-waiting rank wakes with the same typed error. A
+    /// wave-scoped error opens a failed generation that `rank` has already
+    /// taken; any other poisons the gate.
+    fn fail_generation(
+        &self,
+        state: &mut GateState,
+        rank: usize,
+        at: LaunchIdentity,
+        error: LaunchGateError,
+    ) -> LaunchGateError {
+        if error.wave_scoped() {
+            let mut consumed = vec![false; self.degree];
+            consumed[rank] = true;
+            state.failed = Some(FailedGeneration {
+                error: error.clone(),
+                at,
+                consumed,
+            });
+        } else if state.aborted.is_none() {
+            state.aborted = Some(error.clone());
+        }
+        self.publish_fast(state);
+        self.cv.notify_all();
+        error
+    }
+
+    /// Take the open failed generation's entry for `rank`, or `None` when no
+    /// generation failed. Called with the state lock held. A rank whose entry
+    /// names a different wave or ordinal than the failed one made different
+    /// entries than its peers, so the gate is poisoned; otherwise the rank
+    /// returns the generation's error and, once every rank has taken it, the
+    /// generation is skipped.
+    fn take_failed(
+        &self,
+        state: &mut GateState,
+        rank: usize,
+        identity: LaunchIdentity,
+    ) -> Option<LaunchGateError> {
+        let failed = state.failed.as_mut()?;
+        if identity.generation != failed.at.generation || identity.ordinal != failed.at.ordinal {
+            let error = LaunchGateError::IdentityMismatch {
+                rank,
+                expected: failed.at,
+                actual: identity,
+            };
+            if state.aborted.is_none() {
+                state.aborted = Some(error.clone());
+            }
+            self.publish_fast(state);
+            self.cv.notify_all();
+            return Some(error);
+        }
+        failed.consumed[rank] = true;
+        let error = failed.error.clone();
+        if failed.consumed.iter().all(|taken| *taken) {
+            skip_generation(state);
+        }
+        self.publish_fast(state);
+        self.cv.notify_all();
+        Some(error)
+    }
+
+    /// Record a timeout as the gate's abort cause and return the matching
+    /// error. Called with the state lock held: the waiter that timed out leaves
+    /// the barrier (when `counted` says it entered it) and every later (and
+    /// current) waiter fails, so the missing arrivals can never be replaced by
+    /// a lone rank.
+    fn poison_timeout(
+        &self,
+        state: &mut GateState,
+        rank: usize,
+        identity: LaunchIdentity,
+        timeout: Duration,
+        counted: bool,
+    ) -> LaunchGateError {
+        let error = LaunchGateError::TimedOut {
+            waiting: state.waiting,
+            degree: self.degree,
+            timeout,
+            rank,
+            at: identity,
+            states: state.at.iter().copied().enumerate().collect(),
+        };
+        if counted {
+            leave_waiting(state);
+        }
+        if state.aborted.is_none() {
+            state.aborted = Some(error.clone());
+        }
+        self.publish_fast(state);
+        self.cv.notify_all();
+        // The per-rank state is the payload of a gate timeout: the ranks that
+        // never arrived are blocked somewhere else (a collective whose peer
+        // launch this rank skipped), and their last entered launch is the only
+        // witness left. Emit it once, at the instant it fires, through the
+        // process-wide serving log.
+        ember_core::log::line(
+            ember_core::log::Stream::Err,
+            format_args!("[  warn  ] Launch gate.  {error}"),
+        );
+        error
+    }
+
+    /// The number of generations the gate has closed, released or skipped.
+    /// A world-state digest compares it across ranks and runs.
+    pub fn generation(&self) -> u64 {
+        if self.state.is_poisoned() {
+            return 0;
+        }
+        self.fast.word.load(Ordering::Acquire) >> GATE_GEN_SHIFT
+    }
+
+    /// Each rank's last entered launch, kept across generations. A stall
+    /// report names where every rank of the world is parked. A poisoned lock
+    /// reports no entries.
+    pub fn last_entered(&self) -> Vec<Option<LaunchIdentity>> {
+        self.state
+            .lock()
+            .map(|state| state.at.clone())
+            .unwrap_or_else(|_| vec![None; self.degree])
+    }
+
+    /// Whether a failed generation is still waiting for a rank to take it.
+    pub fn failure_open(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.failed.is_some())
+            .unwrap_or(true)
+    }
+
+    /// Fail every current and future wait.
+    pub fn abort(&self, reason: impl Into<String>) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .aborted
+                .get_or_insert_with(|| LaunchGateError::Aborted(reason.into()));
+            self.publish_fast(&state);
+            self.cv.notify_all();
+        }
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.state.is_poisoned()
+            || (self.fast.word.load(Ordering::Acquire) & GATE_FLAG_ABORTED) != 0
+    }
+}
+
+fn nanos(span: Duration) -> u64 {
+    u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Take one waiter out of the barrier. Every return path that incremented
+/// `state.waiting` without releasing the generation must call this, so a
+/// timeout or an abort never leaves a phantom arrival behind.
+fn leave_waiting(state: &mut GateState) {
+    state.waiting = state.waiting.saturating_sub(1);
+}
+
+/// Close a failed generation every rank has taken: the next arrival opens a
+/// fresh barrier, exactly as after a released generation.
+fn skip_generation(state: &mut GateState) {
+    state.failed = None;
+    state.waiting = 0;
+    state.generation += 1;
+    state.arrival = None;
+    state.peer_arrived = false;
+}
+
+#[cfg(test)]
+mod launch_gate_tests {
+    use super::{BatchFingerprint, LaunchGate, LaunchGateError, LaunchIdentity, SpinBudget};
+    use crate::wait_observer::spawn_parked;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// One rank's gate entry. `ordinal` is that rank's lifetime count of
+    /// entries, so two ranks that made the same entries carry the same
+    /// identity.
+    fn id(ordinal: u64, graph: &str) -> LaunchIdentity {
+        LaunchIdentity::new(0, ordinal, graph)
+    }
+
+    const GENEROUS: Duration = Duration::from_secs(5);
+
+    fn typed(error: anyhow::Error) -> LaunchGateError {
+        error
+            .downcast::<LaunchGateError>()
+            .expect("a gate failure is a typed gate error")
+    }
+
+    /// A late peer inside an explicit spin budget never parks the early rank;
+    /// with a zero budget the early rank parks at once. The budget is a
+    /// constructor argument, so neither test reads the process environment.
+    #[test]
+    fn a_spin_budget_decides_whether_an_early_rank_parks() {
+        let shape = BatchFingerprint::unshaped();
+        let long = SpinBudget::from_us(25, 30_000_000);
+        let gate = LaunchGate::with_spin(2, GENEROUS, GENEROUS, None, long);
+        std::thread::scope(|s| {
+            let early = s.spawn(|| gate.wait(0, id(1, "decode"), shape));
+            std::thread::sleep(Duration::from_millis(2));
+            gate.wait(1, id(1, "decode"), shape).unwrap();
+            early.join().unwrap().unwrap();
+        });
+        assert_eq!((gate.parks(0), gate.parks(1)), (0, 0));
+
+        let zero = SpinBudget::from_us(25, 0);
+        let gate = LaunchGate::with_spin(2, GENEROUS, GENEROUS, None, zero);
+        let early = {
+            let gate = Arc::clone(&gate);
+            spawn_parked(move || gate.wait(0, id(1, "decode"), shape))
+        };
+        gate.wait(1, id(1, "decode"), shape).unwrap();
+        early.join().unwrap().unwrap();
+        // At least one park: a spurious futex wake re-parks and counts again.
+        assert!(gate.parks(0) >= 1, "the early rank parked");
+        assert_eq!(gate.parks(1), 0, "the last arrival never parks");
+        assert_eq!(gate.parks(7), 0, "an out-of-range rank reads 0");
+    }
+
+    #[test]
+    fn asymmetric_peer_epoch_orders_both_device_boundaries() {
+        let gate = LaunchGate::new(2, GENEROUS);
+        let copies_done = AtomicUsize::new(0);
+        let graphs_done = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for rank in 0..2 {
+                let (gate, copies, graphs) = (&gate, &copies_done, &graphs_done);
+                scope.spawn(move || {
+                    gate.launch(
+                        rank,
+                        id(1, "prefill"),
+                        BatchFingerprint::unshaped(),
+                        rank == 1,
+                        || {
+                            copies.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        },
+                        || {
+                            assert_eq!(copies.load(Ordering::SeqCst), 2);
+                            Ok(())
+                        },
+                        || {
+                            graphs.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(graphs.load(Ordering::SeqCst), 2);
+                    gate.launch(
+                        rank,
+                        id(2, "decode"),
+                        BatchFingerprint::unshaped(),
+                        false,
+                        || panic!("local graph drained copies"),
+                        || Ok(()),
+                        || panic!("local graph lost asynchronous launch"),
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(gate.generation(), 2);
+    }
+
+    #[test]
+    fn failed_copy_fence_wakes_peers_without_submitting() {
+        let gate = LaunchGate::new(2, GENEROUS);
+        std::thread::scope(|scope| {
+            for rank in 0..2 {
+                let gate = &gate;
+                scope.spawn(move || {
+                    let result: anyhow::Result<()> = gate.launch(
+                        rank,
+                        id(1, "prefill"),
+                        BatchFingerprint::unshaped(),
+                        rank == 0,
+                        || {
+                            anyhow::ensure!(rank != 1, "DMA fence failed");
+                            Ok(())
+                        },
+                        || panic!("submitted despite sibling's failed DMA fence"),
+                        || panic!("waited on an unsubmitted graph"),
+                    );
+                    assert!(result.is_err());
+                });
+            }
+        });
+        assert!(gate.copy_faulted());
+        assert!(gate.is_aborted());
+    }
+
+    #[test]
+    fn protected_rendezvous_reports_if_a_graph_was_submitted() {
+        let device_bound = Duration::from_millis(1);
+        for submitted in [false, true] {
+            let gate = LaunchGate::with_copy_policy(2, GENEROUS, device_bound, None);
+            let at = id(1, "prefill");
+            let error = typed(gate.copy_barrier(0, at, submitted).unwrap_err());
+            match error {
+                LaunchGateError::TimedOut {
+                    timeout, waiting, ..
+                } => {
+                    assert!(!submitted);
+                    assert_eq!((timeout, waiting), (device_bound, 1));
+                }
+                LaunchGateError::Aborted(reason) => {
+                    assert!(submitted && reason.contains("unproven device completion"));
+                }
+                other => panic!("unexpected fence disposition: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mailbox_dma_requires_a_complete_negative_census() {
+        let gate = LaunchGate::new(2, GENEROUS);
+        gate.note_copy_graph(0, "local", false);
+        assert!(gate.mailbox_needs_sm("local"));
+        gate.note_copy_graph(1, "local", false);
+        assert!(!gate.mailbox_needs_sm("local"));
+        gate.note_copy_graph(1, "peer", true);
+        gate.note_copy_graph(1, "peer", false);
+        gate.note_copy_graph(0, "peer", false);
+        assert!(gate.mailbox_needs_sm("peer"));
+    }
+
+    #[test]
+    fn a_generation_releases_only_when_every_rank_arrives() {
+        let gate = LaunchGate::new(2, GENEROUS);
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let first = {
+            let gate = Arc::clone(&gate);
+            let arrived = Arc::clone(&arrived);
+            spawn_parked(move || {
+                gate.wait(1, id(1, "decode1"), BatchFingerprint::unshaped())
+                    .unwrap();
+                arrived.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        // One rank alone must not pass the gate; the second arrival releases both.
+        assert_eq!(arrived.load(Ordering::SeqCst), 0);
+        gate.wait(0, id(1, "decode1"), BatchFingerprint::unshaped())
+            .unwrap();
+        first.join().unwrap();
+        assert_eq!(arrived.load(Ordering::SeqCst), 1);
+        // The gate is reusable for the next launch generation: a second pair
+        // arrives and both sides return. The ordinal keeps counting.
+        let second = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                gate.wait(1, id(2, "decode1"), BatchFingerprint::unshaped())
+                    .unwrap()
+            })
+        };
+        gate.wait(0, id(2, "decode1"), BatchFingerprint::unshaped())
+            .unwrap();
+        second.join().unwrap();
+    }
+
+    #[test]
+    fn an_abort_wakes_a_waiting_rank_with_an_error() {
+        let gate = LaunchGate::new(2, GENEROUS);
+        let waiting = {
+            let gate = Arc::clone(&gate);
+            spawn_parked(move || {
+                gate.wait(1, id(1, "decode1"), BatchFingerprint::unshaped())
+                    .unwrap_err()
+                    .to_string()
+            })
+        };
+        gate.abort("rank 1 failed its launch");
+        let error = waiting.join().unwrap();
+        assert!(error.contains("rank 1 failed"), "{error}");
+        assert!(gate.is_aborted());
+    }
+
+    #[test]
+    fn a_wait_that_never_fills_times_out_instead_of_hanging() {
+        let gate = LaunchGate::new(2, GENEROUS);
+        let error = gate
+            .wait_within(
+                0,
+                id(1, "decode1"),
+                BatchFingerprint::unshaped(),
+                Duration::from_millis(10),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("timed out"), "{error}");
+        // The timeout is not a silent release: it poisons the gate.
+        assert!(gate.is_aborted(), "a timed-out barrier must stay closed");
+    }
+
+    /// A timed-out waiter used to stay counted, so one
+    /// later arrival completed a barrier whose peers never came. The gate must
+    /// refuse both the timeout and every later wait.
+    #[test]
+    fn one_timed_out_waiter_cannot_release_a_later_single_wait() {
+        let gate = LaunchGate::new(2, GENEROUS);
+        let error = gate
+            .wait_within(
+                0,
+                id(1, "decode1"),
+                BatchFingerprint::unshaped(),
+                Duration::from_millis(10),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("timed out"), "{error}");
+        // Under the leak this second wait saw `waiting == 2`, advanced the
+        // generation and returned Ok with no peer at the barrier.
+        let later = gate
+            .wait_within(
+                0,
+                id(2, "decode1"),
+                BatchFingerprint::unshaped(),
+                Duration::from_millis(50),
+            )
+            .expect_err("a lone rank must not complete a timed-out barrier");
+        assert!(
+            later.to_string().contains("timed out"),
+            "the poisoning must be named: {later}"
+        );
+        assert!(gate.is_aborted());
+    }
+
+    /// The degree-4 form of the same leak: three timed-out waiters used to leave
+    /// `waiting == 3`, so one late rank released itself and enqueued a graph
+    /// against a world that never reached the barrier. A single timed-out
+    /// waiter must also close the gate for every later wait.
+    #[test]
+    fn a_partially_filled_four_rank_barrier_cannot_be_completed_by_a_late_rank() {
+        let gate = LaunchGate::new(4, GENEROUS);
+        for ordinal in 1..=3 {
+            let error = gate
+                .wait_within(
+                    0,
+                    id(ordinal, "decode1"),
+                    BatchFingerprint::unshaped(),
+                    Duration::from_millis(10),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("timed out"), "{error}");
+        }
+        let later = gate
+            .wait_within(
+                0,
+                id(4, "decode1"),
+                BatchFingerprint::unshaped(),
+                Duration::from_millis(50),
+            )
+            .expect_err("a late rank must not complete three timed-out waits");
+        assert!(
+            later.to_string().contains("timed out"),
+            "the poisoning must be named: {later}"
+        );
+        assert!(gate.is_aborted());
+
+        // And the plain single-waiter case at degree 4: one timeout is enough
+        // to refuse the next wait instead of letting it sit for 600 s.
+        let gate = LaunchGate::new(4, GENEROUS);
+        gate.wait_within(
+            0,
+            id(1, "decode1"),
+            BatchFingerprint::unshaped(),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        gate.wait_within(
+            0,
+            id(2, "decode1"),
+            BatchFingerprint::unshaped(),
+            Duration::from_millis(10),
+        )
+        .expect_err("a single timeout already poisoned the gate");
+    }
+
+    /// A 32-lane plan and a 31-lane plan must not release the same launch
+    /// generation. The first arrival parks; the second fails the generation
+    /// with a typed `ShapeMismatch`, and neither rank waits out the deadline.
+    /// The failure is wave-scoped: once both ranks took it the gate opens the
+    /// next generation instead of staying poisoned.
+    #[test]
+    fn a_32_lane_shape_and_a_31_lane_shape_fail_typed_and_fast() {
+        let gate = LaunchGate::new(2, GENEROUS);
+        let waiting = {
+            let gate = Arc::clone(&gate);
+            spawn_parked(move || {
+                gate.wait(0, id(1, "decode32"), BatchFingerprint::new(32, &[32]))
+                    .unwrap_err()
+            })
+        };
+        let error = gate
+            .wait_within(
+                1,
+                id(1, "decode32"),
+                BatchFingerprint::new(31, &[16, 8, 4, 2, 1]),
+                Duration::ZERO, // A mismatch wins even over an expired deadline.
+            )
+            .expect_err("a different batch shape must not release the gate");
+        let mismatch = typed(error);
+        assert!(
+            matches!(mismatch, LaunchGateError::ShapeMismatch { .. }),
+            "{mismatch:?}"
+        );
+
+        let waiting = typed(waiting.join().unwrap());
+        assert!(
+            matches!(waiting, LaunchGateError::ShapeMismatch { .. }),
+            "{waiting:?}"
+        );
+        assert_eq!(mismatch, waiting, "both ranks must report the same error");
+        assert!(!gate.is_aborted(), "a shape mismatch fails only its wave");
+        assert!(!gate.failure_open(), "both ranks took the failed entry");
+        assert_eq!(gate.generation(), 1, "the failed generation is skipped");
+        let next = BatchFingerprint::new(32, &[32]);
+        let peer = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || gate.wait(0, id(2, "decode32"), next))
+        };
+        gate.wait(1, id(2, "decode32"), next)
+            .expect("the next generation releases");
+        peer.join().unwrap().unwrap();
+    }
+
+    fn at(wave: u64, ordinal: u64, graph: &str) -> LaunchIdentity {
+        LaunchIdentity::new(wave, ordinal, graph)
+    }
+
+    /// Rank 0 parks at wave 7's entry 3 and rank 1 arrives there with another
+    /// graph: the generation fails at once for both while rank 2 is still
+    /// elsewhere. Returns the gate with the failed generation open.
+    fn three_ranks_with_an_open_failure() -> (Arc<LaunchGate>, LaunchGateError) {
+        let gate = LaunchGate::new(3, GENEROUS);
+        let one_lane = BatchFingerprint::new(1, &[1]);
+        let parked = {
+            let gate = Arc::clone(&gate);
+            spawn_parked(move || gate.wait(0, at(7, 3, "decode1"), one_lane))
+        };
+        let error = typed(
+            gate.wait(1, at(7, 3, "snapshot1"), one_lane)
+                .expect_err("two graphs at one barrier must not release it"),
+        );
+        assert!(error.wave_scoped(), "{error:?}");
+        assert_eq!(typed(parked.join().unwrap().unwrap_err()), error);
+        assert!(gate.failure_open());
+        assert!(!gate.is_aborted());
+        (gate, error)
+    }
+
+    /// The rank that was not at the barrier when the generation failed takes
+    /// the same entry later and returns the same error, so every rank fails
+    /// the same wave; that last take skips the generation and the next wave
+    /// releases at a fresh barrier with every ordinal still aligned.
+    #[test]
+    fn a_late_rank_takes_the_failed_entry_and_the_next_wave_releases() {
+        let (gate, error) = three_ranks_with_an_open_failure();
+        let one_lane = BatchFingerprint::new(1, &[1]);
+        let late = typed(
+            gate.wait(2, at(7, 3, "decode1"), one_lane)
+                .expect_err("the failed generation fails every rank"),
+        );
+        assert_eq!(late, error, "every rank reports the same failure");
+        assert!(!gate.failure_open());
+        assert!(!gate.is_aborted());
+        assert_eq!(gate.generation(), 1);
+        let peers: Vec<_> = (1..3)
+            .map(|rank| {
+                let gate = Arc::clone(&gate);
+                std::thread::spawn(move || gate.wait(rank, at(8, 4, "decode1"), one_lane))
+            })
+            .collect();
+        gate.wait(0, at(8, 4, "decode1"), one_lane)
+            .expect("the next wave releases");
+        for peer in peers {
+            peer.join().unwrap().unwrap();
+        }
+        assert_eq!(gate.generation(), 2);
+    }
+
+    /// A rank that took the failed entry and reaches its next entry before a
+    /// peer took the failed one must not open the next generation: that peer's
+    /// arrival would otherwise land in the new barrier with the old entry.
+    #[test]
+    fn a_rank_that_comes_back_early_waits_for_the_failed_generation_to_close() {
+        let (gate, _) = three_ranks_with_an_open_failure();
+        let one_lane = BatchFingerprint::new(1, &[1]);
+        let released = Arc::new(AtomicUsize::new(0));
+        let early = {
+            let gate = Arc::clone(&gate);
+            let released = Arc::clone(&released);
+            spawn_parked(move || {
+                let result = gate.wait(0, at(8, 4, "decode1"), one_lane);
+                released.fetch_add(1, Ordering::SeqCst);
+                result
+            })
+        };
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.generation(), 0, "the early rank opened nothing");
+        gate.wait(2, at(7, 3, "decode1"), one_lane).unwrap_err();
+        let second = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || gate.wait(1, at(8, 4, "decode1"), one_lane))
+        };
+        gate.wait(2, at(8, 4, "decode1"), one_lane)
+            .expect("the next wave releases all three ranks");
+        second.join().unwrap().unwrap();
+        early.join().unwrap().unwrap();
+        assert_eq!(gate.generation(), 2);
+    }
+
+    /// A rank that reaches the failed generation with a different ordinal made
+    /// a different number of entries than its peers: that is a desync, not a
+    /// failed wave, so it poisons the gate and wakes the early rank too.
+    #[test]
+    fn a_late_rank_at_another_ordinal_poisons_the_gate() {
+        let (gate, _) = three_ranks_with_an_open_failure();
+        let one_lane = BatchFingerprint::new(1, &[1]);
+        let early = {
+            let gate = Arc::clone(&gate);
+            spawn_parked(move || gate.wait(0, at(8, 4, "decode1"), one_lane))
+        };
+        let desync = typed(
+            gate.wait(2, at(7, 4, "decode1"), one_lane)
+                .expect_err("a skipped entry is never a released barrier"),
+        );
+        assert!(
+            matches!(desync, LaunchGateError::IdentityMismatch { rank: 2, .. }),
+            "{desync:?}"
+        );
+        assert!(gate.is_aborted());
+        assert_eq!(typed(early.join().unwrap().unwrap_err()), desync);
+    }
+
+    /// An early rank whose peers never take the failed entry times out like
+    /// any barrier and poisons the gate.
+    #[test]
+    fn an_early_rank_whose_peer_never_comes_times_out() {
+        let (gate, _) = three_ranks_with_an_open_failure();
+        let one_lane = BatchFingerprint::new(1, &[1]);
+        let error = typed(
+            gate.wait_within(0, at(8, 4, "decode1"), one_lane, Duration::from_millis(20))
+                .unwrap_err(),
+        );
+        assert!(
+            matches!(error, LaunchGateError::TimedOut { .. }),
+            "{error:?}"
+        );
+        assert!(gate.is_aborted());
+    }
+
+    /// An abort ends an open failed generation for every rank.
+    #[test]
+    fn an_abort_wins_over_an_open_failed_generation() {
+        let (gate, _) = three_ranks_with_an_open_failure();
+        let one_lane = BatchFingerprint::new(1, &[1]);
+        let early = {
+            let gate = Arc::clone(&gate);
+            spawn_parked(move || gate.wait(0, at(8, 4, "decode1"), one_lane))
+        };
+        gate.abort("rank 2 failed its launch");
+        assert!(matches!(
+            typed(early.join().unwrap().unwrap_err()),
+            LaunchGateError::Aborted(_)
+        ));
+        assert!(matches!(
+            typed(gate.wait(2, at(7, 3, "decode1"), one_lane).unwrap_err()),
+            LaunchGateError::Aborted(_)
+        ));
+    }
+
+    /// Only a disagreement at one shared entry is wave-scoped.
+    #[test]
+    fn only_a_same_entry_disagreement_is_wave_scoped() {
+        let mismatch = |expected, actual| LaunchGateError::IdentityMismatch {
+            rank: 1,
+            expected,
+            actual,
+        };
+        assert!(mismatch(at(7, 3, "decode1"), at(7, 3, "snapshot1")).wave_scoped());
+        assert!(!mismatch(at(7, 3, "decode1"), at(7, 4, "decode1")).wave_scoped());
+        assert!(!mismatch(at(7, 3, "decode1"), at(8, 3, "decode1")).wave_scoped());
+        assert!(LaunchGateError::ShapeMismatch {
+            expected: BatchFingerprint::new(32, &[32]),
+            actual: BatchFingerprint::new(31, &[31]),
+            generation: 0,
+        }
+        .wave_scoped());
+        assert!(!LaunchGateError::Aborted("x".into()).wave_scoped());
+    }
+
+    /// The interleaving behind the two wedged boots: after
+    /// `--session-cache on` the maintenance snapshot is a per-lane, per-step
+    /// gated launch whose admission depends on rank-local state. One rank
+    /// launches it, its peers do not, so its next entry is one ordinal ahead.
+    /// The old arrival counter released the four ranks anyway (pairing rank 3's
+    /// `snapshot1` with its peers' `decode1`) and then parked the world; the
+    /// identity check refuses the barrier at once and names both launches.
+    #[test]
+    fn a_skipped_maintenance_launch_fails_typed_at_the_next_barrier() {
+        let gate = LaunchGate::new(4, GENEROUS);
+        let one_lane = BatchFingerprint::new(1, &[1]);
+        let peers: Vec<_> = (0..3)
+            .map(|rank| {
+                let gate = Arc::clone(&gate);
+                spawn_parked(move || gate.wait(rank, id(42, "decode1"), one_lane))
+            })
+            .collect();
+        let error = gate
+            .wait_within(3, id(43, "snapshot1"), one_lane, Duration::ZERO)
+            .expect_err("two different launches must not release one barrier");
+        let mismatch = typed(error);
+        let LaunchGateError::IdentityMismatch {
+            rank,
+            expected,
+            actual,
+        } = &mismatch
+        else {
+            panic!("expected an identity mismatch, got {mismatch:?}");
+        };
+        assert_eq!(*rank, 3);
+        assert_eq!(expected.graph(), "decode1");
+        assert_eq!(actual.graph(), "snapshot1");
+        let text = mismatch.to_string();
+        assert!(text.contains("'decode1'"), "{text}");
+        assert!(text.contains("'snapshot1'"), "{text}");
+        assert!(text.contains("rank 3"), "{text}");
+        // Every already-waiting rank wakes with the same typed error, so the
+        // three peers answer their failed wave at once instead of timing out.
+        for peer in peers {
+            assert_eq!(typed(peer.join().unwrap().unwrap_err()), mismatch);
+        }
+        assert!(gate.is_aborted());
+    }
+
+    /// A timeout prints where each rank is: the waiting rank's launch and every
+    /// silent rank's last entered launch. That is the only witness left when
+    /// the missing ranks are blocked in a collective rather than in the gate.
+    #[test]
+    fn a_timeout_names_where_every_rank_is() {
+        let gate = LaunchGate::new(4, Duration::from_secs(5));
+        let one_lane = BatchFingerprint::new(1, &[1]);
+        let peers: Vec<_> = (1..4)
+            .map(|rank| {
+                let gate = Arc::clone(&gate);
+                std::thread::spawn(move || gate.wait(rank, id(40, "decode1"), one_lane))
+            })
+            .collect();
+        gate.wait(0, id(40, "decode1"), one_lane).unwrap();
+        for peer in peers {
+            peer.join().unwrap().unwrap();
+        }
+        // Rank 1 waits alone for a launch its peers never make.
+        let error = gate
+            .wait_within(1, id(41, "decode1"), one_lane, Duration::from_millis(20))
+            .unwrap_err();
+        let timed = typed(error);
+        let text = timed.to_string();
+        assert!(
+            text.contains("only 1 of 4 ranks reached the launch barrier"),
+            "{text}"
+        );
+        assert!(
+            text.contains("rank 1 waiting at wave 0 entry 41 'decode1'"),
+            "{text}"
+        );
+        for rank in 0..4 {
+            assert!(text.contains(&format!("rank {rank} at ")), "{text}");
+        }
+        assert!(text.contains("(waiting)"), "{text}");
+    }
+
+    /// The deadline is a constructor setting, so a serving boot can use tens of
+    /// seconds instead of the old hard-coded 600.
+    #[test]
+    fn the_configured_timeout_is_the_default_deadline() {
+        let gate = LaunchGate::new(2, Duration::from_millis(20));
+        assert_eq!(gate.timeout(), Duration::from_millis(20));
+        let error = gate
+            .wait(0, id(1, "decode1"), BatchFingerprint::unshaped())
+            .unwrap_err();
+        assert!(
+            matches!(
+                typed(error),
+                LaunchGateError::TimedOut { timeout, .. } if timeout == Duration::from_millis(20)
+            ),
+            "the error must name the configured deadline"
+        );
+    }
+
+    /// Same lane count, different grouping: the batch shape must differ, and
+    /// the fingerprint is `Copy`.
+    #[test]
+    fn the_same_lanes_with_a_different_grouping_are_different_shapes() {
+        let one_group = BatchFingerprint::new(31, &[31]);
+        let five_groups = BatchFingerprint::new(31, &[16, 8, 4, 2, 1]);
+        assert_ne!(one_group, five_groups);
+        assert_eq!(five_groups, BatchFingerprint::new(31, &[16, 8, 4, 2, 1]));
+        // Group order is part of the plan, not just the multiset of sizes.
+        assert_ne!(five_groups, BatchFingerprint::new(31, &[1, 2, 4, 8, 16]));
+        let copy = five_groups;
+        assert_eq!(five_groups, copy);
+    }
+
+    /// (a): the fingerprint used to name only the lane count
+    /// and group widths, so a lane-set change that preserved the count (one
+    /// physical slot replaced by another) paired two ranks' different work.
+    /// The slot set is now part of the shape, order-independent.
+    #[test]
+    fn the_fingerprint_names_the_physical_slots_of_a_wave() {
+        let one_two = BatchFingerprint::new_with_slots(2, &[2], &[0, 1]);
+        let same = BatchFingerprint::new_with_slots(2, &[2], &[1, 0]);
+        let zero_two = BatchFingerprint::new_with_slots(2, &[2], &[0, 2]);
+        assert_eq!(
+            one_two, same,
+            "the slot digest is a set, not the collection order"
+        );
+        assert_ne!(
+            one_two, zero_two,
+            "2 lanes over rows 0,1 is not 2 lanes over rows 0,2"
+        );
+        assert_ne!(
+            one_two,
+            BatchFingerprint::new(2, &[2]),
+            "a slotless fingerprint is not a shaped wave"
+        );
+        assert!(one_two.to_string().contains("slots 2"));
+    }
+
+    /// Matching shaped arrivals release normally, and releasing a generation
+    /// clears its recorded shape so the next generation may differ.
+    #[test]
+    fn matching_shaped_arrivals_release_and_reset_the_generation() {
+        let gate = LaunchGate::new(2, GENEROUS);
+        let shape = BatchFingerprint::new(31, &[16, 8, 4, 2, 1]);
+        let peer = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || gate.wait(1, id(1, "decode31"), shape))
+        };
+        gate.wait(0, id(1, "decode31"), shape)
+            .expect("matching shapes release");
+        peer.join().unwrap().unwrap();
+        assert!(!gate.is_aborted());
+
+        let next = BatchFingerprint::new(32, &[32]);
+        let peer = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || gate.wait(1, id(2, "decode32"), next))
+        };
+        gate.wait(0, id(2, "decode32"), next)
+            .expect("a fresh generation accepts a fresh shape");
+        peer.join().unwrap().unwrap();
+    }
+
+    /// A refused admission is a distinct shape from an admitted one and from
+    /// the unshaped legacy path, and refusals of different lane counts differ.
+    #[test]
+    fn a_refused_shape_never_matches_an_admitted_or_unshaped_one() {
+        assert_ne!(
+            BatchFingerprint::refused(32),
+            BatchFingerprint::new(32, &[32])
+        );
+        assert_ne!(
+            BatchFingerprint::refused(31),
+            BatchFingerprint::new(31, &[16, 8, 4, 2, 1])
+        );
+        assert_ne!(BatchFingerprint::refused(31), BatchFingerprint::refused(32));
+        // Even a zero-lane refusal must not collapse onto the legacy unshaped
+        // value, or a refused vote would match a plain `graph_launch` vote.
+        assert_ne!(BatchFingerprint::refused(0), BatchFingerprint::unshaped());
+        // The admitted zero-lane vote is its own shape too: an empty wave's
+        // vote must not match a single-path launch that carries no batch.
+        assert_ne!(BatchFingerprint::new(0, &[]), BatchFingerprint::unshaped());
+    }
+
+    /// The stall report reads where every rank last entered, across
+    /// generations: a rank that went on to a later launch shows that launch,
+    /// and its peer still shows the one they shared.
+    #[test]
+    fn last_entered_names_each_ranks_latest_launch() {
+        let gate = LaunchGate::new(2, GENEROUS);
+        assert_eq!(gate.last_entered(), vec![None, None]);
+        let peer = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                gate.wait(1, id(1, "restore1"), BatchFingerprint::unshaped())
+            })
+        };
+        gate.wait(0, id(1, "restore1"), BatchFingerprint::unshaped())
+            .unwrap();
+        peer.join().unwrap().unwrap();
+        let _ = gate.wait_within(
+            0,
+            id(2, "terminal_prefill3072"),
+            BatchFingerprint::unshaped(),
+            Duration::from_millis(10),
+        );
+        assert_eq!(
+            gate.last_entered(),
+            vec![Some(id(2, "terminal_prefill3072")), Some(id(1, "restore1"))]
+        );
+    }
+
+    /// Exercises the bounded atomic spin fast path, condvar fallback past
+    /// the 200 µs default spin budget on both `vote` and `copy_barrier`, padded wait
+    /// split recording, and immediate wave-scoped recovery under active spin.
+    #[test]
+    fn four_rank_spin_and_parked_fallback_preserve_splits_and_recovery() {
+        let gate = LaunchGate::new(4, GENEROUS);
+        let shape = BatchFingerprint::unshaped();
+        // 1. Lockstep fast path across 500 mixed plain & peer-copy launches.
+        std::thread::scope(|s| {
+            for rank in 0..4usize {
+                let g = Arc::clone(&gate);
+                s.spawn(move || {
+                    for ord in 1..=500u64 {
+                        let peer = (ord % 5 == 0) && rank == 0;
+                        g.launch(
+                            rank,
+                            LaunchIdentity::new(ord, ord, "decode_w32"),
+                            shape,
+                            peer,
+                            || Ok(()),
+                            || Ok(()),
+                            || Ok(()),
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(gate.generation(), 500);
+
+        // 2. Delayed arrival past the 200 µs default budget exercises condvar
+        //    fallback on both `vote` and `copy_barrier`, recording wait split.
+        std::thread::scope(|s| {
+            for rank in 0..4usize {
+                let g = Arc::clone(&gate);
+                s.spawn(move || {
+                    if rank == 3 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    g.launch(
+                        rank,
+                        LaunchIdentity::new(501, 501, "decode_w32"),
+                        shape,
+                        rank == 0,
+                        || {
+                            if rank == 2 {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Ok(())
+                        },
+                        || Ok(()),
+                        || {
+                            if rank == 1 {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(gate.generation(), 501);
+        let (wait_ns, _) = gate.last_wait_ns(0);
+        assert!(
+            wait_ns >= 500_000,
+            "expected >= 0.5 ms wait split on delayed rank, got {wait_ns} ns"
+        );
+
+        // 3. Wave-scoped mismatch wakes spinning peers and recovers cleanly.
+        std::thread::scope(|s| {
+            for rank in 0..4usize {
+                let g = Arc::clone(&gate);
+                s.spawn(move || {
+                    let graph = if rank == 3 {
+                        "decode_w16"
+                    } else {
+                        "decode_w32"
+                    };
+                    let err = g
+                        .wait(rank, LaunchIdentity::new(502, 502, graph), shape)
+                        .expect_err("graph mismatch must fail wave");
+                    assert!(typed(err).wave_scoped());
+                    g.wait(rank, LaunchIdentity::new(503, 503, "decode_w32"), shape)
+                        .expect("next wave releases cleanly");
+                });
+            }
+        });
+        assert_eq!(gate.generation(), 503);
+        assert!(!gate.is_aborted());
+    }
+
+    #[test]
+    fn mailbox_sm_cache_tracks_catalog_updates_and_gate_swaps() {
+        let gate1 = LaunchGate::new(2, Duration::from_secs(1));
+        let gate2 = LaunchGate::new(2, Duration::from_secs(1));
+        let mut cache = super::MailboxSmCache::default();
+
+        // Unknown graph defaults to needs_sm = true.
+        assert!(cache.needs_sm(&gate1, "decode32"));
+        assert_eq!(
+            cache.needs_sm(&gate1, "decode32"),
+            gate1.mailbox_needs_sm("decode32")
+        );
+
+        // Partial peer-free census still requires SM copy.
+        gate1.note_copy_graph(0, "decode32", false);
+        assert!(cache.needs_sm(&gate1, "decode32"));
+
+        // Complete peer-free census flips to false and invalidates cache.
+        gate1.note_copy_graph(1, "decode32", false);
+        assert!(!cache.needs_sm(&gate1, "decode32"));
+        assert!(!cache.needs_sm(&gate1, "decode32"));
+
+        // Separate graph remains independent; switching graphs updates hot slot.
+        assert!(cache.needs_sm(&gate1, "prefill512"));
+        assert!(!cache.needs_sm(&gate1, "decode32"));
+
+        // A later peer report on any rank flips back to true immediately.
+        gate1.note_copy_graph(1, "decode32", true);
+        assert!(cache.needs_sm(&gate1, "decode32"));
+
+        // Swapping to a new gate with the same version cannot reuse gate1's entry.
+        gate2.note_copy_graph(0, "decode32", false);
+        gate2.note_copy_graph(1, "decode32", false);
+        assert!(!cache.needs_sm(&gate2, "decode32"));
+        assert!(cache.needs_sm(&gate1, "decode32"));
+    }
+}

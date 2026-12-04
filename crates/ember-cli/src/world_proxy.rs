@@ -2,10 +2,10 @@
 //!
 //! `ember serve --gpus 0,1,2,3` runs one rank server per device in this
 //! process, each on an internal loopback port. This module is the only client
-//! that talks to them. It collects up to the wave width (one unless
-//! `--batched-decode` or the probe-only `EMBER_WAVE_MAX` raises it, never more
-//! than `--max-batch`) into a wave, sends the wave to every rank, and publishes
-//! rank 0's body for a lane only when:
+//! that talks to them. It collects requests up to the selected wave width
+//! (one for `--decode-wave serial`, never more than `--max-batch` for any
+//! policy), sends the wave to every rank, and publishes rank 0's body only
+//! when:
 //!
 //! * every rank answered with the same status and an equivalent body, or with
 //!   a body that has no decoded form (which is not a content difference), and
@@ -21,8 +21,10 @@
 //!
 //! A rank that cannot answer, a decodable body difference, a status or
 //! content-type difference, or a different record aborts the process world
-//! (`RankWorld::abort`) and the wave gets
-//! `502 rank_world_aborted` / `502 rank_world_disagrees` with no model text.
+//! (`RankWorld::abort`) and every request that has produced no output gets the
+//! retryable `503` + `Retry-After: 1` `rank_world_aborted` /
+//! `rank_world_disagrees` with no model text. A metadata-only disagreement with
+//! the world still up keeps its `502 rank_world_disagrees`.
 //! A body that has no decoded form on either side proves no content
 //! difference: that lane gets one typed `502 rank_world_unverified`, or, when
 //! its SSE header already went out and its own completion-record witness ran
@@ -76,6 +78,11 @@ use self::wire::*;
 
 #[rustfmt::skip]
 mod admission;
+mod client_capture;
+#[cfg(test)]
+mod cohort_gate;
+#[cfg(test)]
+pub(crate) use cohort_gate::{hold_initial_cohort, initial_cohort};
 mod health;
 #[rustfmt::skip]
 mod relay;
@@ -120,16 +127,21 @@ const LANE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// the old 2 ms bound. The wave front's adaptive gather follows the arrivals
 /// instead ([`WAVE_QUIET_GAP`], [`WAVE_GATHER_CAP`]).
 const IDLE_GATHER: Duration = Duration::from_millis(2);
+
+/// The continuous join gather. The shipped value stays two milliseconds. The
+/// dedicated F1 CPU rehearsal front has to collect a 32-lane cohort whose
+/// client processes connect on one host, so it can opt into a longer window
+/// with its own test-only switch; no production boot reads it.
+fn idle_gather() -> Duration {
+    #[cfg(test)]
+    if std::env::var_os("SIM4_REHEARSE_F1").is_some() {
+        return Duration::from_secs(5);
+    }
+    IDLE_GATHER
+}
 /// The wave front's adaptive quiet gap: after an arrival the front keeps
 /// collecting while the next head arrives sooner than this.
 ///
-/// A closed-loop benchmark client re-posts one client every 125-300 us
-/// so 700 us is 2.3x the widest measured inter-post gap:
-/// client jitter below that does not split a cohort. The cost is the front's
-/// only added first-token wait: a lone request pays exactly one quiet gap,
-/// which is 1.3 ms less than the 2 ms idle gather it replaces. A post that
-/// arrives between one and two quiet gaps after the last one now starts the
-/// next cohort instead of joining this one.
 pub(crate) const WAVE_QUIET_GAP: Duration = Duration::from_micros(700);
 /// The wave front's adaptive cap, measured from the first arrival of the
 /// cohort: no gather stays open longer than this, however steady the posts.
@@ -139,17 +151,16 @@ pub(crate) const WAVE_QUIET_GAP: Duration = Duration::from_micros(700);
 /// is the worst case for a slow trickle: a front that never goes quiet for
 /// one quiet gap keeps a request waiting up to 12 ms before its first decode.
 pub(crate) const WAVE_GATHER_CAP: Duration = Duration::from_millis(12);
-/// The pre-continuous wave front's accept poll, unchanged: one abort check
-/// per 50 ms on an idle front.
-const WAVE_ACCEPT_POLL: Duration = Duration::from_millis(50);
-/// The continuous front's accept poll. It is an abort check, not a batching
-/// window: at 50 ms it was 0-50 ms of an idle join's first-token latency.
-/// Only `--admission continuous` pays the 1 kHz wake-up.
-const CONTINUOUS_ACCEPT_POLL: Duration = Duration::from_millis(1);
-/// How often an idle collector or accept worker re-checks the SIGINT flag.
-/// Both are otherwise blocked on a call that a flag cannot wake (an mpsc
-/// receive and a socket read); the bound is far inside the 10 s watchdog.
+/// How often an idle collector, accept loop or accept worker re-checks the
+/// SIGINT flag and the world abort. Each is otherwise blocked on a call that a
+/// flag cannot wake (an mpsc receive, a `poll(2)` on the listener and a socket
+/// read); the bound is far inside the 10 s watchdog. An arrival wakes the
+/// accept loop's `poll` at once, so this is not a first-token wait.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(20);
+/// The accept loop's pause after a failed `accept` (EMFILE, ENOBUFS): the
+/// connection stays in the backlog, so the listener stays readable and an
+/// immediate retry would spin. The rank front backs off the same 10 ms.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
 /// Busy check interval while a wave is dispatching. That wait overlaps the
 /// in-flight decode, so a coarse tick is free.
 const BUSY_POLL: Duration = Duration::from_millis(1);

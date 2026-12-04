@@ -47,6 +47,9 @@ pub struct VmmAlloc {
 pub struct VmmPlan {
     pub reservations: Vec<(u64, u64)>,
     pub allocs: Vec<VmmAlloc>,
+    /// Sorted `(start, prefix_max_end)` index over every `VmmMap` for `O(log M)`
+    /// single-mapping containment queries in [`Self::covers`].
+    cover_index: Vec<(u64, u64)>,
 }
 
 impl VmmPlan {
@@ -75,10 +78,9 @@ impl VmmPlan {
 
     /// Is `[va, va+bytes` entirely inside one recorded mapping?
     pub fn covers(&self, va: u64, bytes: u64) -> bool {
-        self.allocs
-            .iter()
-            .flat_map(|a| &a.maps)
-            .any(|m| va >= m.va && va.saturating_add(bytes) <= m.va.saturating_add(m.bytes))
+        let target = va.saturating_add(bytes);
+        let pos = self.cover_index.partition_point(|&(start, _)| start <= va);
+        pos > 0 && self.cover_index[pos - 1].1 >= target
     }
 
     /// The reservation containing `va`, if any.
@@ -199,9 +201,21 @@ pub fn parse_vmm(text: &str) -> Result<VmmPlan> {
         }
     }
     let _ = cur;
+    let mut cover_index: Vec<(u64, u64)> = allocs
+        .iter()
+        .flat_map(|a| a.maps.iter())
+        .map(|m| (m.va, m.va.saturating_add(m.bytes)))
+        .collect();
+    cover_index.sort_unstable_by_key(|&(start, _)| start);
+    let mut max_end = 0u64;
+    for (_, end) in &mut cover_index {
+        max_end = max_end.max(*end);
+        *end = max_end;
+    }
     Ok(VmmPlan {
         reservations,
         allocs,
+        cover_index,
     })
 }
 
@@ -248,5 +262,54 @@ map 1 0x88002000000 0 69206016
         let text =
             "reserve 0x88000000000 205084688384\nalloc 0 2097152\nmap 0 0x90000000000 0 2097152\n";
         assert!(parse_vmm(text).is_err());
+    }
+
+    #[test]
+    fn covers_prefix_max_index_matches_linear_scan() {
+        let linear = |plan: &VmmPlan, va: u64, bytes: u64| {
+            plan.allocs
+                .iter()
+                .flat_map(|a| &a.maps)
+                .any(|m| va >= m.va && va.saturating_add(bytes) <= m.va.saturating_add(m.bytes))
+        };
+
+        // Nested intervals, identical start VAs with different lengths, zero-byte
+        // probes, and saturation near u64::MAX.
+        let synthetic = "\
+reserve 0x1000 1048576
+alloc 0 65536
+map 0 0x2000 0 65536
+map 0 0x2000 0 4096
+map 0 0x4000 0 4096
+alloc 1 4096
+map 1 0x30000 0 4096
+";
+        let p = parse_vmm(synthetic).unwrap();
+        let probes = [
+            (0x0fff, 1),
+            (0x1fff, 2),
+            (0x2000, 0),
+            (0x2000, 4096),
+            (0x2000, 65536),
+            (0x2000, 65537),
+            (0x4000, 4096),
+            (0x4000, 8192),
+            (0x5000, 0xd000),
+            (0x5000, 0xd001),
+            (0x12000, 0),
+            (0x12000, 1),
+            (0x2ffff, 2),
+            (0x30000, 4096),
+            (0x30000, 4097),
+            (u64::MAX - 10, 20),
+        ];
+        for (va, bytes) in probes {
+            assert_eq!(
+                p.covers(va, bytes),
+                linear(&p, va, bytes),
+                "mismatch at va={va:#x} bytes={bytes}"
+            );
+        }
+
     }
 }

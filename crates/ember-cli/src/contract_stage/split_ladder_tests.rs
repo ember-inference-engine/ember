@@ -1,5 +1,6 @@
 //! The split ladder for a publisher's own frame. Moved out of `contract_stage.rs` unchanged.
 use super::{default_ladder_split, kind, PackageContracts};
+use crate::serve::PrefixExact;
 use ember_core::{GraphContract, ModelContract};
 
 fn graph(name: &str, kind: u64) -> GraphContract {
@@ -44,7 +45,8 @@ fn package() -> PackageContracts {
 
 #[test]
 fn a_session_ladder_snapshots_the_prompt_boundary_once() {
-    let (names, windows) = super::default_ladder_session(&package(), 300, 100, 0, 64, 256)
+    let (names, windows) =
+        super::default_ladder_session(&package(), 300, 100, 0, 64, 256, PrefixExact::Off)
         .expect("a fresh session ladder");
     assert_eq!(windows.len(), names.len(), "one window per launch");
     let snapshots: Vec<(usize, Option<(usize, usize)>)> = names
@@ -71,7 +73,8 @@ fn a_session_ladder_snapshots_the_prompt_boundary_once() {
 
 #[test]
 fn a_resumed_session_ladder_starts_its_suffix_at_the_cached_span() {
-    let (names, windows) = super::default_ladder_session(&package(), 300, 40, 64, 64, 256)
+    let (names, windows) =
+        super::default_ladder_session(&package(), 300, 40, 64, 64, 256, PrefixExact::Off)
         .expect("a resumed session ladder");
     assert_eq!(names.first().map(String::as_str), Some("restore1"));
     let first_prefill = names
@@ -96,11 +99,6 @@ fn a_resumed_session_ladder_starts_its_suffix_at_the_cached_span() {
     );
 }
 
-/// A cache-able split request has one snapshot row. The plan must leave the
-/// split checkpoint as the last snapshot: a planned trailing close writes
-/// the same row at the prompt's end, so a store would advertise a span the
-/// row does not hold. The plan is also checked
-/// against the suffix prefill, not only against the decodes.
 #[test]
 fn a_cacheable_split_ladder_keeps_only_the_split_snapshot() {
     let (names, windows) = default_ladder_split(&package(), 300, 4, 256).unwrap();
@@ -144,8 +142,8 @@ fn a_split_ladder_uses_the_smallest_init_not_file_order() {
         Some("init1"),
         "the split ladder must name the one-lane init: {names:?}"
     );
-    let (names, _) =
-        super::default_ladder_session(&wide, 300, 2, 0, 64, 256).expect("a fresh session ladder");
+    let (names, _) = super::default_ladder_session(&wide, 300, 2, 0, 64, 256, PrefixExact::Off)
+        .expect("a fresh session ladder");
     assert_eq!(
         names.first().map(String::as_str),
         Some("init1"),

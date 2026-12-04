@@ -46,7 +46,7 @@ pub struct ModalityCounts {
 }
 
 impl ModalityCounts {
-    /// The combination name used in a refusal: `image+audio`, `audio+audio`,...
+    /// The combination name used in a refusal: `image+audio`, `audio+audio`, ...
     #[must_use]
     pub fn combination(&self) -> String {
         match (self.images, self.audio) {
@@ -288,14 +288,6 @@ pub fn admit_request(
             ),
         ));
     }
-    // One image and one audio segment are admitted: each owns one span and one
-    // per-modality feature arena. More than one image with an audio span is
-    // refused rather than guessed at: the cold multi-image defect recorded in
-    //  and shows that per-image ownership
-    // can fail after a 512-px first image, and an audio scatter beside several
-    // image runs has no measured ownership receipt. Refusing by name is the
-    // contract; silently using whichever image's features the scatter finds is
-    // not.
     if counts.images > 1 && counts.audio == 1 {
         return Err(ModalityRefusal::bad(
             "unsupported_modality_combination",

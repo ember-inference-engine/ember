@@ -47,8 +47,6 @@ impl Payload2 {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.check_publisher(publisher_public_key)?;
         self.check_not_poisoned()?;
-        // A previous `authenticate` in this process already did the full pass.
-        // A warm receipt is not enough here: an explicit audit re-derives.
         if matches!(self.verification_status(), VerificationStatus::Verified)
             && self.fully_verified.load(Ordering::Acquire)
         {
@@ -65,19 +63,6 @@ impl Payload2 {
         self.set_verification(VerificationStatus::Verified);
         Ok(verified)
     }
-
-    /// Explicit install-time seal: run the complete streaming pass, then write
-    /// a receipt marked `sealed` for every stored span.
-    ///
-    /// A first serving boot that sees this receipt skips the cold background
-    /// pass. The seal is only written when the file stamps observed before and
-    /// after the pass are identical, so a package replaced while the pass ran
-    /// cannot acquire a receipt for bytes the pass did not prove.
-    ///
-    /// This is the entry point an installer or packager after its own
-    /// content-id check) calls once per package. It is not a signature: the
-    /// receipt remains a private 0600 file bound to the package id, signer,
-    /// content-id declaration, world and file stamps.
     pub fn authenticate_and_seal(
         &self,
         publisher_public_key: &[u8; 32],
@@ -102,22 +87,6 @@ impl Payload2 {
     }
 
     /// Admit this package for reads under one boot policy.
-    ///
-    /// `Fast` performs the signature and structural checks only, then either
-    /// accepts a matching persistent receipt or runs the byte-level pass. With
-    /// `options.defer` (the serving policy, [`AdmissionOptions::for_serve`]) a
-    /// cold pass starts in the background; with `defer == false`
-    /// ([`AdmissionOptions::readonly`]) it runs synchronously before this
-    /// returns, because a one-shot command has no lifetime to defer it into.
-    /// A v2.1 declaration with a verified table is the synchronous read-only
-    /// proof instead; the full pass remains available through `Paranoid`.
-    /// `Paranoid` runs [`Payload2::authenticate`] before this returns, which is
-    /// today's behavior and the audit mode.
-    ///
-    /// A deferred byte-level pass never gates admission: a mismatch moves the
-    /// package to [`VerificationStatus::Poisoned`], drops its receipt and makes
-    /// every later read fail with [`Error::Admission`]. A synchronous pass
-    /// (`defer == false`) gates admission and returns its error instead.
     pub fn admit(
         self: &Arc<Self>,
         publisher_public_key: &[u8; 32],
@@ -207,13 +176,7 @@ impl Payload2 {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = receipts.clone();
         if warm {
             self.authenticated.store(true, Ordering::Release);
-            // A matching receipt is a complete stored-byte proof for this
-            // boot: no background pass is started. An explicit `authenticate`
-            // still re-derives because the status is `Cached`, not `Verified`.
             self.fully_verified.store(true, Ordering::Release);
-            // A receipt is only written after a full pass compared the
-            // recomputed content digest to the declaration, so a matching
-            // receipt reports that comparison without re-hashing.
             let mut check = self
                 .content_check
                 .lock()
@@ -275,13 +238,6 @@ impl Payload2 {
                     }
                 }
             }
-            // A one-shot read-only command has no lifetime to defer into: run
-            // the complete streaming pass now. When a cache is configured,
-            // record the proof so the next read-only verb (or a serving boot)
-            // reads no stored byte. The receipt is only written when the file
-            // stamps are identical before and after the pass: a package
-            // replaced underneath it must not acquire a receipt for bytes this
-            // pass did not prove.
             let before = self.full_pass_bytes();
             let bodies = self.authenticate(publisher_public_key)?;
             let receipts = match options.receipts.as_deref() {
@@ -386,14 +342,12 @@ impl Payload2 {
             .clone()
     }
 
-    /// True when the full streaming pass completed (or a matching warm receipt
-    /// proved an earlier one).
     pub fn is_fully_verified(&self) -> bool {
         self.fully_verified.load(Ordering::Acquire)
     }
 
     pub fn is_poisoned(&self) -> bool {
-        self.verification_status().is_poisoned()
+        self.poisoned.load(Ordering::Acquire)
     }
 
     /// Stored bytes requested by the last complete streaming pass that reached
@@ -402,9 +356,6 @@ impl Payload2 {
         self.full_pass_bytes.load(Ordering::Acquire)
     }
 
-    /// The receipt outcome of the last admission. A read-only command reports
-    /// an invalidated receipt even when the full pass it triggered then fails,
-    /// so the operator still sees that the receipt was ignored, never trusted.
     pub fn receipt_status(&self) -> ReceiptStatus {
         self.receipt_status
             .lock()
@@ -413,6 +364,9 @@ impl Payload2 {
     }
 
     pub fn poison_error(&self) -> Option<String> {
+        if !self.poisoned.load(Ordering::Acquire) {
+            return None;
+        }
         match self.verification_status() {
             VerificationStatus::Poisoned { error } => Some(error),
             _ => None,
@@ -465,6 +419,9 @@ impl Payload2 {
     }
 
     pub(super) fn check_not_poisoned(&self) -> Result<()> {
+        if !self.poisoned.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if let VerificationStatus::Poisoned { error } = self.verification_status() {
             return Err(Error::Admission(format!(
                 "payload-2 package is poisoned by a failed byte-level verification: {error}"
@@ -473,11 +430,21 @@ impl Payload2 {
         Ok(())
     }
 
+    pub(super) fn trusts_receipt_whole_payload(&self) -> bool {
+        self.receipt_cached.load(Ordering::Acquire)
+    }
+
     pub(super) fn set_verification(&self, status: VerificationStatus) {
-        *self
+        let is_poisoned = status.is_poisoned();
+        let is_cached = matches!(status, VerificationStatus::Cached);
+        let mut guard = self
             .verification
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = status;
+        self.poisoned.store(is_poisoned, Ordering::Release);
+        self.receipt_cached.store(is_cached, Ordering::Release);
+        drop(guard);
         self.verification_ready.notify_all();
     }
 
@@ -500,8 +467,10 @@ impl Payload2 {
         let mut sources = match pacing {
             Some(pacing) => Sources::new_background(
                 &self.primary,
+                Arc::clone(&self.primary_layout),
                 pacing,
                 Arc::clone(&self.payload_digests),
+                Arc::clone(&self.location_index),
             )?,
             None => self.new_sources()?,
         };
@@ -551,12 +520,6 @@ impl Payload2 {
         }));
         match outcome {
             Ok(Ok(_)) => {
-                // The pass read through handles opened during the pass. If a
-                // file was replaced while it ran, the pass may have hashed the
-                // old inode while a warm receipt would record the new file's
-                // stamp. Require the stamps to be identical to the ones taken
-                // at admission; a receipt may only record bytes this pass
-                // actually proved.
                 let current = match self.stored_spans() {
                     Ok(spans) => spans,
                     Err(error) => {
@@ -581,11 +544,6 @@ impl Payload2 {
                     return;
                 }
                 if let Some(path) = cache {
-                    // A cache write failure must not turn a verified package
-                    // into a refusal; it only costs the next boot a cold
-                    // background pass. Write before the status flips so
-                    // `wait_for_verification` never returns ahead of a warm
-                    // receipt.
                     let _ = self.write_receipts(&path, &current);
                 }
                 self.fully_verified.store(true, Ordering::Release);
@@ -643,7 +601,26 @@ impl Payload2 {
     /// the declared extent. This is the structural half of admission; the
     /// digest half is deferred or paranoid.
     pub(super) fn validate_stored_layout(&self, sources: &mut Sources) -> Result<()> {
+        fn check_slice<'a>(
+            checked: &mut HashMap<(StepScope, &'a [u8]), u64>,
+            sources: &mut Sources,
+            locations: &[Location],
+            scope: StepScope,
+            slice: &'a PayloadSlice,
+            descriptors: &BTreeMap<Vec<u8>, u64>,
+        ) -> Result<()> {
+            let key = (scope, slice.payload_id.as_slice());
+            if let Some(&described_size) = checked.get(&key) {
+                return Sources::check_slice_against_checked_descriptor(slice, described_size);
+            }
+            let described_size =
+                sources.check_descriptor_layout(&slice.payload_id, descriptors, locations)?;
+            sources.check_slice_layout(slice, descriptors, locations)?;
+            checked.insert(key, described_size);
+            Ok(())
+        }
         let derived = self.derived_targets();
+        let mut checked_descriptors: HashMap<(StepScope, &[u8]), u64> = HashMap::new();
         for step in &self.steps {
             match &step.op {
                 MaterializeOp::Slice(source) => {
@@ -653,31 +630,43 @@ impl Payload2 {
                         continue;
                     }
                     let descriptors = self.descriptors_for_scope(step.scope)?;
-                    sources.check_descriptor_layout(
-                        &source.slice.payload_id,
-                        descriptors,
+                    check_slice(
+                        &mut checked_descriptors,
+                        sources,
                         &self.locations,
+                        step.scope,
+                        &source.slice,
+                        descriptors,
                     )?;
-                    sources.check_slice_layout(&source.slice, descriptors, &self.locations)?;
                 }
                 MaterializeOp::Resource(index) => {
                     let body = self.body_for_scope(step.scope)?;
                     let resource = body.resources.get(*index).ok_or_else(|| {
                         Error::Manifest("resource plan index is out of range".into())
                     })?;
+                    sources.resource_bounds(resource)?;
                     let descriptors = self.descriptors_for_scope(step.scope)?;
-                    sources.check_resource_layout(resource, descriptors, &self.locations)?;
+                    check_slice(
+                        &mut checked_descriptors,
+                        sources,
+                        &self.locations,
+                        step.scope,
+                        &resource.stored,
+                        descriptors,
+                    )?;
                 }
                 MaterializeOp::Asset(_) => {}
             }
         }
         for plan in &self.asset_plans {
-            sources.check_descriptor_layout(
-                &plan.source.slice.payload_id,
-                &self.descriptors,
+            check_slice(
+                &mut checked_descriptors,
+                sources,
                 &self.locations,
+                StepScope::Package,
+                &plan.source.slice,
+                &self.descriptors,
             )?;
-            sources.check_slice_layout(&plan.source.slice, &self.descriptors, &self.locations)?;
         }
         Ok(())
     }
@@ -755,48 +744,56 @@ impl Payload2 {
             .unwrap_or_default()
     }
 
-    /// Every stored span a full verification hashes, with the file identity a
-    /// receipt records. The key is the signed descriptor content id; the
-    /// receipt package key adds the signed package id and signer.
     pub(super) fn stored_spans(&self) -> Result<Vec<SpanRef>> {
         let derived = self.derived_targets();
         let mut spans: BTreeMap<Vec<u8>, SpanRef> = BTreeMap::new();
+        let mut file_stamps: HashMap<&str, FileStamp> = HashMap::new();
         let mut add = |id: &[u8], descriptors: &BTreeMap<Vec<u8>, u64>| -> Result<()> {
-                let size = *descriptors.get(id).ok_or_else(|| {
-                    Error::Manifest(format!(
-                        "payload slice names {} which no descriptor describes",
-                        hex::encode(id)
-                    ))
-                })?;
-                let id_array: [u8; 32] = id.try_into().map_err(|_| {
-                    Error::Manifest(format!(
-                        "payload content id {} is not 32 bytes",
-                        hex::encode(id)
-                    ))
-                })?;
-                if let Some(existing) = spans.get(id) {
-                    if existing.size != size {
-                        return Err(Error::Manifest(format!(
-                            "payload {} is described with two sizes ({}, {size})",
-                            hex::encode(id),
-                            existing.size
-                        )));
-                    }
-                    return Ok(());
+            let size = *descriptors.get(id).ok_or_else(|| {
+                Error::Manifest(format!(
+                    "payload slice names {} which no descriptor describes",
+                    hex::encode(id)
+                ))
+            })?;
+            let id_array: [u8; 32] = id.try_into().map_err(|_| {
+                Error::Manifest(format!(
+                    "payload content id {} is not 32 bytes",
+                    hex::encode(id)
+                ))
+            })?;
+            if let Some(existing) = spans.get(id) {
+                if existing.size != size {
+                    return Err(Error::Manifest(format!(
+                        "payload {} is described with two sizes ({}, {size})",
+                        hex::encode(id),
+                        existing.size
+                    )));
                 }
-                let (file, tensor, stamp) = self.span_location(id)?;
-                spans.insert(
-                    id.to_vec(),
-                    SpanRef {
-                        id: id_array,
-                        size,
-                        file,
-                        tensor,
-                        stamp,
-                    },
-                );
-                Ok(())
+                return Ok(());
+            }
+            let location = self.find_location(id).ok_or_else(|| {
+                Error::Manifest(format!("payload {} has no location", hex::encode(id)))
+            })?;
+            let stamp = if let Some(cached) = file_stamps.get(location.file.as_str()) {
+                cached.clone()
+            } else {
+                let path = self.source_path(&location.file)?;
+                let stamp = FileStamp::of(&path)?;
+                file_stamps.insert(location.file.as_str(), stamp.clone());
+                stamp
             };
+            spans.insert(
+                id.to_vec(),
+                SpanRef {
+                    id: id_array,
+                    size,
+                    file: location.file.clone(),
+                    tensor: location.tensor.clone(),
+                    stamp,
+                },
+            );
+            Ok(())
+        };
         for step in &self.steps {
             match &step.op {
                 MaterializeOp::Slice(source) => {
@@ -835,74 +832,80 @@ impl Payload2 {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = stamps;
     }
 
-    /// The source files one planned step set touches. Used by the on-fault
-    /// stamp check; a read never stats a file it will not read.
-    pub(super) fn files_for_steps(&self, steps: &[usize]) -> Result<BTreeSet<String>> {
-        let mut files = BTreeSet::new();
-        for &index in steps {
-            let step = &self.steps[index];
-            let id = match &step.op {
-                MaterializeOp::Slice(source) => source.slice.payload_id.clone(),
-                MaterializeOp::Resource(resource_index) => {
-                    let body = self.body_for_scope(step.scope)?;
-                    body.resources
-                        .get(*resource_index)
-                        .ok_or_else(|| {
-                            Error::Manifest("resource plan index is out of range".into())
-                        })?
-                        .stored
-                        .payload_id
-                        .clone()
-                }
-                MaterializeOp::Asset(asset_index) => self
+    /// The source file one planned step touches, without cloning its payload id.
+    pub(super) fn file_for_step(&self, index: usize) -> Result<&str> {
+        let step = &self.steps[index];
+        let id: &[u8] = match &step.op {
+            MaterializeOp::Slice(source) => &source.slice.payload_id,
+            MaterializeOp::Resource(resource_index) => {
+                let body = self.body_for_scope(step.scope)?;
+                &body
+                    .resources
+                    .get(*resource_index)
+                    .ok_or_else(|| Error::Manifest("resource plan index is out of range".into()))?
+                    .stored
+                    .payload_id
+            }
+            MaterializeOp::Asset(asset_index) => {
+                &self
                     .asset_plans
-                        .get(*asset_index)
-                        .ok_or_else(|| Error::Manifest("asset plan index is out of range".into()))?
-                        .source
-                        .slice
-                        .payload_id
-                    .clone(),
-            };
-            let location = self
-                .locations
-                .iter()
-                .find(|location| location.id == id)
-                .ok_or_else(|| {
-                    Error::Manifest(format!("payload {} has no location", hex::encode(id)))
-                })?;
-            files.insert(location.file.clone());
-        }
-        Ok(files)
+                    .get(*asset_index)
+                    .ok_or_else(|| Error::Manifest("asset plan index is out of range".into()))?
+                    .source
+                    .slice
+                    .payload_id
+            }
+        };
+        let location = self.find_location(id).ok_or_else(|| {
+            Error::Manifest(format!("payload {} has no location", hex::encode(id)))
+        })?;
+        Ok(location.file.as_str())
     }
 
     /// On-fault verification: before serving a range, re-stat the files it
     /// reads. A size/mtime/ctime/inode change after admission poisons the
     /// world instead of serving bytes no proof covers.
     pub(super) fn check_read_stamps(&self, steps: &[usize]) -> Result<()> {
-        if steps.is_empty() {
-            return Ok(());
+        match steps {
+            [] => Ok(()),
+            [single] => {
+                let file = self.file_for_step(*single)?;
+                self.check_file_stamp(file)
+            }
+            _ => {
+                let mut files: BTreeSet<&str> = BTreeSet::new();
+                for &index in steps {
+                    files.insert(self.file_for_step(index)?);
+                }
+                for file in files {
+                    self.check_file_stamp(file)?;
+                }
+                Ok(())
+            }
         }
-        let files = self.files_for_steps(steps)?;
-        for file in files {
-            self.check_file_stamp(&file)?;
-        }
-        Ok(())
     }
 
     /// Re-stat one source file against its admission stamp. A file that
     /// changed after admission poisons the world: the stored bytes no longer
     /// match the proof that admitted them.
     pub(super) fn check_file_stamp(&self, file: &str) -> Result<()> {
-        let expected = self
-            .admission_stamps
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(admitted) = expected.get(file) else {
-            return Ok(());
+        let admitted = {
+            let expected = self
+                .admission_stamps
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(admitted) = expected.get(file) else {
+                return Ok(());
+            };
+            admitted.clone()
         };
-        let path = self.source_path(file)?;
-        let now = FileStamp::of(&path)?;
-        if now != *admitted {
+        let now = if file.is_empty() {
+            FileStamp::of(&self.primary)?
+        } else {
+            let path = self.source_path(file)?;
+            FileStamp::of(&path)?
+        };
+        if now != admitted {
             let reason = format!(
                 "payload file {:?} changed after admission; the stored bytes no longer \
                  match the admitted stamp",
@@ -933,18 +936,6 @@ impl Payload2 {
         Ok(root.join(file))
     }
 
-    pub(super) fn span_location(&self, id: &[u8]) -> Result<(String, String, FileStamp)> {
-        let location = self.locations.iter().find(|l| l.id == id).ok_or_else(|| {
-            Error::Manifest(format!("payload {} has no location", hex::encode(id)))
-        })?;
-        let path = self.source_path(&location.file)?;
-        let stamp = FileStamp::of(&path)?;
-        Ok((location.file.clone(), location.tensor.clone(), stamp))
-    }
-
-    /// Check the persistent receipt cache against this package and its current
-    /// files. A missing entry is cold; a mismatched or stale entry is removed
-    /// and reported as invalid.
     pub(super) fn check_receipts(&self, path: &Path, spans: &[SpanRef]) -> Result<(ReceiptStatus, bool)> {
         let mut book = read_receipt_book(path);
         let content_id = self
@@ -954,10 +945,6 @@ impl Payload2 {
         let content_version = self.content.as_ref().map(|content| content.version);
         let signer = hex::encode(self.signer);
         let key = receipt_package_key(&self.package_id, &self.signer);
-        // The exact package is the primary key. A package re-signed or re-cut
-        // with the same signed content identity and signer is byte-identical
-        // content, so its receipt proves the same spans; the content id and
-        // every file stamp below still have to match.
         let found = book
             .packages
             .get(&key)

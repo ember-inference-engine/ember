@@ -3,7 +3,7 @@ name = "ember-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Command-line inspector for Flare packages and graphs"
+description = "HTTP inference server for signed model packages"
 
 [[bin]]
 name = "ember"
@@ -12,6 +12,8 @@ path = "src/main.rs"
 [features]
 default = []
 cuda = ["ember-cuda/cuda"]
+# Enables explicit test-only failure switches in diagnostic builds.
+fault-injection = []
 
 [dependencies]
 png = "0.17"
@@ -20,10 +22,6 @@ flate2.workspace = true
 brotli.workspace = true
 zstd.workspace = true
 ember-core = { path = "../ember-core" }
-ember-ir = { path = "../ember-ir" }
-ember-ref = { path = "../ember-ref" }
-ember-export = { path = "../ember-export" }
-ember-repro = { path = "../ember-repro" }
 ember-cuda = { path = "../ember-cuda" }
 ember-capture = { path = "../ember-capture" }
 anyhow.workspace = true
@@ -37,6 +35,7 @@ thiserror.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+ember-ref = { path = "../ember-ref" }
 # Test-only signer for the disposable signed-package fixtures in
 # `signed_fixture` (serving-path verification). The product
 # build gains nothing: dev-dependencies never link into the binary.

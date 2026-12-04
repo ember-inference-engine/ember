@@ -1,6 +1,8 @@
 //! Package open, signed bodies and the selected rank set.
 
+use super::schema::S_PAYLOAD_USE;
 use super::*;
+use crate::wire::Message;
 
 impl Payload2 {
     /// Parse a payload-format-2 primary. `layout` and `primary` are the package
@@ -11,6 +13,11 @@ impl Payload2 {
         let locations_raw = read_tensor(layout, primary, LOCATIONS)?
             .ok_or_else(|| Error::Container("payload packages require flare.locations".into()))?;
         let locations = parse_locations(&locations_raw)?;
+        let mut location_index: HashMap<Vec<u8>, usize> = HashMap::with_capacity(locations.len());
+        for (idx, loc) in locations.iter().enumerate() {
+            location_index.entry(loc.id.clone()).or_insert(idx);
+        }
+        let location_index = Arc::new(location_index);
         let envelope = Msg::new(&manifest_raw);
         let envelope_version = envelope.u64_or(1, 0)? as u32;
         if envelope_version != FORMAT_VERSION {
@@ -87,42 +94,11 @@ impl Payload2 {
 
         let mut descriptors: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
         for d in body.msgs(8)? {
-            add_descriptor(&mut descriptors, &d)?;
+            add_descriptor(&mut descriptors, d.0)?;
         }
 
         // ---- deployments and ranks ------------------------------------
-        let mut deployments = Vec::new();
-        for signed in envelope.msgs(6)? {
-            let index = signed.u64_or(1, 0)? as usize;
-            let raw = signed
-                .bytes(2)?
-                .ok_or_else(|| Error::Manifest("signed deployment has no body".into()))?;
-            deployments.push(SignedDeployment {
-                index,
-                body: raw.to_vec(),
-                signature: signed.bytes(3)?.unwrap_or(&[]).to_vec(),
-                rank_commitments: Vec::new(),
-            });
-        }
-        if deployments.is_empty() {
-            return Err(Error::Manifest(
-                "payload envelope signs no prepared deployment".into(),
-            ));
-        }
-        let mut signed_ranks: Vec<SignedRank> = Vec::new();
-        for signed in envelope.msgs(7)? {
-            let deployment = signed.u64_or(1, 0)? as usize;
-            let rank = signed.u64_or(2, 0)? as u32;
-            let raw = signed
-                .bytes(3)?
-                .ok_or_else(|| Error::Manifest("signed rank has no body".into()))?;
-            signed_ranks.push(SignedRank {
-                deployment,
-                rank,
-                body: raw.to_vec(),
-                signature: signed.bytes(4)?.unwrap_or(&[]).to_vec(),
-            });
-        }
+        let (mut deployments, signed_ranks) = signed_bodies::read(envelope, layout, primary)?;
 
         let mut parsed_deployments = Vec::new();
         let mut global_resource_ids: BTreeSet<u64> = BTreeSet::new();
@@ -160,7 +136,7 @@ impl Payload2 {
                 .ok_or_else(|| Error::Manifest("deployment has no serving contract".into()))?;
             let info = parse_serving(serving)?;
             for r in d.msgs(8)? {
-                add_descriptor(&mut descriptors, &r)?;
+                add_descriptor(&mut descriptors, r.0)?;
             }
             for commitment in d.msgs(9)? {
                 deployment.rank_commitments.push(RankCommitment {
@@ -168,14 +144,62 @@ impl Payload2 {
                     digest: fixed_digest(commitment.bytes(2)?.unwrap_or(&[]), "rank body digest")?,
                 });
             }
-            let mut ranks = Vec::new();
-            for signed in &signed_ranks {
-                if signed.deployment != index {
-                    continue;
-                }
+            let matching_ranks: Vec<&SignedRank> = signed_ranks
+                .iter()
+                .filter(|signed| signed.deployment == index)
+                .collect();
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(matching_ranks.len());
+            let parsed_rank_results: Vec<Result<Rank>> = if workers > 1 {
+                let chunk = matching_ranks.len().div_ceil(workers);
+                let chunk_count = matching_ranks.chunks(chunk).len();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(chunk_count);
+                    let mut chunks: Vec<Option<Vec<Result<Rank>>>> =
+                        (0..chunk_count).map(|_| None).collect();
+                    for (worker, slice) in matching_ranks.chunks(chunk).enumerate() {
+                        let slice_len = slice.len();
+                        match std::thread::Builder::new().spawn_scoped(scope, move || {
+                            slice
+                                .iter()
+                                .map(|signed| parse_rank(&signed.body))
+                                .collect::<Vec<_>>()
+                        }) {
+                            Ok(handle) => handles.push((worker, slice_len, handle)),
+                            Err(_) => {
+                                chunks[worker] = Some(
+                                    slice
+                                        .iter()
+                                        .map(|signed| parse_rank(&signed.body))
+                                        .collect::<Vec<_>>(),
+                                );
+                            }
+                        }
+                    }
+                    for (worker, slice_len, handle) in handles {
+                        let res = handle.join().unwrap_or_else(|_| {
+                            (0..slice_len)
+                                .map(|_| Err(Error::Manifest("rank parse worker panicked".into())))
+                                .collect()
+                        });
+                        chunks[worker] = Some(res);
+                    }
+                    chunks.into_iter().flatten().flatten().collect()
+                })
+            } else {
+                matching_ranks
+                    .iter()
+                    .map(|signed| parse_rank(&signed.body))
+                    .collect()
+            };
+            let mut ranks = Vec::with_capacity(matching_ranks.len());
+            for (signed, body) in matching_ranks.into_iter().zip(parsed_rank_results) {
                 let rank = signed.rank;
                 let raw = &signed.body;
-                let body = parse_rank(raw)?;
+                let body = body?;
                 if body.rank != rank {
                     return Err(Error::Manifest(format!(
                         "signed rank {rank} carries body rank {}",
@@ -191,7 +215,7 @@ impl Payload2 {
                     }
                 }
                 for r in Msg::new(raw).msgs(7)? {
-                    add_descriptor(&mut descriptors, &r)?;
+                    add_descriptor(&mut descriptors, r.0)?;
                 }
                 ranks.push(body);
             }
@@ -205,6 +229,21 @@ impl Payload2 {
                     "deployment {deployment_id:?} declares tensor parallel {tensor_parallel}                      but signs {} rank(s)",
                     ranks.len()
                 )));
+            }
+            // `DeploymentBody.rebuild` (6) on older exports, `preparation`
+            // (10) on newer ones: the width the export was prepared for must
+            // be the width the deployment signs.
+            if let Some((tp, source)) =
+                crate::preparation::declared_tensor_parallel(d.msg(6)?, d.msg(10)?)?
+            {
+                if tp != ranks.len() {
+                    return Err(Error::Manifest(format!(
+                        "deployment {deployment_id:?}: the {} declares tensor parallel {tp} \
+                         but the deployment signs {} rank(s)",
+                        source.manifest(),
+                        ranks.len()
+                    )));
+                }
             }
             for body in &ranks {
                 if body.deployment_id != deployment_id {
@@ -290,17 +329,17 @@ impl Payload2 {
         // another rank declared.
         let mut selected_descriptors: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
         for d in body.msgs(8)? {
-            add_descriptor(&mut selected_descriptors, &d)?;
+            add_descriptor(&mut selected_descriptors, d.0)?;
         }
         for d in Msg::new(&deployments[0].body).msgs(8)? {
-            add_descriptor(&mut selected_descriptors, &d)?;
+            add_descriptor(&mut selected_descriptors, d.0)?;
         }
         for signed in &signed_ranks {
             if signed.deployment != 0 || signed.rank != 0 {
                 continue;
             }
             for d in Msg::new(&signed.body).msgs(7)? {
-                add_descriptor(&mut selected_descriptors, &d)?;
+                add_descriptor(&mut selected_descriptors, d.0)?;
             }
         }
         // Engram partitions are owned by individual ranks of the selected
@@ -314,7 +353,7 @@ impl Payload2 {
                 continue;
             }
             for d in Msg::new(&signed.body).msgs(7)? {
-                add_descriptor(&mut engram_descriptors, &d)?;
+                add_descriptor(&mut engram_descriptors, d.0)?;
             }
         }
         let selected_derivations = match read_tensor(layout, primary, DERIVATIONS)? {
@@ -327,10 +366,10 @@ impl Payload2 {
         let mut steps = Vec::new();
         let mut offset = 0u64;
 
-        let mut directories: BTreeMap<String, u64> = BTreeMap::new();
+        let mut directories: HashMap<&str, u64> = HashMap::with_capacity(rank.allocations.len());
         for allocation in &rank.allocations {
             if directories
-                .insert(allocation.name.clone(), allocation.nbytes)
+                .insert(allocation.name.as_str(), allocation.nbytes)
                 .is_some()
             {
                 return Err(Error::Manifest(format!(
@@ -339,27 +378,30 @@ impl Payload2 {
                 )));
             }
         }
+        let mut initializers_by_alloc: HashMap<&str, Vec<&Initializer>> =
+            HashMap::with_capacity(rank.allocations.len());
         for init in &rank.initializers {
-            if !directories.contains_key(&init.allocation) {
+            if !directories.contains_key(init.allocation.as_str()) {
                 return Err(Error::Manifest(format!(
                     "initializer names allocation {:?} which the rank does not declare",
                     init.allocation
                 )));
             }
+            initializers_by_alloc
+                .entry(init.allocation.as_str())
+                .or_default()
+                .push(init);
         }
-        let mut extents: BTreeMap<String, Vec<Extent>> = BTreeMap::new();
-        let mut storage: BTreeMap<String, (String, u64)> = BTreeMap::new();
+        let mut extents: HashMap<&str, Vec<Extent>> =
+            HashMap::with_capacity(initializers_by_alloc.len());
+        let mut storage: HashMap<&str, (String, u64)> =
+            HashMap::with_capacity(initializers_by_alloc.len());
         for (index, allocation) in rank.allocations.iter().enumerate() {
-            let mut own: Vec<&Initializer> = rank
-                .initializers
-                .iter()
-                .filter(|i| i.allocation == allocation.name)
-                .collect();
-            if own.is_empty() {
+            let Some(mut own) = initializers_by_alloc.remove(allocation.name.as_str()) else {
                 continue;
-            }
+            };
             own.sort_by_key(|i| i.destination_offset);
-            let mut extents_here = Vec::new();
+            let mut extents_here = Vec::with_capacity(own.len());
             let mut end = 0u64;
             let name = if layout_world > 1 {
                 format!("rank-{}-alloc-{index}-{}", rank.rank, allocation.name)
@@ -367,6 +409,7 @@ impl Payload2 {
                 format!("alloc-{index}-{}", allocation.name)
             };
             let start = offset;
+            let limit = directories[allocation.name.as_str()];
             for init in own {
                 let len = init.source.slice.nbytes;
                 if len == 0 {
@@ -382,7 +425,6 @@ impl Payload2 {
                         allocation.name, init.destination_offset
                     )));
                 }
-                let limit = directories[&allocation.name];
                 let init_end = init.destination_offset.checked_add(len).ok_or_else(|| {
                     Error::Manifest(format!(
                         "allocation {}: initializer destination {} (+{len} B) overflows u64",
@@ -421,8 +463,8 @@ impl Payload2 {
                 offset: start,
                 size,
             });
-            extents.insert(allocation.name.clone(), extents_here);
-            storage.insert(allocation.name.clone(), (name, size));
+            extents.insert(allocation.name.as_str(), extents_here);
+            storage.insert(allocation.name.as_str(), (name, size));
         }
 
         // Every executable resource's synthetic file range. Its bytes are
@@ -464,7 +506,7 @@ impl Payload2 {
             let use_msg = asset
                 .msg(2)?
                 .ok_or_else(|| Error::Manifest(format!("asset {name} has no payload use")))?;
-            let source = parse_use(use_msg)?;
+            let source = parse_use(Message::decode(use_msg.0, &S_PAYLOAD_USE)?)?;
             if source.role != 6 {
                 return Err(Error::Manifest(format!(
                     "frontend asset {name} uses payload role {}; frontend assets use role 6",
@@ -580,6 +622,7 @@ impl Payload2 {
                 engram,
                 rank.rank,
                 selected.ranks.len().max(1),
+                rank.execution.as_ref(),
                 &mut files,
                 &mut steps,
                 &mut offset,
@@ -588,10 +631,10 @@ impl Payload2 {
         };
 
         // ---- Directory ------------------------------------------------
-        let mut devices = Vec::new();
+        let mut devices = Vec::with_capacity(rank.allocations.len());
         for allocation in &rank.allocations {
             let file = storage
-                .get(&allocation.name)
+                .get(allocation.name.as_str())
                 .map(|(file, _)| file.clone())
                 .unwrap_or_default();
             // Runtime-sized allocations (the declared cache planes and the
@@ -607,7 +650,7 @@ impl Payload2 {
                 // `size`; every other allocation repeats its own length.
                 size2: allocation.nbytes,
                 storage: file,
-                extents: extents.remove(&allocation.name).unwrap_or_default(),
+                extents: extents.remove(allocation.name.as_str()).unwrap_or_default(),
                 va: allocation.address.unwrap_or(0),
                 memory: allocation.memory,
                 relocations: allocation.relocations.len(),
@@ -744,7 +787,7 @@ impl Payload2 {
             magic.extend_from_slice(&a.to_le_bytes());
         }
 
-        let directory = Directory {
+        let mut directory = Directory {
             magic,
             reservations: rank.reservations.clone(),
             scheduler: Some(scheduler),
@@ -756,7 +799,7 @@ impl Payload2 {
             modules,
             catalog,
             graphs,
-            files: files.clone(),
+            files: Vec::new(),
             table3: Vec::new(),
             table4: Vec::new(),
             footer: Footer {
@@ -806,43 +849,130 @@ impl Payload2 {
             steps: rank0_steps,
             body: rank.clone(),
         }];
-        for other in &selected.ranks {
-            if other.rank == rank.rank {
-                continue;
-            }
-            let signed = signed_ranks
-                .iter()
-                .find(|signed| signed.deployment == 0 && signed.rank == other.rank)
-                .ok_or_else(|| {
+        let mut base_rank_descriptors = descriptors;
+        for d in Msg::new(&deployments[0].body).msgs(8)? {
+            add_descriptor(&mut base_rank_descriptors, d.0)?;
+        }
+        let other_ranks: Vec<(&Rank, &[u8])> = selected
+            .ranks
+            .iter()
+            .filter(|other| other.rank != rank.rank)
+            .map(|other| {
+                let signed = signed_ranks
+                    .iter()
+                    .find(|signed| signed.deployment == 0 && signed.rank == other.rank)
+                    .ok_or_else(|| {
+                        Error::Manifest(format!(
+                            "rank {} has no signed body in deployment 0",
+                            other.rank
+                        ))
+                    })?;
+                Ok((other, signed.body.as_slice()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(other_ranks.len());
+        if workers > 1 {
+            type PlannedRank = Result<(Payload2RankView, Vec<FileRow>, u64)>;
+            let chunk = other_ranks.len().div_ceil(workers);
+            let chunk_count = other_ranks.chunks(chunk).len();
+            let base_ref = &base_rank_descriptors;
+            let plan_one = |(other, signed_body): &(&Rank, &[u8])| -> PlannedRank {
+                let mut rank_descriptors = base_ref.clone();
+                for d in Msg::new(signed_body).msgs(7)? {
+                    add_descriptor(&mut rank_descriptors, d.0)?;
+                }
+                let mut local_files = Vec::new();
+                let mut local_offset = 0u64;
+                let view = plan_rank_view(
+                    other,
+                    selected,
+                    world,
+                    rank_descriptors,
+                    selected.engram.as_ref(),
+                    state_rows,
+                    &mut local_files,
+                    &mut local_offset,
+                )?;
+                Ok((view, local_files, local_offset))
+            };
+            let planned: Vec<PlannedRank> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(chunk_count);
+                let mut chunks: Vec<Option<Vec<PlannedRank>>> =
+                    (0..chunk_count).map(|_| None).collect();
+                for (worker, slice) in other_ranks.chunks(chunk).enumerate() {
+                    let slice_len = slice.len();
+                    match std::thread::Builder::new().spawn_scoped(scope, move || {
+                        slice.iter().map(plan_one).collect::<Vec<_>>()
+                    }) {
+                        Ok(handle) => handles.push((worker, slice_len, handle)),
+                        Err(_) => {
+                            chunks[worker] = Some(slice.iter().map(plan_one).collect::<Vec<_>>());
+                        }
+                    }
+                }
+                for (worker, slice_len, handle) in handles {
+                    let res = handle.join().unwrap_or_else(|_| {
+                        (0..slice_len)
+                            .map(|_| Err(Error::Manifest("rank planning worker panicked".into())))
+                            .collect()
+                    });
+                    chunks[worker] = Some(res);
+                }
+                chunks.into_iter().flatten().flatten().collect()
+            });
+            for item in planned {
+                let (mut view, mut local_files, local_size) = item?;
+                let base = offset;
+                offset = offset.checked_add(local_size).ok_or_else(|| {
                     Error::Manifest(format!(
-                        "rank {} has no signed body in deployment 0",
-                        other.rank
+                        "rank {} materialized payload offset overflows u64",
+                        view.rank
                     ))
                 })?;
-            let mut rank_descriptors = descriptors.clone();
-            for d in Msg::new(&deployments[0].body).msgs(8)? {
-                add_descriptor(&mut rank_descriptors, &d)?;
+                for file in &mut local_files {
+                    file.offset += base;
+                }
+                for step in &mut view.steps {
+                    step.offset += base;
+                }
+                if let Some(engram) = &mut view.engram {
+                    for table in &mut engram.tables {
+                        table.weights_offset += base;
+                        table.scales_offset += base;
+                    }
+                }
+                files.extend(local_files);
+                steps.extend(view.steps.iter().cloned());
+                rank_views.push(view);
             }
-            for d in Msg::new(&signed.body).msgs(7)? {
-                add_descriptor(&mut rank_descriptors, &d)?;
+        } else {
+            for (other, signed_body) in other_ranks {
+                let mut rank_descriptors = base_rank_descriptors.clone();
+                for d in Msg::new(signed_body).msgs(7)? {
+                    add_descriptor(&mut rank_descriptors, d.0)?;
+                }
+                let view = plan_rank_view(
+                    other,
+                    selected,
+                    world,
+                    rank_descriptors,
+                    selected.engram.as_ref(),
+                    state_rows,
+                    &mut files,
+                    &mut offset,
+                )?;
+                steps.extend(view.steps.iter().cloned());
+                rank_views.push(view);
             }
-            let view = plan_rank_view(
-                other,
-                selected,
-                world,
-                rank_descriptors,
-                selected.engram.as_ref(),
-                state_rows,
-                &mut files,
-                &mut offset,
-            )?;
-            steps.extend(view.steps.iter().cloned());
-            rank_views.push(view);
         }
         for view in &mut rank_views {
             view.directory.files = files.clone();
         }
-        let directory = rank_views[0].directory.clone();
+        directory.files = files;
         let selected_rank_body = rank_views[0].body.clone();
         let input_frame_bytes = selected_rank_body
             .execution
@@ -913,15 +1043,19 @@ impl Payload2 {
             pacing: Arc::new(VerifyPacing::new()),
             has_derivations: selected_derivations.is_some(),
             primary: path.to_path_buf(),
+            primary_layout: Arc::new(layout.clone()),
             selected_rank: selected_rank_body,
             descriptors: selected_descriptors,
             engram_descriptors,
             derivations: selected_derivations,
             locations,
+            location_index,
             steps,
             asset_plans,
             authenticated: AtomicBool::new(false),
             fully_verified: AtomicBool::new(false),
+            poisoned: AtomicBool::new(false),
+            receipt_cached: AtomicBool::new(false),
             full_pass_bytes: AtomicU64::new(0),
             auth: Mutex::new(()),
             admission: Mutex::new(()),
@@ -930,6 +1064,7 @@ impl Payload2 {
             receipt_status: Mutex::new(ReceiptStatus::Disabled),
             deferred: Mutex::new(None),
             admission_stamps: Mutex::new(BTreeMap::new()),
+            verified_ranks: Mutex::new(HashSet::new()),
             frontend_eos,
             frontend_image,
             frontend_placeholder,
@@ -971,7 +1106,15 @@ impl Payload2 {
         let package_body = envelope
             .bytes(4)?
             .ok_or_else(|| Error::Manifest("payload envelope carries no package body".into()))?;
-        crate::crypto::verify_signature_v5(
+        if self.package_signature.len() != 64 {
+            return Err(Error::Crypto(format!(
+                "payload-format-2 signature for kind 1 (0/0) has the wrong length: {} B, \
+                 expected 64",
+                self.package_signature.len()
+            )));
+        }
+        let vk = crate::crypto::parse_verifying_key(publisher_public_key)?;
+        crate::crypto::verify_signature_v5_with_key(
             &self.package_id,
             &self.signer,
             1,
@@ -979,7 +1122,7 @@ impl Payload2 {
             0,
             package_body,
             &self.package_signature,
-            publisher_public_key,
+            &vk,
         )?;
         let body = Msg::new(package_body);
         if body.bytes(2)?.unwrap_or(&[]) != self.package_id {
@@ -996,8 +1139,13 @@ impl Payload2 {
         }
 
         let mut seen_deployments = BTreeSet::new();
-        for signed in &self.signed_deployments {
-            if !seen_deployments.insert(signed.index) {
+        let dep_dups: Vec<bool> = self
+            .signed_deployments
+            .iter()
+            .map(|signed| !seen_deployments.insert(signed.index))
+            .collect();
+        let verify_dep = |signed: &SignedDeployment, is_dup: bool| -> Result<()> {
+            if is_dup {
                 return Err(Error::Crypto(format!(
                     "duplicate signed deployment body for index {}",
                     signed.index
@@ -1022,7 +1170,7 @@ impl Payload2 {
                     signed.index
                 )));
             }
-            crate::crypto::verify_signature_v5(
+            crate::crypto::verify_signature_v5_with_key(
                 &self.package_id,
                 &self.signer,
                 2,
@@ -1030,8 +1178,37 @@ impl Payload2 {
                 0,
                 &signed.body,
                 &signed.signature,
-                publisher_public_key,
-            )?;
+                &vk,
+            )
+        };
+        let dep_bytes: usize = self.signed_deployments.iter().map(|d| d.body.len()).sum();
+        if self.signed_deployments.len() <= 1
+            || dep_bytes < crate::crypto::PARALLEL_VERIFY_MIN_BYTES
+        {
+            for (signed, is_dup) in self.signed_deployments.iter().zip(dep_dups) {
+                verify_dep(signed, is_dup)?;
+            }
+        } else {
+            let results: Vec<Result<()>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .signed_deployments
+                    .iter()
+                    .zip(&dep_dups)
+                    .skip(1)
+                    .map(|(signed, &is_dup)| scope.spawn(move || verify_dep(signed, is_dup)))
+                    .collect();
+                let mut out = Vec::with_capacity(self.signed_deployments.len());
+                out.push(verify_dep(&self.signed_deployments[0], dep_dups[0]));
+                for handle in handles {
+                    out.push(handle.join().unwrap_or_else(|_| {
+                        Err(Error::Crypto("deployment verifier panicked".into()))
+                    }));
+                }
+                out
+            });
+            for res in results {
+                res?;
+            }
         }
         for index in 0..self.package_commitments.len() {
             if !seen_deployments.contains(&index) {
@@ -1042,7 +1219,12 @@ impl Payload2 {
         }
 
         let mut seen_ranks = BTreeSet::new();
-        for signed in &self.signed_ranks {
+        let rank_dups: Vec<bool> = self
+            .signed_ranks
+            .iter()
+            .map(|signed| !seen_ranks.insert((signed.deployment, signed.rank)))
+            .collect();
+        let verify_one_rank = |signed: &SignedRank, is_dup: bool| -> Result<()> {
             let deployment = self
                 .signed_deployments
                 .iter()
@@ -1063,7 +1245,7 @@ impl Payload2 {
                         signed.rank, signed.deployment
                     ))
                 })?;
-            if !seen_ranks.insert((signed.deployment, signed.rank)) {
+            if is_dup {
                 return Err(Error::Crypto(format!(
                     "duplicate signed rank body for deployment {} rank {}",
                     signed.deployment, signed.rank
@@ -1098,7 +1280,7 @@ impl Payload2 {
                     signed.rank, parent.deployment_id
                 )));
             }
-            crate::crypto::verify_signature_v5(
+            crate::crypto::verify_signature_v5_with_key(
                 &self.package_id,
                 &self.signer,
                 3,
@@ -1106,8 +1288,35 @@ impl Payload2 {
                 signed.rank,
                 &signed.body,
                 &signed.signature,
-                publisher_public_key,
-            )?;
+                &vk,
+            )
+        };
+        let rank_bytes: usize = self.signed_ranks.iter().map(|r| r.body.len()).sum();
+        if self.signed_ranks.len() <= 1 || rank_bytes < crate::crypto::PARALLEL_VERIFY_MIN_BYTES {
+            for (signed, is_dup) in self.signed_ranks.iter().zip(rank_dups) {
+                verify_one_rank(signed, is_dup)?;
+            }
+        } else {
+            let results: Vec<Result<()>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .signed_ranks
+                    .iter()
+                    .zip(&rank_dups)
+                    .skip(1)
+                    .map(|(signed, &is_dup)| scope.spawn(move || verify_one_rank(signed, is_dup)))
+                    .collect();
+                let mut out = Vec::with_capacity(self.signed_ranks.len());
+                out.push(verify_one_rank(&self.signed_ranks[0], rank_dups[0]));
+                for handle in handles {
+                    out.push(handle.join().unwrap_or_else(|_| {
+                        Err(Error::Crypto("rank signature verifier panicked".into()))
+                    }));
+                }
+                out
+            });
+            for res in results {
+                res?;
+            }
         }
         for deployment in &self.signed_deployments {
             for commitment in &deployment.rank_commitments {
@@ -1427,9 +1636,9 @@ impl Payload2 {
     /// verdict. [`Payload2::authenticate`] remains the only gate that hashes
     /// and publishes the selected rank's planes.
     pub fn validate_engram_geometry(&self) -> Result<()> {
-        self.validate_engram()?;
+        super::validation::validate_engram(self)?;
         for view in self.rank_views.iter().skip(1) {
-            self.validate_engram_for_view(view)?;
+            super::validation::validate_engram_for_view(self, view)?;
         }
         Ok(())
     }

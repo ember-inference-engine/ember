@@ -13,7 +13,7 @@
 use crate::payload::Package;
 use crate::pb::Msg;
 use crate::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 /// A zero-based rank index inside one package.
 pub type RankId = usize;
@@ -180,10 +180,11 @@ impl RankTable {
                 )));
             }
         }
-        let mut owners: BTreeMap<&str, RankId> = BTreeMap::new();
+        let total_tensors: usize = self.sections.iter().map(|s| s.tensors.len()).sum();
+        let mut owners: HashMap<&str, RankId> = HashMap::with_capacity(total_tensors);
         for section in &self.sections {
             for tensor in &section.tensors {
-                if let Some(first) = owners.insert(&tensor.name, section.rank) {
+                if let Some(first) = owners.insert(tensor.name.as_str(), section.rank) {
                     if first == section.rank {
                         return Err(refuse(format!(
                             "rank {} lists tensor {} more than once; every tensor must have exactly one owner",
@@ -197,44 +198,96 @@ impl RankTable {
                 }
             }
         }
-        check_disjoint(self, |section| section.va_ranges.clone(), "reservation")?;
         check_disjoint(
-            self,
-            |section| {
+            self.sections
+                .iter()
+                .flat_map(|section| section.va_ranges.iter().map(|r| (section.rank, *r))),
+            "reservation",
+        )?;
+        check_disjoint(
+            self.sections.iter().flat_map(|section| {
                 // PEER (2) is another rank's allocation mapped here on purpose.
                 section
                     .devices
                     .iter()
                     .filter(|device| device.memory != 2 && device.va != 0 && device.bytes != 0)
-                    .map(|device| VaRange::new(device.va, device.bytes))
-                    .collect::<Vec<_>>()
-            },
+                    .map(|device| (section.rank, VaRange::new(device.va, device.bytes)))
+            }),
             "allocation",
         )?;
         Ok(())
     }
 }
 
-fn check_disjoint(
-    table: &RankTable,
-    ranges: impl Fn(&RankSection) -> Vec<VaRange>,
-    what: &str,
-) -> Result<()> {
-    for (i, a) in table.sections.iter().enumerate() {
-        let a_ranges = ranges(a);
-        for b in &table.sections[i + 1..] {
-            let b_ranges = ranges(b);
-            for ra in &a_ranges {
-                for rb in &b_ranges {
-                    if ra.overlaps(rb) {
-                        return Err(refuse(format!(
-                            "rank {} {what} range {:#x}+{} overlaps rank {} {what} range {:#x}+{}; per-rank VA sets must be disjoint",
-                            a.rank, ra.base, ra.bytes, b.rank, rb.base, rb.bytes
-                        )));
-                    }
+/// Find any overlapping pair of half-open intervals `[start, end)` belonging to
+/// distinct ranks in O(N log N) time.
+///
+/// Tracks the two largest-end active intervals from distinct ranks so arbitrary
+/// same-rank nesting cannot hide a cross-rank overlap. Returns `((r1, a1), (r2, a2))`
+/// normalized with `r1 < r2`.
+pub(super) fn find_cross_rank_overlap<T: Copy>(
+    items: impl IntoIterator<Item = (u64, u64, RankId, T)>,
+) -> Option<((RankId, T), (RankId, T))> {
+    let mut intervals: Vec<(u64, u64, RankId, T)> = items
+        .into_iter()
+        .filter(|&(start, end, _, _)| start < end)
+        .collect();
+    intervals.sort_unstable_by_key(|&(start, _, rank, _)| (start, rank));
+    let mut best1: Option<(u64, RankId, T)> = None;
+    let mut best2: Option<(u64, RankId, T)> = None;
+    for (start, end, rank, item) in intervals {
+        let overlap = match (best1, best2) {
+            (Some((b_end, b_rank, b_item)), _) if b_rank != rank && b_end > start => {
+                Some((b_rank, b_item))
+            }
+            (Some((_, b_rank, _)), Some((b2_end, b2_rank, b2_item)))
+                if b_rank == rank && b2_end > start =>
+            {
+                Some((b2_rank, b2_item))
+            }
+            _ => None,
+        };
+        if let Some((other_rank, other_item)) = overlap {
+            return Some(if other_rank < rank {
+                ((other_rank, other_item), (rank, item))
+            } else {
+                ((rank, item), (other_rank, other_item))
+            });
+        }
+        match best1 {
+            None => best1 = Some((end, rank, item)),
+            Some((b1_end, b1_rank, b1_item)) if end > b1_end => {
+                if b1_rank != rank {
+                    best2 = Some((b1_end, b1_rank, b1_item));
+                }
+                best1 = Some((end, rank, item));
+            }
+            Some((_, b1_rank, _)) if rank != b1_rank => {
+                if best2.is_none_or(|(b2_end, _, _)| end > b2_end) {
+                    best2 = Some((end, rank, item));
                 }
             }
+            _ => {}
         }
+    }
+    None
+}
+
+fn check_disjoint(items: impl IntoIterator<Item = (RankId, VaRange)>, what: &str) -> Result<()> {
+    if let Some(((r1, a1), (r2, a2))) =
+        find_cross_rank_overlap(items.into_iter().map(|(rank, range)| {
+            (
+                range.base,
+                range.base.saturating_add(range.bytes),
+                rank,
+                range,
+            )
+        }))
+    {
+        return Err(refuse(format!(
+            "rank {r1} {what} range {:#x}+{} overlaps rank {r2} {what} range {:#x}+{}; per-rank VA sets must be disjoint",
+            a1.base, a1.bytes, a2.base, a2.bytes
+        )));
     }
     Ok(())
 }
@@ -270,7 +323,7 @@ fn parse_v6(manifest: &[u8]) -> Result<RankTable> {
         metadata.ok_or_else(|| refuse("the format-6 envelope carries no signed metadata group"))?;
 
     let declared_tp = metadata.u64_or(6, 0)? as usize;
-    let rebuild_tp = rebuild_tensor_parallel(metadata)?;
+    let prepared_tp = prepared_tensor_parallel(metadata)?;
     let groups = top.msgs(5)?;
     if groups.len() != declared_tp {
         let missing = if groups.len() < declared_tp {
@@ -283,10 +336,11 @@ fn parse_v6(manifest: &[u8]) -> Result<RankTable> {
             groups.len()
         )));
     }
-    if let Some(tp) = rebuild_tp {
+    if let Some((tp, source)) = prepared_tp {
         if tp != declared_tp {
             return Err(refuse(format!(
-                "the rebuild manifest declares tp={tp}, but the package declares {declared_tp} rank(s)"
+                "the {} declares tp={tp}, but the package declares {declared_tp} rank(s)",
+                source.manifest()
             )));
         }
     }
@@ -355,15 +409,16 @@ fn parse_v4(manifest: &[u8]) -> Result<RankTable> {
     })
 }
 
-fn rebuild_tensor_parallel(metadata: Msg<'_>) -> Result<Option<usize>> {
+/// The width `ModelIndex.rebuild` (field 11) or, when an export no longer
+/// writes it, `ModelIndex.preparation` (field 12) declares.
+fn prepared_tensor_parallel(
+    metadata: Msg<'_>,
+) -> Result<Option<(usize, crate::preparation::Source)>> {
     let Some(index) = metadata.bytes(1)? else {
         return Ok(None);
     };
-    let Some(rebuild) = Msg::new(index).msg(11)? else {
-        return Ok(None);
-    };
-    let tp = rebuild.u64_or(6, 0)? as usize;
-    Ok((tp != 0).then_some(tp))
+    let index = Msg::new(index);
+    crate::preparation::declared_tensor_parallel(index.msg(11)?, index.msg(12)?)
 }
 
 /// Parse a format-6 section at `expected`; every failure names its rank.
@@ -475,8 +530,15 @@ fn parse_bundle(
                 "rank {rank} rebuild_weights version {version} is unsupported (expected 1)"
             )));
         }
-        for (index, view) in catalog.msgs(2).map_rank(rank)?.iter().enumerate() {
-            tensors.push(parse_rebuild_tensor(*view, rank, index, &devices)?);
+        let mut device_map: HashMap<&str, &DeviceRange> = HashMap::with_capacity(devices.len());
+        for device in &devices {
+            // Preserve first-match parity with `devices.iter().find(...)`.
+            device_map.entry(device.name.as_str()).or_insert(device);
+        }
+        let views = catalog.msgs(2).map_rank(rank)?;
+        tensors.reserve(views.len());
+        for (index, view) in views.iter().enumerate() {
+            tensors.push(parse_rebuild_tensor(*view, rank, index, &device_map)?);
         }
     }
 
@@ -487,7 +549,7 @@ fn parse_rebuild_tensor(
     view: Msg<'_>,
     rank: RankId,
     index: usize,
-    devices: &[DeviceRange],
+    device_map: &HashMap<&str, &DeviceRange>,
 ) -> Result<Tensor> {
     let name = view.str_or(1, "").map_rank(rank)?;
     if name.is_empty() {
@@ -506,9 +568,9 @@ fn parse_rebuild_tensor(
     })?;
     let allocation = storage.str_or(1, "").map_rank(rank)?;
     let offset = storage.u64_or(2, 0).map_rank(rank)?;
-    let device = devices
-        .iter()
-        .find(|device| device.name == allocation)
+    let device = device_map
+        .get(allocation.as_str())
+        .copied()
         .ok_or_else(|| {
             refuse(format!(
                 "rank {rank} tensor {name} names allocation {allocation}, which the bundle does not declare"
@@ -626,6 +688,7 @@ impl<T> RankResults<T> for std::result::Result<T, Error> {
 mod tests {
     use super::*;
     use crate::pb::{put_bytes, put_msg, put_str, put_tag, put_u64, put_varint};
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // ----------------------------------------------------------- package files
@@ -762,20 +825,26 @@ mod tests {
     /// The position and the declared rank are separate so a swapped-section
     /// case can be constructed.
     fn v6_with(declared: u64, rebuild_tp: Option<u64>, ranks: &[(usize, RankSeed)]) -> Vec<u8> {
-        let mut top = Vec::new();
-        put_u64(&mut top, 1, 6);
-        put_bytes(&mut top, 2, &[0x11; 32]);
-        put_bytes(&mut top, 3, &[0x22; 32]);
-
-        let mut metadata = Vec::new();
         let mut index = Vec::new();
         if let Some(tp) = rebuild_tp {
             let mut rebuild = Vec::new();
             put_u64(&mut rebuild, 6, tp);
             put_msg(&mut index, 11, &rebuild);
         }
+        v6_indexed(declared, &index, ranks)
+    }
+
+    /// A v6 envelope whose signed metadata carries `index` as its
+    /// `ModelIndex` (absent when empty).
+    fn v6_indexed(declared: u64, index: &[u8], ranks: &[(usize, RankSeed)]) -> Vec<u8> {
+        let mut top = Vec::new();
+        put_u64(&mut top, 1, 6);
+        put_bytes(&mut top, 2, &[0x11; 32]);
+        put_bytes(&mut top, 3, &[0x22; 32]);
+
+        let mut metadata = Vec::new();
         if !index.is_empty() {
-            put_msg(&mut metadata, 1, &index);
+            put_msg(&mut metadata, 1, index);
         }
         if declared != 0 {
             put_u64(&mut metadata, 6, declared);
@@ -1071,6 +1140,36 @@ mod tests {
         assert!(error.contains("declares 2 rank"), "{error}");
     }
 
+    /// A new export writes no rebuild record; the width in its preparation
+    /// parameters is cross-checked the same way.
+    #[test]
+    fn a_preparation_tp_disagreement_is_refused_by_value() {
+        let index = |tp: u64| {
+            let mut oneof = Vec::new();
+            put_u64(&mut oneof, 3, tp);
+            let mut parameter = Vec::new();
+            put_str(&mut parameter, 1, "tensor_parallel");
+            put_msg(&mut parameter, 3, &oneof);
+            let mut preparation = Vec::new();
+            put_msg(&mut preparation, 8, &parameter);
+            let mut index = Vec::new();
+            put_msg(&mut index, 12, &preparation);
+            index
+        };
+        let ranks = [(0, seed(&["w0"], 0x1000)), (1, seed(&["w1"], 0x2000))];
+        let manifest = v6_indexed(2, &index(4), &ranks);
+        let error = RankPlan::from_manifest(&manifest, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("preparation manifest declares tp=4"),
+            "{error}"
+        );
+        assert!(error.contains("declares 2 rank"), "{error}");
+        let agreeing = v6_indexed(2, &index(2), &ranks);
+        RankPlan::from_manifest(&agreeing, 0).expect("an agreeing preparation width loads");
+    }
+
     #[test]
     fn a_rank_without_a_tensor_section_is_refused() {
         let empty = RankSeed {
@@ -1132,5 +1231,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cross_rank_sweep_catches_overlap_hidden_by_same_rank_nesting() {
+        // Rank 0 owns an outer interval [0x1000, 0x9000) and a shorter nested
+        // interval [0x2000, 0x3000). Rank 1's [0x5000, 0x6000) does not overlap
+        // the nested interval, only the outer one; the sweep-line must catch it
+        // and normalize first_rank < second_rank regardless of input order.
+        let hit = find_cross_rank_overlap([
+            (0x5000, 0x6000, 1, "r1-mid"),
+            (0x1000, 0x9000, 0, "r0-outer"),
+            (0x2000, 0x3000, 0, "r0-inner"),
+        ]);
+        assert_eq!(hit, Some(((0, "r0-outer"), (1, "r1-mid"))));
+
+        // Same-rank nesting with a third rank overlapping the second-largest
+        // distinct-rank active interval (exercises the `best2` branch).
+        let hit_best2 = find_cross_rank_overlap([
+            (0x1000, 0x9000, 0, "r0-outer"),
+            (0x9000, 0x1_0000, 1, "r1-after"),
+            (0x9500, 0x9800, 1, "r1-inner"),
+            (0x9600, 0x9700, 2, "r2-hit"),
+        ]);
+        assert_eq!(hit_best2, Some(((1, "r1-after"), (2, "r2-hit"))));
+
+        // Touching intervals across ranks and same-rank overlaps are disjoint
+        // across ranks; empty/degenerate intervals are ignored.
+        let clean = find_cross_rank_overlap([
+            (0x1000, 0x5000, 0, "r0-a"),
+            (0x2000, 0x4000, 0, "r0-b"),
+            (0x5000, 0x8000, 1, "r1-touch"),
+            (0x6000, 0x6000, 2, "r2-empty"),
+            (u64::MAX, u64::MAX, 2, "r2-max"),
+        ]);
+        assert_eq!(clean, None);
     }
 }

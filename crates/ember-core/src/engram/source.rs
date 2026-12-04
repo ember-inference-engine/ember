@@ -29,7 +29,13 @@ use super::PlaneRef;
 use crate::{Error, Result};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+#[rustfmt::skip]
+mod backing;
+
+use backing::{Backing, HugePlane};
+pub use backing::{FileExtent, MappedWeights};
 
 /// Rows held per table.
 ///
@@ -63,11 +69,11 @@ pub const STAGE_CHUNK_BYTES: u64 = 4 << 20;
 /// a decode round's 24–768 rows stays on the sequential path.
 const PARALLEL_MIN_ROWS: usize = 8_192;
 
-/// One cached row: both planes' bytes for that row.
-#[derive(Debug, Clone)]
-struct CachedRow {
-    weights: Vec<u8>,
-    scales: Vec<u8>,
+/// Metadata for one cached row stored inside [`RowCache`]'s contiguous byte slabs.
+#[derive(Debug, Clone, Copy)]
+struct CachedMeta {
+    /// Dense slot index in `weight_slab` and `scale_slab`.
+    slot: u32,
     /// Logical clock value of the last hit or insert. Eviction takes the
     /// smallest unpinned stamp, so a prompt's working set that is still being
     /// used survives a later lane's read-ahead.
@@ -77,7 +83,8 @@ struct CachedRow {
     pins: u32,
 }
 
-/// Bounded row cache with O(1) lookup, recency stamps and pinning.
+/// Bounded row cache with O(1) lookup, recency stamps, pinning, and flat
+/// slab storage (two contiguous byte slabs instead of two heap `Vec`s per row).
 ///
 /// The old `VecDeque` scan was linear in the cache size, which made a large
 /// bound counterproductive. Recency is a monotonic stamp in each entry plus
@@ -86,65 +93,102 @@ struct CachedRow {
 /// prefetched block) is skipped by eviction until the gather is consumed.
 #[derive(Debug)]
 struct RowCache {
-    rows: std::collections::HashMap<u64, CachedRow>,
+    rows: std::collections::HashMap<u64, CachedMeta>,
+    weight_slab: Vec<u8>,
+    scale_slab: Vec<u8>,
+    weight_row: usize,
+    scale_row: usize,
+    free_slots: Vec<u32>,
     evict: std::collections::BinaryHeap<std::cmp::Reverse<(u64, u64)>>,
     clock: u64,
     limit: usize,
+    pinned_count: usize,
 }
 
 impl Default for RowCache {
     fn default() -> Self {
-        Self::new(configured_cache_rows())
+        Self::new(CACHE_ROWS)
     }
-}
-
-/// `EMBER_ENGRAM_CACHE_ROWS` overrides [`CACHE_ROWS`] for a measured boot;
-/// unset (or unparseable/zero) keeps the constant.
-fn configured_cache_rows() -> usize {
-    std::env::var("EMBER_ENGRAM_CACHE_ROWS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|&rows| rows > 0)
-        .unwrap_or(CACHE_ROWS)
 }
 
 impl RowCache {
     fn new(limit: usize) -> Self {
         Self {
             rows: std::collections::HashMap::new(),
+            weight_slab: Vec::new(),
+            scale_slab: Vec::new(),
+            weight_row: 0,
+            scale_row: 0,
+            free_slots: Vec::new(),
             evict: std::collections::BinaryHeap::new(),
             clock: 0,
             limit: limit.max(1),
+            pinned_count: 0,
         }
     }
 
-    /// The row, with its recency stamped now. A hit is what keeps a working
-    /// set alive; inserting is not by itself a "use".
-    fn get(&mut self, row: u64) -> Option<&CachedRow> {
+    /// The row's `(weights, scales)` slices, with its recency stamped now. A
+    /// hit is what keeps a working set alive; inserting is not by itself a "use".
+    fn get(&mut self, row: u64) -> Option<(&[u8], &[u8])> {
         self.clock += 1;
         let clock = self.clock;
-        {
+        let (slot, unpinned) = {
             let entry = self.rows.get_mut(&row)?;
             entry.stamp = clock;
+            (entry.slot as usize, entry.pins == 0)
+        };
+        // Only unpinned rows belong in the eviction heap; a pinned row re-enters
+        // at its latest `entry.stamp` when its final pin is released.
+        if unpinned {
+            self.evict.push(std::cmp::Reverse((clock, row)));
+            self.consolidate();
         }
-        // The superseded stamp stays in the heap; `evict_one` skips it.
-        self.evict.push(std::cmp::Reverse((clock, row)));
-        self.consolidate();
-        self.rows.get(&row)
+        let w_start = slot * self.weight_row;
+        let s_start = slot * self.scale_row;
+        Some((
+            &self.weight_slab[w_start..w_start + self.weight_row],
+            &self.scale_slab[s_start..s_start + self.scale_row],
+        ))
     }
 
-    fn insert(&mut self, row: u64, weights: Vec<u8>, scales: Vec<u8>) {
+    fn insert(&mut self, row: u64, weights: impl AsRef<[u8]>, scales: impl AsRef<[u8]>) {
+        let weights = weights.as_ref();
+        let scales = scales.as_ref();
         if self.rows.contains_key(&row) {
             return;
         }
+        if self.weight_row == 0 && self.scale_row == 0 && self.rows.is_empty() {
+            self.weight_row = weights.len();
+            self.scale_row = scales.len();
+        }
+        debug_assert_eq!(weights.len(), self.weight_row);
+        debug_assert_eq!(scales.len(), self.scale_row);
+        let slot = if let Some(slot) = self.free_slots.pop() {
+            let idx = slot as usize;
+            let w_start = idx * self.weight_row;
+            let s_start = idx * self.scale_row;
+            self.weight_slab[w_start..w_start + self.weight_row].copy_from_slice(weights);
+            self.scale_slab[s_start..s_start + self.scale_row].copy_from_slice(scales);
+            slot
+        } else {
+            let slot = if self.weight_row > 0 {
+                (self.weight_slab.len() / self.weight_row) as u32
+            } else if self.scale_row > 0 {
+                (self.scale_slab.len() / self.scale_row) as u32
+            } else {
+                self.rows.len() as u32
+            };
+            self.weight_slab.extend_from_slice(weights);
+            self.scale_slab.extend_from_slice(scales);
+            slot
+        };
         self.clock += 1;
         let stamp = self.clock;
         self.evict.push(std::cmp::Reverse((stamp, row)));
         self.rows.insert(
             row,
-            CachedRow {
-                weights,
-                scales,
+            CachedMeta {
+                slot,
                 stamp,
                 pins: 0,
             },
@@ -165,6 +209,7 @@ impl RowCache {
         self.evict = self
             .rows
             .iter()
+            .filter(|(_, entry)| entry.pins == 0)
             .map(|(&row, entry)| std::cmp::Reverse((entry.stamp, row)))
             .collect();
     }
@@ -172,7 +217,7 @@ impl RowCache {
     /// Number of rows pinned by in-flight gathers. Exposed for the prefetch
     /// trace; not used by eviction (which checks each entry).
     fn pinned_rows(&self) -> usize {
-        self.rows.values().filter(|row| row.pins > 0).count()
+        self.pinned_count
     }
 
     /// Pin rows already present. Returns the rows that were pinned. A row
@@ -183,6 +228,7 @@ impl RowCache {
         for &row in rows {
             if let Some(entry) = self.rows.get_mut(&row) {
                 if entry.pins == 0 {
+                    self.pinned_count += 1;
                     pinned.push(row);
                 }
                 entry.pins = entry.pins.saturating_add(1);
@@ -192,10 +238,21 @@ impl RowCache {
     }
 
     fn unpin(&mut self, rows: &[u64]) {
+        let mut pushed = false;
         for &row in rows {
             if let Some(entry) = self.rows.get_mut(&row) {
-                entry.pins = entry.pins.saturating_sub(1);
+                if entry.pins > 0 {
+                    entry.pins -= 1;
+                    if entry.pins == 0 {
+                        self.pinned_count -= 1;
+                        self.evict.push(std::cmp::Reverse((entry.stamp, row)));
+                        pushed = true;
+                    }
+                }
             }
+        }
+        if pushed {
+            self.consolidate();
         }
     }
 
@@ -206,14 +263,29 @@ impl RowCache {
     /// hit it. Pinned rows belong to gathers still in flight and stay.
     fn clear_unpinned(&mut self) -> usize {
         let before = self.rows.len();
-        self.rows.retain(|_, entry| entry.pins > 0);
+        let free_slots = &mut self.free_slots;
+        self.rows.retain(|_, entry| {
+            if entry.pins > 0 {
+                true
+            } else {
+                free_slots.push(entry.slot);
+                false
+            }
+        });
         let dropped = before - self.rows.len();
         if dropped > 0 {
-            self.evict = self
-                .rows
-                .iter()
-                .map(|(&row, entry)| std::cmp::Reverse((entry.stamp, row)))
-                .collect();
+            if self.rows.is_empty() {
+                self.weight_slab.clear();
+                self.weight_slab.shrink_to_fit();
+                self.scale_slab.clear();
+                self.scale_slab.shrink_to_fit();
+                self.free_slots.clear();
+                self.free_slots.shrink_to_fit();
+                self.evict.clear();
+            } else {
+                // Only pinned rows remain; they re-enter `evict` on final unpin.
+                self.evict.clear();
+            }
         }
         dropped
     }
@@ -223,10 +295,10 @@ impl RowCache {
         if self.rows.len() <= self.limit {
             return;
         }
-        // A pinned entry's heap slot is saved and pushed back: dropping it
-        // while skipping the row would leave the row permanently unevictable
-        // after its last pin is released.
-        let mut pinned = Vec::new();
+        // Pinned rows are discarded from the heap instead of saved and
+        // re-pushed on every insert (eliminating O(M * P log N) thrashing);
+        // `unpin` re-inserts a row at its exact latest `entry.stamp` when its
+        // final pin drops to zero.
         while self.rows.len() > self.limit {
             let Some(std::cmp::Reverse((stamp, row))) = self.evict.pop() else {
                 break;
@@ -239,15 +311,11 @@ impl RowCache {
                 continue;
             }
             if entry.pins > 0 {
-                // Pinning is the "until first use" contract: a prefetched
-                // row survives even when a later gather overfills the cache.
-                pinned.push(std::cmp::Reverse((stamp, row)));
                 continue;
             }
-            self.rows.remove(&row);
-        }
-        for entry in pinned {
-            self.evict.push(entry);
+            if let Some(removed) = self.rows.remove(&row) {
+                self.free_slots.push(removed.slot);
+            }
         }
     }
 }
@@ -289,6 +357,35 @@ pub struct SourceStats {
     /// exactly the scales bytes here, which is how "weights stayed lazy" is
     /// checked.
     pub bytes_read: u64,
+    /// Major page faults the staging thread took while it read rows
+    /// (`getrusage(RUSAGE_THREAD).ru_majflt` across each stage, summed over
+    /// a parallel stage's workers). A populated mapping whose pages the
+    /// kernel evicted pays one disk read per fault here, on the request's
+    /// critical path; a resident plane reports zero.
+    pub major_faults: u64,
+}
+
+/// The calling thread's major page-fault count (`ru_majflt` for
+/// `RUSAGE_THREAD`); `0` where the platform has no per-thread count.
+#[must_use]
+pub fn thread_major_faults() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: `getrusage` writes one `libc::rusage` for RUSAGE_THREAD into
+        // the live, correctly sized `usage` and touches nothing else.
+        let code = unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) };
+        if code != 0 {
+            return 0;
+        }
+        // SAFETY: `getrusage` returned 0, so it initialised the whole struct.
+        let usage = unsafe { usage.assume_init() };
+        u64::try_from(usage.ru_majflt).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
 }
 
 /// One coalesced run's bytes, read by a [`RowReadPool`] worker: both planes'
@@ -317,773 +414,6 @@ fn page_size() -> u64 {
     }
 }
 
-/// A read-only memory mapping of one plane.
-///
-/// `ptr..ptr+len` is the whole mapping and `map_start` is the file offset it
-/// begins at (page aligned). The mapping is `PROT_READ | MAP_PRIVATE`, so rows
-/// are served by page-cache faults instead of `pread`s. `len` is the mapped
-/// length, not the plane length: it covers the plane's `base..base+len` plus
-/// the partial pages on either side. The file descriptor is not held: on POSIX
-/// a mapping outlives the descriptor it was created from.
-#[derive(Debug)]
-struct MappedPlane {
-    ptr: *mut libc::c_void,
-    len: usize,
-    map_start: u64,
-    /// Whether the boot's resident pass read every byte of this mapping.
-    ///
-    /// A request then reads rows through populated page tables, so the row
-    /// cache would only add a second copy and a first-use insert of its own.
-    /// The pass sets this after its last chunk; a mapping it did not finish
-    /// (skipped, cancelled, failed) stays false and the cache is unchanged.
-    populated: AtomicBool,
-}
-
-// SAFETY: `MappedPlane` owns a read-only `MAP_PRIVATE` mapping. Moving it to
-// another thread moves only the base pointer, length, and file offset; the
-// mapping is process-wide and `munmap` runs once, in `Drop`, on whichever
-// thread drops the last `Arc`. No thread can write through it or alias it
-// mutably.
-unsafe impl Send for MappedPlane {}
-// SAFETY: `&MappedPlane` exposes only `copy` (reads the mapping into a fresh
-// `Vec`) and the residency/lock helpers on `MappedWeights`, which read page
-// state and take locks on the mapping; all are safe to run concurrently with
-// each other and with the owner's `Drop` absent the `Arc` invariant that keeps
-// the last reader alive. The bytes are immutable for the mapping's life.
-unsafe impl Sync for MappedPlane {}
-
-impl Drop for MappedPlane {
-    fn drop(&mut self) {
-        // SAFETY: `ptr` and `len` are exactly the values `mmap` returned.
-        unsafe {
-            libc::munmap(self.ptr, self.len);
-        }
-    }
-}
-
-impl MappedPlane {
-    /// Whether the resident pass finished this mapping.
-    fn is_populated(&self) -> bool {
-        self.populated.load(Ordering::Acquire)
-    }
-
-    /// Publish that the resident pass read every byte of this mapping.
-    fn mark_populated(&self) {
-        self.populated.store(true, Ordering::Release);
-    }
-
-    /// Copy plane bytes `offset..offset+len` (plane-relative, where the plane
-    /// starts at `base`) out of the mapping. `Backing::read` has already
-    /// checked that the range is inside the plane; this checks it again against
-    /// the *mapping* extent, with checked arithmetic, because a release build
-    /// must not turn a bad offset into a slice past the `mmap`.
-    /// The mapped byte range for `offset..offset+len` of a plane at `base`.
-    ///
-    /// Checked against the mapping's own extent, not the plane's: `mmap`
-    /// rounds out to whole pages, and a release build must not turn a bad
-    /// plane offset into a slice past the allocation.
-    fn span(&self, base: u64, offset: u64, len: u64) -> Result<(usize, usize)> {
-        let start = base
-            .checked_sub(self.map_start)
-            .and_then(|lead| lead.checked_add(offset))
-            .and_then(|start| usize::try_from(start).ok())
-            .ok_or_else(|| {
-                Error::Container(format!(
-                    "engram plane read at plane offset {offset} does not fit the mapping"
-                ))
-            })?;
-        let len = usize::try_from(len).map_err(|_| {
-            Error::Container(format!("engram plane read length {len} does not fit usize"))
-        })?;
-        let end = start.checked_add(len).ok_or_else(|| {
-            Error::Container("engram plane read range overflows usize".to_string())
-        })?;
-        if end > self.len {
-            return Err(Error::Container(format!(
-                "engram plane read [{start}, {end}) exceeds its {} B mapping",
-                self.len
-            )));
-        }
-        Ok((start, len))
-    }
-
-    fn copy(&self, base: u64, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let (start, len) = self.span(base, offset, len)?;
-        // SAFETY: `start..start+len` is inside the mapping `mmap` returned and
-        // which lives until `MappedPlane::drop`; `self.ptr` is that mapping's
-        // base and the mapping is read-only for its whole life.
-        let bytes = unsafe { std::slice::from_raw_parts((self.ptr as *const u8).add(start), len) };
-        Ok(bytes.to_vec())
-    }
-
-    /// Copy one plane range straight into `dst`, with no intermediate `Vec`.
-    fn copy_into(&self, base: u64, offset: u64, dst: &mut [u8]) -> Result<()> {
-        let (start, len) = self.span(base, offset, dst.len() as u64)?;
-        debug_assert_eq!(len, dst.len());
-        // SAFETY: `start..start+len` is inside the mapping `mmap` returned and
-        // which lives until `MappedPlane::drop`; `self.ptr` is that mapping's
-        // base, `dst` is a distinct live slice, and the mapping is read-only
-        // for its whole life.
-        let bytes = unsafe { std::slice::from_raw_parts((self.ptr as *const u8).add(start), len) };
-        dst.copy_from_slice(bytes);
-        Ok(())
-    }
-}
-
-/// Bytes per hugetlb page the resident scales plane asks for.
-/// `MAP_HUGE_2MB` selects this size from the host pool; a host that reserves
-/// only 1 GiB pages refuses the mapping and takes the heap fallback. 1 GiB
-/// pages would need a different `MAP_HUGE_*` flag and alignment, and are not
-/// this switch.
-const HUGE_PAGE_BYTES: usize = 2 << 20;
-
-/// `MAP_HUGE_2MB`, the `(page size << MAP_HUGE_SHIFT)` half of the
-/// `MAP_HUGETLB` flag pair. Spelled here so the mapping does not depend on
-/// the libc crate naming it.
-const MAP_HUGE_2MB: libc::c_int = 21 << 26;
-
-/// A whole plane in 2 MiB hugetlb pages.
-///
-/// The scales plane is anonymous RAM, so `MAP_HUGETLB` can back its copy; the
-/// weight plane is a file mapping and cannot. `len` is the plane length and
-/// `map_len` its length rounded up to whole huge pages: the tail of the last
-/// page is outside the plane and no reader addresses it.
-struct HugePlane {
-    ptr: *mut libc::c_void,
-    len: usize,
-    map_len: usize,
-}
-
-// SAFETY: `HugePlane` owns one anonymous mapping. Moving it to another thread
-// moves the base pointer and lengths; `Drop` unmaps it once, on whichever
-// thread drops the last `Arc`. After `make_scales_resident` fills it, the type
-// is only ever shared behind `Arc`, and `as_mut_slice` needs `&mut self`,
-// which no `Arc` hands out.
-unsafe impl Send for HugePlane {}
-// SAFETY: `&HugePlane` exposes only `Deref` reads of bytes already written by
-// `make_scales_resident`; no method mutates through `&self`.
-unsafe impl Sync for HugePlane {}
-
-impl std::fmt::Debug for HugePlane {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HugePlane")
-            .field("len", &self.len)
-            .field("map_len", &self.map_len)
-            .finish()
-    }
-}
-
-impl Drop for HugePlane {
-    fn drop(&mut self) {
-        // SAFETY: `ptr` and `map_len` are exactly the values `mmap` returned
-        // in `with_flags`, which checked `ptr != MAP_FAILED`.
-        unsafe {
-            libc::munmap(self.ptr, self.map_len);
-        }
-    }
-}
-
-impl HugePlane {
-    /// Reserve `len` bytes in 2 MiB pages, or `None` when the pool cannot
-    /// serve it. `None` covers every refusal — no free pages, a kernel or
-    /// seccomp policy without `MAP_HUGETLB`, or a length that cannot be
-    /// rounded up without overflowing — because the caller has the heap copy
-    /// to fall back on and a short pool must not fail a boot.
-    fn new(len: usize) -> Option<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            Self::with_flags(
-                len,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_HUGETLB | MAP_HUGE_2MB,
-            )
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = len;
-            None
-        }
-    }
-
-    /// The mapping constructor with the mapping flags supplied. Production
-    /// always asks for 2 MiB pages ([`Self::new`]); the test on a host with
-    /// no hugepage pool passes plain anonymous flags to exercise the
-    /// page-rounding, fill and read-back path itself.
-    fn with_flags(len: usize, flags: libc::c_int) -> Option<Self> {
-        if len == 0 {
-            return None;
-        }
-        let map_len = len.checked_add(HUGE_PAGE_BYTES - 1)? / HUGE_PAGE_BYTES * HUGE_PAGE_BYTES;
-        // SAFETY: a null hint lets the kernel place a mapping of `map_len`
-        // bytes, a whole number of 2 MiB pages; `MAP_ANONYMOUS` takes no
-        // descriptor. The result is checked before use.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                flags,
-                -1,
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return None;
-        }
-        Some(Self { ptr, len, map_len })
-    }
-
-    /// The plane's bytes, for the one copy that fills it.
-    ///
-    /// `&mut self` is the only way to reach them while the plane is private:
-    /// `make_scales_resident` fills the mapping and only then wraps it in an
-    /// `Arc`, after which every reader sees a frozen plane.
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `ptr` is the base of a live `map_len`-byte mapping and
-        // `len <= map_len`; `&mut self` excludes every other reference to
-        // these bytes, and the mapping is writable for its whole life.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) }
-    }
-}
-
-impl std::ops::Deref for HugePlane {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        // SAFETY: as `as_mut_slice`: `len <= map_len` bytes of the live
-        // mapping, whose bytes `make_scales_resident` filled before the plane
-        // was published.
-        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
-    }
-}
-
-#[derive(Debug)]
-enum Backing {
-    /// The whole plane in memory. Shared so a read-ahead fork does not copy
-    /// the resident scales plane (2.9 GiB per table on the DSV41 package).
-    Ram(std::sync::Arc<Vec<u8>>),
-    /// The whole plane in 2 MiB hugetlb pages. Only the scales plane takes
-    /// this arm (`EMBER_ENGRAM_SCALES_HUGETLB`): the weight plane is a file
-    /// mapping, which `MAP_HUGETLB` cannot back. Shared across forks.
-    Huge(std::sync::Arc<HugePlane>),
-    /// The plane is `base..base+len` inside one open file, read positionally.
-    Disk { file: File, base: u64, len: u64 },
-    /// The plane is `base..base+len` inside a read-only mapping of its file.
-    /// Rows are copied out of page cache; no file read is issued.
-    Mapped {
-        map: std::sync::Arc<MappedPlane>,
-        base: u64,
-        len: u64,
-    },
-    /// The plane is read through an unbuffered positional handle. Payload-2
-    /// Engram planes use this so the 196.6 GB weight table never enters a boot
-    /// image and never evicts the weight-upload page cache.
-    Direct {
-        reader: crate::direct_io::DirectReader,
-        base: u64,
-        len: u64,
-    },
-}
-
-impl Backing {
-    /// Map `base..base+len` of `file` read-only. The mapping is page aligned,
-    /// so an unaligned plane offset maps the bytes before it too. An empty
-    /// plane needs no mapping and becomes an empty RAM plane (`mmap` refuses a
-    /// zero length).
-    fn map_plane(file: &File, base: u64, len: u64) -> Result<Self> {
-        if len == 0 {
-            return Ok(Backing::Ram(std::sync::Arc::new(Vec::new())));
-        }
-        let page = page_size();
-        let map_start = base & !(page - 1);
-        let map_len = (base - map_start)
-            .checked_add(len)
-            .ok_or_else(|| Error::Container("engram plane mapping overflows u64".to_string()))?;
-        let map_len = usize::try_from(map_len).map_err(|_| {
-            Error::Container(format!(
-                "engram plane mapping of {map_len} B does not fit the host address space"
-            ))
-        })?;
-        let file_offset = libc::off_t::try_from(map_start).map_err(|_| {
-            Error::Container(format!(
-                "engram plane file offset {map_start} does not fit off_t"
-            ))
-        })?;
-        // SAFETY: `file` is open read-only, the offset is page aligned and the
-        // length is within `off_t`/`usize`; the result is checked below.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                std::os::unix::io::AsRawFd::as_raw_fd(file),
-                file_offset,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(Error::Container(format!(
-                "engram plane mmap [{map_start}, +{map_len}) failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(Backing::Mapped {
-            map: std::sync::Arc::new(MappedPlane {
-                ptr,
-                len: map_len,
-                map_start,
-                populated: AtomicBool::new(false),
-            }),
-            base,
-            len,
-        })
-    }
-
-    fn len(&self) -> u64 {
-        match self {
-            Backing::Ram(bytes) => bytes.len() as u64,
-            Backing::Huge(bytes) => bytes.len() as u64,
-            Backing::Disk { len, .. } => *len,
-            Backing::Mapped { len, .. } => *len,
-            Backing::Direct { len, .. } => *len,
-        }
-    }
-
-    /// Read `len` bytes at `offset` inside the plane, refusing a short read.
-    fn read(&mut self, offset: u64, len: u64, plane: &str, layer: u32) -> Result<Vec<u8>> {
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| Error::Container("engram plane read overflows u64".to_string()))?;
-        if end > self.len() {
-            return Err(Error::Container(format!(
-                "engram table {layer} {plane} read [{offset}, {end}) exceeds its {} B",
-                self.len()
-            )));
-        }
-        match self {
-            Backing::Ram(bytes) => Ok(bytes[offset as usize..end as usize].to_vec()),
-            Backing::Huge(bytes) => Ok(bytes[offset as usize..end as usize].to_vec()),
-            Backing::Mapped { map, base, .. } => map.copy(*base, offset, len),
-            Backing::Disk { file, base, .. } => {
-                let mut buf = vec![0u8; len as usize];
-                let got = file
-                    .read_at(&mut buf, *base + offset)
-                    .map_err(|e| Error::Container(format!("engram plane pread: {e}")))?;
-                if got as u64 != len {
-                    return Err(Error::Container(format!(
-                        "engram table {layer} {plane} short read at plane offset {offset}: \
-                         {got} of {len} B"
-                    )));
-                }
-                Ok(buf)
-            }
-            Backing::Direct { reader, base, .. } => {
-                let mut buf = vec![0u8; len as usize];
-                reader
-                    .read_exact_at(*base + offset, &mut buf)
-                    .map_err(|e| Error::Container(format!("engram plane pread: {e}")))?;
-                Ok(buf)
-            }
-        }
-    }
-
-    /// Read `len` bytes at plane offset `offset` straight into `dst`.
-    ///
-    /// This is the staging loop's copy form: the caller owns one compact
-    /// position of output, so a per-row `Vec` would allocate once per row and
-    /// then copy the bytes a second time. Every backing refuses a range that
-    /// is not exactly `dst.len()`, so a short read cannot fill a frame with
-    /// bytes a previous launch left there.
-    fn copy_into(&mut self, offset: u64, dst: &mut [u8], plane: &str, layer: u32) -> Result<()> {
-        let len = dst.len() as u64;
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| Error::Container("engram plane read overflows u64".to_string()))?;
-        if end > self.len() {
-            return Err(Error::Container(format!(
-                "engram table {layer} {plane} read [{offset}, {end}) exceeds its {} B",
-                self.len()
-            )));
-        }
-        match self {
-            Backing::Ram(bytes) => dst.copy_from_slice(&bytes[offset as usize..end as usize]),
-            Backing::Huge(bytes) => dst.copy_from_slice(&bytes[offset as usize..end as usize]),
-            Backing::Mapped { map, base, .. } => map.copy_into(*base, offset, dst)?,
-            Backing::Disk { file, base, .. } => {
-                let got = file
-                    .read_at(dst, *base + offset)
-                    .map_err(|e| Error::Container(format!("engram plane pread: {e}")))?;
-                if got as u64 != len {
-                    return Err(Error::Container(format!(
-                        "engram table {layer} {plane} short read at plane offset {offset}: \
-                         {got} of {len} B"
-                    )));
-                }
-            }
-            Backing::Direct { reader, base, .. } => {
-                reader
-                    .read_exact_at(*base + offset, dst)
-                    .map_err(|e| Error::Container(format!("engram plane pread: {e}")))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether reads hit a file (a RAM plane — resident scales — reads no
-    /// file, and `SourceStats::reads` counts only file reads).
-    fn is_disk(&self) -> bool {
-        matches!(self, Backing::Disk { .. } | Backing::Direct { .. })
-    }
-
-    /// Whether this plane is a mapping whose page tables the boot's resident
-    /// pass has populated. Only then can the row cache be skipped.
-    fn mapped_populated(&self) -> bool {
-        matches!(self, Backing::Mapped { map, .. } if map.is_populated())
-    }
-
-    /// Bytes served from a mapping (0 for every other backing).
-    fn mapped_bytes(&self) -> u64 {
-        match self {
-            Backing::Mapped { len, .. } => *len,
-            _ => 0,
-        }
-    }
-
-    /// A second handle over the same plane. RAM planes share their `Arc`;
-    /// file planes duplicate the descriptor so a read-ahead worker has its own
-    /// mutable scratch and can read while the foreground stages.
-    fn fork(&self) -> Result<Self> {
-        match self {
-            Backing::Ram(bytes) => Ok(Backing::Ram(std::sync::Arc::clone(bytes))),
-            Backing::Huge(bytes) => Ok(Backing::Huge(std::sync::Arc::clone(bytes))),
-            Backing::Disk { file, base, len } => Ok(Backing::Disk {
-                file: file.try_clone()?,
-                base: *base,
-                len: *len,
-            }),
-            Backing::Mapped { map, base, len } => Ok(Backing::Mapped {
-                map: std::sync::Arc::clone(map),
-                base: *base,
-                len: *len,
-            }),
-            Backing::Direct { reader, base, len } => Ok(Backing::Direct {
-                reader: reader.reopen()?,
-                base: *base,
-                len: *len,
-            }),
-        }
-    }
-}
-
-/// Page probes per residency sample of a mapped plane, and the pages each
-/// probe covers. A 196.6 GB plane (48 M pages) is sampled at 4 GiB of them
-/// (2.1 %) — 4,096 `mincore` calls of 1 MiB each, cheap enough for a
-/// `/metrics` scrape (the call walks page tables, not bytes), and exact for a
-/// plane of up to 4 GiB.
-const RESIDENT_PROBES: u64 = 4096;
-const RESIDENT_WINDOW_PAGES: u64 = 256;
-
-/// A read-only mapping of a plane and the plane's extent inside it: what a
-/// resident row source reads rows through, and what a boot-time page-cache
-/// warm has to make resident.
-///
-/// The mapping is shared with every fork of the source (`Arc`), so the warm's
-/// residency probe and its `mlock` act on exactly the pages a request reads.
-#[derive(Debug, Clone)]
-pub struct MappedWeights {
-    map: std::sync::Arc<MappedPlane>,
-    base: u64,
-    len: u64,
-}
-
-impl MappedWeights {
-    /// Plane bytes the mapping covers.
-    #[must_use]
-    pub fn len(&self) -> u64 {
-        self.len
-    }
-
-    /// Whether the plane is empty (an empty plane maps no bytes).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Whether both handles name the same `mmap`.
-    ///
-    /// A page-table entry belongs to the mapping, not the file: two `mmap`s of
-    /// one file extent have independent entries, so populating one leaves the
-    /// other's cold. The boot's pass deduplication keys on this identity.
-    #[must_use]
-    pub fn same_mapping(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.map, &other.map)
-    }
-
-    /// Publish that the resident pass read every byte of this mapping.
-    ///
-    /// The row source reads this flag before it consults its row cache: a
-    /// populated mapping serves a scattered row without a page fault, so the
-    /// cache can only add a copy and the first request's insert cost. The
-    /// serving path publishes it only from `resident`, after its pass covered
-    /// the whole extent; the `engram_gather_bench` example calls it to model
-    /// that boot-warmed mapping, so it is public.
-    pub fn mark_populated(&self) {
-        self.map.mark_populated();
-    }
-
-    /// Whether the resident pass finished this mapping.
-    #[must_use]
-    pub fn is_populated(&self) -> bool {
-        self.map.is_populated()
-    }
-
-    /// Bytes of this plane the page cache holds, sampled at
-    /// [`RESIDENT_PROBES`] windows of [`RESIDENT_WINDOW_PAGES`] pages so a
-    /// scrape stays cheap. A page-aligned plane no larger than the sample is
-    /// counted exactly; an unaligned plane is sampled over the pages that
-    /// cover it (its first and last page include bytes outside the plane but
-    /// inside the mapping).
-    #[must_use]
-    pub fn resident_bytes(&self) -> u64 {
-        if self.len == 0 {
-            return 0;
-        }
-        let page = page_size();
-        let (first, last) = self.page_span(0, self.len);
-        let pages = (last - first) / page;
-        if pages == 0 {
-            return 0;
-        }
-        let window_pages = RESIDENT_WINDOW_PAGES.min(pages);
-        let probes = RESIDENT_PROBES.min(pages.div_ceil(window_pages)).max(1);
-        let stride = (pages / probes).max(window_pages);
-        let mut sampled_pages = 0u64;
-        let mut resident_pages = 0u64;
-        let mut windows = vec![0u8; window_pages as usize];
-        let mut start = 0u64;
-        while start < pages {
-            let count = window_pages.min(pages - start);
-            // SAFETY: `at_mapping(first + start * page)` is page aligned and
-            // spans `count * page` bytes with
-            // `first <= last <= page_rounded(map.len)` (from `page_span` and
-            // `pages`); `windows` is a live `Vec<u8>` of `window_pages >= count`
-            // bytes for `mincore` to fill.
-            let status = unsafe {
-                libc::mincore(
-                    self.at_mapping(first + start * page) as *mut libc::c_void,
-                    (count * page) as usize,
-                    windows.as_mut_ptr(),
-                )
-            };
-            if status != 0 {
-                break;
-            }
-            sampled_pages += count;
-            resident_pages += windows[..count as usize]
-                .iter()
-                .filter(|state| **state & 1 != 0)
-                .count() as u64;
-            start += stride;
-        }
-        if sampled_pages == 0 {
-            return 0;
-        }
-        // Scale the sample to the plane. `u128` keeps a 196.6 GB plane from
-        // overflowing the multiplication.
-        (u128::from(resident_pages) * u128::from(self.len) / u128::from(sampled_pages)) as u64
-    }
-
-    /// Fault `offset..offset+len` of the plane into the mapping, installing
-    /// the page-table entries a row read will find.
-    ///
-    /// `MADV_POPULATE_READ` does both in one call (Linux 5.14+): it reads the
-    /// pages and maps them in this mapping, so the next access is a hit, not
-    /// a fault. A kernel that refuses the advice (`EINVAL`/`ENOSYS`) falls
-    /// back to touching one byte per page, which installs the same entries.
-    /// A plane mapped by the request path is the mapping this runs on, so the
-    /// work is visible to the row reads the boot later serves.
-    pub fn populate(&self, offset: u64, len: u64) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let end = offset.checked_add(len).ok_or_else(|| {
-            Error::Container("Engram resident: populate range overflows u64".to_string())
-        })?;
-        if end > self.len {
-            return Err(Error::Container(format!(
-                "Engram resident: populate [{offset}, {end}) exceeds the {} B plane",
-                self.len
-            )));
-        }
-        let (first, last) = self.page_span(offset, end - offset);
-        if first >= last {
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let bytes = usize::try_from(last - first).map_err(|_| {
-                Error::Container("Engram resident: populate range does not fit usize".to_string())
-            })?;
-            // SAFETY: `first..last` is inside the page-rounded mapping (from
-            // `page_span`), and `madvise` only reads page state for the range.
-            let status = unsafe {
-                libc::madvise(
-                    self.at_mapping(first) as *mut libc::c_void,
-                    bytes,
-                    libc::MADV_POPULATE_READ,
-                )
-            };
-            if status == 0 {
-                return Ok(());
-            }
-            let error = std::io::Error::last_os_error();
-            if !matches!(
-                error.raw_os_error(),
-                Some(libc::EINVAL) | Some(libc::ENOSYS)
-            ) {
-                return Err(Error::Container(format!(
-                    "Engram resident: populate [{first}, +{bytes}) failed: {error}"
-                )));
-            }
-        }
-        self.touch(first, last);
-        Ok(())
-    }
-
-    /// Install every page's entry by reading one byte of it. The fallback for
-    /// a kernel without `MADV_POPULATE_READ`, and the same page-table work the
-    /// row reads would otherwise pay one scattered row at a time.
-    fn touch(&self, first: u64, last: u64) {
-        let page = page_size();
-        let mut at = first;
-        while at < last {
-            // SAFETY: `at..at+1` is inside the page-rounded mapping by
-            // `page_span`; the mapping is read-only and lives with `self`.
-            let byte = unsafe { std::ptr::read_volatile(self.at_mapping(at)) };
-            std::hint::black_box(byte);
-            at += page;
-        }
-    }
-
-    /// Best-effort `MADV_HUGEPAGE` over the plane's pages, so a filesystem and
-    /// kernel that can back a file mapping with 2 MiB pages installs one entry
-    /// per 2 MiB instead of 512. File-backed huge pages need
-    /// `CONFIG_READ_ONLY_THP_FOR_FS` and a large-folio page cache; where they
-    /// are unavailable the advice is ignored and the 4 KiB walk is unchanged.
-    /// A refusal is not an error: this is a hint, not a correctness step.
-    pub fn advise_hugepage(&self) {
-        #[cfg(target_os = "linux")]
-        {
-            let (first, last) = self.page_span(0, self.len);
-            if first >= last {
-                return;
-            }
-            let bytes = (last - first) as usize;
-            // SAFETY: `first..last` is inside the mapping and page aligned;
-            // `madvise` only changes the range's page-size advice.
-            unsafe {
-                libc::madvise(
-                    self.at_mapping(first) as *mut libc::c_void,
-                    bytes,
-                    libc::MADV_HUGEPAGE,
-                );
-            }
-        }
-    }
-
-    /// The mapping's address and length, for the residency test that reads
-    /// the mapped page count from `/proc/self/smaps`.
-    #[cfg(test)]
-    pub(crate) fn mapping_extent(&self) -> (usize, usize) {
-        (self.map.ptr as usize, self.map.len)
-    }
-
-    /// Lock `offset..offset+len` of the plane into RAM. The range must be
-    /// inside the plane; a short locked-memory limit fails here and the caller
-    /// reports it rather than failing the boot.
-    pub fn lock(&self, offset: u64, len: u64) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let end = offset.checked_add(len).ok_or_else(|| {
-            Error::Container("Engram resident: lock range overflows u64".to_string())
-        })?;
-        if end > self.len {
-            return Err(Error::Container(format!(
-                "Engram resident: lock [{offset}, {end}) exceeds the {} B plane",
-                self.len
-            )));
-        }
-        // `mlock` requires a page-aligned address and length. The plane may
-        // start mid-page, so lock the pages that cover the requested range;
-        // they are inside the mapping even when they include bytes outside the
-        // plane.
-        let (first, last) = self.page_span(offset, end - offset);
-        if first >= last {
-            return Ok(());
-        }
-        let count = (last - first) as usize;
-        // SAFETY: the range is inside the mapping and page aligned.
-        let status = unsafe { libc::mlock(self.at_mapping(first) as *const libc::c_void, count) };
-        if status != 0 {
-            return Err(Error::Container(format!(
-                "Engram resident: mlock of {count} B at mapping offset {first} \
-                 (plane [{offset}, {end})): {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(())
-    }
-
-    /// The host's soft `RLIMIT_MEMLOCK`, or `None` where the limit does not
-    /// exist. `mlock` beyond it fails with `ENOMEM` unless the process holds
-    /// `CAP_IPC_LOCK`.
-    #[must_use]
-    pub fn lock_limit_bytes() -> Option<u64> {
-        #[cfg(target_os = "linux")]
-        {
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: `limit` is a live `rlimit`; RLIMIT_MEMLOCK is a valid
-            // resource on Linux.
-            let status = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) };
-            if status != 0 {
-                return None;
-            }
-            // `RLIM_INFINITY` is `!0`, which reads as "no limit".
-            Some(limit.rlim_cur)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
-    }
-
-    /// The page-aligned mapping offsets that cover plane bytes
-    /// `plane_offset..plane_offset+len`: the page at or before the start, and
-    /// the page-aligned end. The mapping starts at `map_start`, so an
-    /// unaligned plane's first/last covering page includes bytes outside the
-    /// plane but inside the mapping.
-    fn page_span(&self, plane_offset: u64, len: u64) -> (u64, u64) {
-        let page = page_size();
-        let skew = self.base - self.map.map_start;
-        let first = (skew + plane_offset) / page * page;
-        let map_end = (self.map.len as u64).div_ceil(page) * page;
-        let last = ((skew + plane_offset + len).div_ceil(page) * page).min(map_end);
-        (first, last)
-    }
-
-    /// The address of a page-aligned offset inside the mapping.
-    fn at_mapping(&self, offset: u64) -> *const u8 {
-        // SAFETY: both callers pass offsets from `page_span`:
-        // `resident_bytes` keeps `first + start*page + count*page <= last <=
-        // map_end`, and `lock` keeps `first < last <= map_end`, so the offset
-        // is inside the page-rounded mapping.
-        unsafe { (self.map.ptr as *const u8).add(offset as usize) }
-    }
-}
-
 /// Whether the weight plane may be memory mapped. Mapping is the default: it
 /// is the backing a boot-time residency pass ([`super::resident`]) can
 /// populate and the one a request's rows come from without an `O_DIRECT` read
@@ -1107,16 +437,17 @@ fn mapped_weights_enabled() -> bool {
 }
 
 /// Whether `EMBER_ENGRAM_SCALES_HUGETLB` asks for the resident scales copy to
-/// live in 2 MiB pages. Unset is off; `1`/`on`/`true`/`yes` (trimmed, any
-/// case) is on; every other value stays off, so a typo cannot silently move a
-/// 5 GiB plane onto a host's hugepage pool.
+/// live in 2 MiB pages when available. Unset and `1`/`on`/`true`/`yes`
+/// (trimmed, any case) request them. Other explicit values keep the heap.
 fn scales_hugetlb_enabled() -> bool {
-    std::env::var("EMBER_ENGRAM_SCALES_HUGETLB").is_ok_and(|value| {
-        matches!(
+    match std::env::var("EMBER_ENGRAM_SCALES_HUGETLB") {
+        Err(std::env::VarError::NotPresent) => true,
+        Err(std::env::VarError::NotUnicode(_)) => false,
+        Ok(value) => matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "on" | "true" | "yes"
-        )
-    })
+        ),
+    }
 }
 
 /// Free memory the kernel reports in `/proc/meminfo`'s `MemAvailable`. Other
@@ -1133,6 +464,172 @@ pub(super) fn available_memory_bytes() -> Option<u64> {
         .and_then(|kib| kib.checked_mul(1024))
 }
 
+/// Whether the process's effective capabilities include `CAP_IPC_LOCK`
+/// (bit 14 of `CapEff` in `/proc/self/status`), which lifts
+/// `RLIMIT_MEMLOCK` for `mlock`.
+#[cfg(target_os = "linux")]
+fn has_ipc_lock_capability() -> bool {
+    const CAP_IPC_LOCK: u32 = 14;
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("CapEff:"))
+                .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+        })
+        .is_some_and(|caps| caps & (1 << CAP_IPC_LOCK) != 0)
+}
+
+/// What a process's cgroup lets it lock, as [`cgroup_headroom`] read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CgroupHeadroom {
+    /// No cgroup v2 level above the process has a memory limit.
+    Unlimited,
+    /// The smallest headroom over every limited level.
+    Limited(u64),
+    /// The limit cannot be read: a cgroup v1 memory controller, no v2 entry
+    /// in `/proc/self/cgroup`, a mount that is not cgroup v2, or a limited
+    /// level whose `memory.current`/`memory.stat` is unreadable. The lock's
+    /// admission refuses on it: a v1 container's limit is invisible in the
+    /// host's `MemAvailable`, and admitting against host RAM can lock pages
+    /// the container does not have.
+    Unknown,
+}
+
+/// Memory this process's cgroup v2 hierarchy can still give it: the smallest
+/// `memory.max − memory.current + active_file + inactive_file` over its
+/// cgroup and every visible ancestor with a limit.
+///
+/// A container's limit is invisible in the host's `/proc/meminfo`: the
+/// builder runs four ranks in a 384 GiB cgroup on a host whose
+/// `MemAvailable` is larger. Locked pages cannot be reclaimed, so the lock's
+/// admission must see the smaller of the two; page cache is reclaimable and
+/// counts as headroom. A hierarchy this cannot read is
+/// [`CgroupHeadroom::Unknown`], never "no limit".
+#[cfg(target_os = "linux")]
+pub(super) fn cgroup_headroom() -> CgroupHeadroom {
+    let Ok(own) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return CgroupHeadroom::Unknown;
+    };
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let Some(path) = cgroup_v2_path(&own) else {
+        return CgroupHeadroom::Unknown;
+    };
+    if !root.join("cgroup.controllers").is_file() {
+        return CgroupHeadroom::Unknown;
+    }
+    let mut dir = root.join(path.trim_start_matches('/'));
+    // Under a cgroup namespace the path may name a directory this mount does
+    // not show; the mount root is then the process's own cgroup.
+    if !dir.is_dir() {
+        dir = root.to_path_buf();
+    }
+    let mut headroom = CgroupHeadroom::Unlimited;
+    loop {
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+        // A level without `memory.max` (the root, or a cgroup whose parent
+        // does not delegate the memory controller) has no limit of its own.
+        if let Some(max) = read("memory.max") {
+            let level = cgroup_level_headroom(
+                &max,
+                read("memory.current").as_deref(),
+                read("memory.stat").as_deref(),
+            );
+            headroom = match (headroom, level) {
+                (CgroupHeadroom::Unknown, _) | (_, CgroupHeadroom::Unknown) => {
+                    CgroupHeadroom::Unknown
+                }
+                (CgroupHeadroom::Limited(best), CgroupHeadroom::Limited(level)) => {
+                    CgroupHeadroom::Limited(best.min(level))
+                }
+                (CgroupHeadroom::Unlimited, level) | (level, CgroupHeadroom::Unlimited) => level,
+            };
+        }
+        if dir == root {
+            break;
+        }
+        match dir.parent() {
+            Some(parent) if parent.starts_with(root) => dir = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    headroom
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn cgroup_headroom() -> CgroupHeadroom {
+    CgroupHeadroom::Unknown
+}
+
+/// The process's cgroup v2 path from `/proc/self/cgroup`, or `None` when
+/// there is no `0::` entry or a v1 hierarchy carries the memory controller
+/// (a hybrid host then limits memory where the v2 files cannot see it).
+fn cgroup_v2_path(own: &str) -> Option<&str> {
+    let mut v2 = None;
+    for line in own.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if id == "0" && controllers.is_empty() {
+            v2 = Some(path.trim());
+        } else if controllers.split(',').any(|name| name == "memory") {
+            return None;
+        }
+    }
+    v2
+}
+
+/// One cgroup level's headroom from its `memory.max`, `memory.current` and
+/// `memory.stat` text: unlimited for `max`, unknown when a limited level's
+/// other files are missing or unparsable. An over-limit level keeps only the
+/// page cache it can still reclaim past the overrun.
+fn cgroup_level_headroom(max: &str, current: Option<&str>, stat: Option<&str>) -> CgroupHeadroom {
+    let max = max.trim();
+    if max == "max" {
+        return CgroupHeadroom::Unlimited;
+    }
+    let (Ok(max), Some(Ok(current)), Some(stat)) = (
+        max.parse::<u64>(),
+        current.map(|current| current.trim().parse::<u64>()),
+        stat,
+    ) else {
+        return CgroupHeadroom::Unknown;
+    };
+    let file: u64 = stat
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            matches!(key, "active_file" | "inactive_file")
+                .then(|| value.trim().parse::<u64>().ok())
+                .flatten()
+        })
+        .sum();
+    CgroupHeadroom::Limited(max.saturating_add(file).saturating_sub(current).min(max))
+}
+
+/// Bytes this process already holds locked (`VmLck` in `/proc/self/status`):
+/// Engram's own planes and any other `mlock` (`ember-cuda` pins host blocks),
+/// all charged to the one `RLIMIT_MEMLOCK`. `None` where it cannot be read.
+#[cfg(target_os = "linux")]
+pub(super) fn locked_vm_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmLck:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kib| kib.parse::<u64>().ok())
+        .and_then(|kib| kib.checked_mul(1024))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn locked_vm_bytes() -> Option<u64> {
+    None
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(super) fn available_memory_bytes() -> Option<u64> {
     None
@@ -1146,9 +643,192 @@ pub(super) fn available_memory_bytes() -> Option<u64> {
 /// pass's admission is what refuses.
 ///
 /// [`DirectReader`]: crate::direct_io::DirectReader
+/// Single-flight cache key for resident scales: file identity, extent, and
+/// whether 2 MiB hugetlb backing was requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ScalePlaneKey {
+    extent: FileExtent,
+    hugetlb: bool,
+}
+
+/// Immutable resident scale-plane backing shared across ranks in one world.
+#[derive(Debug, Clone)]
+enum SharedScales {
+    Ram(Arc<Vec<u8>>),
+    Huge(Arc<HugePlane>),
+}
+
+impl SharedScales {
+    fn into_backing(self) -> Backing {
+        match self {
+            SharedScales::Ram(bytes) => Backing::Ram(bytes),
+            SharedScales::Huge(plane) => Backing::Huge(plane),
+        }
+    }
+}
+
+enum PlaneSlot<V> {
+    Loading,
+    Ready(V),
+}
+
+/// Lock-free-during-I/O single-flight map: the first rank for a key populates
+/// it without holding the mutex; peer ranks wait on the condvar and clone the
+/// resulting `Arc` handle. Errors and panics remove the `Loading` entry so
+/// callers fail cleanly without deadlocking or caching failures.
+struct SingleFlightMap<K, V> {
+    entries: Mutex<std::collections::HashMap<K, PlaneSlot<V>>>,
+    cv: Condvar,
+}
+
+impl<K, V> Default for SingleFlightMap<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(std::collections::HashMap::new()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+impl<K, V> std::fmt::Debug for SingleFlightMap<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self
+            .entries
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or_default();
+        f.debug_struct("SingleFlightMap")
+            .field("entries", &len)
+            .finish()
+    }
+}
+
+impl<K, V> SingleFlightMap<K, V>
+where
+    K: Eq + std::hash::Hash + Clone,
+    V: Clone,
+{
+    fn get_or_try_init(&self, key: K, init: impl FnOnce() -> Result<V>) -> Result<(V, bool)> {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match guard.get(&key) {
+                Some(PlaneSlot::Ready(value)) => return Ok((value.clone(), false)),
+                Some(PlaneSlot::Loading) => {
+                    guard = self
+                        .cv
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                None => {
+                    guard.insert(key.clone(), PlaneSlot::Loading);
+                    drop(guard);
+                    break;
+                }
+            }
+        }
+
+        struct LoadingGuard<'a, K: Eq + std::hash::Hash, V> {
+            map: &'a SingleFlightMap<K, V>,
+            key: Option<K>,
+        }
+        impl<K: Eq + std::hash::Hash, V> Drop for LoadingGuard<'_, K, V> {
+            fn drop(&mut self) {
+                if let Some(key) = self.key.take() {
+                    let mut guard = self
+                        .map
+                        .entries
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if matches!(guard.get(&key), Some(PlaneSlot::Loading)) {
+                        guard.remove(&key);
+                    }
+                    self.map.cv.notify_all();
+                }
+            }
+        }
+
+        let mut cleanup = LoadingGuard {
+            map: self,
+            key: Some(key.clone()),
+        };
+        let value = init()?;
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(key, PlaneSlot::Ready(value.clone()));
+        cleanup.key = None;
+        self.cv.notify_all();
+        Ok((value, true))
+    }
+}
+
+/// Cross-rank single-flight cache of immutable Engram weight mappings and
+/// resident scale planes scoped to one same-process world.
+///
+/// Ranks sharing identical full Engram tables reuse one read-only `mmap`
+/// (`Arc<MappedPlane>`) and one resident scale copy (`Arc<Vec<u8>>` or
+/// `Arc<HugePlane>`) after each rank independently verifies package
+/// authentication and file stamps. Sharded tables whose per-rank extents
+/// differ miss cleanly and stay rank-local.
+#[derive(Debug, Default)]
+pub struct SharedEngramPlanes {
+    weights: SingleFlightMap<FileExtent, MappedWeights>,
+    scales: SingleFlightMap<ScalePlaneKey, SharedScales>,
+}
+
+fn file_extent_for_path(path: &std::path::Path, offset: u64, bytes: u64) -> Result<FileExtent> {
+    let meta = std::fs::metadata(path).map_err(|error| {
+        Error::Container(format!(
+            "engram plane stat {} failed: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(FileExtent {
+        device: std::os::unix::fs::MetadataExt::dev(&meta),
+        inode: std::os::unix::fs::MetadataExt::ino(&meta),
+        offset,
+        bytes,
+    })
+}
+
+#[cfg(test)]
 fn open_weight_plane(weights: &crate::payload2::EngramPlaneSpan) -> Result<Backing> {
+    open_weight_plane_shared(weights, None)
+}
+
+fn open_weight_plane_shared(
+    weights: &crate::payload2::EngramPlaneSpan,
+    shared: Option<&SharedEngramPlanes>,
+) -> Result<Backing> {
     if mapped_weights_enabled() && weights.bytes > 0 {
-        if let Ok(file) = File::open(&weights.file) {
+        if let Some(cache) = shared {
+            if let Ok(extent) = file_extent_for_path(&weights.file, weights.offset, weights.bytes) {
+                if let Ok((mw, _)) = cache.weights.get_or_try_init(extent, || {
+                    let file = File::open(&weights.file).map_err(|error| {
+                        Error::Container(format!(
+                            "engram weight plane open {} failed: {error}",
+                            weights.file.display()
+                        ))
+                    })?;
+                    match Backing::map_plane(&file, weights.offset, weights.bytes)? {
+                        Backing::Mapped { map, base, len } => Ok(MappedWeights { map, base, len }),
+                        _ => Err(Error::Container(
+                            "engram weight plane mapping produced a non-mapped backing".to_string(),
+                        )),
+                    }
+                }) {
+                    return Ok(Backing::Mapped {
+                        map: mw.map,
+                        base: mw.base,
+                        len: mw.len,
+                    });
+                }
+            }
+        } else if let Ok(file) = File::open(&weights.file) {
             // The descriptor is dropped after mapping is fine: the mapping
             // keeps the pages valid on POSIX.
             if let Ok(mapped) = Backing::map_plane(&file, weights.offset, weights.bytes) {
@@ -1161,6 +841,27 @@ fn open_weight_plane(weights: &crate::payload2::EngramPlaneSpan) -> Result<Backi
         base: weights.offset,
         len: weights.bytes,
     })
+}
+
+fn load_scales_resident(
+    scales: &crate::payload2::EngramPlaneSpan,
+    layer: u32,
+) -> Result<SharedScales> {
+    let reader = crate::direct_io::DirectReader::open(&scales.file)?;
+    let mut backing = Backing::Direct {
+        reader,
+        base: scales.offset,
+        len: scales.bytes,
+    };
+    let len = backing.len();
+    if scales_hugetlb_enabled() {
+        if let Some(mut plane) = usize::try_from(len).ok().and_then(HugePlane::new) {
+            backing.copy_into(0, plane.as_mut_slice(), "scales", layer)?;
+            return Ok(SharedScales::Huge(Arc::new(plane)));
+        }
+    }
+    let plane = backing.read(0, len, "scales", layer)?;
+    Ok(SharedScales::Ram(Arc::new(plane)))
 }
 
 /// One table's rows, from RAM or one open file.
@@ -1185,6 +886,10 @@ pub struct RowSource {
     /// when the plane is read positionally or is resident in RAM). A mapping
     /// is not a read, so `stats.bytes_read` stays zero at boot for it.
     pub mapped_weight_bytes: u64,
+    /// Lazily spawned persistent helper threads for [`Self::stage_ids_parallel_into`]
+    /// over populated slice-backed planes, avoiding per-chunk `fork_readers`
+    /// and OS thread spawn/join overhead.
+    gather_pool: Option<DirectGatherPool>,
 }
 
 impl RowSource {
@@ -1209,6 +914,7 @@ impl RowSource {
             pacing: None,
             stats: Default::default(),
             mapped_weight_bytes: 0,
+            gather_pool: None,
         };
         source.check_planes()?;
         Ok(source)
@@ -1245,6 +951,7 @@ impl RowSource {
             pacing: None,
             stats: Default::default(),
             mapped_weight_bytes: 0,
+            gather_pool: None,
         };
         source.check_planes()?;
         Ok(source)
@@ -1277,6 +984,7 @@ impl RowSource {
             cache: std::sync::Arc::new(std::sync::Mutex::new(RowCache::default())),
             pacing: None,
             stats: Default::default(),
+            gather_pool: None,
         };
         source.check_planes()?;
         Ok(source)
@@ -1298,32 +1006,76 @@ impl RowSource {
         p2: &crate::payload2::Payload2,
         table: &super::EngramTable,
     ) -> Result<Self> {
+        let (source, _) = Self::for_payload2_shared(p2, table, None)?;
+        Ok(source)
+    }
+
+    /// Open a payload-format-2 row source, optionally sharing read-only weight
+    /// mappings and resident scale planes across ranks through `shared`.
+    ///
+    /// Returns `(source, scales_already_resident)`. When `shared` is `Some`,
+    /// the first rank to open a scale extent loads it once via direct I/O and
+    /// accounts for its read in `source.stats`; peer ranks reuse the same
+    /// immutable `Arc` backing with zero additional disk reads.
+    pub(super) fn for_payload2_shared(
+        p2: &crate::payload2::Payload2,
+        table: &super::EngramTable,
+        shared: Option<&SharedEngramPlanes>,
+    ) -> Result<(Self, bool)> {
         p2.require_authenticated()?;
-        p2.check_engram_plane_stamps(table.layer)?;
-        let weights = p2.engram_plane_span(table.layer, true)?;
-        let scales = p2.engram_plane_span(table.layer, false)?;
+        p2.check_engram_plane_stamps(table.layer, table.selected.rank)?;
+        let weights = p2.engram_plane_span(table.layer, table.selected.rank, true)?;
+        let scales = p2.engram_plane_span(table.layer, table.selected.rank, false)?;
         let (weight_row, scale_row) = table.row_geometry();
-        let weights_backing = open_weight_plane(&weights)?;
+        let weights_backing = open_weight_plane_shared(&weights, shared)?;
         let mapped_weight_bytes = weights_backing.mapped_bytes();
-        let scale_reader = crate::direct_io::DirectReader::open(&scales.file)?;
+        let mut stats = SourceStats::default();
+        let (scales_backing, scales_already_resident) = if let Some(cache) = shared {
+            let extent = file_extent_for_path(&scales.file, scales.offset, scales.bytes)?;
+            let key = ScalePlaneKey {
+                extent,
+                hugetlb: scales_hugetlb_enabled(),
+            };
+            let (shared_scales, loaded_from_disk) = cache
+                .scales
+                .get_or_try_init(key, || load_scales_resident(&scales, table.layer))?;
+            if loaded_from_disk {
+                stats.reads += 1;
+                stats.bytes_read += scales.bytes;
+            }
+            (shared_scales.into_backing(), true)
+        } else {
+            let scale_reader = crate::direct_io::DirectReader::open(&scales.file)?;
+            (
+                Backing::Direct {
+                    reader: scale_reader,
+                    base: scales.offset,
+                    len: scales.bytes,
+                },
+                false,
+            )
+        };
         let source = RowSource {
             layer: table.layer,
             rows: table.selected.rows,
             weight_row,
             scale_row,
             weights: weights_backing,
-            scales: Backing::Direct {
-                reader: scale_reader,
-                base: scales.offset,
-                len: scales.bytes,
-            },
+            scales: scales_backing,
             cache: std::sync::Arc::new(std::sync::Mutex::new(RowCache::default())),
             pacing: Some(p2.pacing()),
-            stats: Default::default(),
+            stats,
             mapped_weight_bytes,
+            gather_pool: None,
         };
         source.check_planes()?;
-        Ok(source)
+        Ok((source, scales_already_resident))
+    }
+
+    /// Declared byte length of the scales plane backing this source.
+    #[must_use]
+    pub(super) fn scales_len(&self) -> u64 {
+        self.scales.len()
     }
 
     /// A read-ahead fork: its own plane handles and mutable scratch, but the
@@ -1341,6 +1093,7 @@ impl RowSource {
             pacing: self.pacing.clone(),
             stats: SourceStats::default(),
             mapped_weight_bytes: self.mapped_weight_bytes,
+            gather_pool: None,
         })
     }
 
@@ -1532,13 +1285,25 @@ impl RowSource {
                 expected_scales
             )));
         }
-        if self.weights.mapped_populated() {
-            return self.stage_ids_direct(ids, weights, scales, stop);
+        let track_faults = !(self.weights.mapped_locked() && self.scales.no_file_faults());
+        let faults_before = if track_faults {
+            thread_major_faults()
+        } else {
+            0
+        };
+        let staged = if self.weights.mapped_populated() {
+            self.stage_ids_direct(ids, weights, scales, stop)
+        } else {
+            self.stage_ids_until(ids, stop)
+                .map(|(staged_weights, staged_scales)| {
+                    weights.copy_from_slice(&staged_weights);
+                    scales.copy_from_slice(&staged_scales);
+                })
+        };
+        if track_faults {
+            self.stats.major_faults += thread_major_faults().saturating_sub(faults_before);
         }
-        let (staged_weights, staged_scales) = self.stage_ids_until(ids, stop)?;
-        weights.copy_from_slice(&staged_weights);
-        scales.copy_from_slice(&staged_scales);
-        Ok(())
+        staged
     }
 
     /// The direct populated-mapping path: one row copy per position, no dedup
@@ -1559,6 +1324,35 @@ impl RowSource {
     ) -> Result<()> {
         let weight_row = self.weight_row as usize;
         let scale_row = self.scale_row as usize;
+        let chunk = Self::chunk_rows(self.weight_row, self.scale_row) as usize;
+        let weight_extent = self
+            .rows
+            .checked_mul(self.weight_row)
+            .and_then(|n| usize::try_from(n).ok());
+        let scale_extent = self
+            .rows
+            .checked_mul(self.scale_row)
+            .and_then(|n| usize::try_from(n).ok());
+        if let (Some(w_plane), Some(s_plane), Some(w_lim), Some(s_lim)) = (
+            self.weights.as_slice(),
+            self.scales.as_slice(),
+            weight_extent,
+            scale_extent,
+        ) {
+            if w_lim <= w_plane.len()
+                && s_lim <= s_plane.len()
+                && weights.len() == ids.len().saturating_mul(weight_row)
+                && scales.len() == ids.len().saturating_mul(scale_row)
+            {
+                let (completed, outcome) = gather_direct_slices(
+                    ids, w_plane, s_plane, weights, scales, weight_row, scale_row, self.rows,
+                    self.layer, chunk, stop,
+                );
+                self.stats.row_reads += completed;
+                self.stats.bytes_read += completed * (self.weight_row + self.scale_row);
+                return outcome;
+            }
+        }
         if let Some(&bad) = ids.iter().find(|&&id| id >= self.rows as i64) {
             return Err(Error::Container(format!(
                 "engram table {} row {bad} is outside its {} staged row(s)",
@@ -1568,7 +1362,6 @@ impl RowSource {
         if !ids.is_empty() && stop() {
             return Err(Self::stopped(self.layer));
         }
-        let chunk = Self::chunk_rows(self.weight_row, self.scale_row) as usize;
         let mut next_stop = chunk;
         for (position, &id) in ids.iter().enumerate() {
             if position == next_stop {
@@ -1608,15 +1401,20 @@ impl RowSource {
         Ok(())
     }
 
-    /// Stage compact rows across `workers` forked readers, each owning one
-    /// contiguous slice of the request and its output.
+    /// Stage compact rows across `workers` readers, each owning one contiguous
+    /// slice of the request and its output.
     ///
     /// The rows are the same, in the same order, and the planes hold the same
     /// bytes as [`Self::stage_ids_into`]; only the wall time changes. The
     /// split is only used for a populated weight mapping and a request of at
     /// least [`PARALLEL_MIN_ROWS`] rows: a decode round's 24–768 rows cost less
-    /// than the thread scope, and an unpopulated mapping's reads are I/O the
+    /// than parallel dispatch, and an unpopulated mapping's reads are I/O the
     /// shared row cache and its pinning already order.
+    ///
+    /// When both planes expose read-only slices (the production mapped-weights
+    /// and resident-scales shape), dispatches across a persistent helper pool
+    /// owned by this source with the caller executing slice 0 — eliminating
+    /// per-chunk `fork_readers` and OS thread spawn/join overhead.
     pub fn stage_ids_parallel_into(
         &mut self,
         ids: &[i64],
@@ -1636,6 +1434,48 @@ impl RowSource {
             return self.stage_ids_into(ids, weights, scales, stop);
         }
         let workers = workers.min(ids.len());
+        let weight_extent = self
+            .rows
+            .checked_mul(self.weight_row)
+            .and_then(|n| usize::try_from(n).ok());
+        let scale_extent = self
+            .rows
+            .checked_mul(self.scale_row)
+            .and_then(|n| usize::try_from(n).ok());
+        if let (Some(w_plane), Some(s_plane), Some(w_lim), Some(s_lim)) = (
+            self.weights.as_slice(),
+            self.scales.as_slice(),
+            weight_extent,
+            scale_extent,
+        ) {
+            if w_lim <= w_plane.len() && s_lim <= s_plane.len() {
+                let track_faults = !(self.weights.mapped_locked() && self.scales.no_file_faults());
+                let chunk_rows = Self::chunk_rows(self.weight_row, self.scale_row) as usize;
+                let pool = self
+                    .gather_pool
+                    .get_or_insert_with(|| DirectGatherPool::new(workers - 1));
+                pool.ensure_helpers(workers - 1);
+                let (completed, major_faults, outcome) = pool.execute(
+                    ids,
+                    w_plane,
+                    s_plane,
+                    weights,
+                    scales,
+                    weight_row,
+                    scale_row,
+                    self.rows,
+                    self.layer,
+                    chunk_rows,
+                    workers,
+                    track_faults,
+                    stop,
+                );
+                self.stats.row_reads += completed;
+                self.stats.bytes_read += completed * (self.weight_row + self.scale_row);
+                self.stats.major_faults += major_faults;
+                return outcome;
+            }
+        }
         let chunk = ids.len().div_ceil(workers);
         let mut forks = Vec::with_capacity(workers);
         for _ in 0..workers {
@@ -1674,6 +1514,7 @@ impl RowSource {
             self.stats.cache_hits += fork.stats.cache_hits;
             self.stats.row_reads += fork.stats.row_reads;
             self.stats.bytes_read += fork.stats.bytes_read;
+            self.stats.major_faults += fork.stats.major_faults;
             outcome?;
         }
         Ok(())
@@ -1711,52 +1552,143 @@ impl RowSource {
         let mut weights = vec![0u8; rows.len() * self.weight_row as usize];
         let mut scales = vec![0u8; rows.len() * self.scale_row as usize];
 
-        // Positions each distinct row must land at (dedup + scatter map).
-        // A map, not a linear `find`: a real prompt asks for ~10k rows and
-        // the old scan was quadratic before the first byte was read.
-        let mut wanted: std::collections::HashMap<u64, Vec<usize>> =
-            std::collections::HashMap::with_capacity(rows.len());
-        for (position, &row) in rows.iter().enumerate() {
-            wanted.entry(row).or_default().push(position);
+        // A populated mapping serves a scattered row without a page fault, so
+        // copy directly out of the mapped planes with software prefetching —
+        // skipping the O(R log R) sort, run coalescing, and per-run heap
+        // allocations (matching `stage_ids_direct`).
+        let cache_rows = !self.weights.mapped_populated();
+        if !cache_rows {
+            // Release any rows cached before the resident pass finished.
+            self.cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_unpinned();
+            let weight_row = self.weight_row as usize;
+            let scale_row = self.scale_row as usize;
+            let weight_extent = self
+                .rows
+                .checked_mul(self.weight_row)
+                .and_then(|n| usize::try_from(n).ok());
+            let scale_extent = self
+                .rows
+                .checked_mul(self.scale_row)
+                .and_then(|n| usize::try_from(n).ok());
+            if let (Some(w_plane), Some(s_plane), Some(w_lim), Some(s_lim)) = (
+                self.weights.as_slice(),
+                self.scales.as_slice(),
+                weight_extent,
+                scale_extent,
+            ) {
+                if w_lim <= w_plane.len() && s_lim <= s_plane.len() {
+                    if !rows.is_empty() && stop() {
+                        return Err(Self::stopped(self.layer));
+                    }
+                    const PREFETCH_LOOKAHEAD: usize = 16;
+                    let chunk = Self::chunk_rows(self.weight_row, self.scale_row) as usize;
+                    let mut next_stop = chunk;
+                    let w_base = w_plane.as_ptr();
+                    let s_base = s_plane.as_ptr();
+                    for (position, &row_u64) in rows.iter().enumerate() {
+                        if position == next_stop {
+                            if stop() {
+                                return Err(Self::stopped(self.layer));
+                            }
+                            next_stop = next_stop.saturating_add(chunk);
+                        }
+                        #[cfg(target_arch = "x86_64")]
+                        if let Some(&pf_row_u64) = rows.get(position + PREFETCH_LOOKAHEAD) {
+                            let pf_row = pf_row_u64 as usize;
+                            let pf_w = pf_row * weight_row;
+                            let pf_s = pf_row * scale_row;
+                            // SAFETY: every row in `rows` was validated
+                            // `< self.rows` above, and `self.rows * weight_row <= w_plane.len()`
+                            // and `self.rows * scale_row <= s_plane.len()` were
+                            // checked above; `_mm_prefetch` is a non-faulting
+                            // hint over in-bounds cache lines of the read-only
+                            // mapped planes.
+                            unsafe {
+                                let mut off = 0usize;
+                                while off < weight_row {
+                                    std::arch::x86_64::_mm_prefetch(
+                                        w_base.add(pf_w + off).cast::<i8>(),
+                                        std::arch::x86_64::_MM_HINT_T0,
+                                    );
+                                    off += 64;
+                                }
+                                if scale_row > 0 {
+                                    std::arch::x86_64::_mm_prefetch(
+                                        s_base.add(pf_s).cast::<i8>(),
+                                        std::arch::x86_64::_MM_HINT_T0,
+                                    );
+                                }
+                            }
+                        }
+                        let row = row_u64 as usize;
+                        let src_w = row * weight_row;
+                        let src_s = row * scale_row;
+                        let dst_w = position * weight_row;
+                        let dst_s = position * scale_row;
+                        weights[dst_w..dst_w + weight_row]
+                            .copy_from_slice(&w_plane[src_w..src_w + weight_row]);
+                        scales[dst_s..dst_s + scale_row]
+                            .copy_from_slice(&s_plane[src_s..src_s + scale_row]);
+                    }
+                    self.stats.row_reads += rows.len() as u64;
+                    self.stats.bytes_read +=
+                        (rows.len() as u64) * (self.weight_row + self.scale_row);
+                    return Ok((weights, scales));
+                }
+            }
         }
 
-        // A populated mapping serves a scattered row without a page fault, so
-        // the row cache can only add a copy per row and, on the first request,
-        // an insert per row. Use the mapping directly; a cold mapping keeps
-        // the cache, where a hit avoids the fault the boot pass has not paid.
-        let cache_rows = !self.weights.mapped_populated();
+        // Sort `(row, position)` pairs once into one flat buffer: deduplicates
+        // positions contiguously with zero per-row heap `Vec` allocations AND
+        // yields distinct misses already in sorted order for run coalescing.
+        let mut wanted: Vec<(u64, usize)> = rows
+            .iter()
+            .enumerate()
+            .map(|(position, &row)| (row, position))
+            .collect();
+        wanted.sort_unstable_by_key(|&(row, _)| row);
+
         let mut misses: Vec<u64> = Vec::new();
         if cache_rows {
             let mut cache = self
                 .cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (&row, positions) in &wanted {
-                if let Some(cached) = cache.get(row) {
-                    for &position in positions {
-                        self.scatter(&mut weights, position, &cached.weights, self.weight_row);
-                        self.scatter(&mut scales, position, &cached.scales, self.scale_row);
+            let mut cursor = 0usize;
+            while cursor < wanted.len() {
+                let row = wanted[cursor].0;
+                let mut end = cursor + 1;
+                while end < wanted.len() && wanted[end].0 == row {
+                    end += 1;
+                }
+                if let Some((cached_w, cached_s)) = cache.get(row) {
+                    for &(_, position) in &wanted[cursor..end] {
+                        self.scatter(&mut weights, position, cached_w, self.weight_row);
+                        self.scatter(&mut scales, position, cached_s, self.scale_row);
                     }
-                    self.stats.cache_hits += positions.len() as u64;
+                    self.stats.cache_hits += (end - cursor) as u64;
                 } else {
                     misses.push(row);
                 }
+                cursor = end;
             }
         } else {
-            // A cache filled by a request that ran before the pass published
-            // can never be consulted again; release its unpinned rows so the
-            // boot gets that memory back. A pin still belongs to a gather in
-            // flight and stays until its guard drops.
-            self.cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear_unpinned();
-            misses.extend(wanted.keys().copied());
+            let mut cursor = 0usize;
+            while cursor < wanted.len() {
+                let row = wanted[cursor].0;
+                misses.push(row);
+                cursor += 1;
+                while cursor < wanted.len() && wanted[cursor].0 == row {
+                    cursor += 1;
+                }
+            }
         }
         if !misses.is_empty() {
-            // Coalesce: sort distinct misses and merge adjacent rows into one
-            // contiguous read per plane.
-            misses.sort_unstable();
+            // Distinct misses are already strictly sorted from `wanted`; merge
+            // adjacent rows into one contiguous read per plane.
             let mut runs: Vec<(u64, u64)> = Vec::new();
             let mut run_start = 0usize;
             for index in 1..=misses.len() {
@@ -1823,7 +1755,7 @@ impl RowSource {
         &mut self,
         first: u64,
         count: u64,
-        wanted: &std::collections::HashMap<u64, Vec<usize>>,
+        wanted: &[(u64, usize)],
         weights: &mut [u8],
         scales: &mut [u8],
         stop: &dyn Fn() -> bool,
@@ -1865,7 +1797,7 @@ impl RowSource {
         &mut self,
         first: u64,
         count: u64,
-        wanted: &std::collections::HashMap<u64, Vec<usize>>,
+        wanted: &[(u64, usize)],
         weights: &mut [u8],
         scales: &mut [u8],
     ) -> Result<()> {
@@ -1892,7 +1824,7 @@ impl RowSource {
         run: (u64, u64),
         weight_bytes: &[u8],
         scale_bytes: &[u8],
-        wanted: &std::collections::HashMap<u64, Vec<usize>>,
+        wanted: &[(u64, usize)],
         weights: &mut [u8],
         scales: &mut [u8],
     ) {
@@ -1902,19 +1834,26 @@ impl RowSource {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
+        let mut cursor = wanted.partition_point(|&(row, _)| row < first);
         for offset in 0..count as usize {
             let row = first + offset as u64;
             let weight = &weight_bytes
                 [offset * self.weight_row as usize..(offset + 1) * self.weight_row as usize];
             let scale = &scale_bytes
                 [offset * self.scale_row as usize..(offset + 1) * self.scale_row as usize];
-            let positions = wanted.get(&row).expect("every miss was wanted");
-            for &position in positions {
+            while cursor < wanted.len() && wanted[cursor].0 < row {
+                cursor += 1;
+            }
+            let start = cursor;
+            while cursor < wanted.len() && wanted[cursor].0 == row {
+                let position = wanted[cursor].1;
                 self.scatter(weights, position, weight, self.weight_row);
                 self.scatter(scales, position, scale, self.scale_row);
+                cursor += 1;
             }
+            debug_assert!(cursor > start, "every miss was wanted");
             if let Some(cache) = cache.as_mut() {
-                cache.insert(row, weight.to_vec(), scale.to_vec());
+                cache.insert(row, weight, scale);
             }
         }
     }
@@ -2112,7 +2051,8 @@ fn run_worker(source: &mut RowSource, jobs: &std::sync::mpsc::Receiver<RunJob>) 
 
 /// Convenience for tests and callers that already hold a package: read the
 /// rows of one table through the package reader, sequentially, no cache.
-/// Order and duplicates are preserved; the layout is compact.
+/// Order and duplicates are preserved; the layout is compact. A
+/// [`super::DEAD_ROW`] (a head another rank owns) reads as zero bytes.
 pub fn fetch_rows_via_package(
     pkg: &mut crate::payload::Package,
     table: &super::EngramTable,
@@ -2122,6 +2062,11 @@ pub fn fetch_rows_via_package(
     let mut weights = Vec::with_capacity(rows.len() * weight_row as usize);
     let mut scales = Vec::with_capacity(rows.len() * scale_row as usize);
     for &row in rows {
+        if row == super::DEAD_ROW {
+            weights.resize(weights.len() + weight_row as usize, 0);
+            scales.resize(scales.len() + scale_row as usize, 0);
+            continue;
+        }
         if row >= table.selected.rows {
             return Err(Error::Container(format!(
                 "engram table {} row {row} is outside its {} staged row(s)",
@@ -2138,1147 +2083,1245 @@ pub fn fetch_rows_via_package(
     Ok((weights, scales))
 }
 
+const PREFETCH_LOOKAHEAD: usize = 16;
+
+/// Prefetch one fixed-width weight row and its scale row into L1D/L2 on x86_64.
+///
+/// # Safety
+/// `id` is validated `< rows` by the caller, with `rows * W <= w_plane.len()`
+/// and `rows * S <= s_plane.len()`, so `w_base.add(row * W .. + W)` and
+/// `s_base.add(row * S)` lie inside live read-only plane slices.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn prefetch_row_live_fixed<const W: usize, const S: usize>(
+    w_base: *const u8,
+    s_base: *const u8,
+    row: usize,
+) {
+    let pf_w = row * W;
+    let pf_s = row * S;
+    // SAFETY: caller contract guarantees `row < rows` and both plane extents
+    // cover `rows * W` and `rows * S`; `_mm_prefetch` is a non-faulting hint
+    // over in-bounds cache lines.
+    unsafe {
+        let mut off = 0usize;
+        while off < W {
+            std::arch::x86_64::_mm_prefetch(
+                w_base.add(pf_w + off).cast::<i8>(),
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+            off += 64;
+        }
+        if S > 0 {
+            std::arch::x86_64::_mm_prefetch(
+                s_base.add(pf_s).cast::<i8>(),
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn prefetch_row_fixed<const W: usize, const S: usize>(
+    w_base: *const u8,
+    s_base: *const u8,
+    id: i64,
+) {
+    if id >= 0 {
+        // SAFETY: `id >= 0` and caller validated `id < rows`.
+        unsafe { prefetch_row_live_fixed::<W, S>(w_base, s_base, id as usize) };
+    }
+}
+
+/// Prefetch one dynamic-width weight row and its scale row into L1D/L2 on x86_64.
+///
+/// # Safety
+/// `id` is validated `< rows` by the caller, with `rows * weight_row <= w_plane.len()`
+/// and `rows * scale_row <= s_plane.len()`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn prefetch_row_generic(
+    w_base: *const u8,
+    s_base: *const u8,
+    weight_row: usize,
+    scale_row: usize,
+    id: i64,
+) {
+    if id >= 0 {
+        let pf_row = id as usize;
+        let pf_w = pf_row * weight_row;
+        let pf_s = pf_row * scale_row;
+        // SAFETY: caller contract guarantees `0 <= id < rows` and both plane
+        // extents cover `rows * weight_row` and `rows * scale_row`.
+        unsafe {
+            let mut off = 0usize;
+            while off < weight_row {
+                std::arch::x86_64::_mm_prefetch(
+                    w_base.add(pf_w + off).cast::<i8>(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+                off += 64;
+            }
+            if scale_row > 0 {
+                std::arch::x86_64::_mm_prefetch(
+                    s_base.add(pf_s).cast::<i8>(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+        }
+    }
+}
+
+/// Specialized fixed-row-width direct gather over slice-backed weight and scale
+/// planes (e.g. DSV41's `256 B` weights + `8 B` scales).
+///
+/// Using `as_chunks::<W>()` / `as_chunks_mut::<W>()` lets LLVM emit unrolled
+/// SIMD vector copies and single-word scale moves with zero `memcpy` calls,
+/// zero per-row multiplies, and zero stop/stats branches inside the inner loop.
+#[allow(clippy::too_many_arguments)]
+fn gather_direct_fixed<const W: usize, const S: usize>(
+    ids: &[i64],
+    w_plane: &[u8],
+    s_plane: &[u8],
+    w_out: &mut [u8],
+    s_out: &mut [u8],
+    rows: u64,
+    layer: u32,
+    chunk_rows: usize,
+    stop: &dyn Fn() -> bool,
+) -> (u64, Result<()>) {
+    // Branchless min/max scan over `ids`: refuses any out-of-range id before
+    // writing a byte (preserving exact first-bad-id error reporting) and
+    // simultaneously proves whether every row is live (`min_id >= 0`) so the
+    // hot gather loop can omit per-row DEAD branches and bounds checks.
+    let limit = rows as i64;
+    let mut max_id = i64::MIN;
+    let mut min_id = i64::MAX;
+    for &id in ids {
+        max_id = max_id.max(id);
+        min_id = min_id.min(id);
+    }
+    if max_id >= limit {
+        let bad = ids
+            .iter()
+            .copied()
+            .find(|&id| id >= limit)
+            .unwrap_or(max_id);
+        return (
+            0,
+            Err(Error::Container(format!(
+                "engram table {layer} row {bad} is outside its {rows} staged row(s)"
+            ))),
+        );
+    }
+    let all_live = min_id >= 0;
+    let (w_src, _) = w_plane.as_chunks::<W>();
+    let (s_src, _) = s_plane.as_chunks::<S>();
+    let (w_dst, _) = w_out.as_chunks_mut::<W>();
+    let (s_dst, _) = s_out.as_chunks_mut::<S>();
+    let rows_usize = usize::try_from(rows).unwrap_or(usize::MAX);
+    assert!(
+        rows_usize <= w_src.len()
+            && rows_usize <= s_src.len()
+            && ids.len() <= w_dst.len()
+            && ids.len() <= s_dst.len()
+    );
+    let chunk_rows = chunk_rows.max(1);
+    let mut completed = 0u64;
+    #[cfg(target_arch = "x86_64")]
+    let w_base = w_plane.as_ptr();
+    #[cfg(target_arch = "x86_64")]
+    let s_base = s_plane.as_ptr();
+    #[cfg(target_arch = "x86_64")]
+    let use_nt_stores = W.is_multiple_of(64)
+        && ids.len().saturating_mul(W) >= (4 << 20)
+        && (w_dst.as_ptr() as usize).is_multiple_of(16);
+
+    for ((id_chunk, w_chunk), s_chunk) in ids
+        .chunks(chunk_rows)
+        .zip(w_dst.chunks_mut(chunk_rows))
+        .zip(s_dst.chunks_mut(chunk_rows))
+    {
+        if stop() {
+            #[cfg(target_arch = "x86_64")]
+            if use_nt_stores {
+                // SAFETY: SSE2 `_mm_sfence` is baseline on x86_64 and orders
+                // any prior streaming stores before returning.
+                unsafe { std::arch::x86_64::_mm_sfence() };
+            }
+            return (completed, Err(RowSource::stopped(layer)));
+        }
+        let n = id_chunk.len();
+        let head = n.saturating_sub(PREFETCH_LOOKAHEAD);
+        // Prime the first `min(n, PREFETCH_LOOKAHEAD)` random DRAM/TLB misses
+        // in parallel before copying row 0; without this prologue, decode
+        // batches with `n <= 16` (C=1 dense 6 rows, C=1 spec w=2 12 rows) had
+        // `head == 0` and issued zero prefetches, and wider batches stalled
+        // cold on their first 16 rows.
+        #[cfg(target_arch = "x86_64")]
+        if all_live {
+            for &pf_id in &id_chunk[..n.min(PREFETCH_LOOKAHEAD)] {
+                // SAFETY: `all_live` proved `0 <= pf_id < rows` and the entry
+                // assert proved `rows <= w_src.len().min(s_src.len())`.
+                unsafe { prefetch_row_live_fixed::<W, S>(w_base, s_base, pf_id as usize) };
+            }
+        } else {
+            for &pf_id in &id_chunk[..n.min(PREFETCH_LOOKAHEAD)] {
+                // SAFETY: every id in `ids` was validated `< rows` above and
+                // both plane lengths cover `rows * W` and `rows * S`.
+                unsafe { prefetch_row_fixed::<W, S>(w_base, s_base, pf_id) };
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if use_nt_stores {
+            if all_live {
+                for i in 0..head {
+                    // SAFETY: `i < head <= n - PREFETCH_LOOKAHEAD`, `all_live`
+                    // proved every id in `id_chunk` is in `0..rows`, and the
+                    // entry assert proved `rows <= w_src.len().min(s_src.len())`
+                    // and `n <= w_chunk.len().min(s_chunk.len())`. `dst_ptr` is
+                    // 16-byte aligned (`use_nt_stores` checked base & `W % 64 == 0`).
+                    unsafe {
+                        let pf_row = *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD) as usize;
+                        prefetch_row_live_fixed::<W, S>(w_base, s_base, pf_row);
+                        let row = *id_chunk.get_unchecked(i) as usize;
+                        let dst_ptr = w_chunk
+                            .get_unchecked_mut(i)
+                            .as_mut_ptr()
+                            .cast::<std::arch::x86_64::__m128i>();
+                        let src_ptr = w_src
+                            .get_unchecked(row)
+                            .as_ptr()
+                            .cast::<std::arch::x86_64::__m128i>();
+                        let mut v = 0usize;
+                        while v < W / 16 {
+                            let vec = std::arch::x86_64::_mm_loadu_si128(src_ptr.add(v));
+                            std::arch::x86_64::_mm_stream_si128(dst_ptr.add(v), vec);
+                            v += 1;
+                        }
+                        *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                    }
+                }
+                for i in head..n {
+                    // SAFETY: `i < n <= w_chunk.len().min(s_chunk.len())`,
+                    // `all_live` proved `0 <= row < rows <= w_src.len().min(s_src.len())`,
+                    // and `use_nt_stores` proved 16-byte alignment of `dst_ptr`.
+                    unsafe {
+                        let row = *id_chunk.get_unchecked(i) as usize;
+                        let dst_ptr = w_chunk
+                            .get_unchecked_mut(i)
+                            .as_mut_ptr()
+                            .cast::<std::arch::x86_64::__m128i>();
+                        let src_ptr = w_src
+                            .get_unchecked(row)
+                            .as_ptr()
+                            .cast::<std::arch::x86_64::__m128i>();
+                        let mut v = 0usize;
+                        while v < W / 16 {
+                            let vec = std::arch::x86_64::_mm_loadu_si128(src_ptr.add(v));
+                            std::arch::x86_64::_mm_stream_si128(dst_ptr.add(v), vec);
+                            v += 1;
+                        }
+                        *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                    }
+                }
+                completed += n as u64;
+                continue;
+            }
+            // SAFETY: SSE2 `_mm_setzero_si128` is baseline on x86_64.
+            let zero = unsafe { std::arch::x86_64::_mm_setzero_si128() };
+            for i in 0..head {
+                // SAFETY: `i < head <= n - PREFETCH_LOOKAHEAD`, every id was
+                // validated `< rows <= w_src.len().min(s_src.len())`, and
+                // `use_nt_stores` proved 16-byte alignment of `dst_ptr`.
+                unsafe {
+                    prefetch_row_fixed::<W, S>(
+                        w_base,
+                        s_base,
+                        *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD),
+                    );
+                    let id = *id_chunk.get_unchecked(i);
+                    let dst_ptr = w_chunk
+                        .get_unchecked_mut(i)
+                        .as_mut_ptr()
+                        .cast::<std::arch::x86_64::__m128i>();
+                    if id < 0 {
+                        let mut v = 0usize;
+                        while v < W / 16 {
+                            std::arch::x86_64::_mm_stream_si128(dst_ptr.add(v), zero);
+                            v += 1;
+                        }
+                        *s_chunk.get_unchecked_mut(i) = [0u8; S];
+                    } else {
+                        let row = id as usize;
+                        let src_ptr = w_src
+                            .get_unchecked(row)
+                            .as_ptr()
+                            .cast::<std::arch::x86_64::__m128i>();
+                        let mut v = 0usize;
+                        while v < W / 16 {
+                            let vec = std::arch::x86_64::_mm_loadu_si128(src_ptr.add(v));
+                            std::arch::x86_64::_mm_stream_si128(dst_ptr.add(v), vec);
+                            v += 1;
+                        }
+                        *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                    }
+                }
+            }
+            for i in head..n {
+                // SAFETY: `i < n <= w_chunk.len().min(s_chunk.len())`, every
+                // non-negative `id < rows <= w_src.len().min(s_src.len())`, and
+                // `use_nt_stores` proved 16-byte alignment of `dst_ptr`.
+                unsafe {
+                    let id = *id_chunk.get_unchecked(i);
+                    let dst_ptr = w_chunk
+                        .get_unchecked_mut(i)
+                        .as_mut_ptr()
+                        .cast::<std::arch::x86_64::__m128i>();
+                    if id < 0 {
+                        let mut v = 0usize;
+                        while v < W / 16 {
+                            std::arch::x86_64::_mm_stream_si128(dst_ptr.add(v), zero);
+                            v += 1;
+                        }
+                        *s_chunk.get_unchecked_mut(i) = [0u8; S];
+                    } else {
+                        let row = id as usize;
+                        let src_ptr = w_src
+                            .get_unchecked(row)
+                            .as_ptr()
+                            .cast::<std::arch::x86_64::__m128i>();
+                        let mut v = 0usize;
+                        while v < W / 16 {
+                            let vec = std::arch::x86_64::_mm_loadu_si128(src_ptr.add(v));
+                            std::arch::x86_64::_mm_stream_si128(dst_ptr.add(v), vec);
+                            v += 1;
+                        }
+                        *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                    }
+                }
+            }
+            completed += n as u64;
+            continue;
+        }
+        if all_live {
+            for i in 0..head {
+                // SAFETY: `i < head <= n - PREFETCH_LOOKAHEAD`, `all_live`
+                // proved every id is in `0..rows`, and the entry assert proved
+                // `rows <= w_src.len().min(s_src.len())` and
+                // `n <= w_chunk.len().min(s_chunk.len())`.
+                unsafe {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let pf_row = *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD) as usize;
+                        prefetch_row_live_fixed::<W, S>(w_base, s_base, pf_row);
+                    }
+                    let row = *id_chunk.get_unchecked(i) as usize;
+                    *w_chunk.get_unchecked_mut(i) = *w_src.get_unchecked(row);
+                    *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                }
+            }
+            for i in head..n {
+                // SAFETY: `i < n <= w_chunk.len().min(s_chunk.len())` and
+                // `all_live` proved `0 <= row < rows <= w_src.len().min(s_src.len())`.
+                unsafe {
+                    let row = *id_chunk.get_unchecked(i) as usize;
+                    *w_chunk.get_unchecked_mut(i) = *w_src.get_unchecked(row);
+                    *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                }
+            }
+        } else {
+            for i in 0..head {
+                // SAFETY: `i < head <= n - PREFETCH_LOOKAHEAD`, every id was
+                // validated `< rows <= w_src.len().min(s_src.len())`, and
+                // `n <= w_chunk.len().min(s_chunk.len())`.
+                unsafe {
+                    #[cfg(target_arch = "x86_64")]
+                    prefetch_row_fixed::<W, S>(
+                        w_base,
+                        s_base,
+                        *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD),
+                    );
+                    let id = *id_chunk.get_unchecked(i);
+                    if id < 0 {
+                        *w_chunk.get_unchecked_mut(i) = [0u8; W];
+                        *s_chunk.get_unchecked_mut(i) = [0u8; S];
+                    } else {
+                        let row = id as usize;
+                        *w_chunk.get_unchecked_mut(i) = *w_src.get_unchecked(row);
+                        *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                    }
+                }
+            }
+            for i in head..n {
+                // SAFETY: `i < n <= w_chunk.len().min(s_chunk.len())` and every
+                // non-negative `id < rows <= w_src.len().min(s_src.len())`.
+                unsafe {
+                    let id = *id_chunk.get_unchecked(i);
+                    if id < 0 {
+                        *w_chunk.get_unchecked_mut(i) = [0u8; W];
+                        *s_chunk.get_unchecked_mut(i) = [0u8; S];
+                    } else {
+                        let row = id as usize;
+                        *w_chunk.get_unchecked_mut(i) = *w_src.get_unchecked(row);
+                        *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                    }
+                }
+            }
+        }
+        completed += n as u64;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if use_nt_stores {
+        // SAFETY: SSE2 `_mm_sfence` is baseline on x86_64 and makes all
+        // preceding non-temporal `_mm_stream_si128` writes globally visible
+        // before returning to the caller (and before any GPU/DMA release flag).
+        unsafe { std::arch::x86_64::_mm_sfence() };
+    }
+    (completed, Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_direct_generic(
+    ids: &[i64],
+    w_plane: &[u8],
+    s_plane: &[u8],
+    w_out: &mut [u8],
+    s_out: &mut [u8],
+    weight_row: usize,
+    scale_row: usize,
+    rows: u64,
+    layer: u32,
+    chunk_rows: usize,
+    stop: &dyn Fn() -> bool,
+) -> (u64, Result<()>) {
+    if let Some(&bad) = ids.iter().find(|&&id| id >= rows as i64) {
+        return (
+            0,
+            Err(Error::Container(format!(
+                "engram table {layer} row {bad} is outside its {rows} staged row(s)"
+            ))),
+        );
+    }
+    let chunk_rows = chunk_rows.max(1);
+    let mut completed = 0u64;
+    #[cfg(target_arch = "x86_64")]
+    let w_base = w_plane.as_ptr();
+    #[cfg(target_arch = "x86_64")]
+    let s_base = s_plane.as_ptr();
+
+    let mut pos = 0usize;
+    while pos < ids.len() {
+        if stop() {
+            return (completed, Err(RowSource::stopped(layer)));
+        }
+        let end = (pos + chunk_rows).min(ids.len());
+        let id_chunk = &ids[pos..end];
+        let w_chunk = &mut w_out[pos * weight_row..end * weight_row];
+        let s_chunk = &mut s_out[pos * scale_row..end * scale_row];
+        #[cfg(target_arch = "x86_64")]
+        for &pf_id in &id_chunk[..id_chunk.len().min(PREFETCH_LOOKAHEAD)] {
+            // SAFETY: every id in `ids` was validated `< rows` with both planes
+            // covering `rows * row_bytes`.
+            unsafe { prefetch_row_generic(w_base, s_base, weight_row, scale_row, pf_id) };
+        }
+        for (i, &id) in id_chunk.iter().enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(&pf_id) = id_chunk.get(i + PREFETCH_LOOKAHEAD) {
+                // SAFETY: `pf_id` was validated `< rows` with both planes
+                // covering `rows * row_bytes`.
+                unsafe { prefetch_row_generic(w_base, s_base, weight_row, scale_row, pf_id) };
+            }
+            let ws = i * weight_row;
+            let ss = i * scale_row;
+            if id < 0 {
+                w_chunk[ws..ws + weight_row].fill(0);
+                s_chunk[ss..ss + scale_row].fill(0);
+            } else {
+                let row = id as usize;
+                let src_w = row * weight_row;
+                let src_s = row * scale_row;
+                w_chunk[ws..ws + weight_row].copy_from_slice(&w_plane[src_w..src_w + weight_row]);
+                s_chunk[ss..ss + scale_row].copy_from_slice(&s_plane[src_s..src_s + scale_row]);
+            }
+        }
+        completed += (end - pos) as u64;
+        pos = end;
+    }
+    (completed, Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_direct_slices(
+    ids: &[i64],
+    w_plane: &[u8],
+    s_plane: &[u8],
+    w_out: &mut [u8],
+    s_out: &mut [u8],
+    weight_row: usize,
+    scale_row: usize,
+    rows: u64,
+    layer: u32,
+    chunk_rows: usize,
+    stop: &dyn Fn() -> bool,
+) -> (u64, Result<()>) {
+    match (weight_row, scale_row) {
+        (256, 8) => gather_direct_fixed::<256, 8>(
+            ids, w_plane, s_plane, w_out, s_out, rows, layer, chunk_rows, stop,
+        ),
+        (512, 8) => gather_direct_fixed::<512, 8>(
+            ids, w_plane, s_plane, w_out, s_out, rows, layer, chunk_rows, stop,
+        ),
+        (128, 8) => gather_direct_fixed::<128, 8>(
+            ids, w_plane, s_plane, w_out, s_out, rows, layer, chunk_rows, stop,
+        ),
+        _ => gather_direct_generic(
+            ids, w_plane, s_plane, w_out, s_out, weight_row, scale_row, rows, layer, chunk_rows,
+            stop,
+        ),
+    }
+}
+
+/// Borrowed slice descriptor dispatched across persistent helper threads for the
+/// duration of one [`DirectGatherPool::execute`] call.
+#[derive(Clone, Copy)]
+struct GatherBatch {
+    ids_ptr: *const i64,
+    ids_len: usize,
+    w_src_ptr: *const u8,
+    w_src_len: usize,
+    s_src_ptr: *const u8,
+    s_src_len: usize,
+    w_dst_ptr: *mut u8,
+    s_dst_ptr: *mut u8,
+    weight_row: usize,
+    scale_row: usize,
+    rows: u64,
+    layer: u32,
+    chunk_rows: usize,
+    workers: usize,
+    track_faults: bool,
+    stop_ptr: *const (dyn Fn() -> bool + Sync + 'static),
+}
+
+// SAFETY: `GatherBatch` is stored inside `GatherPoolShared` strictly while
+// `BatchFinishGuard` is alive on the calling stack of `DirectGatherPool::execute`.
+// `BatchFinishGuard::drop` unconditionally waits until every helper thread has
+// decremented `remaining` to 0 and exited `run_gather_slice` before returning
+// or unwinding. All source slices (`ids`, `w_src`, `s_src`) are read-only,
+// `stop_ptr` points to a `Sync` closure, and each worker `0..workers` writes
+// strictly to its own disjoint `[start..end)` subslice of `w_dst`/`s_dst`.
+unsafe impl Send for GatherBatch {}
+// SAFETY: same disjointness and `BatchFinishGuard` lifetime invariant as `Send`.
+unsafe impl Sync for GatherBatch {}
+
+struct GatherDispatch {
+    generation: u64,
+    active_helpers: usize,
+    shutdown: bool,
+    batch: Option<GatherBatch>,
+}
+
+struct GatherPoolShared {
+    dispatch: Mutex<GatherDispatch>,
+    wake: Condvar,
+    remaining: AtomicUsize,
+    done_mu: Mutex<()>,
+    done_cv: Condvar,
+    completed: AtomicU64,
+    major_faults: AtomicU64,
+    panicked: AtomicBool,
+    error: Mutex<Option<(usize, Error)>>,
+}
+
+struct BatchFinishGuard<'a> {
+    shared: &'a GatherPoolShared,
+}
+
+impl Drop for BatchFinishGuard<'_> {
+    fn drop(&mut self) {
+        for _ in 0..64 {
+            if self.shared.remaining.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        if self.shared.remaining.load(Ordering::Acquire) != 0 {
+            let mut guard = self
+                .shared
+                .done_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while self.shared.remaining.load(Ordering::Acquire) != 0 {
+                guard = self
+                    .shared
+                    .done_cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        let mut disp = self
+            .shared
+            .dispatch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        disp.batch = None;
+    }
+}
+
+fn run_gather_slice(batch: &GatherBatch, worker_index: usize) -> (u64, u64, Result<()>) {
+    let chunk = batch.ids_len.div_ceil(batch.workers);
+    let start = worker_index * chunk;
+    let end = ((worker_index + 1) * chunk).min(batch.ids_len);
+    if start >= end {
+        return (0, 0, Ok(()));
+    }
+    let slice_rows = end - start;
+    // SAFETY: `BatchFinishGuard` keeps the caller's slices and `stop` reference
+    // live until this helper returns and decrements `remaining`. `start..end` is
+    // strictly inside `0..batch.ids_len` and pairwise disjoint across
+    // `worker_index in 0..batch.workers`, so no two workers alias `w_dst` or
+    // `s_dst`. `w_src`/`s_src` are immutable and live for the full call.
+    let (ids, w_src, s_src, w_dst, s_dst, stop) = unsafe {
+        (
+            std::slice::from_raw_parts(batch.ids_ptr.add(start), slice_rows),
+            std::slice::from_raw_parts(batch.w_src_ptr, batch.w_src_len),
+            std::slice::from_raw_parts(batch.s_src_ptr, batch.s_src_len),
+            std::slice::from_raw_parts_mut(
+                batch.w_dst_ptr.add(start * batch.weight_row),
+                slice_rows * batch.weight_row,
+            ),
+            std::slice::from_raw_parts_mut(
+                batch.s_dst_ptr.add(start * batch.scale_row),
+                slice_rows * batch.scale_row,
+            ),
+            &*batch.stop_ptr,
+        )
+    };
+    let faults_before = if batch.track_faults {
+        thread_major_faults()
+    } else {
+        0
+    };
+    let (completed, outcome) = gather_direct_slices(
+        ids,
+        w_src,
+        s_src,
+        w_dst,
+        s_dst,
+        batch.weight_row,
+        batch.scale_row,
+        batch.rows,
+        batch.layer,
+        batch.chunk_rows,
+        stop,
+    );
+    let faults = if batch.track_faults {
+        thread_major_faults().saturating_sub(faults_before)
+    } else {
+        0
+    };
+    (completed, faults, outcome)
+}
+
+fn gather_helper_loop(helper_id: usize, initial_gen: u64, shared: Arc<GatherPoolShared>) {
+    let mut seen_gen = initial_gen;
+    loop {
+        let batch = {
+            let mut disp = shared
+                .dispatch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if disp.shutdown {
+                    return;
+                }
+                if disp.generation != seen_gen {
+                    seen_gen = disp.generation;
+                    if helper_id < disp.active_helpers {
+                        if let Some(batch) = disp.batch {
+                            break batch;
+                        }
+                    }
+                }
+                disp = shared
+                    .wake
+                    .wait(disp)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        };
+        let worker_index = helper_id + 1;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_gather_slice(&batch, worker_index)
+        }));
+        match result {
+            Ok((completed, faults, outcome)) => {
+                shared.completed.fetch_add(completed, Ordering::Relaxed);
+                if faults != 0 {
+                    shared.major_faults.fetch_add(faults, Ordering::Relaxed);
+                }
+                if let Err(err) = outcome {
+                    let mut slot = shared
+                        .error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot
+                        .as_ref()
+                        .is_none_or(|(prev_idx, _)| worker_index < *prev_idx)
+                    {
+                        *slot = Some((worker_index, err));
+                    }
+                }
+            }
+            Err(_) => {
+                shared.panicked.store(true, Ordering::Release);
+            }
+        }
+        if shared.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _done = shared
+                .done_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.done_cv.notify_one();
+        }
+    }
+}
+
+struct DirectGatherPool {
+    shared: Arc<GatherPoolShared>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for DirectGatherPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectGatherPool")
+            .field("helpers", &self.threads.len())
+            .finish()
+    }
+}
+
+impl DirectGatherPool {
+    fn new(helpers: usize) -> Self {
+        let shared = Arc::new(GatherPoolShared {
+            dispatch: Mutex::new(GatherDispatch {
+                generation: 0,
+                active_helpers: 0,
+                shutdown: false,
+                batch: None,
+            }),
+            wake: Condvar::new(),
+            remaining: AtomicUsize::new(0),
+            done_mu: Mutex::new(()),
+            done_cv: Condvar::new(),
+            completed: AtomicU64::new(0),
+            major_faults: AtomicU64::new(0),
+            panicked: AtomicBool::new(false),
+            error: Mutex::new(None),
+        });
+        let mut pool = Self {
+            shared,
+            threads: Vec::with_capacity(helpers),
+        };
+        pool.ensure_helpers(helpers);
+        pool
+    }
+
+    fn ensure_helpers(&mut self, needed: usize) {
+        if self.threads.len() >= needed {
+            return;
+        }
+        let initial_gen = self
+            .shared
+            .dispatch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation;
+        while self.threads.len() < needed {
+            let helper_id = self.threads.len();
+            let shared = Arc::clone(&self.shared);
+            let handle = std::thread::Builder::new()
+                .name(format!("engram-gather-{helper_id}"))
+                .spawn(move || gather_helper_loop(helper_id, initial_gen, shared))
+                .expect("spawning persistent Engram gather helper");
+            self.threads.push(handle);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute(
+        &self,
+        ids: &[i64],
+        w_plane: &[u8],
+        s_plane: &[u8],
+        w_out: &mut [u8],
+        s_out: &mut [u8],
+        weight_row: usize,
+        scale_row: usize,
+        rows: u64,
+        layer: u32,
+        chunk_rows: usize,
+        workers: usize,
+        track_faults: bool,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> (u64, u64, Result<()>) {
+        let active_helpers = workers.saturating_sub(1).min(self.threads.len());
+        let total_workers = active_helpers + 1;
+        // SAFETY: erasing only the lifetime of `stop` to `'static` for storage
+        // in `GatherBatch`; `BatchFinishGuard` guarantees every helper exits
+        // `run_gather_slice` before `execute` returns or unwinds.
+        let stop_ptr: *const (dyn Fn() -> bool + Sync + 'static) = unsafe {
+            std::mem::transmute::<
+                *const (dyn Fn() -> bool + Sync + '_),
+                *const (dyn Fn() -> bool + Sync + 'static),
+            >(stop as *const _)
+        };
+        let batch = GatherBatch {
+            ids_ptr: ids.as_ptr(),
+            ids_len: ids.len(),
+            w_src_ptr: w_plane.as_ptr(),
+            w_src_len: w_plane.len(),
+            s_src_ptr: s_plane.as_ptr(),
+            s_src_len: s_plane.len(),
+            w_dst_ptr: w_out.as_mut_ptr(),
+            s_dst_ptr: s_out.as_mut_ptr(),
+            weight_row,
+            scale_row,
+            rows,
+            layer,
+            chunk_rows,
+            workers: total_workers,
+            track_faults,
+            stop_ptr,
+        };
+        self.shared.completed.store(0, Ordering::Relaxed);
+        self.shared.major_faults.store(0, Ordering::Relaxed);
+        self.shared.panicked.store(false, Ordering::Relaxed);
+        *self
+            .shared
+            .error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.shared
+            .remaining
+            .store(active_helpers, Ordering::Release);
+        {
+            let mut disp = self
+                .shared
+                .dispatch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            disp.batch = Some(batch);
+            disp.active_helpers = active_helpers;
+            disp.generation = disp.generation.wrapping_add(1);
+            if self.threads.len() == 1 {
+                self.shared.wake.notify_one();
+            } else if active_helpers > 0 {
+                self.shared.wake.notify_all();
+            }
+        }
+        let guard = BatchFinishGuard {
+            shared: &self.shared,
+        };
+        let (local_completed, local_faults, local_outcome) = run_gather_slice(&batch, 0);
+        drop(guard);
+        if self.shared.panicked.load(Ordering::Acquire) {
+            panic!("Engram gather worker panicked");
+        }
+        let total_completed = local_completed + self.shared.completed.load(Ordering::Acquire);
+        let total_faults = local_faults + self.shared.major_faults.load(Ordering::Acquire);
+        let helper_err = self
+            .shared
+            .error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map(|(_, e)| e);
+        let outcome = match (local_outcome, helper_err) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Some(e)) => Err(e),
+            (Ok(()), None) => Ok(()),
+        };
+        (total_completed, total_faults, outcome)
+    }
+}
+
+impl Drop for DirectGatherPool {
+    fn drop(&mut self) {
+        {
+            let mut disp = self
+                .shared
+                .dispatch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            disp.shutdown = true;
+            disp.batch = None;
+            self.shared.wake.notify_all();
+        }
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests {
+#[rustfmt::skip]
+mod tests;
+
+#[cfg(test)]
+mod slab_cache_tests {
     use super::*;
 
-    /// Serializes the tests that mutate the process environment; the variables
-    /// are process-wide, so the env tests must not overlap.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[test]
+    fn flat_slab_row_cache_reuses_slots_honors_pins_and_matches_direct_planes() {
+        let mut cache = RowCache::new(3);
+        let row_w = |r: u64| [r as u8, (r + 1) as u8, (r + 2) as u8, (r + 3) as u8];
+        let row_s = |r: u64| [(r * 3) as u8, (r * 5) as u8];
 
-    /// Restores an environment variable to its previous value.
-    fn restore_env(name: &str, previous: Option<std::ffi::OsString>) {
-        match previous {
-            Some(value) => std::env::set_var(name, value),
-            None => std::env::remove_var(name),
+        for r in 0..3u64 {
+            cache.insert(r, row_w(r), row_s(r));
         }
-    }
+        assert_eq!(cache.rows.len(), 3);
+        assert_eq!(cache.weight_slab.len(), 3 * 4);
+        assert_eq!(cache.scale_slab.len(), 3 * 2);
 
-    const ROWS: u64 = 32;
-    const WEIGHT_ROW: u64 = 16;
-    const SCALE_ROW: u64 = 2;
+        // Pin row 0 (LRU) and insert rows 3..10: row 0 stays, evicted slots are
+        // recycled, and slabs never grow past `(limit + 1)` slots.
+        assert_eq!(cache.pin(&[0]), vec![0]);
+        for r in 3..10u64 {
+            cache.insert(r, row_w(r), row_s(r));
+        }
+        assert_eq!(cache.rows.len(), 3);
+        assert!(cache.weight_slab.len() <= 4 * 4);
+        assert!(cache.scale_slab.len() <= 4 * 2);
+        assert_eq!(cache.get(0), Some((&row_w(0)[..], &row_s(0)[..])));
+        assert_eq!(cache.get(8), Some((&row_w(8)[..], &row_s(8)[..])));
+        assert_eq!(cache.get(9), Some((&row_w(9)[..], &row_s(9)[..])));
+        assert_eq!(cache.get(1), None);
 
-    /// Pattern planes: weights of row r are r repeated WEIGHT_ROW times,
-    /// scales are r repeated SCALE_ROW times — byte equality is then a row
-    /// identity check.
-    fn pattern_planes() -> (Vec<u8>, Vec<u8>) {
-        let mut weights = Vec::new();
-        let mut scales = Vec::new();
-        for row in 0..ROWS {
-            for _ in 0..WEIGHT_ROW {
-                weights.push(row as u8);
+        // `clear_unpinned` keeps pinned row 0, then unpin + clear_unpinned frees slabs.
+        assert_eq!(cache.clear_unpinned(), 2);
+        assert_eq!(cache.get(0), Some((&row_w(0)[..], &row_s(0)[..])));
+        cache.unpin(&[0]);
+        assert_eq!(cache.clear_unpinned(), 1);
+        assert!(cache.weight_slab.is_empty());
+        assert!(cache.scale_slab.is_empty());
+        cache.insert(11, row_w(11), row_s(11));
+        assert_eq!(cache.get(11), Some((&row_w(11)[..], &row_s(11)[..])));
+
+        // Verify sorted-pair `stage` scatter matches direct plane slices with
+        // heavy duplicates and interleaved cold/warm misses.
+        let rows = 32u64;
+        let w_row = 16u64;
+        let s_row = 2u64;
+        let weights: Vec<u8> = (0..(rows * w_row) as usize)
+            .map(|i| ((i * 13 + 7) & 0xff) as u8)
+            .collect();
+        let scales: Vec<u8> = (0..(rows * s_row) as usize)
+            .map(|i| ((i * 5 + 3) & 0xff) as u8)
+            .collect();
+        let mut src = RowSource::ram(0, rows, w_row, s_row, weights.clone(), scales.clone())
+            .expect("ram source");
+        let req = [12u64, 0, 12, 31, 7, 7, 1, 31, 0, 12, 15, 16, 15];
+        for _ in 0..2 {
+            let (got_w, got_s) = src.stage(&req).expect("stage");
+            for (pos, &row) in req.iter().enumerate() {
+                let r = row as usize;
+                let w_want = &weights[r * w_row as usize..(r + 1) * w_row as usize];
+                let s_want = &scales[r * s_row as usize..(r + 1) * s_row as usize];
+                assert_eq!(
+                    &got_w[pos * w_row as usize..(pos + 1) * w_row as usize],
+                    w_want
+                );
+                assert_eq!(
+                    &got_s[pos * s_row as usize..(pos + 1) * s_row as usize],
+                    s_want
+                );
             }
-            for _ in 0..SCALE_ROW {
-                scales.push(row as u8);
+        }
+    }
+
+    #[test]
+    fn row_cache_pinned_trim_reenters_lru_and_populated_parallel_stage_matches() {
+        // 1. RowCache pin -> trim -> hit while pinned -> double-pin -> unpin
+        //    must keep O(1) pinned_rows() exact and re-enter LRU at latest stamp.
+        let mut cache = RowCache::new(4);
+        let w = [7u8; 4];
+        let s = [3u8; 1];
+        for r in 0..4u64 {
+            cache.insert(r, w, s);
+        }
+        assert_eq!(cache.pinned_rows(), 0);
+        assert_eq!(cache.pin(&[0, 1]), vec![0, 1]);
+        assert_eq!(cache.pinned_rows(), 2);
+        // Double-pin row 0: pinned_rows stays 2 until both pins release.
+        assert!(cache.pin(&[0]).is_empty());
+        assert_eq!(cache.pinned_rows(), 2);
+        // Touch row 0 while pinned so its stamp moves past row 1.
+        assert!(cache.get(0).is_some());
+        // Insert rows 4, 5: must evict unpinned 2, 3 while keeping pinned 0, 1.
+        cache.insert(4, w, s);
+        cache.insert(5, w, s);
+        assert!(cache.rows.contains_key(&0));
+        assert!(cache.rows.contains_key(&1));
+        assert!(!cache.rows.contains_key(&2));
+        assert!(!cache.rows.contains_key(&3));
+        assert_eq!(cache.pinned_rows(), 2);
+        // Release one pin on row 0 (still pinned once) and final pin on row 1.
+        cache.unpin(&[0, 1]);
+        assert_eq!(cache.pinned_rows(), 1);
+        // Inserting row 6 must now evict newly-unpinned row 1 (oldest stamp), not 0.
+        cache.insert(6, w, s);
+        assert!(cache.rows.contains_key(&0));
+        assert!(!cache.rows.contains_key(&1));
+        // Release final pin on row 0 -> pinned_rows drops to 0 and row 0 re-enters LRU.
+        cache.unpin(&[0]);
+        assert_eq!(cache.pinned_rows(), 0);
+        cache.insert(7, w, s);
+        assert!(!cache.rows.contains_key(&0));
+
+        // 2. Populated mapped RowSource::stage and 2-table parallel stage_launch
+        //    must match reference RAM sources byte for byte.
+        use crate::engram::{Encoding, EngramCatalog, EngramTable, HashGeometry, HashMethod};
+        use std::io::Write;
+        let primes: Vec<u64> = (0..24u64).map(|i| 31 + i * 2).collect();
+        let mut offsets = Vec::with_capacity(24);
+        let mut total_rows = 0u64;
+        for &p in &primes {
+            offsets.push(total_rows);
+            total_rows += p;
+        }
+        let weight_row = 64u64;
+        let scale_row = 2u64;
+        let w_bytes = (total_rows * weight_row) as usize;
+        let s_bytes = (total_rows * scale_row) as usize;
+        let build_pair = |layer: u32, salt: u8| -> (RowSource, RowSource, std::path::PathBuf) {
+            let mut weights = vec![0u8; w_bytes];
+            let mut scales = vec![0u8; s_bytes];
+            for (i, b) in weights.iter_mut().enumerate() {
+                *b = ((i * 29 + salt as usize) & 0xff) as u8;
             }
-        }
-        (weights, scales)
-    }
-
-    fn ram_source() -> RowSource {
-        let (weights, scales) = pattern_planes();
-        RowSource::ram(1, ROWS, WEIGHT_ROW, SCALE_ROW, weights, scales).expect("ram source")
-    }
-
-    #[test]
-    fn ram_staging_is_compact_ordered_and_byte_equal() {
-        let mut source = ram_source();
-        let (weights, scales) = source.stage(&[3, 5, 3, 0, 9]).expect("stage");
-        assert_eq!(weights.len(), 5 * WEIGHT_ROW as usize);
-        assert_eq!(scales.len(), 5 * SCALE_ROW as usize);
-        for (position, row) in [3u64, 5, 3, 0, 9].iter().enumerate() {
-            let weight_row = vec![*row as u8; WEIGHT_ROW as usize];
-            let scale_row = vec![*row as u8; SCALE_ROW as usize];
-            let at = position * WEIGHT_ROW as usize;
-            assert_eq!(&weights[at..at + WEIGHT_ROW as usize], &weight_row);
-            let at = position * SCALE_ROW as usize;
-            assert_eq!(&scales[at..at + SCALE_ROW as usize], &scale_row);
-        }
-        // The duplicate row 3 appears at both of its positions, not once.
-        assert_eq!(
-            &weights[0..WEIGHT_ROW as usize],
-            &weights[2 * WEIGHT_ROW as usize..3 * WEIGHT_ROW as usize]
-        );
-        assert_ne!(
-            &weights[0..1],
-            &weights[WEIGHT_ROW as usize..WEIGHT_ROW as usize + 1]
-        );
-    }
-
-    #[test]
-    fn out_of_range_rows_are_refused() {
-        let mut source = ram_source();
-        let error = source.stage(&[ROWS]).expect_err("row past the plane");
-        assert!(error.to_string().contains("outside its"), "{}", error);
-    }
-
-    #[test]
-    fn recency_keeps_a_hit_and_pins_survive_a_full_cache() {
-        let mut cache = RowCache::new(2);
-        cache.insert(1, vec![1], vec![1]);
-        cache.insert(2, vec![2], vec![2]);
-        // Touch row 1, then insert row 3: the least-recently-used row 2 goes.
-        assert!(cache.get(1).is_some());
-        cache.insert(3, vec![3], vec![3]);
-        assert!(cache.get(2).is_none(), "row 2 was least recently used");
-        assert!(cache.get(1).is_some());
-        // Pin a row past the bound: it must survive until the gather that
-        // owns it is consumed.
-        let mut cache = RowCache::new(1);
-        cache.insert(7, vec![7], vec![7]);
-        let pinned = cache.pin(&[7]);
-        assert_eq!(pinned, vec![7]);
-        cache.insert(8, vec![8], vec![8]);
-        assert!(cache.get(7).is_some(), "a pinned row is never evicted");
-        cache.unpin(&pinned);
-        cache.insert(9, vec![9], vec![9]);
-        assert!(cache.get(7).is_none(), "unpinned rows become evictable");
-        assert!(cache.get(9).is_some(), "the newcomer survives the trim");
-    }
-
-    /// A populated mapping makes the cache unreachable: the rows a mid-pass
-    /// request inserted must be released, but a row an in-flight gather pinned
-    /// must survive until its guard drops.
-    #[test]
-    fn clearing_unpinned_rows_keeps_a_pin() {
-        let mut cache = RowCache::new(8);
-        for row in 0..5u64 {
-            cache.insert(row, vec![row as u8], vec![row as u8]);
-        }
-        let pinned = cache.pin(&[2]);
-        assert_eq!(pinned, vec![2]);
-        assert_eq!(cache.clear_unpinned(), 4);
-        assert_eq!(cache.clear_unpinned(), 0);
-        assert!(cache.get(2).is_some(), "a pinned row survives the clear");
-        assert!(cache.get(0).is_none(), "an unpinned row is released");
-        cache.unpin(&pinned);
-    }
-
-    #[test]
-    fn duplicate_rows_are_read_once() {
-        let mut source = ram_source();
-        source.stage(&[7, 7, 7]).expect("stage");
-        assert_eq!(source.stats.row_reads, 1, "one row read for three asks");
-        assert_eq!(source.stats.reads, 0, "a RAM plane issues no file reads");
-    }
-
-    /// A stop between two coalesced runs stages nothing and reads no further.
-    ///
-    /// This is the SIGINT shape: the Engram mailbox worker's gather runs on a
-    /// thread the drain joins, so it must return between runs instead of
-    /// reading the rest of the prompt's rows. Before the stop check the same
-    /// call read all four runs and returned `Ok`.
-
-    #[test]
-    fn a_stopped_gather_reads_no_further_run() {
-        let (mut source, path) = disk_source("stop-run", false);
-        let calls = std::cell::Cell::new(0u32);
-        let stop = || {
-            calls.set(calls.get() + 1);
-            calls.get() > 1
+            for (i, b) in scales.iter_mut().enumerate() {
+                *b = ((i * 11 + salt as usize) & 0xff) as u8;
+            }
+            let path = std::env::temp_dir().join(format!(
+                "ember-engram-parity-{}-{layer}.bin",
+                std::process::id()
+            ));
+            {
+                let mut f = File::create(&path).unwrap();
+                f.write_all(&weights).unwrap();
+                f.write_all(&scales).unwrap();
+            }
+            let f = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
+            let mapped = RowSource::mapped(
+                layer,
+                total_rows,
+                weight_row,
+                scale_row,
+                PlaneRef {
+                    offset: 0,
+                    bytes: w_bytes as u64,
+                },
+                PlaneRef {
+                    offset: w_bytes as u64,
+                    bytes: s_bytes as u64,
+                },
+                f,
+            )
+            .unwrap();
+            mapped.mapped_weights().unwrap().mark_populated();
+            let ram =
+                RowSource::ram(layer, total_rows, weight_row, scale_row, weights, scales).unwrap();
+            (mapped, ram, path)
         };
-        // 0, 2, 4 and 6 are not adjacent, so each is its own coalesced run.
-        let Err(error) = source.stage_until(&[0, 2, 4, 6], &stop) else {
-            panic!(
-                "a stopped gather must fail; it read {} row(s)",
-                source.stats.row_reads
-            );
+        let (m1, r1, p1) = build_pair(1, 5);
+        let (m14, r14, p14) = build_pair(14, 19);
+        let mut mapped_sources = [m1, m14];
+        let mut ram_sources = [r1, r14];
+        let make_table = |layer: u32, mults: Vec<u64>| EngramTable {
+            layer,
+            rows: total_rows,
+            width: 64,
+            scale_block: 32,
+            encoding: Encoding::Fp8E4m3E8m0,
+            weights: PlaneRef {
+                offset: 0,
+                bytes: w_bytes as u64,
+            },
+            scales: PlaneRef {
+                offset: w_bytes as u64,
+                bytes: s_bytes as u64,
+            },
+            hash: HashGeometry {
+                method: HashMethod::XorModulo,
+                orders: [2u32, 3, 4]
+                    .iter()
+                    .flat_map(|o| std::iter::repeat_n(*o, 8))
+                    .collect(),
+                multipliers: mults,
+                primes: primes.clone(),
+                offsets: offsets.clone(),
+            },
+            buffers: Default::default(),
+            selected: crate::engram::SelectedSpan {
+                rank: 0,
+                first_row: 0,
+                rows: total_rows,
+            },
+            global_scale: 0.0,
+            row_layout: Default::default(),
+            staged: None,
         };
-        assert!(
-            error.to_string().contains("gather stopped"),
-            "the refusal names the stopped gather: {error}"
-        );
-        assert_eq!(
-            source.stats.row_reads, 1,
-            "the first run was read; the stop must land before the second"
-        );
-        std::fs::remove_file(&path).ok();
+        let catalog = EngramCatalog {
+            token_map: (0..256u32).map(|i| (i * 7 + 1) % 128).collect(),
+            pad_token_id: 2,
+            compressed_vocabulary: 128,
+            tables: vec![
+                make_table(1, vec![3, 5, 7, 11]),
+                make_table(14, vec![13, 17, 19, 23]),
+            ],
+        };
+        let tokens: Vec<i64> = (0..64i64).map(|i| (i * 13) % 256).collect();
+        let got = catalog.stage_launch(&mut mapped_sources, &tokens).unwrap();
+        let want = catalog.stage_launch(&mut ram_sources, &tokens).unwrap();
+        assert_eq!(got.tables.len(), want.tables.len());
+        for (a, b) in got.tables.iter().zip(&want.tables) {
+            assert_eq!(a.layer, b.layer);
+            assert_eq!(a.weights, b.weights);
+            assert_eq!(a.scales, b.scales);
+        }
+        let win_a = &tokens[..32];
+        let win_b = &tokens[32..];
+        let got_w = catalog
+            .stage_launch_windows(&mut mapped_sources, &[win_a, win_b])
+            .unwrap();
+        let want_w = catalog
+            .stage_launch_windows(&mut ram_sources, &[win_a, win_b])
+            .unwrap();
+        for (a, b) in got_w.tables.iter().zip(&want_w.tables) {
+            assert_eq!(a.weights, b.weights);
+            assert_eq!(a.scales, b.scales);
+        }
+        let pending_wins: Vec<&[i64]> = (0..24).map(|i| &tokens[i..i + 4]).collect();
+        let got_p = catalog
+            .stage_launch_pending_rows(&mut mapped_sources, &pending_wins)
+            .unwrap();
+        let want_p = catalog
+            .stage_launch_pending_rows(&mut ram_sources, &pending_wins)
+            .unwrap();
+        for (a, b) in got_p.tables.iter().zip(&want_p.tables) {
+            assert_eq!(a.weights, b.weights);
+            assert_eq!(a.scales, b.scales);
+        }
+        let _ = std::fs::remove_file(p1);
+        let _ = std::fs::remove_file(p14);
     }
 
-    /// A stop inside one long run lands at a chunk boundary, not at the end.
-    ///
-    /// A coalesced run can cover tens of megabytes; one `pread` of that size is
-    /// not interruptible. With a 1 MiB weight row and a 4 MiB chunk a run of
-    /// eight rows is two chunks, so a stop on the second consult leaves the
-    /// first four rows read — not all eight.
     #[test]
-    fn a_stopped_gather_leaves_a_long_run_at_its_chunk() {
-        const BIG_ROW: u64 = 1 << 20;
-        let rows = 8u64;
-        let mut source = RowSource::ram(
-            1,
+    fn gather_direct_fixed_all_live_mixed_dead_and_oob_match_contract() {
+        const W: usize = 256;
+        const S: usize = 8;
+        let rows = 512u64;
+        let w_plane: Vec<u8> = (0..(rows as usize) * W)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let s_plane: Vec<u8> = (0..(rows as usize) * S)
+            .map(|i| ((i * 17 + 3) & 0xff) as u8)
+            .collect();
+
+        // 1. All-live decode-sized batch (exercises unchecked `all_live` path).
+        let live_ids: Vec<i64> = (0..768)
+            .map(|i| ((i * 37) % rows as usize) as i64)
+            .collect();
+        let mut w_fixed = vec![0xAAu8; live_ids.len() * W];
+        let mut s_fixed = vec![0xBBu8; live_ids.len() * S];
+        let mut w_ref = vec![0xCCu8; live_ids.len() * W];
+        let mut s_ref = vec![0xDDu8; live_ids.len() * S];
+        let (done_f, res_f) = gather_direct_fixed::<W, S>(
+            &live_ids,
+            &w_plane,
+            &s_plane,
+            &mut w_fixed,
+            &mut s_fixed,
             rows,
-            BIG_ROW,
-            8,
-            vec![0u8; (rows * BIG_ROW) as usize],
-            vec![0u8; (rows * 8) as usize],
-        )
-        .expect("a wide-row RAM source");
-        let calls = std::cell::Cell::new(0u32);
-        let stop = || {
-            calls.set(calls.get() + 1);
-            calls.get() > 1
-        };
-        let Err(error) = source.stage_until(&[0, 1, 2, 3, 4, 5, 6, 7], &stop) else {
-            panic!(
-                "a stopped gather must fail; it read {} row(s)",
-                source.stats.row_reads
-            );
-        };
-        assert!(error.to_string().contains("gather stopped"), "{error}");
-        assert_eq!(
-            source.stats.row_reads, 4,
-            "one chunk of the eight-row run, not the whole run"
-        );
-    }
-
-    /// A disk source over both pattern planes in one file, optionally one
-    /// byte short.
-    fn disk_source(name: &str, truncate: bool) -> (RowSource, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("engram-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("planes.bin");
-        let (weights, scales) = pattern_planes();
-        let mut file = Vec::new();
-        file.extend_from_slice(&weights);
-        file.extend_from_slice(&scales);
-        if truncate {
-            file.pop();
-        }
-        std::fs::write(&path, &file).expect("write planes");
-        let planes = std::fs::OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .expect("open");
-        let source = RowSource::disk(
             1,
-            ROWS,
-            WEIGHT_ROW,
-            SCALE_ROW,
-            PlaneRef {
-                offset: 0,
-                bytes: weights.len() as u64,
-            },
-            PlaneRef {
-                offset: weights.len() as u64,
-                bytes: scales.len() as u64,
-            },
-            planes,
-        )
-        .expect("disk source");
-        (source, path)
-    }
-
-    /// A file holding the pattern planes after `padding` zero bytes, so the
-    /// weight plane can start at an unaligned offset. Returns the file path and
-    /// the two plane extents.
-    fn write_planes_file(name: &str, padding: usize) -> (std::path::PathBuf, PlaneRef, PlaneRef) {
-        let dir = std::env::temp_dir().join(format!("engram-mapped-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("planes.bin");
-        let (weights, scales) = pattern_planes();
-        let mut file = vec![0u8; padding];
-        file.extend_from_slice(&weights);
-        let weights_offset = padding as u64;
-        let scales_offset = weights_offset + weights.len() as u64;
-        file.extend_from_slice(&scales);
-        std::fs::write(&path, &file).expect("write planes");
-        (
-            path,
-            PlaneRef {
-                offset: weights_offset,
-                bytes: weights.len() as u64,
-            },
-            PlaneRef {
-                offset: scales_offset,
-                bytes: scales.len() as u64,
-            },
-        )
-    }
-
-    fn open_planes(path: &std::path::Path) -> File {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .open(path)
-            .expect("open planes")
-    }
-
-    /// A `RowSource::mapped` over both pattern planes of a fresh file.
-    fn mapped_source(name: &str, padding: usize) -> (RowSource, std::path::PathBuf) {
-        let (path, weights, scales) = write_planes_file(name, padding);
-        let source = RowSource::mapped(
+            4096,
+            &|| false,
+        );
+        let (done_r, res_r) = gather_direct_generic(
+            &live_ids,
+            &w_plane,
+            &s_plane,
+            &mut w_ref,
+            &mut s_ref,
+            W,
+            S,
+            rows,
             1,
-            ROWS,
-            WEIGHT_ROW,
-            SCALE_ROW,
-            weights,
-            scales,
-            open_planes(&path),
-        )
-        .expect("mapped source");
-        (source, path)
-    }
+            4096,
+            &|| false,
+        );
+        assert!(res_f.is_ok() && res_r.is_ok());
+        assert_eq!(done_f, done_r);
+        assert_eq!(w_fixed, w_ref);
+        assert_eq!(s_fixed, s_ref);
 
-    /// A file holding two planes over `rows` rows, after `padding` zero bytes.
-    /// Every row has a distinct byte pattern, so a read that crosses a plane
-    /// boundary changes the bytes rather than repeating the last row.
-    fn write_wide_planes_file(
-        name: &str,
-        rows: u64,
-        weight_row: u64,
-        scale_row: u64,
-        padding: usize,
-    ) -> (std::path::PathBuf, PlaneRef, PlaneRef) {
-        let dir = std::env::temp_dir().join(format!("engram-wide-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("planes.bin");
-        let plane = |row_bytes: u64| {
-            let mut bytes = vec![0u8; (rows * row_bytes) as usize];
-            for row in 0..rows {
-                for byte in 0..row_bytes {
-                    bytes[(row * row_bytes + byte) as usize] = (row as u8)
-                        .wrapping_mul(17)
-                        .wrapping_add((byte as u8).wrapping_mul(3));
-                }
-            }
-            bytes
-        };
-        let weights = plane(weight_row);
-        let scales = plane(scale_row);
-        let mut file = vec![0u8; padding];
-        let weights_offset = padding as u64;
-        file.extend_from_slice(&weights);
-        let scales_offset = weights_offset + weights.len() as u64;
-        file.extend_from_slice(&scales);
-        std::fs::write(&path, &file).expect("write planes");
-        (
-            path,
-            PlaneRef {
-                offset: weights_offset,
-                bytes: weights.len() as u64,
-            },
-            PlaneRef {
-                offset: scales_offset,
-                bytes: scales.len() as u64,
-            },
-        )
-    }
-
-    #[test]
-    fn mapped_rows_match_disk_reads() {
-        let rows = [3u64, 5, 3, 0, 9];
-        let (path, weights, scales) = write_planes_file("match", 0);
-        let mut disk = RowSource::disk(
+        // 2. Mixed DEAD (`-1`) batch matches generic byte-for-byte.
+        let mut mixed_ids = live_ids.clone();
+        mixed_ids[0] = -1;
+        mixed_ids[17] = -5;
+        mixed_ids[767] = -1;
+        let (done_m, res_m) = gather_direct_fixed::<W, S>(
+            &mixed_ids,
+            &w_plane,
+            &s_plane,
+            &mut w_fixed,
+            &mut s_fixed,
+            rows,
             1,
-            ROWS,
-            WEIGHT_ROW,
-            SCALE_ROW,
-            weights,
-            scales,
-            open_planes(&path),
-        )
-        .expect("disk source");
-        let mut mapped = RowSource::mapped(
+            4096,
+            &|| false,
+        );
+        let (done_mr, res_mr) = gather_direct_generic(
+            &mixed_ids,
+            &w_plane,
+            &s_plane,
+            &mut w_ref,
+            &mut s_ref,
+            W,
+            S,
+            rows,
             1,
-            ROWS,
-            WEIGHT_ROW,
-            SCALE_ROW,
-            weights,
-            scales,
-            open_planes(&path),
-        )
-        .expect("mapped source");
-
-        let (disk_weights, disk_scales) = disk.stage(&rows).expect("disk stage");
-        let (mapped_weights, mapped_scales) = mapped.stage(&rows).expect("mapped stage");
-        assert_eq!(mapped_weights, disk_weights, "weight bytes and order");
-        assert_eq!(mapped_scales, disk_scales, "scale bytes and order");
-        assert_eq!(mapped.stats.row_reads, disk.stats.row_reads);
-        assert_eq!(mapped.stats.bytes_read, disk.stats.bytes_read);
-        assert!(disk.stats.reads > 0, "the disk source preads");
-        assert_eq!(mapped.stats.reads, 0, "a mapping issues no file reads");
-        assert_eq!(mapped.mapped_weight_bytes, ROWS * WEIGHT_ROW);
-        assert!(
-            mapped.mapped_weights().is_some(),
-            "a mapped source exposes the extent a boot-time warm has to fill"
+            4096,
+            &|| false,
         );
-        std::fs::remove_file(&path).ok();
-    }
+        assert!(res_m.is_ok() && res_mr.is_ok());
+        assert_eq!(done_m, done_mr);
+        assert_eq!(w_fixed, w_ref);
+        assert_eq!(s_fixed, s_ref);
 
-    #[test]
-    fn mapped_reads_refuse_bytes_past_the_plane() {
-        let (mut source, path) = mapped_source("bounds", 0);
-        let error = source.stage(&[ROWS]).expect_err("row past the plane");
-        assert!(error.to_string().contains("outside its"), "{error}");
-
-        // The backing refusal is the same one the other planes use: the plane
-        // length, not the mapping's page-rounded length, bounds a read.
-        let len = source.weights.len();
-        let error = source
-            .weights
-            .read(len - WEIGHT_ROW + 1, WEIGHT_ROW * 2, "weights", 1)
-            .expect_err("read past the plane extent");
-        assert!(error.to_string().contains("exceeds its"), "{error}");
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn mapping_is_page_aligned_for_an_unaligned_plane_offset() {
-        let padding = 4096 + 128;
-        let (path, weights, scales) = write_planes_file("unaligned", padding);
-        assert_ne!(
-            weights.offset % page_size(),
-            0,
-            "the fixture plane is unaligned"
-        );
-        let mut disk = RowSource::disk(
+        // 3. Out-of-bounds id fails before writing a single byte and names the first bad id.
+        let mut bad_ids = live_ids;
+        bad_ids[10] = 600;
+        bad_ids[20] = 900;
+        w_fixed.fill(0x5A);
+        s_fixed.fill(0xA5);
+        let (done_b, err_b) = gather_direct_fixed::<W, S>(
+            &bad_ids,
+            &w_plane,
+            &s_plane,
+            &mut w_fixed,
+            &mut s_fixed,
+            rows,
             1,
-            ROWS,
-            WEIGHT_ROW,
-            SCALE_ROW,
-            weights,
-            scales,
-            open_planes(&path),
-        )
-        .expect("disk source");
-        let mut mapped = RowSource::mapped(
-            1,
-            ROWS,
-            WEIGHT_ROW,
-            SCALE_ROW,
-            weights,
-            scales,
-            open_planes(&path),
-        )
-        .expect("mapped source");
-
-        let rows = [1u64, 2, 6, ROWS - 1];
-        let (disk_weights, disk_scales) = disk.stage(&rows).expect("disk stage");
-        let (mapped_weights, mapped_scales) = mapped.stage(&rows).expect("mapped stage");
-        assert_eq!(mapped_weights, disk_weights);
-        assert_eq!(mapped_scales, disk_scales);
-
-        match &mapped.weights {
-            Backing::Mapped { map, base, .. } => {
-                assert_eq!(map.map_start % page_size(), 0, "mmap offset alignment");
-                assert_eq!(map.map_start, weights.offset & !(page_size() - 1));
-                assert!(*base >= map.map_start);
-            }
-            other => panic!("expected a mapped weight plane, got {other:?}"),
-        }
-        // `mincore` and `mlock` require page-aligned addresses: an unaligned
-        // plane's covering pages must still be probed, not refused with EINVAL.
-        let mapped_weights = mapped.mapped_weights().expect("mapped weights");
-        assert!(
-            mapped_weights.resident_bytes() > 0,
-            "an unaligned mapped plane's residency probe must reach its pages"
+            4096,
+            &|| false,
         );
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn direct_io_is_forced_by_the_environment() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-
-        let (path, weights, _) = write_planes_file("direct-env", 0);
-        let span = crate::payload2::EngramPlaneSpan {
-            file: path.clone(),
-            offset: weights.offset,
-            bytes: weights.bytes,
-        };
-        let previous = std::env::var_os("EMBER_ENGRAM_DIRECT");
-        std::env::set_var("EMBER_ENGRAM_DIRECT", "1");
-        // DIRECT=1 must force direct reads over the default mapping.
-        let forced = open_weight_plane(&span).expect("forced backing");
-        restore_env("EMBER_ENGRAM_DIRECT", previous);
-        assert!(
-            matches!(forced, Backing::Direct { .. }),
-            "EMBER_ENGRAM_DIRECT=1 must not map the weight plane"
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn weight_plane_mapping_is_the_default_and_direct_is_the_switch() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        let direct = std::env::var_os("EMBER_ENGRAM_DIRECT");
-        let resident = std::env::var_os("EMBER_ENGRAM_RESIDENT");
-        std::env::remove_var("EMBER_ENGRAM_DIRECT");
-        std::env::remove_var("EMBER_ENGRAM_RESIDENT");
-
-        assert!(
-            mapped_weights_enabled(),
-            "an unset environment must map the weight plane: the resident row source is \
-             what a boot-time residency pass and every request read"
-        );
-
-        std::env::set_var("EMBER_ENGRAM_RESIDENT", "1");
-        assert!(
-            mapped_weights_enabled(),
-            "EMBER_ENGRAM_RESIDENT=1 is an explicit mapping request"
-        );
-
-        std::env::set_var("EMBER_ENGRAM_RESIDENT", "0");
-        assert!(
-            !mapped_weights_enabled(),
-            "EMBER_ENGRAM_RESIDENT=0 must force direct reads"
-        );
-
-        std::env::remove_var("EMBER_ENGRAM_RESIDENT");
-        std::env::set_var("EMBER_ENGRAM_DIRECT", "1");
-        assert!(
-            !mapped_weights_enabled(),
-            "EMBER_ENGRAM_DIRECT=1 must force direct reads"
-        );
-
-        std::env::set_var("EMBER_ENGRAM_RESIDENT", "maybe");
-        std::env::remove_var("EMBER_ENGRAM_DIRECT");
-        assert!(
-            !mapped_weights_enabled(),
-            "an unrecognized EMBER_ENGRAM_RESIDENT value must not silently map"
-        );
-        std::env::remove_var("EMBER_ENGRAM_RESIDENT");
-
-        restore_env("EMBER_ENGRAM_DIRECT", direct);
-        restore_env("EMBER_ENGRAM_RESIDENT", resident);
-    }
-
-    #[test]
-    fn repeated_hits_do_not_grow_the_eviction_heap_without_bound() {
-        let mut cache = RowCache::new(16);
-        cache.insert(1, vec![1], vec![1]);
-        for _ in 0..20_000 {
-            let _ = cache.get(1);
-        }
-        assert!(
-            cache.evict.len() <= cache.rows.len() * 4 + 4096,
-            "heap {} for {} rows",
-            cache.evict.len(),
-            cache.rows.len()
-        );
-    }
-
-    #[test]
-    fn source_pins_are_visible_and_released_with_the_guard() {
-        let mut source = ram_source();
-        source.stage(&[1, 2, 3]).expect("stage");
-        let pins = source.pin_rows(&[1, 2]);
-        assert_eq!(source.pinned_rows(), 2);
-        drop(pins);
-        assert_eq!(source.pinned_rows(), 0);
-    }
-
-    #[test]
-    fn adjacent_rows_coalesce_into_one_read() {
-        let (mut source, path) = disk_source("coalesce", false);
-        source.stage(&[3, 4, 5, 7]).expect("stage");
-        // [3,4,5] is one contiguous run; 7 is another: one file read per
-        // plane per run.
-        assert_eq!(source.stats.reads, 4);
-        assert_eq!(source.stats.row_reads, 4);
-        // Boundaries: 5 and 7 are not adjacent, 9 and 10 are — three runs.
-        let (mut source, path2) = disk_source("coalesce2", false);
-        source.stage(&[5, 7, 9, 10]).expect("stage");
-        assert_eq!(source.stats.reads, 6, "runs [5], [7], [9,10]");
-        std::fs::remove_file(&path).ok();
-        std::fs::remove_file(&path2).ok();
-    }
-
-    /// After the boot's resident pass finishes this mapping, a staging call
-    /// must read the mapping, not populate or consult the row cache: the
-    /// cache would add a copy per row and the first request's insert per row
-    /// on top of a page table the pass already filled.
-    ///
-    /// This is the failing-before test for FIRST REQUEST 4: on the head before
-    /// the fix the pass finishes without marking the mapping, so the second
-    /// stage is a cache hit (`cache_hits > 0`) instead of a read.
-    #[test]
-    fn a_warmed_mapping_stages_without_the_row_cache() {
-        let (mut source, path) = mapped_source("warm-bypass", 0);
-        let mapped = source.mapped_weights().expect("mapped weights");
-        let warm = crate::engram::resident::EngramResidentWarm::new(
-            vec![crate::engram::resident::WarmPlane {
-                file: path.clone(),
-                offset: 0,
-                bytes: mapped.len(),
-                mapped,
-            }],
-            crate::engram::resident::WarmPolicy {
-                bytes_per_second: 0,
-                chunk_bytes: crate::engram::resident::WARM_CHUNK_BYTES,
-                page_lock: crate::engram::resident::PageLock::Off,
-            },
-        );
-        let report = warm.run(|_| {});
-        assert_eq!(
-            report.snapshot.state,
-            crate::engram::resident::WarmState::Done,
-            "{report:?}"
-        );
-
-        let rows = [3u64, 5, 3, 0, 9, 11, 12];
-        let (first_weights, first_scales) = source.stage(&rows).expect("first stage");
-        source.stats = Default::default();
-        let (second_weights, second_scales) = source.stage(&rows).expect("second stage");
-        assert_eq!(first_weights, second_weights, "weight bytes and order");
-        assert_eq!(first_scales, second_scales, "scale bytes and order");
-        assert_eq!(
-            source.stats.cache_hits, 0,
-            "a populated mapping must not consult the row cache"
-        );
-        assert!(
-            source.stats.row_reads > 0,
-            "the stage reads the populated mapping"
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// The direct populated-mapping path must stage exactly the bytes the
-    /// cached path stages: request order, duplicates repeated, and every DEAD
-    /// id zero-filled.
-    #[test]
-    fn a_populated_mapping_stages_the_same_bytes_straight_into_a_slice() {
-        let ids = [3i64, 5, 3, 0, 9, -1, 7, 7, 2, -5];
-        let mut cached = ram_source();
-        let (want_weights, want_scales) = cached.stage_ids(&ids).expect("cached stage");
-
-        let (mut direct, path) = mapped_source("direct-bytes", 0);
-        direct
-            .mapped_weights()
-            .expect("mapped weights")
-            .mark_populated();
-        let mut weights = vec![0u8; ids.len() * WEIGHT_ROW as usize];
-        let mut scales = vec![0u8; ids.len() * SCALE_ROW as usize];
-        direct
-            .stage_ids_into(&ids, &mut weights, &mut scales, &|| false)
-            .expect("direct stage");
-        assert_eq!(weights, want_weights, "weight bytes and order");
-        assert_eq!(scales, want_scales, "scale bytes and order");
-        assert_eq!(
-            direct.stats.row_reads,
-            ids.len() as u64,
-            "the direct path reads one row per position"
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// Four forked readers must produce the same request-order bytes as the
-    /// sequential direct path, including duplicate rows and DEAD positions.
-    #[test]
-    fn a_split_stage_matches_the_sequential_direct_stage() {
-        let ids: Vec<i64> = (0..10_000)
-            .map(|index| {
-                if index % 97 == 0 {
-                    -1
-                } else {
-                    ((index * 37) % 32) as i64
-                }
-            })
-            .collect();
-        let (mut sequential, sequential_path) = mapped_source("split-seq", 0);
-        sequential
-            .mapped_weights()
-            .expect("mapped weights")
-            .mark_populated();
-        let (want_weights, want_scales) = sequential.stage_ids(&ids).expect("sequential");
-
-        let (mut split, split_path) = mapped_source("split-par", 0);
-        split
-            .mapped_weights()
-            .expect("mapped weights")
-            .mark_populated();
-        let mut weights = vec![0u8; ids.len() * WEIGHT_ROW as usize];
-        let mut scales = vec![0u8; ids.len() * SCALE_ROW as usize];
-        split
-            .stage_ids_parallel_into(&ids, &mut weights, &mut scales, 4, &|| false)
-            .expect("split stage");
-        assert_eq!(weights, want_weights, "weight bytes and order");
-        assert_eq!(scales, want_scales, "scale bytes and order");
-        assert_eq!(
-            split.stats.row_reads, sequential.stats.row_reads,
-            "the split and sequential paths report the same row count"
-        );
-        std::fs::remove_file(&sequential_path).ok();
-        std::fs::remove_file(&split_path).ok();
-    }
-
-    /// A stop lands at the next 4 MiB chunk of the direct path too, so a SIGINT
-    /// drain is not held by the whole gather.
-    #[test]
-    fn a_stopped_direct_stage_returns_at_its_next_chunk() {
-        let (mut source, path) = mapped_source("direct-stop", 0);
-        source
-            .mapped_weights()
-            .expect("mapped weights")
-            .mark_populated();
-        let ids = vec![1i64; 300_000];
-        let mut weights = vec![0u8; ids.len() * WEIGHT_ROW as usize];
-        let mut scales = vec![0u8; ids.len() * SCALE_ROW as usize];
-        let calls = std::cell::Cell::new(0u32);
-        let stop = || {
-            calls.set(calls.get() + 1);
-            calls.get() > 1
-        };
-        let error = source
-            .stage_ids_into(&ids, &mut weights, &mut scales, &stop)
-            .expect_err("the second chunk must stop");
-        assert!(error.to_string().contains("gather stopped"), "{error}");
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// A destination shorter than the requested rows is refused before any
-    /// row is read: the frame it names would otherwise be overwritten with a
-    /// stale tail.
-    #[test]
-    fn a_short_stage_destination_is_refused() {
-        let (mut source, path) = mapped_source("short-dest", 0);
-        source
-            .mapped_weights()
-            .expect("mapped weights")
-            .mark_populated();
-        let ids = [1i64, 2, 3];
-        let mut weights = vec![0u8; 2 * WEIGHT_ROW as usize];
-        let mut scales = vec![0u8; ids.len() * SCALE_ROW as usize];
-        let error = source
-            .stage_ids_into(&ids, &mut weights, &mut scales, &|| false)
-            .expect_err("a short destination");
-        assert!(error.to_string().contains("stage destination"), "{error}");
-        assert_eq!(source.stats.row_reads, 0, "no row was read");
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// A mapping the resident pass has not finished keeps the cache: a hit
-    /// there still avoids the page fault the pass has not paid.
-    #[test]
-    fn a_cold_mapping_still_uses_the_row_cache() {
-        let (mut source, path) = mapped_source("cold-cache", 0);
-        let rows = [3u64, 5, 3, 0, 9, 11, 12];
-        source.stage(&rows).expect("first stage");
-        assert_eq!(source.stats.cache_hits, 0);
-        source.stage(&rows).expect("second stage");
-        assert_eq!(
-            source.stats.cache_hits, 7,
-            "an unpopulated mapping must keep the row cache"
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// The path that consults the cache and the path that reads a populated
-    /// mapping must stage identical bytes: duplicates and out-of-order rows,
-    /// a window longer than one `STAGE_CHUNK_BYTES` read, a scattered window,
-    /// and both ends of both planes.
-    #[test]
-    fn cached_and_populated_mapping_paths_stage_identical_bytes() {
-        const WIDE_ROWS: u64 = 20_000;
-        const WIDE_WEIGHT_ROW: u64 = 256;
-        const WIDE_SCALE_ROW: u64 = 8;
-        const PADDING: usize = 7;
-        let (path, weights, scales) = write_wide_planes_file(
-            "cross-path",
-            WIDE_ROWS,
-            WIDE_WEIGHT_ROW,
-            WIDE_SCALE_ROW,
-            PADDING,
-        );
-        let file_bytes = std::fs::read(&path).expect("read planes");
-        let mut source = RowSource::mapped(
-            1,
-            WIDE_ROWS,
-            WIDE_WEIGHT_ROW,
-            WIDE_SCALE_ROW,
-            weights,
-            scales,
-            open_planes(&path),
-        )
-        .expect("mapped source");
-        let windows = [
-            vec![3u64, 5, 3, 0, 9, 11, 12],
-            (0..WIDE_ROWS).collect::<Vec<_>>(),
-            (0..4_000u64)
-                .map(|index| (index * 7_919) % WIDE_ROWS)
-                .collect::<Vec<_>>(),
-            vec![WIDE_ROWS - 1, WIDE_ROWS - 2, WIDE_ROWS / 2, 0, 1],
-        ];
-        let cached: Vec<_> = windows
-            .iter()
-            .map(|window| source.stage(window).expect("cached stage"))
-            .collect();
-        source.stats = Default::default();
-        source.stage(&windows[0]).expect("cached repeat");
-        assert!(
-            source.stats.cache_hits > 0,
-            "the cold path must populate the row cache"
-        );
-
-        source
-            .mapped_weights()
-            .expect("mapped weights")
-            .mark_populated();
-        source.stats = Default::default();
-        for (window, (want_weights, want_scales)) in windows.iter().zip(&cached) {
-            let (got_weights, got_scales) = source.stage(window).expect("populated stage");
-            assert_eq!(&got_weights, want_weights, "weight bytes and order");
-            assert_eq!(&got_scales, want_scales, "scale bytes and order");
-        }
-        assert_eq!(
-            source.stats.cache_hits, 0,
-            "the populated path must bypass the row cache"
-        );
-
-        // The independent file bytes at both ends, so a cross-plane read is
-        // visible as a mismatch rather than as a matching repeat.
-        let (weights, scales) = source.stage(&[WIDE_ROWS - 1, 0]).expect("boundary stage");
-        let last_weight = PADDING + (WIDE_ROWS as usize - 1) * WIDE_WEIGHT_ROW as usize;
-        assert_eq!(
-            &weights[..WIDE_WEIGHT_ROW as usize],
-            &file_bytes[last_weight..last_weight + WIDE_WEIGHT_ROW as usize],
-            "the table's last weight row"
-        );
-        assert_eq!(
-            &weights[WIDE_WEIGHT_ROW as usize..],
-            &file_bytes[PADDING..PADDING + WIDE_WEIGHT_ROW as usize],
-            "row 0 is the first weight-plane row"
-        );
-        let scales_start = PADDING + WIDE_ROWS as usize * WIDE_WEIGHT_ROW as usize;
-        let last_scale = scales_start + (WIDE_ROWS as usize - 1) * WIDE_SCALE_ROW as usize;
-        assert_eq!(
-            &scales[..WIDE_SCALE_ROW as usize],
-            &file_bytes[last_scale..last_scale + WIDE_SCALE_ROW as usize],
-            "the table's last scale row"
-        );
-        assert_eq!(
-            &scales[WIDE_SCALE_ROW as usize..],
-            &file_bytes[scales_start..scales_start + WIDE_SCALE_ROW as usize],
-            "row 0 is the first scale-plane row"
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// A request that ran mid-pass fills the cache; the first populated stage
-    /// releases the unpinned rows but keeps a pin an in-flight gather owns.
-    #[test]
-    fn a_populated_stage_keeps_a_mid_pass_pin() {
-        let (mut source, path) = mapped_source("mid-pass-pin", 0);
-        let rows = [3u64, 5, 3, 0, 9, 11, 12];
-        source.stage(&rows).expect("mid-pass stage");
-        let pins = source.pin_rows(&[3, 5]);
-        assert_eq!(source.pinned_rows(), 2);
-        source
-            .mapped_weights()
-            .expect("mapped weights")
-            .mark_populated();
-        source.stage(&[3, 5, 7]).expect("populated stage");
-        assert_eq!(
-            source.pinned_rows(),
-            2,
-            "a pin survives the populated stage"
-        );
-        drop(pins);
-        assert_eq!(source.pinned_rows(), 0);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn cache_hits_across_calls_and_keeps_a_prompt_working_set() {
-        let mut source = ram_source();
-        source.stage(&[1, 2, 3, 4]).expect("stage");
-        assert_eq!(source.stats.cache_hits, 0);
-        let stats = source.stats;
-        source.stage(&[1, 2, 3, 4]).expect("stage");
-        assert_eq!(source.stats.cache_hits, 4);
-        assert_eq!(source.stats.reads, stats.reads, "no new I/O");
-        // Rows survive other inserts: a prompt's ~10k-row working set must not
-        // be evicted by the few rows of the next lane.
-        source.stage(&[5, 6, 7, 8]).expect("stage");
-        let stats = source.stats;
-        source.stats = Default::default();
-        source.stage(&[1, 2, 3, 4, 5]).expect("stage");
-        assert_eq!(source.stats.cache_hits, 5, "the first working set survived");
-        assert_eq!(source.stats.reads, stats.reads, "still no new I/O");
-    }
-
-    #[test]
-    fn disk_source_preads_and_refuses_short_reads() {
-        let dir = std::env::temp_dir().join(format!("engram-src-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("planes.bin");
-        let (weights, scales) = pattern_planes();
-        let mut file = Vec::new();
-        file.extend_from_slice(&weights);
-        file.extend_from_slice(&scales);
-        std::fs::write(&path, &file[..file.len() - 1]).expect("write truncated planes");
-
-        let planes = std::fs::OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .expect("open");
-        let mut source = RowSource::disk(
-            1,
-            ROWS,
-            WEIGHT_ROW,
-            SCALE_ROW,
-            PlaneRef {
-                offset: 0,
-                bytes: weights.len() as u64,
-            },
-            PlaneRef {
-                offset: weights.len() as u64,
-                bytes: scales.len() as u64,
-            },
-            planes,
-        )
-        .expect("disk source");
-        // The last scale row is one byte short: reading it must refuse.
-        let error = source.stage(&[ROWS - 1]).expect_err("short read");
-        let message = error.to_string();
-        assert!(
-            message.contains("short read") || message.contains("exceeds its"),
-            "{message}"
-        );
-        // Every other row still reads positionally, byte-equal to the RAM
-        // source's output.
-        let (disk_weights, _) = source.stage(&[0, 4, 4]).expect("stage");
-        let mut ram = ram_source();
-        let (ram_weights, _) = ram.stage(&[0, 4, 4]).expect("stage");
-        assert_eq!(disk_weights, ram_weights);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn resident_scales_never_touch_the_disk_plane() {
-        let dir = std::env::temp_dir().join(format!("engram-res-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("planes.bin");
-        let (weights, scales) = pattern_planes();
-        let mut file = Vec::new();
-        file.extend_from_slice(&weights);
-        file.extend_from_slice(&scales);
-        std::fs::write(&path, &file).expect("write planes");
-        let planes = std::fs::OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .expect("open");
-        let mut source = RowSource::disk(
-            1,
-            ROWS,
-            WEIGHT_ROW,
-            SCALE_ROW,
-            PlaneRef {
-                offset: 0,
-                bytes: weights.len() as u64,
-            },
-            PlaneRef {
-                offset: weights.len() as u64,
-                bytes: scales.len() as u64,
-            },
-            planes,
-        )
-        .expect("disk source");
-        source.make_scales_resident().expect("resident scales");
-        source.stats = Default::default();
-        let (_, disk_scales) = source.stage(&[2, 6]).expect("stage");
-        // Only the weights plane was read: rows 2 and 6 are two runs, so two
-        // file reads total — the resident scales plane contributed none.
-        assert_eq!(source.stats.reads, 2);
-        let mut ram = ram_source();
-        let (_, ram_scales) = ram.stage(&[2, 6]).expect("stage");
-        assert_eq!(disk_scales, ram_scales);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn hugepage_scales_gather_the_same_bytes() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        let previous = std::env::var_os("EMBER_ENGRAM_SCALES_HUGETLB");
-
-        // The control: the switch off, the heap copy every boot takes today.
-        std::env::remove_var("EMBER_ENGRAM_SCALES_HUGETLB");
-        let (mut heap, heap_path) = disk_source("huge-off", false);
-        heap.make_scales_resident().expect("4 KiB resident scales");
-        let rows = [7u64, 2, 31, 2, 0];
-        let (heap_weights, heap_scales) = heap.stage(&rows).expect("4 KiB stage");
-
-        // The arm: huge pages when this host's pool can serve one 2 MiB page,
-        // the identical heap fallback when it cannot. The bytes below must
-        // match either way; a host with a pool runs the `MAP_HUGETLB` arm.
-        std::env::set_var("EMBER_ENGRAM_SCALES_HUGETLB", "1");
-        let (mut huge, huge_path) = disk_source("huge-on", false);
-        huge.make_scales_resident().expect("resident scales");
-        restore_env("EMBER_ENGRAM_SCALES_HUGETLB", previous);
-        let (huge_weights, huge_scales) = huge.stage(&rows).expect("huge stage");
-
-        assert_eq!(huge_weights, heap_weights, "weight bytes");
-        assert_eq!(huge_scales, heap_scales, "the same scale bytes, gathered");
-        assert!(
-            huge.scales_huge_bytes() == 0 || huge.scales_huge_bytes() == ROWS * SCALE_ROW,
-            "a huge scales plane reports its own length, not a rounded page"
-        );
-        std::fs::remove_file(&heap_path).ok();
-        std::fs::remove_file(&huge_path).ok();
-    }
-
-    #[test]
-    fn huge_plane_rounds_the_length_and_reads_back_every_byte() {
-        // A plain anonymous mapping: the hugepage flag pair is the only part
-        // of this constructor a host without a pool cannot exercise, and the
-        // C arm of the same `mmap` ran on the host that has one.
-        let len = 3 * page_size() as usize + 7;
-        let mut plane = HugePlane::with_flags(len, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS)
-            .expect("plain anonymous mapping");
-        assert_eq!(plane.len(), len, "the plane, not the rounded mapping");
-        for (at, byte) in plane.as_mut_slice().iter_mut().enumerate() {
-            *byte = at as u8;
-        }
-        let expected: Vec<u8> = (0..len).map(|at| at as u8).collect();
-        assert_eq!(&plane[..], expected.as_slice());
-        assert_eq!(plane[len - 1], (len - 1) as u8, "the last plane byte");
-    }
-
-    #[test]
-    fn scales_hugetlb_switch_is_off_unless_named_on() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        let previous = std::env::var_os("EMBER_ENGRAM_SCALES_HUGETLB");
-        let off: [Option<&str>; 6] = [
-            None,
-            Some("0"),
-            Some("off"),
-            Some("false"),
-            Some("yes please"),
-            Some(""),
-        ];
-        for value in off {
-            match value {
-                Some(value) => std::env::set_var("EMBER_ENGRAM_SCALES_HUGETLB", value),
-                None => std::env::remove_var("EMBER_ENGRAM_SCALES_HUGETLB"),
-            }
-            assert!(!scales_hugetlb_enabled(), "{value:?} must stay off");
-        }
-        for value in ["1", "on", "true", "TRUE", " yes "] {
-            std::env::set_var("EMBER_ENGRAM_SCALES_HUGETLB", value);
-            assert!(scales_hugetlb_enabled(), "{value:?} must turn it on");
-        }
-        restore_env("EMBER_ENGRAM_SCALES_HUGETLB", previous);
-    }
-
-    /// A larger disk fixture for the pool: 96 rows, 32 B weights and 4 B
-    /// scales, with a row-dependent pattern so byte equality identifies rows.
-    const POOL_ROWS: u64 = 96;
-    const POOL_WEIGHT_ROW: u64 = 32;
-    const POOL_SCALE_ROW: u64 = 4;
-
-    fn pool_pattern_planes() -> (Vec<u8>, Vec<u8>) {
-        let mut weights = Vec::with_capacity((POOL_ROWS * POOL_WEIGHT_ROW) as usize);
-        let mut scales = Vec::with_capacity((POOL_ROWS * POOL_SCALE_ROW) as usize);
-        for row in 0..POOL_ROWS {
-            for column in 0..POOL_WEIGHT_ROW {
-                weights.push((row as u8).wrapping_mul(37).wrapping_add(column as u8));
-            }
-            for column in 0..POOL_SCALE_ROW {
-                scales.push((row as u8) ^ 0xa5 ^ column as u8);
-            }
-        }
-        (weights, scales)
-    }
-
-    /// A disk source over the pool fixture's two planes.
-    fn pool_disk_source(name: &str) -> (RowSource, std::path::PathBuf) {
-        let path =
-            std::env::temp_dir().join(format!("engram-pool-{name}-{}.bin", std::process::id()));
-        let (weights, scales) = pool_pattern_planes();
-        let mut file = Vec::new();
-        file.extend_from_slice(&weights);
-        file.extend_from_slice(&scales);
-        std::fs::write(&path, &file).expect("write pool planes");
-        let planes = std::fs::OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .expect("open pool planes");
-        let source = RowSource::disk(
-            3,
-            POOL_ROWS,
-            POOL_WEIGHT_ROW,
-            POOL_SCALE_ROW,
-            PlaneRef {
-                offset: 0,
-                bytes: weights.len() as u64,
-            },
-            PlaneRef {
-                offset: weights.len() as u64,
-                bytes: scales.len() as u64,
-            },
-            planes,
-        )
-        .expect("pool disk source");
-        (source, path)
-    }
-
-    /// A deterministic shuffle of the fixture's rows with duplicates injected,
-    /// so the request has many coalesced runs and repeated rows.
-    fn pooled_request() -> Vec<u64> {
-        let mut rows: Vec<u64> = (0..POOL_ROWS).collect();
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        for index in (1..rows.len()).rev() {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let swap = ((state >> 33) as usize) % (index + 1);
-            rows.swap(index, swap);
-        }
-        rows.truncate(48);
-        rows.extend_from_slice(&[7, 7, 41, 95, 0, 95]);
-        rows
-    }
-
-    #[test]
-    fn pooled_reads_match_sequential_bytes_and_stats() {
-        let rows = pooled_request();
-        let (mut sequential, sequential_path) = pool_disk_source("seq");
-        let (sequential_weights, sequential_scales) =
-            sequential.stage(&rows).expect("sequential stage");
-        let (mut pooled, pooled_path) = pool_disk_source("pool");
-        let pool = RowReadPool::new(&pooled, 4).expect("pool");
-        assert_eq!(pool.workers(), 4);
-
-        let (weights, scales) = pooled.stage_pooled(&rows, &pool).expect("pooled stage");
-        assert_eq!(weights, sequential_weights, "weight bytes");
-        assert_eq!(scales, sequential_scales, "scale bytes");
-        assert_eq!(pooled.stats.row_reads, sequential.stats.row_reads);
-        assert_eq!(pooled.stats.bytes_read, sequential.stats.bytes_read);
-        assert_eq!(pooled.stats.reads, sequential.stats.reads);
-
-        // Every row is now cached: a second pooled call issues no read and is
-        // still byte-equal.
-        let before = pooled.stats;
-        let (again_weights, again_scales) = pooled
-            .stage_pooled(&rows, &pool)
-            .expect("second pooled stage");
-        assert_eq!(again_weights, sequential_weights);
-        assert_eq!(again_scales, sequential_scales);
-        assert_eq!(pooled.stats.reads, before.reads, "no new file reads");
-        assert_eq!(pooled.stats.row_reads, before.row_reads, "no new row reads");
-        assert_eq!(pooled.stats.bytes_read, before.bytes_read, "no new bytes");
-        assert!(pooled.stats.cache_hits > before.cache_hits);
-
-        drop(pool);
-        std::fs::remove_file(&sequential_path).ok();
-        std::fs::remove_file(&pooled_path).ok();
-    }
-
-    #[test]
-    fn pooled_single_row_request_uses_the_sequential_path() {
-        let (mut sequential, sequential_path) = pool_disk_source("seq-one");
-        let (sequential_weights, sequential_scales) =
-            sequential.stage(&[41]).expect("sequential stage");
-        let (mut pooled, pooled_path) = pool_disk_source("pool-one");
-        let pool = RowReadPool::new(&pooled, 4).expect("pool");
-        let (weights, scales) = pooled.stage_pooled(&[41], &pool).expect("pooled stage");
-        assert_eq!(weights, sequential_weights);
-        assert_eq!(scales, sequential_scales);
-        assert_eq!(pooled.stats.reads, sequential.stats.reads);
-        assert_eq!(pooled.stats.row_reads, sequential.stats.row_reads);
-        assert_eq!(pooled.stats.bytes_read, sequential.stats.bytes_read);
-        drop(pool);
-        std::fs::remove_file(&sequential_path).ok();
-        std::fs::remove_file(&pooled_path).ok();
+        assert_eq!(done_b, 0);
+        let msg = format!("{}", err_b.unwrap_err());
+        assert!(msg.contains("row 600"), "expected first bad row 600: {msg}");
+        assert!(w_fixed.iter().all(|&b| b == 0x5A));
+        assert!(s_fixed.iter().all(|&b| b == 0xA5));
     }
 }

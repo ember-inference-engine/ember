@@ -60,12 +60,6 @@ struct StoreInner {
 
 /// The id of one upload: a content address over the credential scope, the
 /// filename and the bytes.
-///
-/// A per-rank counter or wall clock cannot be part of it. Two ranks compare
-/// their 200 bodies, and forbids a rank-local clock in an id; a
-/// rank whose history differed would mint a different id, the world front would
-/// read the two bodies as a disagreement and abort the world, and the id the
-/// client received would exist on one rank only.
 fn upload_id(scope: &str, filename: &str, bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(scope.as_bytes());
@@ -89,6 +83,10 @@ struct StoredFile {
 impl FileStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, StoreInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.lock().files.is_empty()
     }
 
     /// Store one uploaded file. A full store refuses the upload rather than
@@ -551,8 +549,9 @@ struct MultipartForm {
 /// Read the `purpose` field and the first part named `file`. Other fields are
 /// ignored, as the Files API has no use for them here.
 fn multipart_form(body: &[u8], boundary: &str) -> Result<MultipartForm, ProtocolError> {
-    let delimiter = format!("--{boundary}");
-    let delimiter = delimiter.as_bytes();
+    let closing = format!("\r\n--{boundary}");
+    let closing = closing.as_bytes();
+    let delimiter = &closing[2..];
     let mut at = find(body, delimiter)
         .ok_or_else(|| ProtocolError::bad_request("multipart body has no opening boundary"))?;
     let mut purpose = None;
@@ -576,7 +575,7 @@ fn multipart_form(body: &[u8], boundary: &str) -> Result<MultipartForm, Protocol
             .map_err(|_| ProtocolError::bad_request("multipart part headers are not UTF-8"))?;
         let headers = part_headers(header_text)?;
         let data_at = header_end + 4;
-        let next = find(&body[data_at..], format!("\r\n--{boundary}").as_bytes())
+        let next = find(&body[data_at..], closing)
             .map(|offset| data_at + offset)
             .ok_or_else(|| ProtocolError::bad_request("multipart part has no closing boundary"))?;
         match headers.name.as_deref() {
@@ -722,12 +721,38 @@ fn sanitize_filename(filename: Option<&str>) -> String {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+    let nlen = needle.len();
+    if nlen == 0 || haystack.len() < nlen {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    let last = needle[nlen - 1];
+    let prefix = &needle[..nlen - 1];
+    let mut offset = nlen - 1;
+    while offset < haystack.len() {
+        let search_len = haystack.len() - offset;
+        // SAFETY: `haystack.as_ptr().add(offset)` is valid for reads of
+        // `search_len` bytes because `offset < haystack.len()` and
+        // `offset + search_len == haystack.len()`.
+        let found = unsafe {
+            libc::memchr(
+                haystack.as_ptr().add(offset).cast::<libc::c_void>(),
+                i32::from(last),
+                search_len,
+            )
+        };
+        if found.is_null() {
+            return None;
+        }
+        // SAFETY: `memchr` returned a non-null pointer within
+        // `haystack.as_ptr().add(offset)..haystack.as_ptr().add(haystack.len())`.
+        let end_pos = unsafe { found.cast::<u8>().offset_from(haystack.as_ptr()) as usize };
+        let start = end_pos + 1 - nlen;
+        if &haystack[start..end_pos] == prefix {
+            return Some(start);
+        }
+        offset = end_pos + 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1169,5 +1194,24 @@ mod tests {
             request["messages"][0]["content"][0],
             json!({"type": "text", "text": "[document: notes.md]\n# Title\nbody"})
         );
+    }
+
+    #[test]
+    fn find_memchr_last_byte_handles_edge_cases_and_crlf_heavy_bodies() {
+        assert_eq!(find(b"", b"a"), None);
+        assert_eq!(find(b"abc", b""), None);
+        assert_eq!(find(b"ab", b"abc"), None);
+        assert_eq!(find(b"a", b"a"), Some(0));
+        assert_eq!(find(b"zzzzabczz", b"abc"), Some(4));
+        assert_eq!(find(b"aaabaac", b"aac"), Some(4));
+        assert_eq!(find(b"\r\n\r\n", b"\r\n\r\n"), Some(0));
+        assert_eq!(find(b"x\r\n--\r\n--B\r\n", b"\r\n--B"), Some(5));
+
+        let boundary = "----EmberTestBoundary99";
+        let payload = b"line1\r\n--not-the-boundary\r\nline3\r\n".repeat(128);
+        let body = multipart(boundary, "crlf.txt", "text/plain", &payload);
+        let form = multipart_form(&body, boundary).expect("multipart");
+        assert_eq!(form.filename, "crlf.txt");
+        assert_eq!(form.bytes, payload);
     }
 }

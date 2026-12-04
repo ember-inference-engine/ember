@@ -1,13 +1,6 @@
-// M22 — decode attention that reads each K/V element once per query head *group*.
-//
-// Root cause this fixes (measured, see docs/long-context-decode-2026-10-31.md):
-// Gemma 4 E2B's text stack has 8 query heads and 1 K/V head, so on a decode step
-// the package's `attn_split_kernel` launches one block per (query head, split)
-// and every one of the 8 blocks streams the same 256 MiB of K/V for a 131k
-// context. Nsight Compute on that launch at 131,072 keys: L2 (LTS) throughput
-// 83% of peak, DRAM 12.5% — the K/V is deduplicated in L2, and the *L2* becomes
-// the wall: 2.0 GiB of L2 reads per layer, 1.2 ms, 7 full-attention layers =
-// 8.4 ms of the 21.8 ms decode step.
+// Decode attention that reads each K/V element once per query head group.
+// When query heads share a K/V head, one block per query head streams the
+// same K/V tile repeatedly. One block per group reuses the tile instead.
 //
 // This kernel is the same split-KV online softmax with the split axis unchanged,
 // but a block owns ONE split for ALL query heads of the K/V head: the K/V tile

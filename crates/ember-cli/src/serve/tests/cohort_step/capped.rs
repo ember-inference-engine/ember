@@ -43,12 +43,11 @@ fn assert_dense(plan: &crate::launch_plan::StepPlan, lanes: usize) {
     assert_eq!(plan.lanes.len(), lanes);
 }
 
-/// A steady five-, eight- or sixteen-lane step carries no mask facts and
-/// takes the dense cover the mask-off control plans. The pre-cap ML9 tree
-/// masked every width here, so this fails on it.
+/// A steady wave above the default cap carries no mask facts and takes the
+/// same dense cover as mask-off, including at the experimental C32 width.
 #[test]
 fn steady_widths_above_the_cap_take_the_mask_off_dense_control() {
-    for lanes in [5usize, 8, 16] {
+    for lanes in [5usize, 8, 16, 32] {
         let mut capped = capped_serving(DEFAULT_COHORT_MASK_LIMIT);
         let mut control = capped_serving(0);
         let wave = capped_wave(0..lanes);
@@ -61,6 +60,79 @@ fn steady_widths_above_the_cap_take_the_mask_off_dense_control() {
         assert_eq!(plan.cover, off.cover);
         assert_eq!(plan.arm, off.arm);
     }
+}
+
+#[test]
+fn a_five_lane_wave_uses_the_signed_eight_lane_capture_only_with_f1() {
+    let mut serving = wide_replay();
+    let cap = serving
+        .mtp_catalog
+        .as_ref()
+        .unwrap()
+        .wide_cohort_cap(&serving.mtp_policy);
+    assert_eq!(cap, 8);
+    serving.mtp_costs.cohort_mask_limit = cap;
+    serving.mtp_costs.wide_cohort = true;
+    let wave = capped_wave(0..5);
+    let (_, plan) = planned(&mut serving, &wave, &[], false, false);
+    let wide = plan
+        .wide_round
+        .expect("five live lanes enter the opt-in planner");
+    assert!(wide.priced && wide.matches(&wave));
+    let [group] = wide.groups.as_slice() else {
+        panic!("F1 must spend one verification budget for the wave");
+    };
+    assert_eq!(group.spec.as_ref().unwrap().named.graph.batch, 8);
+    let (_, above_cap) = planned(&mut serving, &capped_wave(0..9), &[], false, false);
+    assert_dense(&above_cap, 9);
+}
+
+/// A host-stop lane speculates at full width (`length > 1`) in the packed
+/// wide round alongside its siblings, while a grammar or suppressed-retry
+/// lane (`force_width_one`) still takes the width-one cover.
+#[test]
+fn a_host_stop_lane_speculates_wide_in_the_packed_round() {
+    let mut serving = wide_replay();
+    serving.mtp_costs.cohort_mask_limit = 8;
+    serving.mtp_costs.wide_cohort = true;
+    let mut wave = capped_wave(0..5);
+    wave[2].mtp.as_mut().unwrap().host_stop = true;
+    let (report, plan) = planned(&mut serving, &wave, &[], false, false);
+    assert!(plan.failure.is_none(), "{:?}", plan.failure);
+    let facts = report.wide.as_ref().expect("wide facts");
+    assert!(!facts.lanes[2].width_one && facts.lanes[2].ceiling > 1);
+    let wide = plan.wide_round.expect("the host-stop wave plans wide");
+    assert!(wide.priced && wide.matches(&wave));
+    let [group] = wide.groups.as_slice() else {
+        panic!("one packed launch for the wave: {wide:?}");
+    };
+    assert_eq!(group.kind, crate::serve::CohortKind::Packed);
+    assert_eq!(group.lanes, [0, 1, 2, 3, 4]);
+    let spec = group.spec.as_ref().unwrap();
+    assert!(spec.named.graph.width > 1, "{}", spec.named.name);
+    assert!(
+        spec.lengths[2].is_some_and(|n| n > 1),
+        "the host-stop lane gets full speculative drafts: {:?}",
+        spec.lengths
+    );
+    assert!(
+        spec.lengths
+            .iter()
+            .all(|length| length.is_some_and(|n| n > 1)),
+        "all lanes keep their drafts: {:?}",
+        spec.lengths
+    );
+
+    let mut retry = capped_wave(0..5);
+    retry[2].mtp.as_mut().unwrap().force_width_one = true;
+    let (_, plan) = planned(&mut serving, &retry, &[], false, false);
+    let cover = plan.wide_round.expect("the deterministic cover");
+    assert!(!cover.priced);
+    assert!(cover
+        .groups
+        .iter()
+        .all(|group| group.kind == crate::serve::CohortKind::WidthOne));
+    assert_eq!(serving.wave_cover_reason(&retry), "graph_pin");
 }
 
 /// A join whose actual set is five, eight or sixteen does not price a masked

@@ -1,24 +1,20 @@
-//! The cohort-mask boundary that does not pack.
-//!
-//! helios never runs a decode lane as `Decode` while MTP is on
-//! (`policy.rs:280-289`): a boundary that does not verify drafts runs
-//! `speculative{B}x1`, which still absorbs the MTP feedback, so the next
-//! boundary can pack again. The rows here come from a signed reference
-//! package's own catalogue.
 use super::*;
 use crate::mtp_cohort::DEFAULT_COHORT_MASK_LIMIT;
 use crate::mtp_serve::{RoundKind, ServingLane, VerificationPolicy, ROUND_COST_MIN_SAMPLES};
 use crate::serve::mtp::{CohortKind, CohortStep};
 
 mod capped;
-mod online;
+mod fleet_cost;
+mod ledger;
+mod replay_ledger;
+mod wide_successor;
 mod world_width;
 
 /// A newly joined eighth lane takes the fallback board, not the already-voted
 /// steady route. Identical forecasts and differently aged B2/P9 samples
 /// must not produce different launch identities on this boundary.
 #[test]
-fn ml9_post_join_skewed_ranks_choose_one_exact_graph_and_mask() {
+fn post_join_skewed_ranks_choose_one_exact_graph_and_mask() {
     use std::time::{Duration, Instant};
 
     let small = "packed-speculative2x8-drafts7-tokens9";
@@ -81,7 +77,7 @@ fn ml9_post_join_skewed_ranks_choose_one_exact_graph_and_mask() {
                 assert!(boundary.fallback_round && s.wide_round.is_none());
 
                 let now = Instant::now();
-                let mut costs = crate::mtp_serve::RoundCosts::new();
+                let mut costs = crate::mtp_serve::RoundCosts::new().freeze_at(now);
                 for (graph, age, us) in [
                     (small, if rank == 2 { 31 } else { 1 }, 18_000),
                     (big, 0, 29_665),
@@ -217,6 +213,113 @@ fn a_sub_eight_legacy_round_carries_its_partial_mask_to_the_world() {
     assert_eq!(carried, round);
 }
 
+/// The official C4 policy owns exactly four lawful speculative lanes. It must
+/// vote one full four-lane width-8 packed graph and the tight P8 rung, leave
+/// three or five lanes and a pinned lane on the historical path, and agree
+/// between the report and the executor about which family prices the wave. No
+/// device is launched; the catalog and lanes are CPU fixtures.
+#[test]
+fn c4_policy_votes_one_tight_graph_only_for_four_lawful_lanes() {
+    let mut serving = wide_replay();
+    let template = serving
+        .mtp_catalog
+        .as_ref()
+        .expect("the fixture catalog")
+        .graphs[0]
+        .clone();
+    let names = [
+        "speculative8x1",
+        "packed-speculative4x8-drafts7-tokens8",
+        "packed-speculative4x8-drafts7-tokens25",
+    ];
+    serving
+        .mtp_catalog
+        .as_mut()
+        .expect("the fixture catalog")
+        .graphs = names
+        .into_iter()
+        .map(|name| crate::mtp_serve::NamedSpecGraph {
+            graph: ember_core::mtp::SpecGraph::from_name(name).unwrap(),
+            name: name.into(),
+            device_prefix: name.starts_with("packed-"),
+            ..template.clone()
+        })
+        .collect();
+    serving.mtp_costs.c4_policy = true;
+    // The arm must work under the shipping four-lane cap, without enabling
+    // the five-plus wide family.
+    serving.mtp_costs.cohort_mask_limit = DEFAULT_COHORT_MASK_LIMIT;
+
+    let lane_wave = recorded_wide_wave([7; 8]);
+    let vote = |serving: &mut Serving, lanes: &[Live]| {
+        let report = serving.plan_report(lanes, &[], 1, false, &Default::default());
+        crate::launch_plan::plan_step(&[report])
+    };
+    let four = &lane_wave[..4];
+    let world = vote(&mut serving, four);
+    assert!(world.failure.is_none(), "{:?}", world.failure);
+    let wide = world
+        .wide_round
+        .expect("the C4 policy carries one full-wave plan");
+    assert!(wide.priced);
+    assert_eq!(wide.groups.len(), 1);
+    assert_eq!(wide.groups[0].kind, CohortKind::Packed);
+    assert_eq!(wide.groups[0].lanes, [0, 1, 2, 3]);
+    let spec = wide.groups[0].spec.as_ref().expect("a packed plan");
+    assert_eq!(
+        spec.named.name, "packed-speculative4x8-drafts7-tokens8",
+        "the cold P8 rung wins without a measured rate"
+    );
+    assert_eq!(spec.submitted, [0, 1, 2, 3]);
+
+    serving.crowded_pricing =
+        crate::mtp_serve::crowded::Pricing::for_boot(true, true, serving.mtp_catalog.as_ref());
+    let untraced = vote(&mut serving, four).wide_round.unwrap();
+    assert!(untraced.pricing_trace.is_none());
+    serving.round_trace = Some(Default::default());
+    let priced = vote(&mut serving, four).wide_round.unwrap();
+    let trace = priced.pricing_trace.as_ref().unwrap();
+    assert!(trace.changed);
+    assert_eq!(trace.factor_bins, [1, 0, 0, 0, 0]);
+    assert_eq!(priced.groups, untraced.groups);
+    assert_eq!(trace.calibration.hits, 0);
+    assert_eq!(trace.calibration.reads, 4 * 7);
+    assert_eq!(
+        priced.groups[0].spec.as_ref().unwrap().named.graph.packed,
+        25
+    );
+    serving.crowded_pricing = None;
+
+    assert!(
+        vote(&mut serving, &lane_wave[..3]).wide_round.is_none(),
+        "three lanes are not the C4 policy's wave"
+    );
+    serving.mtp_costs.c4_policy = false;
+    assert!(vote(&mut serving, four).wide_round.is_none());
+    serving.mtp_costs.c4_policy = true;
+    let mut pinned = recorded_wide_wave([7; 8]);
+    pinned.truncate(4);
+    pinned[1].mtp.as_mut().unwrap().force_width_one = true;
+    assert!(
+        vote(&mut serving, &pinned).wide_round.is_none(),
+        "a pinned lane keeps the historical plan"
+    );
+
+    // Without the exact four-row rung the policy does not invent a batch or
+    // move the floor: the historical report keeps its own round.
+    let catalog = serving.mtp_catalog.as_mut().unwrap();
+    catalog.graphs = catalog
+        .graphs()
+        .iter()
+        .filter(|named| named.graph.batch != 4)
+        .cloned()
+        .collect();
+    let report = serving.plan_report(four, &[], 1, false, &Default::default());
+    assert!(crate::launch_plan::plan_step(&[report])
+        .wide_round
+        .is_none());
+}
+
 /// Two live lanes carrying installed sidecars, at slots 0 and 1.
 fn sidecar_pair() -> Vec<Live> {
     (0..2)
@@ -237,38 +340,25 @@ fn measure(serving: &mut Serving, packed_us: u64, x1_us: u64) {
         .mtp_catalog
         .clone()
         .expect("the catalog is installed");
-    serving.mtp_round_costs = crate::mtp_serve::RoundCosts::new();
-    serving.measured_round_costs = crate::mtp_serve::RoundCosts::new();
-    for named in &catalog.graphs {
+    let mut costs = crate::mtp_serve::RoundCosts::new().with_ttl(Duration::MAX);
+    for named in catalog.graphs() {
         let micros = if named.graph.width == 1 {
             x1_us
         } else {
             packed_us
         };
         for _ in 0..ROUND_COST_MIN_SAMPLES {
-            serving.mtp_round_costs.observe(
-                &named.name,
-                micros,
-                named.graph.batch,
-                RoundKind::Steady,
-            );
-            serving.measured_round_costs.observe(
-                &named.name,
-                micros,
-                named.graph.batch,
-                RoundKind::Steady,
-            );
+            costs.observe(&named.name, micros, named.graph.batch, RoundKind::Steady);
         }
     }
+    serving.mtp_round_costs = costs.clone();
+    serving.measured_round_costs = costs;
 }
 
 const B8_P64: &str = "packed-speculative8x8-drafts7-tokens64";
 
 fn wide_replay() -> Serving {
     let mut catalog = mtp_seam_catalog();
-    // The checked-in manifest predates the ML8 packed catalogue. Replay the
-    // actual graph names on the pr-b2 ramp and its width-one alternative,
-    // not an invented timing table for the other package variants.
     let template = catalog.graphs[0].clone();
     catalog.graphs = [
         "speculative8x1",
@@ -296,6 +386,7 @@ fn wide_replay() -> Serving {
     serving.mtp_catalog = Some(catalog);
     serving.mtp_costs.cohort_mask_limit = usize::MAX;
     serving.decode_wave = DecodeWave::Batched;
+    set_dense_test_widths(&mut serving);
     serving
 }
 
@@ -540,9 +631,11 @@ fn a_filtered_catalogue_entry_does_not_shift_the_priced_shape() {
         .graphs
         .iter()
         .find(|named| named.graph.width > 1)
-        .expect("gb202 captures a packed graph")
+        .expect("test package captures a packed graph")
         .clone();
-    catalog.graphs.insert(0, wide_graph);
+    catalog.graphs = std::iter::once(wide_graph)
+        .chain(catalog.graphs().iter().cloned())
+        .collect();
     let policy = VerificationPolicy {
         adaptive: true,
         alpha: 0.6,
@@ -639,12 +732,47 @@ fn a_cold_wide_boot_prices_dense_from_the_legal_boot_table() {
     );
 }
 
-/// ML8 pr-b2 step 5: the steady report can vote all eight positions. Replay
-/// the previous B8 execution and the observed ceilings, not unlogged logits
-/// or rejected prices. No device launch is needed to verify trace attribution.
+#[test]
+fn postjoin_eight_lane_guard_prices_the_cold_dense_cover() {
+    for (ceilings, joined) in [([3, 8, 8, 8, 8, 8, 8, 8], 3), ([8; 8], 2)] {
+        let mut serving = wide_replay();
+        let wave = recorded_wide_wave(ceilings);
+        let (old, new) = wave.split_at(8 - joined);
+        let report = serving.plan_report(old, new, 4, true, &Default::default());
+        assert!(report.wide_round.is_none());
+        assert_eq!(serving.dense_step_price_us(8), Some(12_500));
+        assert_eq!(serving.cohort_step(&wave), CohortStep::Packed);
+
+        // Counterfactual: once all packed shapes have a measured wall,
+        // a cold width-one window must not make a faster pack lose by default.
+        // The 1 ms and 1 s walls bracket the seed; neither is a GPU result.
+        for (us, choice) in [
+            (1_000, CohortStep::Packed),
+            (1_000_000, CohortStep::WidthOne),
+        ] {
+            serving.mtp_round_costs = crate::mtp_serve::RoundCosts::new().with_ttl(Duration::MAX);
+            for graph in serving.mtp_catalog.as_ref().unwrap().graphs() {
+                if graph.graph.width > 1 {
+                    for _ in 0..ROUND_COST_MIN_SAMPLES {
+                        serving
+                            .mtp_round_costs
+                            .observe(&graph.name, us, 8, RoundKind::Steady);
+                    }
+                }
+            }
+            assert_eq!(
+                serving.cohort_step(&wave),
+                choice,
+                "ceilings={ceilings:?} wall={us}"
+            );
+        }
+    }
+}
+
 #[test]
 fn steady_eight_lane_round_reports_the_packed_arm_it_attempted() {
     let mut serving = wide_replay();
+    serving.measured_round_costs = crate::mtp_serve::RoundCosts::new().with_ttl(Duration::MAX);
     serving
         .measured_round_costs
         .observe(B8_P64, 58_950, 36, RoundKind::Steady);

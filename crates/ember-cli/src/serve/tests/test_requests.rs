@@ -1,6 +1,7 @@
 //! The request-level test switches behind `--allow-test-requests`
 //! .
 use super::*;
+use crate::mtp_serve::SpecSampler;
 
 /// A replay serving that opted into the request-level test switches.
 fn allowed_serving(tokens: &[u32]) -> Serving {
@@ -393,9 +394,11 @@ fn a_cache_bypass_plans_the_cacheless_mtp_ladder() {
                 false,
                 &[],
                 false,
+                false,
                 PrefixOwnership::Single,
                 true,
                 test,
+                &ember_core::stage::Sampling::default(),
             )
             .expect("the fresh request admits")
             .resume
@@ -455,8 +458,14 @@ fn a_cache_bypass_plans_the_cacheless_mtp_ladder() {
         64,
         request_resume.prefix_len,
         bypass.bypasses_cache(),
+        request.prefix_exact(false),
     );
-    let boot_boundary = boot_flags.mtp_store_boundary(ids.len(), 0, boot_resume.prefix_len);
+    let boot_boundary = boot_flags.mtp_store_boundary(
+        ids.len(),
+        0,
+        boot_resume.prefix_len,
+        boot_flags.prefix_exact(false),
+    );
     assert_eq!(
         boot_boundary, 0,
         "a boot with both caches off plans no checkpoint"
@@ -488,7 +497,7 @@ fn a_cache_bypass_plans_the_cacheless_mtp_ladder() {
     assert_eq!(requested.last_prefill, booted.last_prefill);
 
     // The 942 shape: the boot boundary would split at 64 and keep a snapshot.
-    let old_boundary = request.mtp_store_boundary(ids.len(), 64, 0);
+    let old_boundary = request.mtp_store_boundary(ids.len(), 64, 0, request.prefix_exact(false));
     assert_eq!(
         old_boundary, 64,
         "the boot's session cache names a checkpoint"
@@ -574,9 +583,11 @@ fn a_plain_single_request_keeps_the_mask_off_dense_reader() {
             false,
             &[],
             false,
+            false,
             PrefixOwnership::Single,
             true,
             TestControls::default(),
+            &ember_core::stage::Sampling::default(),
         )
         .expect("the continuation admits");
     assert_eq!(
@@ -607,6 +618,7 @@ fn a_messages_lane_carries_the_test_object() {
         prepare_batch_lane(&mut serving, &mut conn, headers, &bytes, "/v1/messages").is_none(),
         "the flagless gate refuses the lane"
     );
+    drop(conn);
     let refusal = read_reply(client);
     assert!(
         refusal.contains("--allow-test-requests"),
@@ -735,4 +747,368 @@ fn the_model_card_publishes_the_test_request_gate() {
         card["flare"]["test_request_fields"],
         serde_json::json!(["session_cache", "mtp", "greedy"])
     );
+}
+
+/// A single request whose sampling the catalog's vocabulary-parallel verifier
+/// rejects must take the real dense route before any speculative prefill is
+/// staged. The script records exactly the ladders the production
+/// `stage_contract_prefill` planned, so this is the dispatch the client sees,
+/// not only the eligibility predicate.
+#[test]
+fn a_filtered_single_request_stages_the_dense_ladder() {
+    let mut serving = speculative_mtp_serving(&[4, 5]);
+    serving.contracts.model.vocabulary = 1024;
+    let catalog = mtp_seam_catalog().with_sampler(SpecSampler::VocabularyUnfiltered);
+    serving.mtp_policy = mtp_seam_policy(&catalog);
+    serving.mtp_catalog = Some(catalog);
+    let mut body = chat_body();
+    body["temperature"] = serde_json::json!(0.7);
+    body["top_k"] = serde_json::json!(1);
+    body["top_p"] = serde_json::json!(1.0);
+    body["min_p"] = serde_json::json!(0.0);
+    let (tokenizer, _) = replay_tokenizer();
+    let input = chat_input(&serving, &tokenizer, &body, "/v1/chat/completions")
+        .expect("the filtered request renders");
+    assert_eq!(input.sampling.top_k, 1, "the client's words are unchanged");
+    assert!(
+        !serving.mtp_request_eligible(
+            input.images.len(),
+            input.logprobs.is_some(),
+            input.test,
+            &input.sampling,
+        ),
+        "the request is routed dense before the arm decision"
+    );
+
+    let reply = run_handle_request(&mut serving, "/v1/chat/completions", body);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply:?}");
+    let graphs = &serving
+        .scripted
+        .as_ref()
+        .expect("scripted run")
+        .prefill_graphs;
+    assert!(
+        graphs.iter().all(|graph| !graph.starts_with("speculative")),
+        "a speculative prefill reached the launch list: {graphs:?}"
+    );
+    assert!(
+        graphs.iter().any(|graph| graph.starts_with("prefill")),
+        "the dense prefill sampled the admission token: {graphs:?}"
+    );
+}
+
+/// A generation-logprob request on a speculative boot is accepted and served
+/// by the dense arm: `run_mtp` reads no logprob row, while the dense ladder's
+/// launches are the ones this boot's signed producer proof covers.
+#[test]
+fn a_logprob_single_request_on_an_mtp_boot_stages_the_dense_ladder() {
+    let mut serving = speculative_mtp_serving(&[4, 5]);
+    serving.logprob_geometry = Some(LogprobGeometry {
+        frames: 2,
+        lanes: 1,
+        positions: 8,
+        fields: 42,
+        top_k: 20,
+        selection_ids: false,
+    });
+    let mut body = chat_body();
+    body["logprobs"] = serde_json::json!(true);
+    let (tokenizer, _) = replay_tokenizer();
+    let input = chat_input(&serving, &tokenizer, &body, "/v1/chat/completions")
+        .expect("an MTP boot accepts the logprob request");
+    assert!(
+        input.logprobs.is_some(),
+        "the request keeps its validated logprob plan"
+    );
+    assert!(
+        serving.mtp_request_eligible(input.images.len(), false, input.test, &input.sampling),
+        "without logprobs the same request may speculate"
+    );
+    assert!(
+        !serving.mtp_request_eligible(
+            input.images.len(),
+            input.logprobs.is_some(),
+            input.test,
+            &input.sampling,
+        ),
+        "the logprob request is routed dense before the arm decision"
+    );
+
+    let reply = run_handle_request(&mut serving, "/v1/chat/completions", body);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply:?}");
+    let frame = json_body(&reply);
+    assert_eq!(
+        frame["choices"][0]["logprobs"]["content"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "the dense lane published the logprob rows: {frame}"
+    );
+    let graphs = &serving
+        .scripted
+        .as_ref()
+        .expect("scripted run")
+        .prefill_graphs;
+    assert!(
+        graphs.iter().all(|graph| !graph.starts_with("speculative")),
+        "a speculative prefill reached the launch list: {graphs:?}"
+    );
+    assert!(
+        graphs.iter().any(|graph| graph.starts_with("prefill")),
+        "the dense prefill sampled the admission token: {graphs:?}"
+    );
+}
+
+/// The legacy completions route follows the same rule: the boot's speculative
+/// flag is not a logprob refusal, and the request is served on the dense
+/// ladder whose launch writes the proven row.
+#[test]
+fn a_completions_logprob_request_on_an_mtp_boot_stages_the_dense_ladder() {
+    let mut serving = speculative_mtp_serving(&[4, 5]);
+    serving.logprob_geometry = Some(LogprobGeometry {
+        frames: 2,
+        lanes: 1,
+        positions: 8,
+        fields: 42,
+        top_k: 20,
+        selection_ids: false,
+    });
+    let reply = run_handle_request(
+        &mut serving,
+        "/v1/completions",
+        serde_json::json!({"prompt": "hello", "max_tokens": 4, "logprobs": 1}),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply:?}");
+    let frame = json_body(&reply);
+    assert_eq!(
+        frame["choices"][0]["logprobs"]["tokens"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "the dense lane published the logprob rows: {frame}"
+    );
+    let graphs = &serving
+        .scripted
+        .as_ref()
+        .expect("scripted run")
+        .prefill_graphs;
+    assert!(
+        graphs.iter().all(|graph| !graph.starts_with("speculative")),
+        "a speculative prefill reached the launch list: {graphs:?}"
+    );
+    assert!(
+        graphs.iter().any(|graph| graph.starts_with("prefill")),
+        "the dense prefill sampled the admission token: {graphs:?}"
+    );
+}
+
+/// Under the cohort mask a dense-staged checkpoint is a miss for a reader that
+/// must prefill a sidecar. A sampling-filtered request is not that reader: it
+/// is routed dense, so the dense checkpoint is its own arm and must stay
+/// restorable. Before the routing gate passed this fact to admission the mask
+/// term discarded the entry as an `arm` miss.
+#[test]
+fn a_filtered_single_request_restores_a_dense_checkpoint_under_the_mask() {
+    let tokens: Vec<u32> = (0..64).collect();
+    let continuation: Vec<u32> = (0..96).collect();
+    let mut serving = pooled_hit_serving(16, 8);
+    serving.mtp = true;
+    serving.mtp_costs.cohort_mask_limit = 1;
+    serving.contracts.model.vocabulary = 1024;
+    let catalog = mtp_seam_catalog().with_sampler(SpecSampler::VocabularyUnfiltered);
+    serving.mtp_policy = mtp_seam_policy(&catalog);
+    serving.mtp_catalog = Some(catalog);
+    declare_restore_graph(&mut serving);
+    let _lease = store_pooled_entry(&mut serving, tokens, 1, 64, 8, StateArm::Dense);
+    let filtered = ember_core::stage::Sampling {
+        temperature: 0.7,
+        top_k: 1,
+        top_p: 1.0,
+        min_p: 0.0,
+        ..ember_core::stage::Sampling::default()
+    };
+    assert!(!serving.mtp_sampling_supported(&filtered));
+    let admission = serving
+        .prefix_admit_single(
+            PrefixRoute::ChatCompletions,
+            &continuation,
+            8,
+            false,
+            false,
+            &[],
+            false,
+            false,
+            PrefixOwnership::Single,
+            true,
+            TestControls::default(),
+            &filtered,
+        )
+        .expect("the continuation admits");
+    assert_eq!(
+        admission.resume.prefix_len, 64,
+        "the dense checkpoint is the forced-dense request's own arm"
+    );
+    assert_eq!(
+        admission.checkpoint_arm,
+        Some(StateArm::Dense),
+        "the admission names the arm the dense prefill will write"
+    );
+}
+
+/// A generation-logprob request is routed to the dense ladder before its
+/// prefill is staged (`mtp_request_eligible`), so under the cohort mask it is
+/// not a sidecar reader: a dense checkpoint it stored itself is its own arm.
+/// Before admission knew this routing fact, the mask's sidecar term refused
+/// the entry as an `arm` miss and the resumed path was unreachable.
+#[test]
+fn a_logprob_single_request_restores_a_dense_checkpoint_under_the_mask() {
+    let tokens: Vec<u32> = (0..64).collect();
+    let continuation: Vec<u32> = (0..96).collect();
+    let mut serving = pooled_hit_serving(16, 8);
+    serving.mtp = true;
+    serving.mtp_costs.cohort_mask_limit = 1;
+    serving.contracts.model.vocabulary = 1024;
+    let catalog = mtp_seam_catalog().with_sampler(SpecSampler::VocabularyUnfiltered);
+    serving.mtp_policy = mtp_seam_policy(&catalog);
+    serving.mtp_catalog = Some(catalog);
+    declare_restore_graph(&mut serving);
+    let _lease = store_pooled_entry(&mut serving, tokens, 1, 64, 8, StateArm::Dense);
+    // The unfiltered distribution: the catalog's speculative sampler can run
+    // it, so only the logprob fact keeps this request off the sidecar arm.
+    let sampling = ember_core::stage::Sampling {
+        top_k: -1,
+        top_p: 1.0,
+        min_p: 0.0,
+        ..ember_core::stage::Sampling::default()
+    };
+    assert!(serving.mtp_sampling_supported(&sampling));
+    // An MTP-eligible reader without logprobs keeps the mask's sidecar term,
+    // so the dense checkpoint stays the `arm` miss it was before. It runs
+    // first: a miss takes no pin on the entry the logprob request reads next.
+    let plain = serving
+        .prefix_admit_single(
+            PrefixRoute::ChatCompletions,
+            &continuation,
+            8,
+            false,
+            false,
+            &[],
+            false,
+            false,
+            PrefixOwnership::Single,
+            true,
+            TestControls::default(),
+            &sampling,
+        )
+        .expect("the plain continuation admits");
+    assert_eq!(
+        plain.resume.prefix_len, 0,
+        "a sidecar reader still refuses the dense checkpoint"
+    );
+
+    let admission = serving
+        .prefix_admit_single(
+            PrefixRoute::ChatCompletions,
+            &continuation,
+            8,
+            false,
+            false,
+            &[],
+            false,
+            true,
+            PrefixOwnership::Single,
+            true,
+            TestControls::default(),
+            &sampling,
+        )
+        .expect("the continuation admits");
+    assert_eq!(
+        admission.resume.prefix_len, 64,
+        "the dense checkpoint is the logprob request's own arm"
+    );
+    assert_eq!(
+        admission.checkpoint_arm,
+        Some(StateArm::Dense),
+        "the admission names the arm the dense prefill will write"
+    );
+}
+
+/// `/v1/responses` names its budget `max_output_tokens`; the canonical chat
+/// body turns it into `max_tokens`. Both single-path records (contract and
+/// template) must read that body, not the original Responses document, which
+/// the chat shape readers see as a request with no budget at all.
+#[test]
+fn a_responses_request_records_its_output_budget_shape() {
+    let (_tokenizer, ids) = replay_tokenizer();
+    let tokens: Vec<u32> = ["h", "i"]
+        .iter()
+        .map(|ch| ids[&ch.chars().next().unwrap()])
+        .collect();
+    for contract in [true, false] {
+        for (case, (tool_choice, expected)) in [
+            (None, serde_json::Value::Null),
+            (Some(serde_json::json!("none")), serde_json::json!("none")),
+            (
+                Some(serde_json::json!({"type": "none"})),
+                serde_json::json!("none"),
+            ),
+            (
+                Some(serde_json::json!({"type": "auto"})),
+                serde_json::json!("auto"),
+            ),
+            (Some(serde_json::Value::Null), serde_json::Value::Null),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "ember-responses-shape-{}-{}-{contract}-{case}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let path = dir.join("requests.jsonl");
+            let mut serving = replay_serving(false, &tokens, false);
+            serving.contract = contract;
+            serving.metrics.request_log = Some(std::sync::Arc::new(
+                crate::request_capture::RequestLog::for_test(
+                    &path,
+                    crate::request_capture::REQUEST_LOG_ROTATE_BYTES,
+                    "cpu-responses",
+                )
+                .expect("open request log"),
+            ));
+            let mut body = serde_json::json!({
+                "input": [{"role": "user", "content": "hi"}],
+                "max_output_tokens": 8,
+                "stream": false,
+            });
+            if let Some(choice) = tool_choice {
+                body["tool_choice"] = choice;
+            }
+            let reply = run_handle_request(&mut serving, "/v1/responses", body);
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            let text = std::fs::read_to_string(&path).expect("request log");
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 1, "one line per finished turn: {text}");
+            let value: serde_json::Value = serde_json::from_str(lines[0]).expect("JSON line");
+            assert_eq!(value["api"], "openai-responses");
+            assert_eq!(
+                value["max_tokens"], 8,
+                "contract={contract}: the record reads the canonical body's budget: {text}"
+            );
+            assert_eq!(
+                value["tool_choice"], expected,
+                "contract={contract}: the record reports the choice the client named: {text}"
+            );
+            assert_eq!(value["stream"], false);
+            assert_eq!(
+                serving.metrics.request_max_tokens.count, 1,
+                "contract={contract}: the histogram observes the Responses output budget"
+            );
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
 }

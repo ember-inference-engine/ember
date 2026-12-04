@@ -35,9 +35,11 @@ pub mod payload2;
 pub mod pb;
 pub mod plan;
 pub mod ple;
+pub mod preparation;
 pub mod rank;
 pub mod rank_launch;
 pub mod rank_transport;
+pub mod reasoning;
 pub mod sampling;
 pub mod stage;
 pub mod stage_contract;
@@ -47,6 +49,7 @@ pub mod tool_parser;
 pub mod trust;
 pub mod vision;
 pub mod vmm;
+mod wire;
 
 pub use cache::{parse_patches, planes as cache_planes, Patch, Plane, PlaneKind};
 pub use chat::{render as render_chat, Message, RenderOptions};
@@ -91,8 +94,8 @@ pub use page_pool::{
 };
 pub use payload::{Metadata, Package, PayloadIndex};
 pub use payload2::{
-    LoadIoStats, Payload2, PayloadReader, SemanticContract, SemanticGraph, StoredPiece,
-    StoredReadPlan, StoredReadPlanOptions, StoredRun,
+    is_served_graph_name, unserved_graphs, LoadIoStats, Payload2, PayloadReader, SemanticContract,
+    SemanticGraph, StoredPiece, StoredReadPlan, StoredReadPlanOptions, StoredRun, UnservedGraph,
 };
 pub use plan::{kv_tokens_for, LoadPlan};
 pub use ple::PleTable;

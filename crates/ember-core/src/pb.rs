@@ -8,7 +8,7 @@
 use crate::Error;
 
 /// A decoded field value. Byte strings borrow from the input.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Val<'a> {
     Varint(u64),
     Fixed64(u64),
@@ -16,7 +16,7 @@ pub enum Val<'a> {
     Bytes(&'a [u8]),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Field<'a> {
     pub num: u32,
     pub wire: u8,
@@ -24,6 +24,12 @@ pub struct Field<'a> {
 }
 
 impl<'a> Field<'a> {
+    pub(crate) const EMPTY: Self = Self {
+        num: 0,
+        wire: 0,
+        value: Val::Varint(0),
+    };
+
     pub fn as_u64(&self) -> Option<u64> {
         match self.value {
             Val::Varint(v) => Some(v),
@@ -51,7 +57,47 @@ impl<'a> Field<'a> {
     }
 }
 
+#[inline]
 pub fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, Error> {
+    let p = *pos;
+    if p < buf.len() {
+        let b0 = buf[p];
+        if b0 < 0x80 {
+            *pos = p + 1;
+            return Ok(u64::from(b0));
+        }
+        if p + 1 < buf.len() {
+            let b1 = buf[p + 1];
+            if b1 < 0x80 {
+                *pos = p + 2;
+                return Ok(u64::from(b0 & 0x7f) | (u64::from(b1) << 7));
+            }
+            if p + 2 < buf.len() {
+                let b2 = buf[p + 2];
+                if b2 < 0x80 {
+                    *pos = p + 3;
+                    return Ok(u64::from(b0 & 0x7f)
+                        | (u64::from(b1 & 0x7f) << 7)
+                        | (u64::from(b2) << 14));
+                }
+                if p + 3 < buf.len() {
+                    let b3 = buf[p + 3];
+                    if b3 < 0x80 {
+                        *pos = p + 4;
+                        return Ok(u64::from(b0 & 0x7f)
+                            | (u64::from(b1 & 0x7f) << 7)
+                            | (u64::from(b2 & 0x7f) << 14)
+                            | (u64::from(b3) << 21));
+                    }
+                }
+            }
+        }
+    }
+    read_varint_slow(buf, pos)
+}
+
+#[cold]
+fn read_varint_slow(buf: &[u8], pos: &mut usize) -> Result<u64, Error> {
     let mut out: u64 = 0;
     let mut shift = 0u32;
     loop {
@@ -71,23 +117,54 @@ pub fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, Error> {
     }
 }
 
-/// Decode every field of a message. Fails on truncated input, so it doubles as
-/// a validity check: a byte string is a message iff this returns `Ok`.
-pub fn fields(buf: &[u8]) -> Result<Vec<Field<'_>>, Error> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < buf.len() {
-        let key = read_varint(buf, &mut i)?;
+/// Zero-allocation streaming iterator over protobuf wire fields.
+#[derive(Clone)]
+pub struct FieldIter<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+/// Stream every field of a protobuf message without allocating a `Vec`.
+#[inline]
+pub fn iter_fields(buf: &[u8]) -> FieldIter<'_> {
+    FieldIter { buf, pos: 0 }
+}
+
+impl<'a> Iterator for FieldIter<'a> {
+    type Item = Result<Field<'a>, Error>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.buf.len() {
+            return None;
+        }
+        let buf = self.buf;
+        let mut i = self.pos;
+        let key = match read_varint(buf, &mut i) {
+            Ok(v) => v,
+            Err(e) => {
+                self.pos = buf.len();
+                return Some(Err(e));
+            }
+        };
         let num = (key >> 3) as u32;
         let wire = (key & 7) as u8;
         if num == 0 {
-            return Err(Error::Protobuf(format!("field 0 at byte {i}")));
+            self.pos = buf.len();
+            return Some(Err(Error::Protobuf(format!("field 0 at byte {i}"))));
         }
         let value = match wire {
-            0 => Val::Varint(read_varint(buf, &mut i)?),
+            0 => match read_varint(buf, &mut i) {
+                Ok(v) => Val::Varint(v),
+                Err(e) => {
+                    self.pos = buf.len();
+                    return Some(Err(e));
+                }
+            },
             1 => {
                 if i + 8 > buf.len() {
-                    return Err(Error::Protobuf("truncated fixed64".into()));
+                    self.pos = buf.len();
+                    return Some(Err(Error::Protobuf("truncated fixed64".into())));
                 }
                 let v = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
                 i += 8;
@@ -95,46 +172,89 @@ pub fn fields(buf: &[u8]) -> Result<Vec<Field<'_>>, Error> {
             }
             5 => {
                 if i + 4 > buf.len() {
-                    return Err(Error::Protobuf("truncated fixed32".into()));
+                    self.pos = buf.len();
+                    return Some(Err(Error::Protobuf("truncated fixed32".into())));
                 }
                 let v = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
                 i += 4;
                 Val::Fixed32(v)
             }
             2 => {
-                let len = read_varint(buf, &mut i)?;
-                let end = i
-                    .checked_add(usize::try_from(len).map_err(|_| {
-                        Error::Protobuf(format!(
+                let len = match read_varint(buf, &mut i) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.pos = buf.len();
+                        return Some(Err(e));
+                    }
+                };
+                let len_usize = match usize::try_from(len) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.pos = buf.len();
+                        return Some(Err(Error::Protobuf(format!(
                             "field {num} length exceeds the host address space"
-                        ))
-                    })?)
-                    .ok_or_else(|| {
-                        Error::Protobuf(format!(
+                        ))));
+                    }
+                };
+                let end = match i.checked_add(len_usize) {
+                    Some(v) => v,
+                    None => {
+                        self.pos = buf.len();
+                        return Some(Err(Error::Protobuf(format!(
                             "field {num} length overflows the host address space"
-                        ))
-                    })?;
+                        ))));
+                    }
+                };
                 if end > buf.len() {
-                    return Err(Error::Protobuf(format!(
+                    self.pos = buf.len();
+                    return Some(Err(Error::Protobuf(format!(
                         "truncated field {num}: want {len}, have {}",
                         buf.len() - i
-                    )));
+                    ))));
                 }
                 let v = &buf[i..end];
                 i = end;
                 Val::Bytes(v)
             }
-            3 | 4 => return Err(Error::Protobuf(format!("group wire type in field {num}"))),
-            _ => return Err(Error::Protobuf(format!("wire type {wire} in field {num}"))),
+            3 | 4 => {
+                self.pos = buf.len();
+                return Some(Err(Error::Protobuf(format!(
+                    "group wire type in field {num}"
+                ))));
+            }
+            _ => {
+                self.pos = buf.len();
+                return Some(Err(Error::Protobuf(format!(
+                    "wire type {wire} in field {num}"
+                ))));
+            }
         };
-        out.push(Field { num, wire, value });
+        self.pos = i;
+        Some(Ok(Field { num, wire, value }))
+    }
+}
+
+/// Decode every field of a message. Fails on truncated input, so it doubles as
+/// a validity check: a byte string is a message iff this returns `Ok`.
+pub fn fields(buf: &[u8]) -> Result<Vec<Field<'_>>, Error> {
+    let mut out = Vec::new();
+    for field in iter_fields(buf) {
+        out.push(field?);
     }
     Ok(out)
 }
 
 /// True when `buf` is a well-formed message (used to tell "bytes" from "message").
 pub fn is_message(buf: &[u8]) -> bool {
-    !buf.is_empty() && fields(buf).is_ok()
+    if buf.is_empty() {
+        return false;
+    }
+    for field in iter_fields(buf) {
+        if field.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Random access view over one message.
@@ -149,23 +269,34 @@ impl<'a> Msg<'a> {
         fields(self.0)
     }
     pub fn get(&self, num: u32) -> Result<Option<Val<'a>>, Error> {
-        Ok(fields(self.0)?
-            .into_iter()
-            .find(|f| f.num == num)
-            .map(|f| f.value))
+        let mut found = None;
+        for field in iter_fields(self.0) {
+            let field = field?;
+            if found.is_none() && field.num == num {
+                found = Some(field.value);
+            }
+        }
+        Ok(found)
     }
     pub fn all(&self, num: u32) -> Result<Vec<Val<'a>>, Error> {
-        Ok(fields(self.0)?
-            .into_iter()
-            .filter(|f| f.num == num)
-            .map(|f| f.value)
-            .collect())
+        let mut out = Vec::new();
+        for field in iter_fields(self.0) {
+            let field = field?;
+            if field.num == num {
+                out.push(field.value);
+            }
+        }
+        Ok(out)
     }
     pub fn u64(&self, num: u32) -> Result<Option<u64>, Error> {
-        Ok(fields(self.0)?
-            .into_iter()
-            .find(|f| f.num == num)
-            .and_then(|f| f.as_u64()))
+        let mut found = None;
+        for field in iter_fields(self.0) {
+            let field = field?;
+            if found.is_none() && field.num == num {
+                found = Some(field);
+            }
+        }
+        Ok(found.and_then(|f| f.as_u64()))
     }
     pub fn u64_or(&self, num: u32, default: u64) -> Result<u64, Error> {
         Ok(self.u64(num)?.unwrap_or(default))
@@ -177,23 +308,29 @@ impl<'a> Msg<'a> {
         Ok(self.u64(num)?.map(|value| value as u32 as i32))
     }
     pub fn bytes(&self, num: u32) -> Result<Option<&'a [u8]>, Error> {
-        Ok(fields(self.0)?
-            .into_iter()
-            .find(|f| f.num == num)
-            .and_then(|f| f.as_bytes()))
+        let mut found = None;
+        for field in iter_fields(self.0) {
+            let field = field?;
+            if found.is_none() && field.num == num {
+                found = Some(field);
+            }
+        }
+        Ok(found.and_then(|f| f.as_bytes()))
     }
     pub fn msg(&self, num: u32) -> Result<Option<Msg<'a>>, Error> {
         Ok(self.bytes(num)?.map(Msg))
     }
     pub fn msgs(&self, num: u32) -> Result<Vec<Msg<'a>>, Error> {
-        Ok(self
-            .all(num)?
-            .into_iter()
-            .filter_map(|v| match v {
-                Val::Bytes(b) => Some(Msg(b)),
-                _ => None,
-            })
-            .collect())
+        let mut out = Vec::new();
+        for field in iter_fields(self.0) {
+            let field = field?;
+            if field.num == num {
+                if let Val::Bytes(b) = field.value {
+                    out.push(Msg(b));
+                }
+            }
+        }
+        Ok(out)
     }
     pub fn string(&self, num: u32) -> Result<Option<String>, Error> {
         Ok(self
@@ -204,17 +341,26 @@ impl<'a> Msg<'a> {
         Ok(self.string(num)?.unwrap_or_else(|| default.to_string()))
     }
     pub fn f32(&self, num: u32) -> Result<Option<f32>, Error> {
-        Ok(fields(self.0)?
-            .into_iter()
-            .find(|f| f.num == num)
-            .and_then(|f| f.as_f32()))
+        let mut found = None;
+        for field in iter_fields(self.0) {
+            let field = field?;
+            if found.is_none() && field.num == num {
+                found = Some(field);
+            }
+        }
+        Ok(found.and_then(|f| f.as_f32()))
     }
     /// Packed varint list (protobuf `repeated uint32` in one length-delimited field).
     pub fn packed_varints(&self, num: u32) -> Result<Vec<u64>, Error> {
         let mut out = Vec::new();
-        for f in fields(self.0)?.into_iter().filter(|f| f.num == num) {
+        for field in iter_fields(self.0) {
+            let f = field?;
+            if f.num != num {
+                continue;
+            }
             match f.value {
                 Val::Bytes(b) => {
+                    out.reserve(b.len() / 4);
                     let mut i = 0;
                     while i < b.len() {
                         out.push(read_varint(b, &mut i)?);
@@ -309,5 +455,84 @@ mod tests {
         buf.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
         let error = fields(&buf).unwrap_err();
         assert!(matches!(error, Error::Protobuf(_)), "{error:?}");
+    }
+
+    #[test]
+    fn read_varint_covers_one_to_ten_byte_boundaries() {
+        let values = [
+            0u64,
+            1,
+            127,
+            128,
+            255,
+            16_383,
+            16_384,
+            (1u64 << 21) - 1,
+            1u64 << 21,
+            u64::from(u32::MAX),
+            u64::MAX,
+        ];
+        let mut buf = Vec::new();
+        for &v in &values {
+            put_varint(&mut buf, v);
+        }
+        let mut pos = 0usize;
+        for &want in &values {
+            assert_eq!(read_varint(&buf, &mut pos).unwrap(), want);
+        }
+        assert_eq!(pos, buf.len());
+        // Truncated 2-byte varint must fail cleanly.
+        let mut tpos = 0;
+        assert!(read_varint(&[0x80], &mut tpos).is_err());
+        let mut opos = 0;
+        assert!(read_varint(&[0x80; 11], &mut opos).is_err());
+    }
+
+    #[test]
+    fn msg_accessors_reject_trailing_malformed_bytes() {
+        let mut buf = Vec::new();
+        put_u64(&mut buf, 1, 42);
+        put_bytes(&mut buf, 2, b"ok");
+        put_f32(&mut buf, 3, 1.5);
+        // Append a truncated length-delimited field 4.
+        buf.extend_from_slice(&[0x22, 0x08, 0x01]);
+        let msg = Msg::new(&buf);
+        assert!(!is_message(&buf));
+        assert!(msg.get(1).is_err());
+        assert!(msg.u64(1).is_err());
+        assert!(msg.bytes(2).is_err());
+        assert!(msg.f32(3).is_err());
+        assert!(msg.all(1).is_err());
+        assert!(msg.msgs(2).is_err());
+        assert!(msg.packed_varints(1).is_err());
+    }
+
+    #[test]
+    fn read_varint_three_and_four_byte_boundaries_and_truncation() {
+        let values = [
+            16_384u64,
+            129_280,
+            (1u64 << 21) - 1,
+            1u64 << 21,
+            (1u64 << 28) - 1,
+            1u64 << 28,
+        ];
+        let mut buf = Vec::new();
+        for &v in &values {
+            put_varint(&mut buf, v);
+        }
+        let mut pos = 0usize;
+        for &want in &values {
+            assert_eq!(read_varint(&buf, &mut pos).unwrap(), want);
+        }
+        assert_eq!(pos, buf.len());
+        for truncated in [
+            &[0x80u8, 0x80][..],
+            &[0x80, 0x80, 0x80],
+            &[0x80, 0x80, 0x80, 0x80],
+        ] {
+            let mut p = 0;
+            assert!(read_varint(truncated, &mut p).is_err());
+        }
     }
 }

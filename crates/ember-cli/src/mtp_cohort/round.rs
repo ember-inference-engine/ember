@@ -1,11 +1,5 @@
 //! Bounded whole-wave per-round shape partition.
 //!
-//! [`super::choose`] prices one shape's cohort (the reference's `best_cohort`,
-//! `helios/src/scheduler/utility.rs:123-144`): it keeps the lanes with the best
-//! own yield and leaves the rest to a later round. That is the right local
-//! decision but not a wave decision: the round's serial wall is the sum of every
-//! launch, so a cohort that is fast per lane can lose to a wider one that
-//! advances more lanes per launch.
 //!
 //! This module prices a **complete** partition of every live lane into ordered
 //! launch groups — packed verification, width-one continuation and dense steps —
@@ -14,6 +8,7 @@
 //! per round. Packed priority keeps the reference's decode-age term; width-one
 //! groups carry the lanes a shape did not take, and lanes without a sidecar are
 //! carried by the dense group the wave physically needs.
+//!
 //!
 //! # Objective
 //!
@@ -27,11 +22,7 @@
 //! plan (the reference's zero-duration `ValueRate` rule, `utility.rs:94-121`),
 //! and reports `serial_us = None`, `rate = 0`.
 //!
-//! `alpha` is applied once per lane and depth in [`Scratch`] and ranks only
-//! (a) which lanes a packed cohort takes and (b) the packed rows inside `P`. It
-//! is never part of `expected_tokens` or `rate`: the powered sum over-priced
-//! the cohort by 14-21 %.
-//! `output_token_value` and `decode_age_price` also order packed lanes only.
+//!
 //!
 //! # Bounded search, not a global optimum
 //!
@@ -42,11 +33,11 @@
 //! returned plan is the best in that family, not a proof of wave optimality. It
 //! does not consider:
 //! - a non-prefix subset of a shape's packed order (a lower-valued lane can win
-//!   when the shared `P` rows make the union better;
+//!   when the shared `P` rows make the union better);
 //! - mixing two or more packed graphs in one round, or more than one final
 //!   partial cohort per shape;
 //! - a lane-by-lane dense complement (it takes the lowest packed-priority
-//!   lanes, which all emit the same one token;
+//!   lanes, which all emit the same one token);
 //! - a width-one chunking other than the cheapest whole-count decomposition, or
 //!   a width-one graph other than the cheapest measured graph that fits.
 //!
@@ -57,7 +48,9 @@
 //!
 //! A dense complement that demotes a packable lane's sidecar is only offered
 //! for a measured packed graph, so a cold probe never silently demotes
-//! sidecars. Pinned lanes run width one and lanes without a sidecar run dense.
+//! sidecars. A price seeded from a measured neighbour is an estimate, not a
+//! measurement: it competes on price but does not unlock that complement.
+//! Pinned lanes run width one and lanes without a sidecar run dense.
 //! A lane at the wait bound is ordered first and never enters the optional
 //! dense complement, so a short packed prefix leaves it on the width-one
 //! continuation. Zero measurements are unmeasured; probabilities outside
@@ -71,9 +64,8 @@ use super::MAX_COHORT_SKIP_ROUNDS;
 pub(crate) const MAX_WAVE_LANES: usize = 64;
 
 /// The ABI's widest captured verification width (`SpecGraph::from_name`).
-const MAX_SHAPE_WIDTH: usize = 8;
+pub(crate) const MAX_SHAPE_WIDTH: usize = ember_core::mtp::MAX_RECORD_TOKENS;
 pub(crate) const MAX_DEPTHS: usize = MAX_SHAPE_WIDTH - 1;
-const MAX_SLOTS: usize = MAX_WAVE_LANES * MAX_DEPTHS;
 
 /// Which kind of launch a group runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,9 +84,11 @@ pub(crate) enum GroupKind {
 /// One live lane's forecast and fairness state.
 ///
 /// The slice order is the admission order and the mask bit order. A lane that
-/// is `width_one` (grammar, host stop, suppressed retry) only ever lands in a
-/// [`GroupKind::WidthOne`] group. A lane that is not `speculable` has no
-/// sidecar: it only ever lands in a [`GroupKind::Dense`] group.
+/// is `width_one` (grammar, suppressed retry) only ever lands in a
+/// [`GroupKind::WidthOne`] group. A host-stop lane is not `width_one`: its
+/// `ceiling` is one, so a packed group gives it only its mandatory row. A lane
+/// that is not `speculable` has no sidecar: it only ever lands in a
+/// [`GroupKind::Dense`] group.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WaveLane<'a> {
     /// Legal transitions this lane can verify: `min(remaining output, context
@@ -113,7 +107,8 @@ pub(crate) struct WaveLane<'a> {
     /// reference's decode-age rank term and forced prefix; the complete
     /// partition is the hard liveness rule.
     pub skipped: u32,
-    /// Structurally pinned to the width-one continuation.
+    /// Structurally pinned to a width-one graph
+    /// (`ServingLane::width_one_graph`).
     pub width_one: bool,
     /// The lane has a speculative sidecar. A wave containing a live lane
     /// without one runs that lane dense.
@@ -131,18 +126,36 @@ pub(crate) struct WaveShape {
     /// Packed token capacity `P`; the host allocation and the priced rows fit
     /// inside it.
     pub packed: usize,
+    /// Drafts the captured program proposes (`D` in `drafts{D}`). The surplus
+    /// pricing queries this depth: a `packed-speculative{B}x8-drafts{D}` rung
+    /// with `D < 7` never offers past `D`, whatever its width.
+    pub drafts: usize,
     /// The captured program allocates its own prefix from confidence, so the
     /// host stages the immutable ceiling instead of a host allocation.
     pub device_prefix: bool,
     /// Fresh median whole-round time. `None` is the reference's unmeasured
     /// exploration candidate; `Some(0)` is normalized to `None` because a
-    /// zero-duration round has no divisor.
+    /// zero-duration round has no divisor. A price copied from a measured
+    /// neighbour ([`seeded_from`](Self::seeded_from)) is an estimate, not a
+    /// fresh median: it competes on price and never unlocks the optional dense
+    /// complement.
     pub measured_us: Option<u64>,
+    /// Fresh rounds in this shape's measured window. A rung below
+    /// [`crate::mtp_serve::ROUND_COST_MIN_SAMPLES`] has no priced median yet;
+    /// the wide planner rotates its exploration over the least-sampled cold
+    /// rungs so one lucky wall cannot price the family forever.
+    pub samples: usize,
+    /// Index of the measured neighbour whose fresh median priced this rung, or
+    /// `None` when the price is the shape's own measurement, the rung has no
+    /// measured neighbour, or this is a probe round. Indexes the shape slice
+    /// the caller passed, so it also names the catalogue entry.
+    pub seeded_from: Option<usize>,
 }
 
 /// The wave being planned.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WaveInput<'a, 'curve> {
+    pub pricing: Option<&'a crate::mtp_serve::crowded::Pricing>,
     pub lanes: &'a [WaveLane<'curve>],
     /// Captured shapes in the caller's graph order. [`Group::shape`] indexes
     /// this slice.
@@ -186,6 +199,15 @@ pub(crate) struct Group {
     /// (the captured program trims inside `P`); for a host allocation it is
     /// the priced length.
     pub lengths: Vec<usize>,
+    /// Applied concentration factor, before capping the draft value at P-B.
+    pub surplus: f64,
+    /// The planner selected this group's shape as an exploration/probe: the
+    /// shape had no fresh measured wall at the frozen decision instant (a
+    /// cold rung, or a callee that priced it with `duration = None`). Carried
+    /// to the executed [`crate::mtp_serve::RoundPlan`] so the always-on
+    /// summary can count probe rounds without re-reading a cost table after
+    /// the launch.
+    pub probe: bool,
     /// Priced emitted tokens (plain survival sum, `alpha = 1`).
     #[cfg(test)]
     pub expected_tokens: f64,
@@ -224,48 +246,398 @@ pub(crate) struct WavePlan {
 
 #[derive(Clone, Copy, Default)]
 struct Slot {
-    score: f64,
-    depth: u8,
-    lane: u8,
+    /// IEEE-754 bit pattern of a clamped non-negative finite score in `[0.0, 1.0]`.
+    /// For non-negative finite `f64` values (+0.0 included, never -0.0 or NaN),
+    /// unsigned integer ordering matches `f64::total_cmp` exactly.
+    score_bits: u64,
+    /// `(depth << 8) | lane` tie-breaker (shallower depth first, then earlier lane).
+    tie: u16,
 }
 
-/// Per-wave precomputation. The powered and plain curve values are computed
-/// once per lane and depth, so no candidate loop calls `powf` and no candidate
-/// loop re-sums a curve.
-struct Scratch {
+impl Slot {
+    const ZERO: Self = Self {
+        score_bits: 0,
+        tie: 0,
+    };
+}
+
+struct ScratchBufs<'a> {
+    forecast_power: &'a mut [f64],
+    survival_power: &'a mut [f64],
+    forecast_plain: &'a mut [f64],
+    survival_plain: &'a mut [f64],
+    slots: &'a mut [Slot],
+    forecast_ranked: &'a mut [u16],
+    survival_ranked: &'a mut [u16],
+}
+
+fn max_depths(input: &WaveInput<'_, '_>) -> usize {
+    input
+        .shapes
+        .iter()
+        .filter(|shape| shape.width <= MAX_SHAPE_WIDTH)
+        .map(|shape| shape.width.saturating_sub(1))
+        .max()
+        .unwrap_or(0)
+        .min(MAX_DEPTHS)
+}
+
+fn needed_families(input: &WaveInput<'_, '_>) -> (bool, bool) {
+    let mut need_forecast = false;
+    let mut need_survival = false;
+    for shape in input.shapes {
+        if valid_packed_shape(shape) {
+            if shape.device_prefix {
+                need_forecast = true;
+            } else {
+                need_survival = true;
+            }
+            if need_forecast && need_survival {
+                break;
+            }
+        }
+    }
+    (need_forecast, need_survival)
+}
+
+#[inline(never)]
+fn with_single_family_stack<const N: usize, R>(
+    input: &WaveInput<'_, '_>,
+    depths: usize,
+    total: usize,
+    device_prefix: bool,
+    f: impl FnOnce(&mut Scratch<'_>) -> R,
+) -> R {
+    let mut power_buf = [0.0f64; N];
+    let mut plain_buf = [0.0f64; N];
+    let mut slots = [Slot::ZERO; N];
+    let mut ranked_buf = [0u16; N];
+    let bufs = if device_prefix {
+        ScratchBufs {
+            forecast_power: &mut power_buf[..total],
+            survival_power: &mut [],
+            forecast_plain: &mut plain_buf[..total],
+            survival_plain: &mut [],
+            slots: &mut slots[..total],
+            forecast_ranked: &mut ranked_buf[..total],
+            survival_ranked: &mut [],
+        }
+    } else {
+        ScratchBufs {
+            forecast_power: &mut [],
+            survival_power: &mut power_buf[..total],
+            forecast_plain: &mut [],
+            survival_plain: &mut plain_buf[..total],
+            slots: &mut slots[..total],
+            forecast_ranked: &mut [],
+            survival_ranked: &mut ranked_buf[..total],
+        }
+    };
+    let mut scratch = Scratch::from_bufs(input, depths, bufs);
+    f(&mut scratch)
+}
+
+#[inline(never)]
+fn with_dual_family_stack<const N: usize, R>(
+    input: &WaveInput<'_, '_>,
+    depths: usize,
+    total: usize,
+    f: impl FnOnce(&mut Scratch<'_>) -> R,
+) -> R {
+    let mut forecast_power = [0.0f64; N];
+    let mut survival_power = [0.0f64; N];
+    let mut forecast_plain = [0.0f64; N];
+    let mut survival_plain = [0.0f64; N];
+    let mut slots = [Slot::ZERO; N];
+    let mut forecast_ranked = [0u16; N];
+    let mut survival_ranked = [0u16; N];
+    let mut scratch = Scratch::from_bufs(
+        input,
+        depths,
+        ScratchBufs {
+            forecast_power: &mut forecast_power[..total],
+            survival_power: &mut survival_power[..total],
+            forecast_plain: &mut forecast_plain[..total],
+            survival_plain: &mut survival_plain[..total],
+            slots: &mut slots[..total],
+            forecast_ranked: &mut forecast_ranked[..total],
+            survival_ranked: &mut survival_ranked[..total],
+        },
+    );
+    f(&mut scratch)
+}
+
+fn with_scratch<R>(input: &WaveInput<'_, '_>, f: impl FnOnce(&mut Scratch<'_>) -> R) -> R {
+    let (need_forecast, need_survival) = needed_families(input);
+    let depths = if need_forecast || need_survival {
+        max_depths(input)
+    } else {
+        0
+    };
+    let total = input.lanes.len().min(MAX_WAVE_LANES) * depths;
+    if total == 0 {
+        let mut scratch = Scratch::from_bufs(
+            input,
+            depths,
+            ScratchBufs {
+                forecast_power: &mut [],
+                survival_power: &mut [],
+                forecast_plain: &mut [],
+                survival_plain: &mut [],
+                slots: &mut [],
+                forecast_ranked: &mut [],
+                survival_ranked: &mut [],
+            },
+        );
+        return f(&mut scratch);
+    }
+    if need_forecast != need_survival {
+        let dev = need_forecast;
+        if total <= 64 {
+            with_single_family_stack::<64, R>(input, depths, total, dev, f)
+        } else if total <= 128 {
+            with_single_family_stack::<128, R>(input, depths, total, dev, f)
+        } else if total <= 256 {
+            with_single_family_stack::<256, R>(input, depths, total, dev, f)
+        } else if total <= 448 {
+            with_single_family_stack::<448, R>(input, depths, total, dev, f)
+        } else {
+            let mut power_buf = vec![0.0f64; total];
+            let mut plain_buf = vec![0.0f64; total];
+            let mut slots = vec![Slot::ZERO; total];
+            let mut ranked_buf = vec![0u16; total];
+            let bufs = if dev {
+                ScratchBufs {
+                    forecast_power: &mut power_buf,
+                    survival_power: &mut [],
+                    forecast_plain: &mut plain_buf,
+                    survival_plain: &mut [],
+                    slots: &mut slots,
+                    forecast_ranked: &mut ranked_buf,
+                    survival_ranked: &mut [],
+                }
+            } else {
+                ScratchBufs {
+                    forecast_power: &mut [],
+                    survival_power: &mut power_buf,
+                    forecast_plain: &mut [],
+                    survival_plain: &mut plain_buf,
+                    slots: &mut slots,
+                    forecast_ranked: &mut [],
+                    survival_ranked: &mut ranked_buf,
+                }
+            };
+            let mut scratch = Scratch::from_bufs(input, depths, bufs);
+            f(&mut scratch)
+        }
+    } else if total <= 64 {
+        with_dual_family_stack::<64, R>(input, depths, total, f)
+    } else if total <= 128 {
+        with_dual_family_stack::<128, R>(input, depths, total, f)
+    } else if total <= 256 {
+        with_dual_family_stack::<256, R>(input, depths, total, f)
+    } else if total <= 448 {
+        with_dual_family_stack::<448, R>(input, depths, total, f)
+    } else {
+        let mut forecast_power = vec![0.0f64; total];
+        let mut survival_power = vec![0.0f64; total];
+        let mut forecast_plain = vec![0.0f64; total];
+        let mut survival_plain = vec![0.0f64; total];
+        let mut slots = vec![Slot::ZERO; total];
+        let mut forecast_ranked = vec![0u16; total];
+        let mut survival_ranked = vec![0u16; total];
+        let mut scratch = Scratch::from_bufs(
+            input,
+            depths,
+            ScratchBufs {
+                forecast_power: &mut forecast_power,
+                survival_power: &mut survival_power,
+                forecast_plain: &mut forecast_plain,
+                survival_plain: &mut survival_plain,
+                slots: &mut slots,
+                forecast_ranked: &mut forecast_ranked,
+                survival_ranked: &mut survival_ranked,
+            },
+        );
+        f(&mut scratch)
+    }
+}
+
+/// Per-wave precomputation. Powered values, plain prefix sums and lazy
+/// per-family sorted `(lane, depth)` rankings are computed once per wave, so
+/// no candidate loop calls `powf`, re-sums a plain curve, or re-sorts slots.
+struct Scratch<'a> {
+    surplus: f64,
+    lane_count: usize,
+    depths: usize,
     priced: [usize; MAX_WAVE_LANES],
     order: [usize; MAX_WAVE_LANES],
     value: [f64; MAX_WAVE_LANES],
-    forecast_power: [[f64; MAX_DEPTHS]; MAX_WAVE_LANES],
-    survival_power: [[f64; MAX_DEPTHS]; MAX_WAVE_LANES],
-    forecast_plain: [[f64; MAX_DEPTHS]; MAX_WAVE_LANES],
-    survival_plain: [[f64; MAX_DEPTHS]; MAX_WAVE_LANES],
-    slots: [Slot; MAX_SLOTS],
+    forecast_power: &'a mut [f64],
+    survival_power: &'a mut [f64],
+    /// Cumulative left-to-right sums of clamped plain probabilities per lane.
+    forecast_plain: &'a mut [f64],
+    survival_plain: &'a mut [f64],
+    slots: &'a mut [Slot],
+    /// Lazily sorted `(lane | (depth << 8))` order for each curve family.
+    forecast_ranked: &'a mut [u16],
+    survival_ranked: &'a mut [u16],
+    forecast_ranked_ready: bool,
+    survival_ranked_ready: bool,
 }
 
-impl Scratch {
-    fn new(input: &WaveInput<'_, '_>) -> Self {
-        let mut scratch = Self {
+impl<'a> Scratch<'a> {
+    fn from_bufs(input: &WaveInput<'_, '_>, depths: usize, bufs: ScratchBufs<'a>) -> Self {
+        let lane_count = input.lanes.len().min(MAX_WAVE_LANES);
+        let scratch = Self {
+            surplus: 1.,
+            lane_count,
+            depths,
             priced: [0; MAX_WAVE_LANES],
             order: [0; MAX_WAVE_LANES],
             value: [0.0; MAX_WAVE_LANES],
-            forecast_power: [[0.0; MAX_DEPTHS]; MAX_WAVE_LANES],
-            survival_power: [[0.0; MAX_DEPTHS]; MAX_WAVE_LANES],
-            forecast_plain: [[0.0; MAX_DEPTHS]; MAX_WAVE_LANES],
-            survival_plain: [[0.0; MAX_DEPTHS]; MAX_WAVE_LANES],
-            slots: [Slot::default(); MAX_SLOTS],
+            forecast_power: bufs.forecast_power,
+            survival_power: bufs.survival_power,
+            forecast_plain: bufs.forecast_plain,
+            survival_plain: bufs.survival_plain,
+            slots: bufs.slots,
+            forecast_ranked: bufs.forecast_ranked,
+            survival_ranked: bufs.survival_ranked,
+            forecast_ranked_ready: false,
+            survival_ranked_ready: false,
         };
-        for (position, lane) in input.lanes.iter().enumerate() {
-            for depth in 0..MAX_DEPTHS {
-                let forecast = clamp_probability(lane.forecast.get(depth).copied().unwrap_or(0.0));
-                let survival = clamp_probability(lane.survival.get(depth).copied().unwrap_or(0.0));
-                scratch.forecast_plain[position][depth] = forecast;
-                scratch.survival_plain[position][depth] = survival;
-                scratch.forecast_power[position][depth] = power(forecast, input.alpha);
-                scratch.survival_power[position][depth] = power(survival, input.alpha);
+        fn fill_family(
+            lanes: &[WaveLane<'_>],
+            depths: usize,
+            alpha: f64,
+            device_prefix: bool,
+            plain_out: &mut [f64],
+            power_out: &mut [f64],
+        ) {
+            if alpha == 1.0 {
+                for (position, lane) in lanes.iter().enumerate() {
+                    let src = if device_prefix {
+                        lane.forecast
+                    } else {
+                        lane.survival
+                    };
+                    let base = position * depths;
+                    let mut sum = 0.0;
+                    for depth in 0..depths {
+                        let prob = clamp_probability(src.get(depth).copied().unwrap_or(0.0));
+                        sum += prob;
+                        plain_out[base + depth] = sum;
+                        power_out[base + depth] = prob;
+                    }
+                }
+            } else if alpha == 0.0 {
+                for (position, lane) in lanes.iter().enumerate() {
+                    let src = if device_prefix {
+                        lane.forecast
+                    } else {
+                        lane.survival
+                    };
+                    let base = position * depths;
+                    let mut sum = 0.0;
+                    for depth in 0..depths {
+                        let prob = clamp_probability(src.get(depth).copied().unwrap_or(0.0));
+                        sum += prob;
+                        plain_out[base + depth] = sum;
+                        power_out[base + depth] = if prob <= 0.0 { 0.0 } else { 1.0 };
+                    }
+                }
+            } else {
+                for (position, lane) in lanes.iter().enumerate() {
+                    let src = if device_prefix {
+                        lane.forecast
+                    } else {
+                        lane.survival
+                    };
+                    let base = position * depths;
+                    let mut sum = 0.0;
+                    for depth in 0..depths {
+                        let prob = clamp_probability(src.get(depth).copied().unwrap_or(0.0));
+                        sum += prob;
+                        plain_out[base + depth] = sum;
+                        power_out[base + depth] = power(prob, alpha);
+                    }
+                }
             }
         }
+        let active_lanes = &input.lanes[..lane_count];
+        if !scratch.forecast_plain.is_empty() {
+            fill_family(
+                active_lanes,
+                depths,
+                input.alpha,
+                true,
+                scratch.forecast_plain,
+                scratch.forecast_power,
+            );
+        }
+        if !scratch.survival_plain.is_empty() {
+            fill_family(
+                active_lanes,
+                depths,
+                input.alpha,
+                false,
+                scratch.survival_plain,
+                scratch.survival_power,
+            );
+        }
         scratch
+    }
+
+    fn ensure_ranked(&mut self, device_prefix: bool) {
+        if if device_prefix {
+            self.forecast_ranked_ready
+        } else {
+            self.survival_ranked_ready
+        } {
+            return;
+        }
+        let depths = self.depths;
+        let total = self.lane_count * depths;
+        let power_buf: &[f64] = if device_prefix {
+            self.forecast_power
+        } else {
+            self.survival_power
+        };
+        let mut cursor = 0usize;
+        for lane in 0..self.lane_count {
+            let base = lane * depths;
+            for depth in 0..depths {
+                self.slots[cursor] = Slot {
+                    score_bits: power_buf[base + depth].to_bits(),
+                    tie: ((depth as u16) << 8) | (lane as u16),
+                };
+                cursor += 1;
+            }
+        }
+        self.slots[..total].sort_unstable_by(|left, right| {
+            right
+                .score_bits
+                .cmp(&left.score_bits)
+                .then_with(|| left.tie.cmp(&right.tie))
+        });
+        let dest = if device_prefix {
+            &mut self.forecast_ranked[..total]
+        } else {
+            &mut self.survival_ranked[..total]
+        };
+        for (dst, slot) in dest.iter_mut().zip(&self.slots[..total]) {
+            *dst = slot.tie;
+        }
+        if device_prefix {
+            self.forecast_ranked_ready = true;
+        } else {
+            self.survival_ranked_ready = true;
+        }
+    }
+
+    fn curve_slice(buf: &[f64], lane: usize, depths: usize) -> &[f64] {
+        let base = lane * depths;
+        &buf[base..base + depths]
     }
 }
 
@@ -287,34 +659,32 @@ fn clamp_probability(probability: f64) -> f64 {
 fn power(probability: f64, alpha: f64) -> f64 {
     if probability <= 0.0 {
         0.0
-    } else if probability >= 1.0 {
+    } else if probability >= 1.0 || alpha == 0.0 {
         1.0
+    } else if alpha == 1.0 {
+        probability
     } else {
         probability.powf(alpha)
-    }
-}
-
-fn powered(scratch: &Scratch, lane: usize, device_prefix: bool) -> &[f64; MAX_DEPTHS] {
-    if device_prefix {
-        &scratch.forecast_power[lane]
-    } else {
-        &scratch.survival_power[lane]
     }
 }
 
 /// `1 + sum(clamped curve[..length - 1])`; the plain token count the plan
 /// reports. `length` is bounded by [`MAX_DEPTHS`] + 1 for a valid shape, and a
 /// missing depth prices zero.
-fn plain_tokens(scratch: &Scratch, lane: usize, device_prefix: bool, length: usize) -> f64 {
+fn plain_tokens(scratch: &Scratch<'_>, lane: usize, device_prefix: bool, length: usize) -> f64 {
     if length == 0 {
         return 0.0;
     }
-    let curve = if device_prefix {
-        &scratch.forecast_plain[lane]
+    let take = (length - 1).min(scratch.depths);
+    if take == 0 {
+        return 1.0;
+    }
+    let buf: &[f64] = if device_prefix {
+        scratch.forecast_plain
     } else {
-        &scratch.survival_plain[lane]
+        scratch.survival_plain
     };
-    1.0 + curve.iter().take(length - 1).sum::<f64>()
+    1.0 + buf[lane * scratch.depths + (take - 1)]
 }
 
 /// The lane's ceiling under `shape`: the caller's legal ceiling capped by the
@@ -355,10 +725,11 @@ fn valid_packed_shape(shape: &WaveShape) -> bool {
 /// that lane verifies.
 fn fill_group(
     shape: &WaveShape,
-    lanes: &[WaveLane<'_>],
+    input: &WaveInput<'_, '_>,
     selected: &[usize],
-    scratch: &mut Scratch,
+    scratch: &mut Scratch<'_>,
 ) -> Option<f64> {
+    let lanes = input.lanes;
     if selected.is_empty()
         || selected.len() > shape.batch
         || selected.len() > shape.packed
@@ -368,98 +739,137 @@ fn fill_group(
         return None;
     }
     let mut full_rows = 0usize;
+    let mut selected_mask = 0u64;
+    let mut limits = [0u8; MAX_WAVE_LANES];
+    let mut all_full_depth = true;
+    let depths = scratch.depths;
     for &lane in selected {
         let ceiling = effective_ceiling(&lanes[lane], shape);
         if ceiling == 0 {
             return None;
         }
         scratch.priced[lane] = ceiling;
+        let limit = ceiling.saturating_sub(1).min(depths);
+        limits[lane] = limit as u8;
+        all_full_depth &= limit >= depths;
+        selected_mask |= 1u64 << lane;
         full_rows = full_rows.checked_add(ceiling)?;
     }
     if full_rows > shape.packed {
         // `rounds.rs:133-151`: every lane owns its pending row; the remaining
         // `P - lanes` rows go to the highest marginal `survival ** alpha`
         // positions. Equal scores prefer the shallower position, then the
-        // earlier lane. The comparator is a total order on (lane, depth), so an
-        // unstable sort is deterministic and allocates nothing.
-        let mut slot_count = 0usize;
-        for &lane in selected {
-            let ceiling = effective_ceiling(&lanes[lane], shape);
-            for depth in 0..ceiling.saturating_sub(1) {
-                if slot_count == MAX_SLOTS {
-                    return None;
-                }
-                scratch.slots[slot_count] = Slot {
-                    score: powered(scratch, lane, shape.device_prefix)[depth],
-                    depth: depth as u8,
-                    lane: lane as u8,
-                };
-                slot_count += 1;
-            }
-        }
-        let slots = &mut scratch.slots[..slot_count];
-        slots.sort_unstable_by(|left, right| {
-            right
-                .score
-                .total_cmp(&left.score)
-                .then_with(|| left.depth.cmp(&right.depth))
-                .then_with(|| left.lane.cmp(&right.lane))
-        });
+        // earlier lane. Because that total order depends only on the wave's
+        // curve family, filtering the pre-sorted family order by
+        // `(selected_mask, limits)` produces the exact same sequence as
+        // sorting `selected`'s slots from scratch.
+        scratch.ensure_ranked(shape.device_prefix);
         for &lane in selected {
             scratch.priced[lane] = 1;
         }
-        let remaining = shape.packed - selected.len();
-        for slot in slots.iter().take(remaining) {
-            scratch.priced[slot.lane as usize] += 1;
+        let mut remaining = shape.packed - selected.len();
+        let ranked = if shape.device_prefix {
+            &*scratch.forecast_ranked
+        } else {
+            &*scratch.survival_ranked
+        };
+        if all_full_depth && selected_mask.count_ones() as usize == scratch.lane_count {
+            let take = remaining.min(ranked.len());
+            for &packed in &ranked[..take] {
+                scratch.priced[(packed & 0xFF) as usize] += 1;
+            }
+        } else if all_full_depth {
+            for &packed in ranked {
+                if remaining == 0 {
+                    break;
+                }
+                let lane = (packed & 0xFF) as usize;
+                // Branchless update eliminates ~50% data-dependent branch
+                // mispredictions across partial cohorts of `ranked`.
+                let hit = ((selected_mask >> lane) & 1) as usize;
+                scratch.priced[lane] += hit;
+                remaining -= hit;
+            }
+        } else {
+            for &packed in ranked {
+                if remaining == 0 {
+                    break;
+                }
+                let lane = (packed & 0xFF) as usize;
+                let hit = usize::from(
+                    ((selected_mask >> lane) & 1) != 0 && ((packed >> 8) as u8) < limits[lane],
+                );
+                scratch.priced[lane] += hit;
+                remaining -= hit;
+            }
         }
     }
     let mut total = 0.0;
     for &lane in selected {
         total += plain_tokens(scratch, lane, shape.device_prefix, scratch.priced[lane]);
     }
-    Some(total)
-}
-
-/// The reference's per-lane `LaneValue`: expected output-token value plus the
-/// decode-age term. A lane at the wait bound outranks every forecast.
-fn lane_value(
-    lane: &WaveLane<'_>,
-    powered: &[f64; MAX_DEPTHS],
-    shape: &WaveShape,
-    input: &WaveInput<'_, '_>,
-) -> f64 {
-    if lane.skipped >= input.force_after {
-        return f64::INFINITY;
+    scratch.surplus = 1.;
+    if shape.device_prefix && full_rows > shape.packed {
+        if let Some(pricing) = input.pricing {
+            let n = selected.len();
+            let budget = shape.packed - n;
+            scratch.surplus = pricing.factor(shape.drafts, n, budget, input.alpha);
+            total = n as f64 + ((total - n as f64) * scratch.surplus).min(budget as f64);
+        }
     }
-    let ceiling = effective_ceiling(lane, shape);
-    let tokens = 1.0 + powered[..ceiling.saturating_sub(1)].iter().sum::<f64>();
-    let duration_ms = measured(shape).map_or(0.0, |micros| micros as f64 / 1e3);
-    input.output_token_value * tokens
-        + input.decode_age_price * duration_ms * f64::from(lane.skipped)
+    Some(total)
 }
 
 /// Sort the packable lanes for `shape` into `scratch.order`; return how many
 /// there are. Forced lanes first, then the shape's own expected yield, then
 /// admission order.
-fn packed_order(shape: &WaveShape, input: &WaveInput<'_, '_>, scratch: &mut Scratch) -> usize {
+fn packed_order(shape: &WaveShape, input: &WaveInput<'_, '_>, scratch: &mut Scratch<'_>) -> usize {
     let Scratch {
+        depths,
         order,
         value,
         forecast_power,
         survival_power,
+        forecast_plain,
+        survival_plain,
         ..
     } = scratch;
+    let depths = *depths;
+    let power_buf: &[f64] = if shape.device_prefix {
+        forecast_power
+    } else {
+        survival_power
+    };
+    let plain_buf: &[f64] = if shape.device_prefix {
+        forecast_plain
+    } else {
+        survival_plain
+    };
+    let duration_ms = measured(shape).map_or(0.0, |micros| micros as f64 / 1e3);
+    let age_unit = input.decode_age_price * duration_ms;
+    let alpha_one = input.alpha == 1.0;
     let mut count = 0usize;
     for (position, lane) in input.lanes.iter().enumerate() {
         if lane.width_one || !lane.speculable {
             continue;
         }
-        let curve = if shape.device_prefix {
-            &forecast_power[position]
+        value[position] = if lane.skipped >= input.force_after {
+            f64::INFINITY
         } else {
-            &survival_power[position]
+            let ceiling = effective_ceiling(lane, shape);
+            let take = ceiling.saturating_sub(1);
+            let tokens = if take == 0 {
+                1.0
+            } else if alpha_one {
+                // For `alpha == 1.0`, `plain_buf` already holds the exact
+                // left-to-right cumulative sums of clamped probabilities.
+                1.0 + plain_buf[position * depths + (take - 1)]
+            } else {
+                let curve = Scratch::curve_slice(power_buf, position, depths);
+                1.0 + curve[..take].iter().sum::<f64>()
+            };
+            input.output_token_value * tokens + age_unit * f64::from(lane.skipped)
         };
-        value[position] = lane_value(lane, curve, shape, input);
         order[count] = position;
         count += 1;
     }
@@ -700,7 +1110,9 @@ impl Score {
 /// plan; otherwise the plan with the higher all-lane tokens per serial second
 /// wins. Ties keep the earlier candidate, which is why the candidate order is
 /// fixed and the sidecar-preserving continuation is enumerated before the
-/// packed sweeps.
+/// packed sweeps. A caller that seeds an unmeasured rung's price from a
+/// measured neighbour hands this function a priced shape instead; only a probe
+/// round (or a rung with no measured neighbour) reaches the exploration arm.
 fn better(candidate: &Score, current: &Score) -> bool {
     if candidate.exploration() != current.exploration() {
         return candidate.exploration();
@@ -760,7 +1172,7 @@ fn consider_packed_shape(
     remainder: &Remainder,
     primary: usize,
     shape: &WaveShape,
-    scratch: &mut Scratch,
+    scratch: &mut Scratch<'_>,
     best: &mut Option<(Score, Candidate)>,
 ) {
     if !valid_packed_shape(shape) {
@@ -774,14 +1186,30 @@ fn consider_packed_shape(
     let mut selected = [0usize; MAX_WAVE_LANES];
     let mut prefix = [0.0f64; MAX_WAVE_LANES + 1];
     let mut full = 0usize;
-    // A demotion is only offered for a measured graph; a cold probe keeps every
-    // sidecar on the width-one continuation.
-    let variant = usize::from(!(measured(shape).is_some() && input.allow_dense_complement));
+    // A demotion is only offered for a graph the caller measured; a cold probe
+    // and a price seeded from a neighbour keep every sidecar on the width-one
+    // continuation. A seeded wall is an estimate, not evidence this shape's
+    // own rows are cheaper than a sidecar.
+    let variant = usize::from(
+        !(measured(shape).is_some() && shape.seeded_from.is_none() && input.allow_dense_complement),
+    );
     // An exploration candidate outranks every measured plan, so once one is
     // kept a measured shape cannot win; an unmeasured shape still competes on
     // tokens.
     if measured(shape).is_some() && best.as_ref().is_some_and(|(score, _)| score.exploration()) {
         return;
+    }
+    let full_cap = shape.packed.min(shape.width.saturating_mul(batch));
+    let use_plain_upper = !shape.device_prefix || input.pricing.is_none();
+    let mut plain_upper = [0.0f64; MAX_WAVE_LANES + 1];
+    if use_plain_upper {
+        let mut acc = 0.0;
+        for i in 0..spec_wide {
+            let lane = scratch.order[i];
+            let ceiling = effective_ceiling(&input.lanes[lane], shape);
+            acc += plain_tokens(scratch, lane, shape.device_prefix, ceiling);
+            plain_upper[i + 1] = acc;
+        }
     }
     for count in 1..=spec_wide {
         let groups = count.div_ceil(batch);
@@ -791,13 +1219,28 @@ fn consider_packed_shape(
             continue;
         };
         let duration_us = packed_wall.map(|packed| packed.saturating_add(rest));
-        // Every packed lane prices at most `MAX_DEPTHS + 1` tokens, so a
-        // candidate whose best possible rate is already below the kept plan
-        // cannot win. The bound is strict: an equal rate still competes on
-        // tokens and group count.
+        // Each full packed launch yields at most `min(shape.packed, shape.width * batch)`
+        // tokens (even with device-prefix surplus pricing, which clamps draft yield
+        // to `shape.packed - g`), and without surplus pricing the sum of the
+        // selected lanes' uncapped plain yields is also an exact upper bound. A
+        // candidate whose strict upper-bound rate is already below the kept plan
+        // cannot win.
         if let (Some((current, _)), Some(duration)) = (best.as_ref(), duration_us) {
             if !current.exploration() && duration > 0 {
-                let upper = input.lanes.len() as f64 + MAX_DEPTHS as f64 * count as f64;
+                let full_groups = count / batch;
+                let rem_lanes = count % batch;
+                let rem_cap = if rem_lanes == 0 {
+                    0
+                } else {
+                    shape.packed.min(shape.width.saturating_mul(rem_lanes))
+                };
+                let mut packed_upper =
+                    (full_groups.saturating_mul(full_cap).saturating_add(rem_cap)) as f64;
+                if use_plain_upper {
+                    // +1e-6 guards against <1e-12 floating-point addition-order rounding.
+                    packed_upper = packed_upper.min(plain_upper[count] + 1e-6);
+                }
+                let upper = (input.lanes.len() - count) as f64 + packed_upper;
                 if upper * 1_000_000.0 / (duration as f64) < current.rate() {
                     continue;
                 }
@@ -808,7 +1251,7 @@ fn consider_packed_shape(
         while full < needed {
             let start = full * batch;
             selected[..batch].copy_from_slice(&scratch.order[start..start + batch]);
-            let Some(tokens) = fill_group(shape, input.lanes, &selected[..batch], scratch) else {
+            let Some(tokens) = fill_group(shape, input, &selected[..batch], scratch) else {
                 return;
             };
             prefix[full + 1] = prefix[full] + tokens;
@@ -820,8 +1263,7 @@ fn consider_packed_shape(
         } else {
             let start = count - remainder_lanes;
             selected[..remainder_lanes].copy_from_slice(&scratch.order[start..count]);
-            let Some(tokens) =
-                fill_group(shape, input.lanes, &selected[..remainder_lanes], scratch)
+            let Some(tokens) = fill_group(shape, input, &selected[..remainder_lanes], scratch)
             else {
                 return;
             };
@@ -922,14 +1364,24 @@ pub(crate) fn plan_round(input: &WaveInput<'_, '_>) -> Option<WavePlan> {
         );
     }
 
-    let mut scratch = Scratch::new(input);
-    for (primary, shape) in input.shapes.iter().enumerate() {
-        consider_packed_shape(input, &remainder, primary, shape, &mut scratch, &mut best);
-    }
+    with_scratch(input, |scratch| {
+        for (primary, shape) in input.shapes.iter().enumerate() {
+            consider_packed_shape(input, &remainder, primary, shape, scratch, &mut best);
+        }
 
-    let (_score, candidate) = best?;
-    let groups = build_groups(input, stats, &width_one, candidate, &mut scratch)?;
-    Some(WavePlan {
+        let (_score, candidate) = best?;
+        let groups = build_groups(input, stats, &width_one, candidate, scratch)?;
+        Some(wave_plan(
+            groups,
+            _score,
+            matches!(candidate, Candidate::Dense),
+        ))
+    })
+}
+
+/// Construct a plan from its groups and ranking score.
+fn wave_plan(groups: Vec<Group>, _score: Score, _dense: bool) -> WavePlan {
+    WavePlan {
         groups,
         #[cfg(test)]
         expected_tokens: _score.tokens,
@@ -940,8 +1392,122 @@ pub(crate) fn plan_round(input: &WaveInput<'_, '_>) -> Option<WavePlan> {
         #[cfg(test)]
         exploration: _score.exploration(),
         #[cfg(test)]
-        dense: matches!(candidate, Candidate::Dense),
+        dense: _dense,
+    }
+}
+
+/// The official C4 policy's wave width: exactly four lawful speculative lanes.
+pub(crate) const C4_POLICY_LANES: usize = 4;
+
+/// Captured verification width, including each lane's pending token.
+pub(crate) const C4_POLICY_WIDTH: usize = 8;
+
+/// Further verification rows the C4 policy reserves, as a multiple of the live
+/// lane count: four at a four-lane wave. This is budget arithmetic for `P`,
+/// not a per-lane cap; `fill_group` allocates a host shape's rows by forecast.
+const C4_POLICY_EXTRA_ROWS_PER_LANE: usize = 1;
+
+/// Plan the capacity-based C4 fallback or trace baseline: a single full-wave
+/// packed launch on the exact four-row, width-8 capture.
+///
+///
+/// Returns `None` for a wave that is not exactly four lawful speculative
+/// lanes, has no exact four-row capture, or has no legal rung at that batch.
+/// The caller keeps its existing plan; this policy never invents a padded
+/// batch, a partial mask or a dense demotion.
+pub(crate) fn plan_c4_round(
+    input: &WaveInput<'_, '_>,
+    max_verification_tokens: usize,
+) -> Option<WavePlan> {
+    let lanes = input.lanes;
+    let n = lanes.len();
+    if n != C4_POLICY_LANES
+        || !input.alpha.is_finite()
+        || input.alpha < 0.0
+        || lanes
+            .iter()
+            .any(|lane| lane.ceiling == 0 || lane.width_one || !lane.speculable)
+    {
+        return None;
+    }
+    let target = n + n * C4_POLICY_EXTRA_ROWS_PER_LANE;
+    let mut chosen: Option<(usize, &WaveShape)> = None;
+    for (index, shape) in input.shapes.iter().enumerate() {
+        if !c4_shape_legal(shape, n, max_verification_tokens) {
+            continue;
+        }
+        if chosen
+            .as_ref()
+            .is_none_or(|(_, current)| compare_c4_rungs(shape, current, target).is_gt())
+        {
+            chosen = Some((index, shape));
+        }
+    }
+    let (index, shape) = chosen?;
+    let selected: [usize; C4_POLICY_LANES] = [0, 1, 2, 3];
+    with_scratch(input, |scratch| {
+        let mut groups = Vec::with_capacity(1);
+        let tokens = push_packed_group(index, shape, input, &selected, scratch, &mut groups)?;
+        let score = Score {
+            tokens,
+            duration_us: measured(shape),
+            groups: 1,
+        };
+        Some(wave_plan(groups, score, false))
     })
+}
+
+/// Whether a captured shape is the exact four-row, width-8 C4 capture the
+/// policy owns. A wider batch is padding for four lanes; another width is not
+/// the observed C4 arm.
+fn c4_shape_legal(shape: &WaveShape, live: usize, max_verification_tokens: usize) -> bool {
+    shape.batch == C4_POLICY_LANES
+        && shape.width == C4_POLICY_WIDTH
+        && wide_shape_legal(shape, live, max_verification_tokens)
+}
+
+/// Order two legal C4 rungs. A rung that reserves at least `target` rows wins;
+/// among those the smaller `P` wins, among short rungs the larger `P`. The
+/// caller keeps the incumbent on an exact tie, so the earlier catalogue entry
+/// wins.
+fn compare_c4_rungs(left: &WaveShape, right: &WaveShape, target: usize) -> Ordering {
+    let left_reserved = left.packed >= target;
+    let right_reserved = right.packed >= target;
+    left_reserved.cmp(&right_reserved).then_with(|| {
+        if left_reserved {
+            right.packed.cmp(&left.packed)
+        } else {
+            left.packed.cmp(&right.packed)
+        }
+    })
+}
+
+/// The package-gated wide family: one full-wave packed launch, or the actual
+/// dense cover.
+///
+/// On the measured graph family and verifier, this deliberately does **not**
+/// run [`plan_round`]'s complete-partition search: an unmeasured partition can
+/// buy extra yield by spending the verification budget once per launch instead
+/// of once for the wave.
+///
+///
+/// A device-prefix graph stages lane ceilings and trims inside its own `P`.
+pub(crate) fn plan_wide_round(
+    input: &WaveInput<'_, '_>,
+    max_verification_tokens: usize,
+) -> Option<WavePlan> {
+    super::full_wave_choice::choose(input, max_verification_tokens)
+}
+
+/// Whether one captured shape belongs to the wide family for `live` lanes: it
+/// covers the wave with one full-batch launch, has at least one spare
+/// verification row, and fits the boot's row budget (`0` keeps the captured
+/// capacity).
+fn wide_shape_legal(shape: &WaveShape, live: usize, max_verification_tokens: usize) -> bool {
+    shape.batch >= live
+        && valid_packed_shape(shape)
+        && shape.packed > live
+        && (max_verification_tokens == 0 || shape.packed <= max_verification_tokens)
 }
 
 fn lane_mask(lane: usize) -> u64 {
@@ -964,7 +1530,9 @@ fn push_dense_group(
         kind: GroupKind::Dense,
         shape: None,
         mask,
+        surplus: 1.,
         lengths,
+        probe: false,
         #[cfg(test)]
         expected_tokens: lanes.len() as f64,
         #[cfg(test)]
@@ -977,10 +1545,10 @@ fn push_packed_group(
     shape: &WaveShape,
     input: &WaveInput<'_, '_>,
     selected: &[usize],
-    scratch: &mut Scratch,
+    scratch: &mut Scratch<'_>,
     groups: &mut Vec<Group>,
-) -> Option<()> {
-    let _tokens = fill_group(shape, input.lanes, selected, scratch)?;
+) -> Option<f64> {
+    let tokens = fill_group(shape, input, selected, scratch)?;
     let mut lengths = vec![0usize; input.lanes.len()];
     let mut mask = 0u64;
     for &lane in selected {
@@ -993,15 +1561,17 @@ fn push_packed_group(
     }
     groups.push(Group {
         kind: GroupKind::Packed,
+        surplus: scratch.surplus,
         shape: Some(shape_index),
         mask,
         lengths,
+        probe: measured(shape).is_none(),
         #[cfg(test)]
-        expected_tokens: _tokens,
+        expected_tokens: tokens,
         #[cfg(test)]
         duration_us: measured(shape),
     });
-    Some(())
+    Some(tokens)
 }
 
 /// Push the cheapest measured width-one decomposition for `lanes`. The table
@@ -1030,9 +1600,11 @@ fn push_width_one_groups(
         }
         groups.push(Group {
             kind: GroupKind::WidthOne,
+            surplus: 1.,
             shape: Some(price.shape),
             mask,
             lengths,
+            probe: false,
             #[cfg(test)]
             expected_tokens: chunk.len() as f64,
             #[cfg(test)]
@@ -1048,7 +1620,7 @@ fn build_groups(
     stats: Stats,
     width_one: &WidthOne,
     candidate: Candidate,
-    scratch: &mut Scratch,
+    scratch: &mut Scratch<'_>,
 ) -> Option<Vec<Group>> {
     let n = input.lanes.len();
     let mut groups = Vec::new();
@@ -1192,9 +1764,274 @@ fn build_groups(
     Some(groups)
 }
 
-pub(crate) mod measured;
-pub(crate) mod online;
-
 #[cfg(test)]
 #[path = "round_tests.rs"]
 mod round_tests;
+
+#[cfg(test)]
+mod ranked_parity_tests {
+    use super::*;
+
+    fn oracle_fill_group(
+        shape: &WaveShape,
+        input: &WaveInput<'_, '_>,
+        selected: &[usize],
+    ) -> Option<(Vec<usize>, f64)> {
+        let depths = max_depths(input);
+        let mut priced = vec![0usize; input.lanes.len()];
+        let mut full_rows = 0usize;
+        for &lane in selected {
+            let ceiling = effective_ceiling(&input.lanes[lane], shape);
+            if ceiling == 0 {
+                return None;
+            }
+            priced[lane] = ceiling;
+            full_rows += ceiling;
+        }
+        if full_rows > shape.packed {
+            let mut slots = Vec::new();
+            for &lane in selected {
+                let ceiling = effective_ceiling(&input.lanes[lane], shape);
+                let curve = if shape.device_prefix {
+                    input.lanes[lane].forecast
+                } else {
+                    input.lanes[lane].survival
+                };
+                for depth in 0..ceiling.saturating_sub(1).min(depths) {
+                    let p = clamp_probability(curve.get(depth).copied().unwrap_or(0.0));
+                    let score = if p <= 0.0 {
+                        0.0
+                    } else if p >= 1.0 {
+                        1.0
+                    } else {
+                        p.powf(input.alpha)
+                    };
+                    slots.push((score, depth as u8, lane as u8));
+                }
+            }
+            slots.sort_unstable_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            for &lane in selected {
+                priced[lane] = 1;
+            }
+            let remaining = (shape.packed - selected.len()).min(slots.len());
+            for &(_, _, lane) in &slots[..remaining] {
+                priced[lane as usize] += 1;
+            }
+        }
+        let mut total = 0.0;
+        for &lane in selected {
+            let len = priced[lane];
+            if len > 0 {
+                let curve = if shape.device_prefix {
+                    input.lanes[lane].forecast
+                } else {
+                    input.lanes[lane].survival
+                };
+                let sum: f64 = (0..len.saturating_sub(1).min(depths))
+                    .map(|d| clamp_probability(curve.get(d).copied().unwrap_or(0.0)))
+                    .sum();
+                total += 1.0 + sum;
+            }
+        }
+        Some((priced, total))
+    }
+
+    #[test]
+    fn pre_sorted_fill_group_matches_per_group_sort_oracle_bit_exact() {
+        let mut rng: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_u64 = || {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            rng
+        };
+
+        for seed in 0..32usize {
+            let n = 2 + (seed % 20);
+            let mut f_curves = Vec::with_capacity(n);
+            let mut s_curves = Vec::with_capacity(n);
+            for _ in 0..n {
+                // Intentionally include non-monotone entries, 0.0, 1.0, and ties.
+                let mut fc = [0.0f64; 7];
+                let mut sc = [0.0f64; 7];
+                for d in 0..7 {
+                    let pick = next_u64() % 10;
+                    fc[d] = match pick {
+                        0 => 0.0,
+                        1 => 1.0,
+                        2 | 3 => 0.5,
+                        _ => (pick as f64) * 0.1,
+                    };
+                    let pick2 = next_u64() % 10;
+                    sc[d] = match pick2 {
+                        0 => 0.0,
+                        1 => 1.0,
+                        2 | 3 => 0.4,
+                        _ => (pick2 as f64) * 0.1,
+                    };
+                }
+                f_curves.push(fc);
+                s_curves.push(sc);
+            }
+            let wave_lanes: Vec<WaveLane<'_>> = (0..n)
+                .map(|i| WaveLane {
+                    ceiling: 1 + (i % 8),
+                    forecast: &f_curves[i],
+                    survival: &s_curves[i],
+                    skipped: 0,
+                    width_one: false,
+                    speculable: true,
+                })
+                .collect();
+            let shapes = [
+                WaveShape {
+                    batch: n,
+                    width: 8,
+                    drafts: 7,
+                    packed: n + (n / 2).max(1),
+                    device_prefix: true,
+                    measured_us: Some(1000),
+                    samples: 8,
+                    seeded_from: None,
+                },
+                WaveShape {
+                    batch: n,
+                    width: 6,
+                    drafts: 5,
+                    packed: n + n,
+                    device_prefix: false,
+                    measured_us: Some(1200),
+                    samples: 8,
+                    seeded_from: None,
+                },
+            ];
+            let dense_us = vec![None; n + 1];
+            for alpha in [0.0, 0.7, 1.0, 1.5] {
+                let input = WaveInput {
+                    pricing: None,
+                    lanes: &wave_lanes,
+                    shapes: &shapes,
+                    dense_us: &dense_us,
+                    allow_dense_complement: false,
+                    alpha,
+                    output_token_value: 64.0,
+                    decode_age_price: 0.1,
+                    force_after: 4,
+                };
+                with_scratch(&input, |scratch| {
+                    for shape in &shapes {
+                        for count in 1..=n {
+                            let selected: Vec<usize> = (0..count).collect();
+                            let got = fill_group(shape, &input, &selected, scratch);
+                            let exp = oracle_fill_group(shape, &input, &selected);
+                            match (got, exp) {
+                                (Some(got_tok), Some((exp_priced, exp_tok))) => {
+                                    for &lane in &selected {
+                                        assert_eq!(
+                                            scratch.priced[lane], exp_priced[lane],
+                                            "seed={seed} alpha={alpha} dev={} count={count} lane={lane}",
+                                            shape.device_prefix
+                                        );
+                                    }
+                                    assert_eq!(
+                                        got_tok.to_bits(),
+                                        exp_tok.to_bits(),
+                                        "seed={seed} alpha={alpha} dev={} count={count}",
+                                        shape.device_prefix
+                                    );
+                                }
+                                (None, None) => {}
+                                _ => panic!("presence mismatch at seed={seed} alpha={alpha}"),
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn single_family_scratch_matches_oracle_across_batch_tiers() {
+        for n in [8usize, 16, 32, 64] {
+            let curves: Vec<[f64; 7]> = (0..n)
+                .map(|i| {
+                    let base = 0.25 + 0.65 * ((i * 7 + 3) % n) as f64 / n as f64;
+                    let mut c = [0.0; 7];
+                    let mut p = base;
+                    for slot in &mut c {
+                        *slot = p;
+                        p *= 0.88;
+                    }
+                    c
+                })
+                .collect();
+            let survs: Vec<[f64; 7]> = (0..n)
+                .map(|i| {
+                    let base = 0.20 + 0.70 * ((i * 11 + 5) % n) as f64 / n as f64;
+                    let mut c = [0.0; 7];
+                    let mut p = base;
+                    for slot in &mut c {
+                        *slot = p;
+                        p *= 0.85;
+                    }
+                    c
+                })
+                .collect();
+            let wave_lanes: Vec<WaveLane<'_>> = (0..n)
+                .map(|i| WaveLane {
+                    ceiling: 2 + (i % 7),
+                    forecast: &curves[i],
+                    survival: &survs[i],
+                    skipped: (i % 3) as u32,
+                    width_one: false,
+                    speculable: true,
+                })
+                .collect();
+            let dense_us = vec![None; n + 1];
+            let selected: Vec<usize> = (0..n).collect();
+            for device_prefix in [true, false] {
+                let shapes = [WaveShape {
+                    batch: n,
+                    width: 8,
+                    drafts: 7,
+                    packed: n * 3,
+                    device_prefix,
+                    measured_us: Some(1500),
+                    samples: 8,
+                    seeded_from: None,
+                }];
+                for alpha in [0.0, 0.7, 1.0, 1.5] {
+                    let input = WaveInput {
+                        pricing: None,
+                        lanes: &wave_lanes,
+                        shapes: &shapes,
+                        dense_us: &dense_us,
+                        allow_dense_complement: false,
+                        alpha,
+                        output_token_value: 64.0,
+                        decode_age_price: 0.1,
+                        force_after: 4,
+                    };
+                    with_scratch(&input, |scratch| {
+                        let got = fill_group(&shapes[0], &input, &selected, scratch);
+                        let exp = oracle_fill_group(&shapes[0], &input, &selected);
+                        match (got, exp) {
+                            (Some(got_tok), Some((exp_priced, exp_tok))) => {
+                                for &lane in &selected {
+                                    assert_eq!(scratch.priced[lane], exp_priced[lane]);
+                                }
+                                assert_eq!(got_tok.to_bits(), exp_tok.to_bits());
+                            }
+                            (None, None) => {}
+                            _ => panic!("mismatch n={n} dev={device_prefix} alpha={alpha}"),
+                        }
+                    });
+                }
+            }
+        }
+    }
+}

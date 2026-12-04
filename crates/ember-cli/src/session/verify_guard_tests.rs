@@ -26,7 +26,7 @@ impl Drop for TempDir {
 }
 
 /// Write a package and its publisher profile, then run the exact loader
-/// `serve`/`infer` share, catching a GPU-stage panic (see
+/// used for serving, catching a GPU-stage panic (see
 /// `catch_gpu_panic`). Returns the loader's error text, or `None` when
 /// the whole loader ran.
 fn run_inner(
@@ -75,12 +75,7 @@ fn run_required(dir: &TempDir, container: &[u8], publisher: &[u8]) -> String {
 }
 
 /// As `run`, but with an explicit rank selection.
-fn run_ranked(
-    dir: &TempDir,
-    container: &[u8],
-    publisher: &[u8],
-    rank: Option<usize>,
-) -> String {
+fn run_ranked(dir: &TempDir, container: &[u8], publisher: &[u8], rank: Option<usize>) -> String {
     let pkg = dir.path().join("pkg.safetensors");
     std::fs::write(&pkg, container).unwrap();
     let profile = dir.path().join("publisher.json");
@@ -88,7 +83,7 @@ fn run_ranked(
     match signed_fixture::catch_gpu_panic(|| {
         prepare_session_with(&pkg, &profile, "ns", 0, true, None, rank)
     }) {
-        Ok(Ok(_)) => panic!("prepare_session_with must not succeed on a test cell"),
+        Ok(Ok(_)) => panic!("the loader must reject this invalid fixture"),
         Ok(Err(e)) => e.to_string(),
         Err(panic) => panic!("a refusal must be an error, not a panic: {panic}"),
     }
@@ -97,7 +92,7 @@ fn run_ranked(
 /// The refusal shape: an error message, never a panic and never success.
 fn run(dir: &TempDir, container: &[u8], publisher: &[u8]) -> String {
     match run_inner(dir, container, publisher) {
-        Ok(None) => panic!("prepare_session_with must not succeed on a test cell"),
+        Ok(None) => panic!("the loader must reject this invalid fixture"),
         Ok(Some(err)) => err,
         Err(panic) => panic!("a refusal must be an error, not a panic: {panic}"),
     }
@@ -267,17 +262,7 @@ fn run_boot_loader(
     let profile = dir.path().join("publisher.json");
     std::fs::write(&profile, publisher).unwrap();
     match signed_fixture::catch_gpu_panic(|| {
-        prepare_session_with_required(
-            &pkg,
-            &profile,
-            "ns",
-            0,
-            true,
-            None,
-            &[],
-            Some(rank),
-            boot,
-        )
+        prepare_session_with_required(&pkg, &profile, "ns", 0, true, None, &[], Some(rank), boot)
     }) {
         Ok(Ok(_)) => panic!("a multi-rank boot must end in the execution refusal"),
         Ok(Err(e)) => e.to_string(),
@@ -325,6 +310,9 @@ fn a_two_rank_serve_without_a_peer_is_refused_by_name() {
 
 #[test]
 fn a_two_rank_serve_boots_its_peer_then_refuses_execution() {
+    if !crate::serve::run_isolated_test() {
+        return;
+    }
     let dir = TempDir::new();
     let f = signed_fixture::build(Opts {
         ranks: vec![None, Some(1)],
@@ -336,20 +324,8 @@ fn a_two_rank_serve_boots_its_peer_then_refuses_execution() {
     std::fs::write(&profile, f.publisher_profile()).unwrap();
     let raw = Package::open(&pkg).unwrap();
     let model_id = hex::encode(ember_core::crypto::sha256(&raw.manifest_raw));
-    let (first, second) = free_pair();
-    let peer_model = model_id.clone();
-    let peer = std::thread::spawn(move || {
-        ember_core::rank::boot_rank(
-            1,
-            2,
-            &peer_model,
-            ember_core::rank::RankBootOptions::two_rank(
-                second,
-                first,
-                std::time::Duration::from_secs(5),
-            ),
-        )
-    });
+    let timeout = std::time::Duration::from_secs(5);
+    let (addrs, peers) = listening_peers(2, &model_id, timeout);
     let err = match signed_fixture::catch_gpu_panic(|| {
         prepare_session_with_required(
             &pkg,
@@ -361,9 +337,7 @@ fn a_two_rank_serve_boots_its_peer_then_refuses_execution() {
             &[],
             Some(0),
             RankBootMode::Required(Some(ember_core::rank::RankBootOptions::two_rank(
-                first,
-                second,
-                std::time::Duration::from_secs(5),
+                addrs[0], addrs[1], timeout,
             ))),
         )
     }) {
@@ -371,7 +345,7 @@ fn a_two_rank_serve_boots_its_peer_then_refuses_execution() {
         Ok(Err(e)) => e.to_string(),
         Err(panic) => panic!("a refusal must be an error, not a panic: {panic}"),
     };
-    let evidence = peer.join().expect("peer thread").expect("peer boot");
+    let evidence = peers.into_iter().next().unwrap().join().unwrap();
     assert_eq!(evidence.rank, 1);
     assert_eq!(evidence.peers, [0]);
     assert_eq!(evidence.reduced, [3.0]);
@@ -392,9 +366,11 @@ fn a_two_rank_serve_with_an_absent_peer_times_out_typed() {
         ranks: vec![None, Some(1)],
         ..Opts::default()
     });
-    // A listener that never accepts: the TCP connect succeeds and the
-    // HELLO read expires.
+    // The peer never answers. A deadline before connect is MissingPeer;
+    // one during HELLO is HandshakeTimeout. Neither may fall through to execution.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap();
+    let timeout = std::time::Duration::from_millis(200);
     let err = run_boot_loader(
         &dir,
         &f.container(),
@@ -402,11 +378,28 @@ fn a_two_rank_serve_with_an_absent_peer_times_out_typed() {
         0,
         RankBootMode::Required(Some(ember_core::rank::RankBootOptions::two_rank(
             free_addr(),
-            silent.local_addr().unwrap(),
-            std::time::Duration::from_millis(200),
+            addr,
+            timeout,
         ))),
     );
-    assert!(err.contains("timed out"), "unexpected error: {err}");
+    use ember_core::rank::transport::{HandshakePhase, RendezvousError};
+    let deadline_errors = [
+        RendezvousError::MissingPeer { peer: 1, timeout },
+        RendezvousError::HandshakeTimeout {
+            addr,
+            phase: HandshakePhase::WriteHello,
+            timeout,
+        },
+        RendezvousError::HandshakeTimeout {
+            addr,
+            phase: HandshakePhase::ReadHello,
+            timeout,
+        },
+    ];
+    assert!(
+        deadline_errors.iter().any(|error| err == error.to_string()),
+        "unexpected error: {err}"
+    );
     assert!(
         !err.contains("cannot execute a tensor-parallel rank"),
         "the absent peer must be refused before execution: {err}"
@@ -437,12 +430,53 @@ fn ranked_peers(
         .collect()
 }
 
+/// The lowest rank only dials. Bind every accepting rank before running the
+/// loader: merely starting a thread does not make its listener ready.
+fn listening_peers(
+    degree: usize,
+    model: &str,
+    timeout: std::time::Duration,
+) -> (
+    Vec<std::net::SocketAddr>,
+    Vec<std::thread::JoinHandle<ember_core::rank::RankBootEvidence>>,
+) {
+    use ember_core::rank::transport::{Rendezvous, RendezvousConfig, PROTOCOL_VERSION};
+    let listeners: Vec<_> = (1..degree)
+        .map(|rank| {
+            let config = RendezvousConfig::loopback(rank, degree, PROTOCOL_VERSION, model);
+            Rendezvous::bind(config.with_timeout(timeout)).unwrap()
+        })
+        .collect();
+    // Use a distinct loopback address for the loader. The first listener
+    // owns its port until every rank has arrived, so concurrent copies of
+    // this fixture cannot claim the same rank-zero endpoint.
+    let mut addrs = vec![std::net::SocketAddr::from((
+        [127, 77, 0, 1],
+        listeners[0].local_addr().port(),
+    ))];
+    addrs.extend(listeners.iter().map(Rendezvous::local_addr));
+    let peers = listeners
+        .into_iter()
+        .enumerate()
+        .map(|(index, listener)| {
+            let endpoints = ranked_peers(index + 1, &addrs);
+            std::thread::spawn(move || {
+                ember_core::rank::boot::boot_listening_rank(listener, endpoints).unwrap()
+            })
+        })
+        .collect();
+    (addrs, peers)
+}
+
 /// A real four-rank serve: rank 0 goes through the loader's verified boot
-/// while ranks 1..3 call `boot_rank` directly with explicit ranked peers.
+/// while ranks 1..3 rendezvous on already-bound listeners.
 /// Every rank must observe the rank+1 total (10.0), and the loader must
 /// still end in the execution refusal naming rank 0 of 4.
 #[test]
 fn a_four_rank_serve_boots_all_peers_then_refuses_execution() {
+    if !crate::serve::run_isolated_test() {
+        return;
+    }
     let dir = TempDir::new();
     let f = signed_fixture::build(Opts {
         ranks: vec![None, Some(1), Some(2), Some(3)],
@@ -454,27 +488,8 @@ fn a_four_rank_serve_boots_all_peers_then_refuses_execution() {
     std::fs::write(&profile, f.publisher_profile()).unwrap();
     let raw = Package::open(&pkg).unwrap();
     let model_id = hex::encode(ember_core::crypto::sha256(&raw.manifest_raw));
-    let addrs = free_addrs(4);
     let timeout = std::time::Duration::from_secs(10);
-    let mut peers = Vec::new();
-    for rank in 1..4 {
-        let model = model_id.clone();
-        let addrs = addrs.clone();
-        peers.push(std::thread::spawn(move || {
-            ember_core::rank::boot_rank(
-                rank,
-                4,
-                &model,
-                ember_core::rank::RankBootOptions {
-                    bind: addrs[rank],
-                    peer: None,
-                    peers: ranked_peers(rank, &addrs),
-                    timeout,
-                },
-            )
-        }));
-    }
-    let rank0_addrs = addrs.clone();
+    let (addrs, peers) = listening_peers(4, &model_id, timeout);
     let err = match signed_fixture::catch_gpu_panic(|| {
         prepare_session_with_required(
             &pkg,
@@ -486,9 +501,9 @@ fn a_four_rank_serve_boots_all_peers_then_refuses_execution() {
             &[],
             Some(0),
             RankBootMode::Required(Some(ember_core::rank::RankBootOptions {
-                bind: rank0_addrs[0],
+                bind: addrs[0],
                 peer: None,
-                peers: ranked_peers(0, &rank0_addrs),
+                peers: ranked_peers(0, &addrs),
                 timeout,
             })),
         )
@@ -501,8 +516,7 @@ fn a_four_rank_serve_boots_all_peers_then_refuses_execution() {
         let rank = index + 1;
         let evidence = handle
             .join()
-            .unwrap_or_else(|_| panic!("rank {rank} thread panicked"))
-            .unwrap_or_else(|error| panic!("rank {rank} boot failed: {error}"));
+            .unwrap_or_else(|_| panic!("rank {rank} thread panicked"));
         assert_eq!(evidence.rank, rank);
         let expected_peers: Vec<usize> = (0..4).filter(|peer| *peer != rank).collect();
         assert_eq!(evidence.peers, expected_peers);

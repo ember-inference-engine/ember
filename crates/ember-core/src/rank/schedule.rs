@@ -26,12 +26,13 @@
 //! view at offset zero. The plan reader treats a zero extent as "unknown";
 //! this layer treats it as unprovable and refuses rather than guessing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
 
 use crate::rank::plan::{
-    DeviceRange, RankSection, RankTable, RankTensorView, Tensor, TensorStorage, VaRange,
+    find_cross_rank_overlap, DeviceRange, RankSection, RankTable, RankTensorView, Tensor,
+    TensorStorage, VaRange,
 };
 use crate::rank::RankId;
 
@@ -261,8 +262,8 @@ impl RankSchedule {
         if view.tensors.is_empty() {
             return Err(ScheduleError::EmptyTensorSection { rank });
         }
-        let mut allocations: BTreeMap<&str, (&crate::payload2::RankAllocationBinding, u64)> =
-            BTreeMap::new();
+        let mut allocations: HashMap<&str, (&crate::payload2::RankAllocationBinding, u64)> =
+            HashMap::with_capacity(view.allocations.len());
         for allocation in &view.allocations {
             if allocation.name.is_empty() {
                 return Err(ScheduleError::EmptyAllocationName { rank });
@@ -311,7 +312,7 @@ impl RankSchedule {
                 });
             }
         }
-        let mut tensors = BTreeSet::new();
+        let mut tensors: HashSet<&str> = HashSet::with_capacity(view.tensors.len());
         for tensor in &view.tensors {
             if tensor.name.is_empty() {
                 return Err(ScheduleError::EmptyTensorName { rank });
@@ -491,7 +492,8 @@ fn validate_rank(section: &RankSection) -> ScheduleResult<()> {
         }
     }
 
-    let mut allocations: BTreeMap<&str, &DeviceRange> = BTreeMap::new();
+    let mut allocations: HashMap<&str, &DeviceRange> =
+        HashMap::with_capacity(section.devices.len());
     for device in &section.devices {
         if device.name.is_empty() {
             return Err(ScheduleError::EmptyAllocationName { rank });
@@ -519,7 +521,7 @@ fn validate_rank(section: &RankSection) -> ScheduleResult<()> {
         }
     }
 
-    let mut tensors: BTreeSet<&str> = BTreeSet::new();
+    let mut tensors: HashSet<&str> = HashSet::with_capacity(section.tensors.len());
     for tensor in &section.tensors {
         if tensor.name.is_empty() {
             return Err(ScheduleError::EmptyTensorName { rank });
@@ -615,7 +617,8 @@ fn validate_view(rank: RankId, tensor: &Tensor, device: &DeviceRange) -> Schedul
 
 /// Every tensor name must be owned by exactly one rank.
 fn validate_ownership(sections: &[&RankSection]) -> ScheduleResult<()> {
-    let mut owners: BTreeMap<&str, RankId> = BTreeMap::new();
+    let total_tensors: usize = sections.iter().map(|s| s.tensors.len()).sum();
+    let mut owners: HashMap<&str, RankId> = HashMap::with_capacity(total_tensors);
     for section in sections {
         for tensor in &section.tensors {
             if let Some(first_rank) = owners.insert(tensor.name.as_str(), section.rank) {
@@ -634,57 +637,57 @@ fn validate_ownership(sections: &[&RankSection]) -> ScheduleResult<()> {
 /// exactly like [`RankTable::validate`]. PEER allocations are excluded: an
 /// intentional peer mapping may overlap the owner's range.
 fn validate_cross_rank(sections: &[&RankSection]) -> ScheduleResult<()> {
-    for (index, first) in sections.iter().enumerate() {
-        for second in &sections[index + 1..] {
-            for a in &first.va_ranges {
-                for b in &second.va_ranges {
-                    if a.overlaps(b) {
-                        return Err(ScheduleError::ReservationOverlap {
-                            first_rank: first.rank,
-                            first_base: a.base,
-                            first_bytes: a.bytes,
-                            second_rank: second.rank,
-                            second_base: b.base,
-                            second_bytes: b.bytes,
-                        });
-                    }
-                }
-            }
-        }
+    if let Some(((first_rank, a), (second_rank, b))) =
+        find_cross_rank_overlap(sections.iter().flat_map(|section| {
+            section.va_ranges.iter().map(|range| {
+                (
+                    range.base,
+                    range.base.saturating_add(range.bytes),
+                    section.rank,
+                    *range,
+                )
+            })
+        }))
+    {
+        return Err(ScheduleError::ReservationOverlap {
+            first_rank,
+            first_base: a.base,
+            first_bytes: a.bytes,
+            second_rank,
+            second_base: b.base,
+            second_bytes: b.bytes,
+        });
     }
 
-    for (index, first) in sections.iter().enumerate() {
-        for second in &sections[index + 1..] {
-            for a in owned_allocations(first) {
-                for b in owned_allocations(second) {
-                    let va_a = VaRange::new(a.va, a.bytes);
-                    let va_b = VaRange::new(b.va, b.bytes);
-                    if va_a.overlaps(&va_b) {
-                        return Err(ScheduleError::AllocationOverlap {
-                            first_rank: first.rank,
-                            first_name: a.name.clone(),
-                            first_base: a.va,
-                            first_bytes: a.bytes,
-                            second_rank: second.rank,
-                            second_name: b.name.clone(),
-                            second_base: b.va,
-                            second_bytes: b.bytes,
-                        });
-                    }
-                }
-            }
-        }
+    if let Some(((first_rank, a), (second_rank, b))) =
+        find_cross_rank_overlap(sections.iter().flat_map(|section| {
+            section
+                .devices
+                .iter()
+                .filter(|device| device.memory != 2 && device.va != 0)
+                .map(|device| {
+                    (
+                        device.va,
+                        device.va.saturating_add(device.bytes),
+                        section.rank,
+                        device,
+                    )
+                })
+        }))
+    {
+        return Err(ScheduleError::AllocationOverlap {
+            first_rank,
+            first_name: a.name.clone(),
+            first_base: a.va,
+            first_bytes: a.bytes,
+            second_rank,
+            second_name: b.name.clone(),
+            second_base: b.va,
+            second_bytes: b.bytes,
+        });
     }
 
     Ok(())
-}
-
-fn owned_allocations(section: &RankSection) -> Vec<&DeviceRange> {
-    section
-        .devices
-        .iter()
-        .filter(|device| device.memory != 2 && device.va != 0 && device.bytes != 0)
-        .collect()
 }
 
 fn build_schedule(section: &RankSection) -> ScheduleResult<RankSchedule> {
@@ -719,7 +722,7 @@ fn build_schedule(section: &RankSection) -> ScheduleResult<RankSchedule> {
 /// A real pass over the emitted steps: reservations first, then every
 /// allocation/mapping, then views that only reference step 2 allocations.
 fn validate_steps(rank: RankId, steps: &[ScheduleStep]) -> ScheduleResult<()> {
-    let mut allocated: BTreeSet<&str> = BTreeSet::new();
+    let mut allocated: HashSet<&str> = HashSet::new();
     let mut saw_allocation = false;
     let mut saw_view = false;
     for (index, step) in steps.iter().enumerate() {
@@ -771,6 +774,7 @@ fn validate_steps(rank: RankId, steps: &[ScheduleStep]) -> ScheduleResult<()> {
 mod tests {
     use super::*;
     use crate::rank::plan::{DeviceRange, RankSection, RankTable, Tensor, VaRange};
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn allocation(name: &str, va: u64, bytes: u64, memory: u64) -> DeviceRange {
         DeviceRange {

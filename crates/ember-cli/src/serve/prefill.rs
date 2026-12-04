@@ -1,6 +1,29 @@
 //! The prefill ladder: begin, stage, step, launch and publish a request's
 //! prefill, plus its readback; moved out of `serve.rs` unchanged (wave 1).
 use super::*;
+
+/// Direct all-ones `admission_grammar_mask` write without allocating an
+/// intermediate `Vec<u32>` (`u32::MAX.to_le_bytes()` is `[0xFF; 4]`).
+#[inline]
+pub(super) fn disabled_admission_mask_write(
+    launch: usize,
+    lane: usize,
+    words: usize,
+) -> ember_core::FrameWrite {
+    let byte_len = words * 4;
+    ember_core::FrameWrite {
+        launch,
+        buffer: "admission_grammar_mask".to_string(),
+        offset: (lane * byte_len) as u64,
+        alloc: None,
+        data: Some(vec![0xFFu8; byte_len]),
+        len: byte_len,
+        addr: 0,
+        synchronous: false,
+        stream: None,
+    }
+}
+
 impl Serving {
     /// Prefill one request and stop at its first decode step.
     ///
@@ -70,17 +93,6 @@ impl Serving {
     }
 
     /// Stage the prefill ladder under an explicit chunk cap.
-    ///
-    /// A lane admitted from a continuous join boundary runs its whole ladder
-    /// inside [`crate::contract_stage::with_prefill_chunk_cap`], so every
-    /// builder it reaches (`plan_ladder`, `default_ladder*`,
-    /// `default_ladder_publisher`, `batch_prefill_ladder`, and
-    /// `contract_stage::ladder`/`fit_prefill_windows`) sees
-    /// `--admission-prefill-chunk`, including an MTP lane's publisher ladder.
-    /// The cap applies only to that lane: a cold prompt and the initial wave
-    /// keep the boot chunk. The final-chunk guard runs inside the same
-    /// scoped `chunk_ladder`/`fit_prefill_windows` path, so a joiner never
-    /// samples from `prefill256` even when the boot chunk would allow it.
     pub(super) fn prefill_begin_with_cap(
         &mut self,
         live: &mut Live,
@@ -146,9 +158,9 @@ impl Serving {
         }
         let graph = state.reports[0].graph.clone();
         let words = self.grammar.as_ref().map_or(0, |boot| boot.mask_words);
-        let writes_before = state.frame.writes.len();
         let admission = graph.starts_with("init") || graph.starts_with("restore");
         let sampling_launch = is_sampling_launch(&self.contracts, &graph);
+        let mut extra_writes: Vec<ember_core::FrameWrite> = Vec::with_capacity(3);
         if words > 0 {
             if let Some(lane) = live.grammar.as_mut() {
                 if lane.complete {
@@ -157,22 +169,16 @@ impl Serving {
                     return Ok(());
                 }
                 if admission {
-                    state
-                        .frame
-                        .writes
-                        .push(crate::grammar_serve::admission_mask_write(
-                            0,
-                            0,
-                            words,
-                            lane.launch_mask(),
-                        ));
-                    state
-                        .frame
-                        .writes
-                        .push(crate::grammar_serve::admission_enabled_write(0, 0, true));
+                    extra_writes.push(crate::grammar_serve::admission_mask_write(
+                        0,
+                        0,
+                        words,
+                        lane.launch_mask(),
+                    ));
+                    extra_writes.push(crate::grammar_serve::admission_enabled_write(0, 0, true));
                 }
                 if sampling_launch {
-                    state.frame.writes.push(crate::grammar_serve::mask_write(
+                    extra_writes.push(crate::grammar_serve::mask_write(
                         0,
                         live.slot as usize,
                         words,
@@ -180,35 +186,38 @@ impl Serving {
                     ));
                 }
             } else {
-                let disabled = crate::grammar_serve::disabled_mask(words);
                 if admission {
-                    state
-                        .frame
-                        .writes
-                        .push(crate::grammar_serve::admission_mask_write(
-                            0, 0, words, &disabled,
-                        ));
-                    state
-                        .frame
-                        .writes
-                        .push(crate::grammar_serve::admission_enabled_write(0, 0, false));
+                    extra_writes.push(disabled_admission_mask_write(0, 0, words));
+                    extra_writes.push(crate::grammar_serve::admission_enabled_write(0, 0, false));
                 }
                 if sampling_launch {
-                    state.frame.writes.push(crate::grammar_serve::mask_write(
+                    extra_writes.push(crate::grammar_serve::disabled_mask_write(
                         0,
                         live.slot as usize,
                         words,
-                        &disabled,
                     ));
                 }
             }
         }
-        let block_writes = state.frame.block(0);
-        let writes = unskipped(block_writes, &self.s.dir);
-        let mut owned = Vec::with_capacity(writes.len());
+        let launch_index = state
+            .staging
+            .launch_index
+            .get_or_insert_with(|| state.frame.launch_index());
+        let mut writes = Vec::with_capacity(launch_index.indices(0).len() + extra_writes.len());
+        let skip_staging = std::env::var_os("EMBER_SKIP_STAGING").is_some();
+        unskipped_into(
+            launch_index
+                .indices(0)
+                .iter()
+                .map(|&i| &state.frame.writes[i])
+                .chain(extra_writes.iter()),
+            &self.s.dir,
+            skip_staging,
+            &mut writes,
+        );
+        let mut immediate = Vec::with_capacity(writes.len());
         let mut deferred = Vec::new();
         for w in writes {
-            owned.push(w.clone());
             // A write whose value the next launch may replace cannot be copied
             // now: the state command block and grammar rows are shared, the
             // reserved frame/sequence words (and every single-instance scalar)
@@ -217,27 +226,71 @@ impl Serving {
             // lane-scoped and safe to copy off the boundary.
             if prebuild_defers(&self.s.plan, w) {
                 deferred.push(w.clone());
-                continue;
+            } else {
+                immediate.push(w);
             }
-            let va = match staging_va(w, &self.s.plan, &self.s.dir) {
-                Ok(va) => va,
-                Err(error) => {
-                    state.frame.writes.truncate(writes_before);
-                    live.prefill = Some(state);
-                    return Err(error);
+        }
+        if !immediate.is_empty() {
+            // Pre-admit runs only when no dense or speculative step is in
+            // flight (`pre_admit_next_join`), so the serving stream is idle and
+            // we can batch all lane-scoped writes through the persistent locked
+            // `prefill_upload` arena (coalesced asynchronous HtoD copies and one
+            // stream join so the arena stays ready for the actual launch, without
+            // allocating a per-request 256 KiB host arena). Only if
+            // `prefill_upload` was left unsynced by a prior fault do we fall back
+            // to the ladder's local `PrefillStage`.
+            let staged = if !self.prefill_upload.is_unsynced() {
+                match self.enqueue_prefill_writes(&immediate, None, "prebuild staging") {
+                    Ok(mut staged_owner) => {
+                        let synced = self
+                            .sync_stream_watched(
+                                "prefill prebuild staging",
+                                super::stall::RoundShape::prefill(None),
+                            )
+                            .context("prefill prebuild staging stream");
+                        if synced.is_ok() {
+                            self.prefill_upload.synced();
+                            staged_owner.mark_drained();
+                        }
+                        // On `Err`, `staged_owner` drops with `is_enqueued()`
+                        // still true and automatically leaks all submitted
+                        // pageable bytes; `prefill_upload.unsynced`
+                        // remains armed for the pinned path.
+                        synced
+                    }
+                    Err((mut staged_owner, error)) => {
+                        self.settle_abandoned_prefill_upload(&mut staged_owner, true);
+                        Err(error)
+                    }
                 }
+            } else {
+                self.wave_resident.invalidate();
+                staging::stage_prefill_block(
+                    &mut state.staging,
+                    &immediate,
+                    |w| self.s.staging.staging_va(w),
+                    |va, data, label| {
+                        self.s
+                            .cuda
+                            .copy_htod_async(self.stream, va, data)
+                            .with_context(|| format!("prebuild staging {label} at {va:#x}"))
+                    },
+                    || {
+                        self.sync_stream_watched(
+                            "prefill prebuild staging",
+                            super::stall::RoundShape::prefill(None),
+                        )
+                        .context("prefill prebuild staging stream")
+                    },
+                )
+                .map(|_| ())
             };
-            let data = w.data.clone().unwrap_or_else(|| vec![0u8; w.len]);
-            if let Err(error) = self.s.cuda.copy_htod(va, &data) {
-                state.frame.writes.truncate(writes_before);
+            if let Err(error) = staged {
                 live.prefill = Some(state);
                 return Err(error);
             }
         }
-        state.first_rung = Some(PrefillRung {
-            writes: owned,
-            deferred,
-        });
+        state.first_rung = Some(PrefillRung { deferred });
         live.prefill = Some(state);
         Ok(())
     }
@@ -248,15 +301,6 @@ impl Serving {
         // lane its own read-ahead; a lane that takes the MTP path, is gone, or
         // has no handle falls back to the synchronous range stage.
         //
-        // A per-lane `decode1` wave has no read-ahead at all: its prefill must
-        // reproduce the serial single-request launch byte for byte, and the
-        // serial path stages no Engram rows. Staging them here changes the
-        // layer-1 state (the first band after `state_row + 0x10800`) and every
-        // later band, which is the per-lane prefill divergence this probe
-        // found. The batched family stages nothing by default for the same
-        // reason; only an explicit
-        // The pre- host read-ahead no longer exists: every arm delivers
-        // through the mailbox (full) or stages nothing (skip).
         if live.gone {
             // The plan, not this rank, decides whether a gone lane still
             // launches. A lane the current plan names keeps running exactly
@@ -274,15 +318,6 @@ impl Serving {
                 return Ok(false);
             }
         }
-        // The plan carries the world's prefix start, and it is the value the
-        // ladder stages for a lane the plan priced. Only the wave-start plan is
-        // submitted before its prefills, and `planned_prefill_slots` names the
-        // slots it priced, so only those may be constrained here: a join's slot
-        // may still be named by the previous request's plan (the slot was
-        // reused) and that plan's turn list never named this lane. A join's
-        // rung is checked against `work.prefill` in `prefill_joiner_turns`, and
-        // its prefix is the admission decision the plan applies (the join
-        // restore.
         let mut resume = live.resume;
         if let Some(planned) = self
             .current_plan
@@ -306,7 +341,17 @@ impl Serving {
         //
         // Within the mask limit, prefill the sidecar that the narrow packed
         // or width-one round needs. Above it use the control's dense ladder.
-        let mtp_eligible = self.mtp_lane_eligible(live);
+        //
+        // A request whose sampling words the captured speculative sampler
+        // cannot execute is routed here, before any rung is staged: the dense
+        // ladder stages the client's own sampling block, and no speculative
+        // prefill or round is attempted on a request the verifier would fail
+        // closed. The support fact is separate from
+        // `mtp_eligible` because an ineligible lane historically kept the
+        // publisher ladder selection, which includes the speculative tail; a
+        // filtered lane must not reach that tail.
+        let sampling_supported = self.mtp_sampling_supported(&live.sampling);
+        let mtp_eligible = self.mtp_lane_eligible(live, sampling_supported);
         live.prefill_cohort = cohort;
         let (mut arm, mut arm_reason) = if mtp_eligible {
             self.mtp_speculation_arm(cohort, live.slot)
@@ -321,8 +366,11 @@ impl Serving {
         // measured table could now choose speculative; the restored row has no
         // draft state, so the lane must stay dense. With the mask on, the C4
         // arm can be speculative, but a dense checkpoint is still the fact
-        // that forbids it.
+        // that forbids it. A package with no dense graphs has no dense arm to
+        // fall back to: the hit settles to a fresh destination row below
+        //
         if mtp_eligible
+            && self.dense_decode
             && live.checkpoint_arm == Some(StateArm::Dense)
             && arm != crate::mtp_serve::SpecArm::Dense
         {
@@ -342,10 +390,6 @@ impl Serving {
         ) {
             live.resume.snapshot_slot = resume.snapshot_slot;
         }
-        // Both arms are traced: a speculative admission returns into its
-        // ladder below, and before this line it left no `[mtp] arm` record at
-        // all — the post-merge receipt had to read the
-        // C16 lane's arm off its step lines.
         if self.mtp && crate::serve_log::trace_arms_enabled() {
             serve_out!(
                 "[mtp] arm slot={} cohort={} arm={} reason={}",
@@ -363,10 +407,15 @@ impl Serving {
             return Ok(true);
         }
         let budget = live.budget;
-        // An ineligible lane keeps the pre-change ladder selection; an eligible
-        // lane that the policy moved to dense must not reach the publisher's
-        // speculative prefill tail.
-        let allow_mtp = !mtp_eligible;
+        // An ineligible lane keeps the publisher ladder only when nothing the
+        // ladder itself would break forbids it: a lane filtered by the catalog
+        // sampler cannot run the speculative tail, and a generation-logprob
+        // lane needs the dense launches whose logprob writer this boot's
+        // signed producer covers. The publisher tail writes a different row
+        // the proof does not describe, and a dense lane installs no sidecar.
+        // An eligible lane that the policy moved to dense must also not reach
+        // that tail.
+        let allow_mtp = !mtp_eligible && sampling_supported && live.logprobs.is_none();
         // The batched path has a step plan (step 0 is submitted before this
         // call), so its prefill-split checkpoint is the planned ladder's. A
         // single-request path in a world has no plan: it stages no snapshot,
@@ -381,6 +430,7 @@ impl Serving {
             allow_mtp,
             allow_checkpoint,
             live.session_boundary,
+            live.exact_end_ok,
             // A lane never carries a request-level cache bypass: such a row is
             // deferred to the single path at admission.
             false,
@@ -547,20 +597,26 @@ impl Serving {
             // A speculative ladder reports the same span the dense one does:
             // its first rung's start to the rung that empties it, scheduling
             // gaps included. Every `--mtp` turn used to report `prefill_us 0`
-            // so a receipt could not separate the speculative
+            //, so a receipt could not separate the speculative
             // prefill from its queue.
             let began = match live.per_request.prefill_started {
                 Some(began) => began,
                 None => {
                     let now = std::time::Instant::now();
+                    #[cfg(test)]
+                    let now = sample_clock::stamp(now);
                     live.per_request.prefill_started = Some(now);
                     now
                 }
             };
             let step = self.mtp_prefill_step(live);
             if step.is_ok() && live.mtp_prefill.is_none() {
+                live.per_request.prefill_measured = true;
+                let finished = std::time::Instant::now();
+                #[cfg(test)]
+                let finished = sample_clock::stamp(finished);
                 live.per_request.prefill_us =
-                    u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    u64::try_from(finished.duration_since(began).as_micros()).unwrap_or(u64::MAX);
             }
             return step;
         }
@@ -612,6 +668,7 @@ impl Serving {
         if !stop && state.next < state.reports.len() {
             live.prefill = Some(state);
         } else {
+            live.per_request.prefill_measured = true;
             live.per_request.prefill_us =
                 u64::try_from(prefill_began.elapsed().as_micros()).unwrap_or(u64::MAX);
         }
@@ -655,6 +712,7 @@ impl Serving {
         }
         *launched = true;
         crate::serve::sim4::sleep_prefill();
+        crate::serve::sim4::note_prefill(live.slot, &report.graph);
         // The production method records the staged boundary before it reads the
         // row; a refused snapshot must be able to clear it.
         if let Some(boundary) = report.boundary {
@@ -762,6 +820,7 @@ impl Serving {
             );
             None
         };
+        let mut extra_writes: Vec<ember_core::FrameWrite> = Vec::with_capacity(3);
         if prebuilt.is_none() && words > 0 {
             if let Some(lane) = live.grammar.as_mut() {
                 if lane.complete {
@@ -770,22 +829,16 @@ impl Serving {
                     return Ok(true);
                 }
                 if admission {
-                    state
-                        .frame
-                        .writes
-                        .push(crate::grammar_serve::admission_mask_write(
-                            k,
-                            0,
-                            words,
-                            lane.launch_mask(),
-                        ));
-                    state
-                        .frame
-                        .writes
-                        .push(crate::grammar_serve::admission_enabled_write(k, 0, true));
+                    extra_writes.push(crate::grammar_serve::admission_mask_write(
+                        k,
+                        0,
+                        words,
+                        lane.launch_mask(),
+                    ));
+                    extra_writes.push(crate::grammar_serve::admission_enabled_write(k, 0, true));
                 }
                 if sampling_launch {
-                    state.frame.writes.push(crate::grammar_serve::mask_write(
+                    extra_writes.push(crate::grammar_serve::mask_write(
                         k,
                         live.slot as usize,
                         words,
@@ -793,195 +846,180 @@ impl Serving {
                     ));
                 }
             } else {
-                let disabled = crate::grammar_serve::disabled_mask(words);
                 if admission {
-                    state
-                        .frame
-                        .writes
-                        .push(crate::grammar_serve::admission_mask_write(
-                            k, 0, words, &disabled,
-                        ));
-                    state
-                        .frame
-                        .writes
-                        .push(crate::grammar_serve::admission_enabled_write(k, 0, false));
+                    extra_writes.push(disabled_admission_mask_write(k, 0, words));
+                    extra_writes.push(crate::grammar_serve::admission_enabled_write(k, 0, false));
                 }
                 if sampling_launch {
-                    state.frame.writes.push(crate::grammar_serve::mask_write(
+                    extra_writes.push(crate::grammar_serve::disabled_mask_write(
                         k,
                         live.slot as usize,
                         words,
-                        &disabled,
                     ));
                 }
             }
         }
-        let pref_stage = std::env::var("EMBER_PROFILE_PREFILL")
-            .is_ok()
-            .then(std::time::Instant::now);
-        let writes: Vec<&ember_core::frame::FrameWrite> = match prebuilt.as_ref() {
-            Some(prebuilt) => prebuilt.writes.iter().collect(),
-            None => unskipped(state.frame.block(k), &self.s.dir),
+        let profile_prefill = super::profile_prefill_enabled();
+        let pref_stage = profile_prefill.then(std::time::Instant::now);
+        // A prebuilt rung has already copied its lane-scoped writes; only the
+        // shared `state_*` commands wait for this launch. A rung that was not
+        // prebuilt collects and copies the whole block here, exactly as before.
+        let mut writes: Vec<&ember_core::frame::FrameWrite> = Vec::new();
+        let copy_writes: &[&ember_core::frame::FrameWrite] = match prebuilt.as_ref() {
+            Some(prebuilt) => {
+                writes.reserve(prebuilt.deferred.len());
+                writes.extend(prebuilt.deferred.iter());
+                &writes
+            }
+            None => {
+                let launch_index = state
+                    .staging
+                    .launch_index
+                    .get_or_insert_with(|| state.frame.launch_index());
+                let skip_staging = std::env::var_os("EMBER_SKIP_STAGING").is_some();
+                unskipped_into(
+                    launch_index
+                        .indices(k)
+                        .iter()
+                        .map(|&i| &state.frame.writes[i])
+                        .chain(extra_writes.iter()),
+                    &self.s.dir,
+                    skip_staging,
+                    &mut writes,
+                );
+                &writes
+            }
         };
         let frame_us = if prebuilt.is_some() {
             0
         } else {
             pref_stage.map_or(0, |start| start.elapsed().as_micros() as u64)
         };
-        let pref_copy = std::env::var("EMBER_PROFILE_PREFILL")
-            .is_ok()
-            .then(std::time::Instant::now);
-        // A prebuilt rung has already copied its lane-scoped writes; only the
-        // shared `state_*` commands wait for this launch. A rung that was not
-        // prebuilt copies the whole block here, exactly as before.
-        let copy_writes: Vec<&ember_core::frame::FrameWrite> = match prebuilt.as_ref() {
-            Some(prebuilt) => prebuilt.deferred.iter().collect(),
-            None => writes.clone(),
-        };
-        // A rung's writes go into the ladder's locked arena and are enqueued
-        // as one batch of asynchronous copies on the serving stream. The join
-        // at the end of the helper completes the batch before the arena can be
-        // refilled by the next rung, so `copy_us` now includes that one join.
-        staging::stage_prefill_block(
-            &mut state.staging,
-            &copy_writes,
-            |w| staging_va(w, &self.s.plan, &self.s.dir),
-            |va, data, label| {
-                self.s
-                    .cuda
-                    .copy_htod_async(self.stream, va, data)
-                    .with_context(|| format!("batch staging {label} at {va:#x}"))
-            },
-            || {
-                self.s
-                    .cuda
-                    .stream_sync(self.stream)
-                    .context("prefill staging stream")
-            },
-        )?;
-        let copy_us = pref_copy.map_or(0, |start| start.elapsed().as_micros() as u64);
+        let pref_copy = profile_prefill.then(std::time::Instant::now);
         // A dense lane's state command is a launch-level override, not a
         // contract input: the contract stages the hybrid dialect, and this
         // run stages the package's actual reset/snapshot/restore command
         // against the lane's own physical slot. A hybrid package is a no-op.
         // Passing row 0 here would reset lane 0's state from every lane.
-        if matches!(
+        //
+        // Pack the rung's writes and any state override into the persistent
+        // locked `prefill_upload` arena as coalesced stream-ordered HtoD
+        // copies with no pre-launch stream sync: `self.stream` FIFO-orders
+        // these copies ahead of the graph launch, and `run_prefill_tail`'s
+        // drain proves the arena consumed before the next rung resets it
+        // (`mtp.rs` and `reply_continue.rs` already use this path).
+        let state_override = matches!(
             graph.as_str(),
             g if g.starts_with("init")
                 || g.starts_with("restore")
                 || g.starts_with("snapshot")
-        ) {
-            stage_state_words(&mut self.s, &graph, live.slot)?;
-        }
-        if crate::stage_dump::enabled() {
-            if let Some(contract) = self.contracts.model.graphs.iter().find(|c| c.name == graph) {
-                let lane = crate::contract_stage::BatchLane {
-                    slot: live.slot,
-                    state_slot: live.state_slot,
-                    generation: live.resume.generation,
-                    consumed: live.ids.len() as i64 + live.steps as i64,
-                    pending: live.pending,
-                    tokens: Vec::new(),
-                    pages: live.pages.clone(),
-                    sampling: live.sampling.clone(),
-                    budget: live.budget,
-                };
-                if let Err(e) = crate::stage_dump::dump_launch(
-                    &graph,
-                    self.submission,
-                    &[lane],
-                    contract,
-                    &self.s.plan,
-                    &writes,
-                ) {
-                    serve_err!("[  warn  ] stage dump: {e}");
+        )
+        .then(|| state_word_override(&self.s, &graph))
+        .flatten();
+        let enqueued_any = !copy_writes.is_empty() || state_override.is_some();
+        let mut staged_owner =
+            match self.enqueue_prefill_writes(copy_writes, state_override, "batch staging") {
+                Ok(owner) => owner,
+                Err((mut owner, error)) => {
+                    self.settle_abandoned_prefill_upload(&mut owner, enqueued_any);
+                    return Err(error);
                 }
+            };
+        let copy_us = pref_copy.map_or(0, |start| start.elapsed().as_micros() as u64);
+        let launch_step: Result<_> = (|| {
+            if sampling_launch {
+                let left = (budget as usize).saturating_sub(live.out.len());
+                let lanes = [RequestedLane {
+                    lane: 0,
+                    slot: live.slot as usize,
+                    generation: live.resume.generation,
+                    sequence: None,
+                    request: live.logprobs.as_ref(),
+                    max_tokens: live.logprobs.as_ref().map(|_| left),
+                }];
+                crate::logprobs_live::stage_requests(
+                    &mut self.s,
+                    self.logprob_geometry.as_ref(),
+                    &lanes,
+                )?;
             }
-        }
-        if sampling_launch {
-            let left = (budget as usize).saturating_sub(live.out.len());
-            let lanes = [RequestedLane {
-                lane: 0,
-                slot: live.slot as usize,
-                generation: live.resume.generation,
-                sequence: None,
-                request: live.logprobs.as_ref(),
-                max_tokens: live.logprobs.as_ref().map(|_| left),
-            }];
-            crate::logprobs_live::stage_requests(
-                &mut self.s,
-                self.logprob_geometry.as_ref(),
-                &lanes,
-            )?;
-        }
-        // The single path selects the package's lane prefill attention for
-        // a text-only prefill (`lane_prefill` in `run_contract`). A batched
-        // lane stages one prompt per launch just like the single path, so
-        // it must make the same selection: keeping the default prefill
-        // kernel here while a solo request takes the lane kernel changes
-        // row 0's logits by a bf16 ulp, which is enough to flip a genuine
-        // near-tie later in a long greedy decode (FIX-EMBER-BATCH-PREFILL-LANE).
-        let lane = lane_prefill_selected(self.lane_attn_available, self.prefill_attn, true, &graph);
-        let pref_build = std::env::var("EMBER_PROFILE_PREFILL")
-            .is_ok()
-            .then(std::time::Instant::now);
-        let exec = self.ensure_built(&graph, lane, None, None)?;
-        let build_us = pref_build.map_or(0, |t| t.elapsed().as_micros() as u64);
-        self.submission += 1;
-        if std::env::var("EMBER_TRACE_BATCH").is_ok() {
-            serve_out!("[ batch ] prefill {k}/{} {graph}", state.reports.len());
-        }
-        let pref_exec = std::env::var("EMBER_PROFILE_PREFILL")
-            .is_ok()
-            .then(std::time::Instant::now);
-        let (engram_tokens, engram_live) = if self.engram_full() && self.engram_consumes(&graph) {
-            let tokens = self.engram_rows_for(&graph)?;
-            let live = state
+            // The single path selects the package's lane prefill attention for
+            // a text-only prefill (`lane_prefill` in `run_contract`). A batched
+            // lane stages one prompt per launch just like the single path, so
+            // it must make the same selection: keeping the default prefill
+            // kernel here while a solo request takes the lane kernel changes
+            // row 0's logits by a bf16 ulp, which is enough to flip a genuine
+            // near-tie later in a long greedy decode (FIX-EMBER-BATCH-PREFILL-LANE).
+            let lane = lane_prefill_selected(self.lane_attn_available, true, &graph);
+            let pref_build = profile_prefill.then(std::time::Instant::now);
+            let exec = self.ensure_built(&graph, lane, None, None)?;
+            let build_us = pref_build.map_or(0, |t| t.elapsed().as_micros() as u64);
+            self.submission += 1;
+            if self.trace_batch {
+                serve_out!("[ batch ] prefill {k}/{} {graph}", state.reports.len());
+            }
+            let pref_exec = profile_prefill.then(std::time::Instant::now);
+            let (engram_tokens, engram_live) = if self.engram_full() && self.engram_consumes(&graph)
+            {
+                let tokens = self.engram_rows_for(&graph)?;
+                let live = state
+                    .reports
+                    .get(k)
+                    .map_or(tokens, |report| Self::engram_live_tokens(report, tokens));
+                (tokens, live)
+            } else {
+                (0, 0)
+            };
+            let sequence = state
                 .reports
                 .get(k)
-                .map_or(tokens, |report| Self::engram_live_tokens(report, tokens));
-            (tokens, live)
-        } else {
-            (0, 0)
+                .map_or(self.submission, |report| report.sequence);
+            // A lookahead armed this rung's frame during the previous chunk. It
+            // must name the same graph and sequence; a miss is a staging bug and
+            // would otherwise launch a graph against another rung's rows. A rung
+            // that stages no Engram rows (init, restore, snapshot) leaves the arm
+            // for the first consuming rung it was staged for.
+            let prearmed = Self::take_prearmed_engram(
+                &mut state.prearmed,
+                self.engram_full() && self.engram_consumes(&graph),
+                &graph,
+                sequence,
+            );
+            // The always-on device/wall account arms the event pair for this rung;
+            // `EMBER_PROFILE_PREFILL` reuses it and reads `pref_exec` for its own
+            // phase clock. `Serving::launch` records `begin` once the rank gate
+            // releases and `end` behind the graph. A pair that cannot be created
+            // leaves the rung unobserved, not failed.
+            let perf_started = std::time::Instant::now();
+            let pref_events = if self.s.session.is_some() {
+                self.arm_spec_launch_events()
+            } else {
+                None
+            };
+            let ticket = match prearmed {
+                Some(prearmed) => self.launch_with_engram_prearmed(exec, &graph, prearmed),
+                None => self.launch_with_engram(exec, &graph, sequence, engram_tokens, engram_live),
+            };
+            self.timeline_launch.set(None);
+            let ticket = ticket?;
+            Ok((build_us, pref_exec, perf_started, pref_events, ticket))
+        })();
+        let (build_us, pref_exec, perf_started, pref_events, _ticket) = match launch_step {
+            Ok(parts) => parts,
+            Err(error) => {
+                self.settle_abandoned_prefill_upload(&mut staged_owner, enqueued_any);
+                return Err(error);
+            }
         };
-        let sequence = state
-            .reports
-            .get(k)
-            .map_or(self.submission, |report| report.sequence);
-        // A lookahead armed this rung's frame during the previous chunk. It
-        // must name the same graph and sequence; a miss is a staging bug and
-        // would otherwise launch a graph against another rung's rows. A rung
-        // that stages no Engram rows (init, restore, snapshot) leaves the arm
-        // for the first consuming rung it was staged for.
-        let prearmed = Self::take_prearmed_engram(
-            &mut state.prearmed,
-            self.engram_full() && self.engram_consumes(&graph),
-            &graph,
-            sequence,
-        );
-        // `EMBER_PROFILE_PREFILL` borrows the step timeline's event pair for
-        // this one launch: `Serving::launch` records `begin` once the rank gate
-        // releases and `end` behind the graph, and hands back the gate wait.
-        // A pair that cannot be created leaves the rung unobserved, not failed.
-        let pref_events = pref_exec.and_then(|_| {
-            let begin = DenseEvent::new(self.s.cuda.clone()).ok()?;
-            let end = DenseEvent::new(self.s.cuda.clone()).ok()?;
-            self.timeline_events_ok.set(false);
-            self.timeline_gate_ns.set(0);
-            self.timeline_launch
-                .set(Some((begin.handle(), end.handle())));
-            Some((begin, end))
-        });
-        let ticket = match prearmed {
-            Some(prearmed) => self.launch_with_engram_prearmed(exec, &graph, prearmed),
-            None => self.launch_with_engram(exec, &graph, sequence, engram_tokens, engram_live),
-        };
-        self.timeline_launch.set(None);
-        let _ticket = ticket?;
         let gate_us = pref_events
             .as_ref()
             .map_or(0, |_| self.timeline_gate_ns.get() / 1_000);
         let pref_events = pref_events.filter(|_| self.timeline_events_ok.get());
+        if pref_events.is_none() {
+            // A missing or partially recorded pair is not a graph window; the
+            // next launch must not measure its wait across it.
+            self.retired_timeline_end = None;
+        }
         // Only a launch that armed its own ticket may finish one. A rung with
         // no ticket (init, restore, snapshot) must leave the FIFO head for the
         // consuming rung that owns it: admission has already armed window 0,
@@ -1018,14 +1056,15 @@ impl Serving {
         });
         let mut sync_start = None;
         let mut engram_start = None;
-        run_prefill_tail(
+        let mut drained_ok = false;
+        let record = Some((state.reports[k].frame, live.slot));
+        let tail_result = run_prefill_tail(
             self,
             |s| {
                 let Some((graph, sequence, start, end)) = next_rung.as_ref() else {
                     return Ok(());
                 };
-                let next_lane =
-                    lane_prefill_selected(s.lane_attn_available, s.prefill_attn, true, graph);
+                let next_lane = lane_prefill_selected(s.lane_attn_available, true, graph);
                 s.ensure_built(graph, next_lane, None, None)?;
                 if current_armed {
                     s.prefetch_prefill_lookahead(
@@ -1041,21 +1080,32 @@ impl Serving {
                 Ok(())
             },
             |s| {
-                sync_start = std::env::var("EMBER_PROFILE_PREFILL")
-                    .is_ok()
-                    .then(std::time::Instant::now);
-                s.s.cuda.stream_sync(s.stream)
+                sync_start = profile_prefill.then(std::time::Instant::now);
+                let synced = s.sync_stream_watched(
+                    "prefill drain",
+                    super::stall::RoundShape::prefill(record),
+                );
+                if synced.is_ok() {
+                    s.prefill_upload.synced();
+                    drained_ok = true;
+                }
+                synced
             },
             |s| {
                 if !current_armed {
                     return Ok(());
                 }
-                engram_start = std::env::var("EMBER_PROFILE_PREFILL")
-                    .is_ok()
-                    .then(std::time::Instant::now);
+                engram_start = profile_prefill.then(std::time::Instant::now);
                 s.finish_engram_delivery()
             },
-        )?;
+        );
+        if drained_ok {
+            staged_owner.mark_drained();
+        }
+        // If `drained_ok` is false, dropping `staged_owner` with `is_enqueued()`
+        // still true automatically leaks all submitted pageable bytes
+        // while `prefill_upload.unsynced` stays armed for the pinned path.
+        tail_result?;
         self.note_gap_prefill(
             live.slot,
             crate::serve::round_trace::micros(launch_began, std::time::Instant::now()),
@@ -1066,14 +1116,25 @@ impl Serving {
         let exec_us = launch_us + sync_us;
         // The stream sync above completed both events. -1 is "not observed".
         let gpu_us = pref_events
-            .and_then(|(begin, end)| end.elapsed_since(&begin))
+            .as_ref()
+            .and_then(|(begin, end)| end.elapsed_since(begin))
             .map_or(-1, |ns| (ns / 1_000) as i64);
+        if let Some((begin, end)) = pref_events {
+            if let Some((device_us, wait_us)) = self.read_device_window(&begin, &end) {
+                let wall_us = u64::try_from(perf_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.record_round_perf(1, Shape::Prefill, wall_us, device_us, wait_us);
+            }
+            if let Some(prev) = self.retired_timeline_end.replace(end) {
+                self.retire_event(prev);
+            }
+            self.retire_event(begin);
+        }
         // The rung completed: publish it as progress for the boundary.
         self.note_plan_progress();
         // A state transfer publishes this lane's request row. The official
         // runtime refuses a row whose generation, submission sequence, consumed
         // endpoint or generated count is not the request's
-        // (`helios/src/scheduler.rs:2381-2397`); this ladder never read the row,
+        //; this ladder never read the row,
         // so a refused or stale restore let the lane decode from state that was
         // never transferred. Read the row from the frame this
         // launch staged, for this lane's physical slot.
@@ -1094,7 +1155,7 @@ impl Serving {
             ) {
                 let read =
                     || crate::session::read_record_header_at(&self.s, report.frame, live.slot);
-                let header = settle_state_transfer_row(kind, &live.resume, facts, read()?, read)?;
+                let header = settle_state_transfer_row(kind, &live.resume, facts, read(), read)?;
                 let refusal = state_transfer_refusal(kind, &live.resume, &header, facts);
                 // A local boot (or a one-device world) keeps the rank-local
                 // re-plan; a cross-rank world decides every cache event
@@ -1133,7 +1194,6 @@ impl Serving {
         if sampling_launch {
             self.dump_logits()?;
         }
-        self.serve_ple();
         self.prefill_publish(live, state, k, &graph, sampling_launch)
     }
 
@@ -1206,9 +1266,12 @@ impl Serving {
             for (token, entry) in publication.tokens.into_iter().zip(publication.entries) {
                 consumed += 1;
                 last_token = Some(token);
-                let (visible, matched) = live.holdback.push(token, Some(entry));
-                append_answer_tokens(&mut live.out, Some(&mut live.logprob_entries), visible);
-                if matched {
+                if live.holdback.push_into(
+                    token,
+                    Some(entry),
+                    &mut live.out,
+                    Some(&mut live.logprob_entries),
+                ) {
                     matched_stop = true;
                     break;
                 }
@@ -1317,9 +1380,9 @@ impl Serving {
             };
         }
         if let Some(lane) = live.grammar.as_mut() {
-            let consumed = live.out[before..].to_vec();
+            let consumed = &live.out[before..];
             if !consumed.is_empty() {
-                lane.advance(&consumed).map_err(anyhow::Error::new)?;
+                lane.advance(consumed).map_err(anyhow::Error::new)?;
             }
             if lane.complete {
                 live.stopped = true;
@@ -1357,7 +1420,7 @@ impl Serving {
         // copies and the successor's stream-ordered copies could land in
         // either order). `pending -1` with `published=false` is the typed
         // failure; the rest of the trace names the lane and the step.
-        if sampling_launch && std::env::var("EMBER_TRACE_BATCH").is_ok() {
+        if sampling_launch && self.trace_batch {
             serve_out!(
                 "[ batch ] sample k={k}/{} {graph} slot={} state={} gen={} pending={} \
                  inflight={} join_active={} published={}",
@@ -1391,14 +1454,8 @@ impl Serving {
             live.done = true;
         }
         if live.done || live.stopped {
-            let released = live.holdback.finish();
-            if !released.is_empty() {
-                if live.logprobs.is_some() {
-                    append_answer_tokens(&mut live.out, Some(&mut live.logprob_entries), released);
-                } else {
-                    append_answer_tokens(&mut live.out, None, released);
-                }
-            }
+            let rows = live.logprobs.is_some().then_some(&mut live.logprob_entries);
+            live.holdback.finish_into(&mut live.out, rows);
         }
         live.timing.note(live.out.len(), std::time::Instant::now());
         if let Err(e) = stream_delta(live, &self.tokenizer, live.done || live.stopped) {
@@ -1467,5 +1524,32 @@ impl Serving {
         #[cfg(not(test))]
         let _ = launch;
         crate::session::read_pending(&self.s, slot)
+    }
+
+    /// Drain or conservatively detach an abandoned asynchronous prefill upload
+    /// when a fallible step fails between staging enqueue and the rung's tail
+    /// stream sync.
+    fn settle_abandoned_prefill_upload(
+        &mut self,
+        staged_owner: &mut mtp::wave_upload::PageableUploadOwner,
+        enqueued: bool,
+    ) {
+        if !enqueued && !self.prefill_upload.is_unsynced() && !staged_owner.is_enqueued() {
+            return;
+        }
+        let drained = !super::shutdown::requested()
+            && self
+                .sync_stream_watched(
+                    "prefill staging error drain",
+                    super::stall::RoundShape::prefill(None),
+                )
+                .is_ok();
+        if drained {
+            self.prefill_upload.synced();
+            staged_owner.mark_drained();
+        }
+        // When `drained` is false, `prefill_upload.unsynced` remains armed and
+        // `staged_owner` retains `is_enqueued() == true` so its `Drop` leaks
+        // all submitted pageable bytes rather than freeing memory under DMA.
     }
 }

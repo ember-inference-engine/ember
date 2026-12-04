@@ -4,8 +4,7 @@
 //! `completion_logprobs: int32[2, lanes, positions, 2+2K]` (the frame table;
 //! eight positions for ABI-4/ABI-5, the ABI-6 completion capacity otherwise) and
 //! `logprob_requested: int32[lanes]` (the host gate) — and its sampling graphs
-//! carry the four-launch reduction that fills the table for gated lanes
-//! .
+//! carry the four-launch reduction that fills the table for gated lanes.
 //!
 //! Everything in this module is pure and CPU-testable. It mirrors the reference
 //! implementation exactly, because the numbers are a contract:
@@ -502,52 +501,317 @@ pub struct ResponseOptions {
 /// `options.top` happens here (`.take(top)` in the reference); the chosen token
 /// is not forced into the alternatives in the natural top-K mode these packages
 /// use — it is already a separate field and may or may not appear in the list.
+/// Zero-allocation wire representation of `choices[0].logprobs = {"content": [...]}`.
+///
+/// Validates every referenced token upfront via `bytes_of` and serializes
+/// directly through [`serde::Serialize`] byte-for-byte identically to
+/// [`chat_content`] (same field order under `preserve_order`, `f32` widened
+/// through `f64` with non-finite values rendered as `null`, and `bytes`
+/// encoded as a JSON array of byte integers) with zero intermediate
+/// `serde_json::Map`, `Value`, `String`, or `Vec<u8>` allocations per UTF-8
+/// token.
+pub struct ChatContentWire<'a, F> {
+    entries: &'a [TokenLogprob],
+    options: ResponseOptions,
+    bytes_of: F,
+}
+
+impl<'a, F> ChatContentWire<'a, F> {
+    /// An empty `{"content":[]}` logprob payload, requiring no heap allocation.
+    pub fn empty(bytes_of: F) -> Self {
+        Self {
+            entries: &[],
+            options: ResponseOptions {
+                top: 0,
+                token_ids: false,
+                selection: false,
+            },
+            bytes_of,
+        }
+    }
+}
+
+#[inline]
+fn wire_logprob_f64(logprob: f32) -> Option<f64> {
+    let v = f64::from(logprob);
+    v.is_finite().then_some(v)
+}
+
+struct WireTokenText<'a> {
+    id: u32,
+    bytes: &'a [u8],
+    token_ids: bool,
+}
+
+impl serde::Serialize for WireTokenText<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        if self.token_ids {
+            serializer.collect_str(&format_args!("token_id:{}", self.id))
+        } else {
+            match std::str::from_utf8(self.bytes) {
+                Ok(s) => serializer.serialize_str(s),
+                Err(_) => serializer.serialize_str(&String::from_utf8_lossy(self.bytes)),
+            }
+        }
+    }
+}
+
+struct WireTokenBytes<'a>(&'a [u8]);
+
+impl serde::Serialize for WireTokenBytes<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for &b in self.0 {
+            seq.serialize_element(&b)?;
+        }
+        seq.end()
+    }
+}
+
+struct WireAltEntry<'a> {
+    id: u32,
+    logprob: Option<f64>,
+    bytes: &'a [u8],
+    token_ids: bool,
+}
+
+impl serde::Serialize for WireAltEntry<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("top_logprob", 3)?;
+        s.serialize_field(
+            "token",
+            &WireTokenText {
+                id: self.id,
+                bytes: self.bytes,
+                token_ids: self.token_ids,
+            },
+        )?;
+        s.serialize_field("logprob", &self.logprob)?;
+        s.serialize_field("bytes", &WireTokenBytes(self.bytes))?;
+        s.end()
+    }
+}
+
+struct WireAltSeq<'a, 'f, F> {
+    top: &'a [(u32, f32)],
+    token_ids: bool,
+    bytes_of: &'f F,
+}
+
+impl<'a, F> serde::Serialize for WireAltSeq<'a, '_, F>
+where
+    F: Fn(u32) -> Option<&'a [u8]>,
+{
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.top.len()))?;
+        for &(id, lp) in self.top {
+            let bytes = (self.bytes_of)(id)
+                .expect("chat_content_wire validated every top token id upfront");
+            seq.serialize_element(&WireAltEntry {
+                id,
+                logprob: wire_logprob_f64(lp),
+                bytes,
+                token_ids: self.token_ids,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct WireContentEntry<'a, 'f, F> {
+    entry: &'a TokenLogprob,
+    options: ResponseOptions,
+    bytes_of: &'f F,
+}
+
+impl<'a, F> serde::Serialize for WireContentEntry<'a, '_, F>
+where
+    F: Fn(u32) -> Option<&'a [u8]>,
+{
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let bytes = (self.bytes_of)(self.entry.token)
+            .expect("chat_content_wire validated every token id upfront");
+        let top_len = if self.options.selection {
+            self.entry.top.len()
+        } else {
+            self.options.top.min(self.entry.top.len())
+        };
+        let mut s = serializer.serialize_struct("content_logprob", 4)?;
+        s.serialize_field(
+            "token",
+            &WireTokenText {
+                id: self.entry.token,
+                bytes,
+                token_ids: self.options.token_ids,
+            },
+        )?;
+        s.serialize_field("logprob", &wire_logprob_f64(self.entry.logprob))?;
+        s.serialize_field("bytes", &WireTokenBytes(bytes))?;
+        s.serialize_field(
+            "top_logprobs",
+            &WireAltSeq {
+                top: &self.entry.top[..top_len],
+                token_ids: self.options.token_ids,
+                bytes_of: self.bytes_of,
+            },
+        )?;
+        s.end()
+    }
+}
+
+struct WireContentSeq<'a, 'f, F> {
+    entries: &'a [TokenLogprob],
+    options: ResponseOptions,
+    bytes_of: &'f F,
+}
+
+impl<'a, F> serde::Serialize for WireContentSeq<'a, '_, F>
+where
+    F: Fn(u32) -> Option<&'a [u8]>,
+{
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.entries.len()))?;
+        for entry in self.entries {
+            seq.serialize_element(&WireContentEntry {
+                entry,
+                options: self.options,
+                bytes_of: self.bytes_of,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+impl<'a, F> serde::Serialize for ChatContentWire<'a, F>
+where
+    F: Fn(u32) -> Option<&'a [u8]>,
+{
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("logprobs", 1)?;
+        s.serialize_field(
+            "content",
+            &WireContentSeq {
+                entries: self.entries,
+                options: self.options,
+                bytes_of: &self.bytes_of,
+            },
+        )?;
+        s.end()
+    }
+}
+
+/// Build the zero-allocation wire form of [`chat_content`], validating every
+/// referenced token ID upfront in the exact same order.
+pub fn chat_content_wire<'a, F>(
+    entries: &'a [TokenLogprob],
+    options: ResponseOptions,
+    bytes_of: F,
+) -> Result<ChatContentWire<'a, F>>
+where
+    F: Fn(u32) -> Option<&'a [u8]>,
+{
+    for entry in entries {
+        if bytes_of(entry.token).is_none() {
+            return Err(Error::Execution(format!(
+                "logprob token {} has no tokenizer bytes",
+                entry.token
+            )));
+        }
+        let top = if options.selection {
+            entry.top.len()
+        } else {
+            options.top.min(entry.top.len())
+        };
+        for &(id, _) in entry.top.iter().take(top) {
+            if bytes_of(id).is_none() {
+                return Err(Error::Execution(format!(
+                    "logprob token {id} has no tokenizer bytes"
+                )));
+            }
+        }
+    }
+    Ok(ChatContentWire {
+        entries,
+        options,
+        bytes_of,
+    })
+}
+
 pub fn chat_content(
     entries: &[TokenLogprob],
     options: ResponseOptions,
     bytes_of: &dyn Fn(u32) -> Option<Vec<u8>>,
 ) -> Result<Value> {
-    let token_json = |id: u32, logprob: f32| -> Result<Value> {
-        let bytes = bytes_of(id).ok_or_else(|| {
-            Error::Execution(format!("logprob token {id} has no tokenizer bytes"))
-        })?;
-        let token = if options.token_ids {
-            format!("token_id:{id}")
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        Ok(json!({
-            "token": token,
-            "logprob": logprob,
-            "bytes": bytes,
-        }))
-    };
-    let content = entries
-        .iter()
-        .map(|entry| {
-            let mut value = token_json(entry.token, entry.logprob)?;
-            let top = if options.selection {
-                entry.top.len()
+    let build_token_map =
+        |id: u32, logprob: f32, extra_cap: usize| -> Result<serde_json::Map<String, Value>> {
+            let bytes = bytes_of(id).ok_or_else(|| {
+                Error::Execution(format!("logprob token {id} has no tokenizer bytes"))
+            })?;
+            let token = if options.token_ids {
+                format!("token_id:{id}")
             } else {
-                options.top
+                match std::str::from_utf8(&bytes) {
+                    Ok(s) => s.to_owned(),
+                    Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
+                }
             };
-            value["top_logprobs"] = Value::Array(
-                entry
-                    .top
-                    .iter()
-                    .take(top)
-                    .map(|&(id, lp)| token_json(id, lp))
-                    .collect::<Result<_>>()?,
-            );
-            Ok(value)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(json!({"content": content}))
+            let logprob_val =
+                serde_json::Number::from_f64(f64::from(logprob)).map_or(Value::Null, Value::Number);
+            let bytes_val =
+                Value::Array(bytes.into_iter().map(|b| Value::Number(b.into())).collect());
+            let mut map = serde_json::Map::with_capacity(3 + extra_cap);
+            map.insert("token".into(), Value::String(token));
+            map.insert("logprob".into(), logprob_val);
+            map.insert("bytes".into(), bytes_val);
+            Ok(map)
+        };
+    let mut content = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let mut map = build_token_map(entry.token, entry.logprob, 1)?;
+        let top = if options.selection {
+            entry.top.len()
+        } else {
+            options.top.min(entry.top.len())
+        };
+        let mut top_list = Vec::with_capacity(top);
+        for &(id, lp) in entry.top.iter().take(top) {
+            top_list.push(Value::Object(build_token_map(id, lp, 0)?));
+        }
+        map.insert("top_logprobs".into(), Value::Array(top_list));
+        content.push(Value::Object(map));
+    }
+    let mut root = serde_json::Map::with_capacity(1);
+    root.insert("content".into(), Value::Array(content));
+    Ok(Value::Object(root))
 }
 
-/// The request contract after PR the honesty rules: a supported package
-/// honours `logprobs`/`top_logprobs` within its bounds; anything a package
-/// cannot serve is a 400 with a named code, never a silent `null`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogprobPlan {
     /// Alternatives per entry in the response: the request's `top_logprobs`.
@@ -561,8 +825,7 @@ pub struct LogprobPlan {
 
 /// Why a logprob request is refused. Messages follow the reference
 /// (`helios/src/server/protocol/decode.rs`, `helios/src/server/request.rs`) so
-/// clients see the same text from either runtime; the codes are ember's
-/// .
+/// clients see the same text from either runtime; the codes are ember's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogprobRejection {
     /// `top_logprobs` was set without `logprobs: true`.
@@ -1589,5 +1852,72 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("outside the package vocabulary"), "{error}");
+    }
+
+    #[test]
+    fn chat_content_wire_matches_chat_content_bytes_and_errors() {
+        let vocab: std::collections::HashMap<u32, Vec<u8>> = [
+            (1u32, b"hello".to_vec()),
+            (2u32, b" \"world\"\n".to_vec()),
+            (3u32, vec![0xff, 0xfe, b'a']),
+            (4u32, "αβγ".as_bytes().to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        let entries = vec![
+            TokenLogprob {
+                token: 1,
+                logprob: -0.1f32,
+                top: vec![(1, -0.1), (2, -0.5), (3, f32::NAN), (4, -0.0)],
+            },
+            TokenLogprob {
+                token: 3,
+                logprob: f32::INFINITY,
+                top: vec![(4, f32::NEG_INFINITY), (2, -1.25)],
+            },
+        ];
+        for token_ids in [false, true] {
+            for selection in [false, true] {
+                for top in [0usize, 2, 20] {
+                    let opts = ResponseOptions {
+                        top,
+                        token_ids,
+                        selection,
+                    };
+                    let dom =
+                        chat_content(&entries, opts, &|id| vocab.get(&id).cloned()).expect("dom");
+                    let wire =
+                        chat_content_wire(&entries, opts, |id| vocab.get(&id).map(Vec::as_slice))
+                            .expect("wire");
+                    assert_eq!(
+                        serde_json::to_string(&wire).expect("serialize wire"),
+                        dom.to_string(),
+                        "mismatch for {opts:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            serde_json::to_string(&ChatContentWire::empty(|_: u32| None)).expect("empty"),
+            r#"{"content":[]}"#
+        );
+        let bad = vec![TokenLogprob {
+            token: 1,
+            logprob: -0.1,
+            top: vec![(999, -0.2)],
+        }];
+        let opts = ResponseOptions {
+            top: 1,
+            token_ids: false,
+            selection: false,
+        };
+        let err_dom = chat_content(&bad, opts, &|id| vocab.get(&id).cloned())
+            .unwrap_err()
+            .to_string();
+        let err_wire = chat_content_wire(&bad, opts, |id| vocab.get(&id).map(Vec::as_slice))
+            .err()
+            .expect("missing token must error")
+            .to_string();
+        assert_eq!(err_wire, err_dom);
     }
 }

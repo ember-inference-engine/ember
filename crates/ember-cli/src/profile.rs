@@ -185,25 +185,177 @@ impl Profile {
     }
 }
 
-/// One decode step, split into the phases a step actually pays: the host plan
-/// (frame derivation), staging (address resolution + `cuMemcpyHtoD`), the graph
-/// lookup/build, the gated launch, the stream drain, and the readback.
+/// One committed round's end, in the ledger's terms.
+///
+/// This is a profile-only type: the core commit stores the compact
+/// [`ember_core::mtp::CommitCause`] and the raw frame count, and the full row
+/// is assembled here only while `EMBER_PROFILE_STEPS` is on. `Retirement` and
+/// `Disconnect` are serving observations; `Grammar` is a grammar completion,
+/// while the request parser's later `tool_calls` decision is a separate
+/// `ledger_end` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundEnd {
+    Continuing,
+    Eos,
+    StopString,
+    Grammar,
+    Budget,
+    Context,
+    Device,
+    Retirement,
+    Disconnect,
+}
+
+/// One committed round's exact ledger row, before the serving layer adds the
+/// lane's slot.
+///
+/// `emitted` is what the host released to the lane after clipping (the yield
+/// denominator), never a socket acknowledgement; `device_emitted` is the raw
+/// completion record's count. `p` is the signed graph's packed capacity and
+/// `legal` is the largest draft count legal for this lane's planned length
+/// (`min(graph.drafts, planned - 1)`); an observed `offered` below `legal` is
+/// a short offer, not a rejection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RoundLedger {
+    /// The request generation this committed round belonged to. A slot is
+    /// reused across requests, so a row is never keyed by slot alone.
+    pub generation: i64,
+    /// The completion record's submission sequence, the lane sidecar's
+    /// `last_sequence` after this commit. Together with `generation` and
+    /// `slot` it identifies the actual committed round.
+    pub sequence: i64,
+    /// The signed graph's aggregate packed target-row capacity (`P`).
+    pub p: usize,
+    /// The largest draft count legal for this lane's planned length.
+    pub legal: usize,
+    /// Drafts the completion record offered.
+    pub offered: usize,
+    /// Drafts in the contiguous accepted prefix, before clipping.
+    pub accepted: usize,
+    /// Tokens the host released to the lane this round, after clipping.
+    pub emitted: usize,
+    /// The raw completion record's emitted count, before host clipping.
+    pub device_emitted: usize,
+    /// Output budget left after this round (`max_tokens - generated`).
+    pub remaining_output: usize,
+    /// Backed context tokens left after this round.
+    pub remaining_context: usize,
+    /// The observed end at this commit.
+    pub end: RoundEnd,
+}
+
+/// One committed speculative round's per-lane ledger row.
+///
+/// The full row is built from the plan/length, the committed [`Publish`] and
+/// the committed sidecar only inside the profile gate; serializing it is one
+/// flat JSON object under the step record's `ledger` array.
+///
+/// [`Publish`]: ember_core::mtp::Publish
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RoundLedgerRow {
+    /// The physical request slot the completion row belonged to.
+    pub slot: i64,
+    #[serde(flatten)]
+    pub round: RoundLedger,
+}
+
+impl RoundLedgerRow {
+    pub fn new(slot: i64, round: RoundLedger) -> Self {
+        Self { slot, round }
+    }
+}
+
+/// One decode step or speculative round, split into the phases it actually
+/// pays: the host plan (graph selection and frame derivation), staging (the
+/// arm-specific work described on `stage_us`), the graph lookup/build, the
+/// gated launch, the stream drain, and the readback.
 ///
 /// Written as one JSON object per line by [`StepLog`]; `total_us` is the sum of
 /// the measured phases, not a wall clock around them, so the split adds up.
+/// The world plan board (`board_us` to the last rank's arrival, `board_wake_us`
+/// after it) and the stop fence (`fence_waits`, `fence_sleep_us`) are recorded
+/// beside the phases and are **not** in `total_us`. `gate_us` is different: a
+/// speculative launch pays the gate wait inside `launch_us`, so on that arm it
+/// is also part of `total_us` once; the dense arm has no world gate and records
+/// zero. `upload_us` is a sub-span of `stage_us` (the H2D enqueue part), so it
+/// is reported beside the phases but is not added again.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct StepRec {
     pub step: u64,
     pub lanes: usize,
     pub plan_us: u64,
+    /// The staging pass. The two speculative arms stage different work: the
+    /// grouped/wide round measures the PLE fetch, frame build and async H2D
+    /// enqueues up to the lookup (the build is subtracted into `build_us`),
+    /// while the staged one-lane round measures only the contract frame build,
+    /// before the lookup. The dense step records its own staging span.
     pub stage_us: u64,
+    /// The H2D enqueue span inside `stage_us`: the frame writes' copies (from
+    /// the pinned arena when the arm has one). It is part of `stage_us`, so
+    /// [`StepRec::close`] does not add it again; zero where the arm stages
+    /// nothing or did not measure a split.
+    pub upload_us: u64,
+    /// The graph lookup/build, timed separately from `stage_us`.
     pub build_us: u64,
     pub launch_us: u64,
     pub sync_us: u64,
     pub read_us: u64,
     /// The per-lane commit and publication tail.
     pub commit_us: u64,
+    /// Host time the launch waited at the world launch gate for its peers. The
+    /// speculative launch measures it inside `launch_us`; the dense step has no
+    /// world gate and records zero, as does a speculative launch that did not
+    /// arm its event pair.
+    pub gate_us: u64,
+    /// The world plan-board rendezvous that decided this round's shape:
+    /// submission to the last rank's arrival. Zero without a board.
+    pub board_us: u64,
+    /// That arrival to this rank's wake: the condvar hand-off, not the wait.
+    pub board_wake_us: u64,
+    /// The boundary `submit_step_plan` wall before this speculative round:
+    /// the report and rendezvous of a fresh board, or the install of a
+    /// window-agreed plan. Zero when the step log was off at the boundary, and
+    /// on dense and queued records. Not in `total_us`.
+    pub boundary_plan_us: u64,
+    /// The device-window board wall that agreed this round's plan; zero when
+    /// the boundary board decided it. When nonzero, `board_us`/`board_wake_us`
+    /// are that window board's. Not in `total_us`.
+    pub window_plan_us: u64,
+    /// The device-window build wall of the host frame this round launched;
+    /// zero when the boundary built it. The boundary skips that build when it
+    /// is nonzero. Not in `total_us` or `stage_us`.
+    pub window_stage_us: u64,
+    /// `wait_until_stop` fence polls taken during the round, and the host time
+    /// their sleep back-off accumulated. Zero is the steady answer.
+    pub fence_waits: u64,
+    pub fence_sleep_us: u64,
+    /// Device microseconds from the round graph's `end` event to a `wake` event
+    /// the host records on the stream it just drained, right after the
+    /// completion wait returned. It is the host's reaction lag on the device
+    /// clock: the wait mechanism's overshoot plus any host work between the
+    /// launch and the wait that outlasted the graph, plus — when a successor is
+    /// queued — the completion-table copy the wait is ordered behind. `None`
+    /// when the round's event pair was not armed or not recorded (`events_ok`
+    /// false) or the probe could not be read. Not part of `total_us`.
+    pub wake_us: Option<u64>,
+    /// Tokens this round committed across its lanes.
+    pub tokens: usize,
+    /// One exact row per committed speculative lane. Empty on dense, prefill
+    /// and non-speculative records; the step writer then emits no `ledger`
+    /// key, so those records carry no second copy of their round facts.
+    pub ledger: Vec<RoundLedgerRow>,
+    /// Why the one-lane width controller chose this round's graph
+    /// (`incumbent`, `recensor`, `start-wide`, ...); `null` when it did not
+    /// choose it (a cohort round, a pinned rung, the dense arm).
+    pub width_reason: Option<&'static str>,
     pub total_us: u64,
+    /// The round account (`acct_*` keys): the host wall from the previous
+    /// round's sync return to this round's, partitioned into named spans
+    /// that sum to `acct_wall_us` (`serve/round_account.rs`). `None` on
+    /// records that are not a speculative round's.
+    #[serde(skip)]
+    pub account: Option<crate::serve::round_account::RoundAccount>,
 }
 
 impl StepRec {
@@ -229,6 +381,8 @@ pub struct StepLog {
     file: std::fs::File,
     rank: usize,
     steps: u64,
+    /// The round account's partition clock; it exists only with the timeline.
+    pub(crate) clock: crate::serve::round_account::RoundClock,
 }
 
 impl StepLog {
@@ -255,39 +409,75 @@ impl StepLog {
             file,
             rank,
             steps: 0,
+            clock: crate::serve::round_account::RoundClock::default(),
         })
     }
 
     /// Append one step to the timeline. Observation only; a write error drops
     /// the line rather than failing the step it was measuring.
     pub fn record(&mut self, rec: &StepRec) {
-        use std::io::Write;
-        // Four in-process ranks share one timeline file; one lock keeps every
-        // line whole (a torn line is not a timeline).
-        static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         self.steps += 1;
-        let line = serde_json::json!({
+        let mut line = serde_json::json!({
             "profile": "step",
             "rank": self.rank,
             "step": self.steps,
             "lanes": rec.lanes,
             "plan_us": rec.plan_us,
             "stage_us": rec.stage_us,
+            "upload_us": rec.upload_us,
             "build_us": rec.build_us,
             "launch_us": rec.launch_us,
             "sync_us": rec.sync_us,
             "read_us": rec.read_us,
             "commit_us": rec.commit_us,
             "total_us": rec.total_us,
+            "gate_us": rec.gate_us,
+            "board_us": rec.board_us,
+            "board_wake_us": rec.board_wake_us,
+            "boundary_plan_us": rec.boundary_plan_us,
+            "window_plan_us": rec.window_plan_us,
+            "window_stage_us": rec.window_stage_us,
+            "wake_us": rec.wake_us,
+            "fence_waits": rec.fence_waits,
+            "fence_sleep_us": rec.fence_sleep_us,
+            "tokens": rec.tokens,
+            "width_reason": rec.width_reason,
         });
-        // One `write_all` per line: `writeln!` formats through `write_fmt`,
-        // which may issue several writes, so four rank threads sharing the
-        // file could splice two lines into one unparseable record.
-        let mut text = line.to_string();
-        text.push('\n');
-        if let Ok(_guard) = WRITE.lock() {
-            let _ = self.file.write_all(text.as_bytes());
+        if let Some(map) = line.as_object_mut() {
+            if !rec.ledger.is_empty() {
+                // One row per committed speculative lane. A dense or prefill
+                // record keeps no empty array: absence is the honest answer.
+                map.insert(
+                    "ledger".to_string(),
+                    serde_json::to_value(&rec.ledger).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            if let Some(account) = rec.account.as_ref() {
+                account.write_json(map);
+            }
         }
+        self.write_line(&line);
+    }
+
+    /// Attach a serving-layer observation (tool finish, retirement or
+    /// disconnect) to the last real commit. It is not another round.
+    pub fn record_ledger_end(
+        &mut self,
+        slot: i64,
+        generation: i64,
+        sequence: i64,
+        end: &'static str,
+        reason: Option<&'static str>,
+    ) {
+        self.write_line(&serde_json::json!({
+            "profile": "ledger_end",
+            "rank": self.rank,
+            "slot": slot,
+            "generation": generation,
+            "sequence": sequence,
+            "end": end,
+            "reason": reason,
+        }));
     }
 }
 
@@ -310,6 +500,24 @@ pub struct PrefillRec<'a> {
 }
 
 impl StepLog {
+    /// Raw completion ladder: one record per rank after a successful prefill
+    /// fence, before reading the result or publishing a token. Unlike the
+    /// continuous path it does not time frame writes and copies separately.
+    pub fn record_contract_prefill(
+        &mut self,
+        graph: &str,
+        start: usize,
+        end: usize,
+        total_us: u64,
+        exec_us: u64,
+    ) {
+        self.write_line(&serde_json::json!({
+            "profile": "prefill", "rank": self.rank, "graph": graph,
+            "prompt_start": start, "prompt_end": end,
+            "total_us": total_us, "exec_us": exec_us,
+        }));
+    }
+
     /// Append one prefill launch to the timeline.
     pub fn record_prefill(&mut self, rec: &PrefillRec<'_>) {
         self.write_line(&serde_json::json!({
@@ -329,6 +537,8 @@ impl StepLog {
 
     fn write_line(&mut self, line: &serde_json::Value) {
         use std::io::Write;
+        // All record types and in-process ranks share this file. Serialize
+        // complete lines under the same lock, including late ledger events.
         static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let mut text = line.to_string();
         text.push('\n');
@@ -348,16 +558,32 @@ mod step_tests {
             lanes,
             plan_us: 1,
             stage_us: 2,
+            upload_us: 9,
             build_us: 3,
             launch_us: 4,
             sync_us: 5,
             read_us: 6,
             commit_us: 4,
+            gate_us: 100,
+            board_us: 200,
+            board_wake_us: 10,
+            boundary_plan_us: 40,
+            window_plan_us: 50,
+            window_stage_us: 30,
+            wake_us: Some(12),
+            fence_waits: 2,
+            fence_sleep_us: 30,
+            tokens: 3,
+            ledger: Vec::new(),
+            width_reason: Some("recensor"),
             total_us: 0,
+            account: None,
         }
         .close()
     }
 
+    /// The waits are reported beside the phase split, never folded into it:
+    /// a gate wait and a board wake are not host work this round performed.
     #[test]
     fn the_total_is_the_sum_of_the_measured_phases() {
         let rec = rec(3);
@@ -376,7 +602,9 @@ mod step_tests {
         ));
         let mut log = StepLog::open(&path, 2).expect("timeline file");
         log.record(&rec(1));
-        log.record(&rec(4));
+        let mut unprobed = rec(4);
+        unprobed.wake_us = None;
+        log.record(&unprobed);
         let text = std::fs::read_to_string(&path).expect("timeline read");
         let _ = std::fs::remove_file(&path);
         let lines: Vec<&str> = text.lines().collect();
@@ -386,9 +614,103 @@ mod step_tests {
         assert_eq!(first["rank"], 2);
         assert_eq!(first["lanes"], 1);
         assert_eq!(first["total_us"], 25);
+        assert_eq!(
+            first["upload_us"], 9,
+            "the H2D sub-span is reported beside stage_us, not added to total_us"
+        );
+        assert_eq!(first["gate_us"], 100);
+        assert_eq!(first["board_us"], 200);
+        assert_eq!(first["board_wake_us"], 10);
+        assert_eq!(first["boundary_plan_us"], 40);
+        assert_eq!(first["window_plan_us"], 50);
+        assert_eq!(first["window_stage_us"], 30);
+        assert_eq!(first["wake_us"], 12);
+        assert_eq!(first["fence_waits"], 2);
+        assert_eq!(first["fence_sleep_us"], 30);
+        assert_eq!(first["tokens"], 3);
         let second: serde_json::Value = serde_json::from_str(lines[1]).expect("JSON line");
         assert_eq!(second["lanes"], 4);
         assert_eq!(second["step"], 2, "the log numbers its own steps");
+        assert!(
+            second
+                .get("wake_us")
+                .is_some_and(serde_json::Value::is_null),
+            "an unmeasured wake still carries the key as null"
+        );
+    }
+
+    /// The ledger is one flat, content-free row per committed speculative
+    /// lane; a step without one carries no `ledger` key rather than an empty
+    /// second copy of its round facts.
+    #[test]
+    fn the_ledger_is_one_content_free_row_per_committed_round() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-profile-ledger-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut log = StepLog::open(&path, 1).expect("timeline file");
+        let mut with_ledger = rec(1);
+        with_ledger.ledger = vec![RoundLedgerRow::new(
+            3,
+            RoundLedger {
+                generation: 7,
+                sequence: 41,
+                p: 4,
+                legal: 3,
+                offered: 2,
+                accepted: 1,
+                emitted: 2,
+                device_emitted: 3,
+                remaining_output: 37,
+                remaining_context: 401,
+                end: RoundEnd::Eos,
+            },
+        )];
+        log.record(&with_ledger);
+        log.record(&rec(1));
+        log.record_ledger_end(3, 7, 41, "disconnect", Some("client_gone"));
+        let text = std::fs::read_to_string(&path).expect("timeline read");
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        let first: serde_json::Value = serde_json::from_str(lines[0]).expect("JSON line");
+        let row = &first["ledger"][0];
+        assert_eq!(row["slot"], 3);
+        assert_eq!(row["p"], 4);
+        assert_eq!(row["legal"], 3);
+        assert_eq!(row["offered"], 2);
+        assert_eq!(row["accepted"], 1);
+        assert_eq!(row["emitted"], 2);
+        assert_eq!(row["device_emitted"], 3);
+        assert_eq!(row["remaining_output"], 37);
+        assert_eq!(row["remaining_context"], 401);
+        assert_eq!(row["end"], "eos");
+        for content in ["vector", "published", "text", "token_ids"] {
+            assert!(
+                row.get(content).is_none(),
+                "the ledger must not carry token content: {content}"
+            );
+        }
+        let second: serde_json::Value = serde_json::from_str(lines[1]).expect("JSON line");
+        assert!(
+            second.get("ledger").is_none(),
+            "a step with no committed speculative lane carries no ledger key"
+        );
+        let end: serde_json::Value = serde_json::from_str(lines[2]).expect("JSON line");
+        assert_eq!(end["profile"], "ledger_end");
+        assert_eq!(end["slot"], 3);
+        assert_eq!(end["generation"], 7);
+        assert_eq!(end["sequence"], 41);
+        assert_eq!(end["end"], "disconnect");
+        assert_eq!(end["reason"], "client_gone");
+        assert!(
+            end.get("p").is_none() && end.get("emitted").is_none(),
+            "an end event invents no round facts"
+        );
     }
 }
 

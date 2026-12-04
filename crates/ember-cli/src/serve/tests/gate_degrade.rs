@@ -1,30 +1,10 @@
-//! GATE DEGRADE: a planning disagreement between ranks must not kill the world.
-//!
-//! Mask-on speculation can have every rank holding the same live lanes and the
-//! same dense inputs while one rank intends a different exact plan. That used
-//! to abort the raw launch gate (`rank 2 arrived at wave 47 entry 3252
-//! packed-speculative2x8… while the barrier already holds … speculative8x1`).
-//! The world now unanimously runs the one all-dense decision, counts exactly
-//! one degradation and keeps serving.
-//!
-//! Each cell drives four real [`Serving::decode_step_ready`] ranks over one
-//! [`crate::rank_group::RankWorld`], at 2/4/8/16/32 live lanes and at the first
-//! boundary, mid-request (one committed speculative round) and a join (the
-//! production fallback board). Rank 2's installed exact decision is replaced
-//! with a dense intent over the same lanes. A control arm runs dense on
-//! every rank, with dense starting positions derived independently from
-//! each lane's committed token prefix (never `demote_dense_wave`).
-//!
-//! Every cell asserts the degraded run's exact non-empty tokens and dense step
-//! positions equal the control's, the launched graphs are the dense cover, the
-//! sidecars are gone, rank 0's `ember_gate_degraded_total` moved exactly once,
-//! and the next step plan and decode still run (counter unchanged).
+use super::world_boundary::staged_successor_for;
 use super::*;
 use crate::mtp_serve::{RoundKind, ROUND_COST_MIN_SAMPLES};
 use crate::serve::sim4::{arm_decode_divergence, with_hooks, Hooks};
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,22 +34,26 @@ impl Boundary {
 /// A mask-on catalogue with the world's own valid plans: a width-one
 /// continuation and a packed verification shape for `lanes` rows.
 fn matrix_catalog(lanes: usize) -> crate::mtp_serve::SpeculativeCatalog {
+    catalog_of(&[
+        format!("speculative{lanes}x1"),
+        format!("packed-speculative{lanes}x8-drafts7-tokens{}", lanes * 8),
+    ])
+}
+
+pub(super) fn catalog_of(names: &[String]) -> crate::mtp_serve::SpeculativeCatalog {
     use crate::mtp_serve::NamedSpecGraph;
     let mut catalog = mtp_seam_catalog();
     let template = catalog.graphs[0].clone();
-    catalog.graphs = [
-        format!("speculative{lanes}x1"),
-        format!("packed-speculative{lanes}x8-drafts7-tokens{}", lanes * 8),
-    ]
-    .into_iter()
-    .map(|name| NamedSpecGraph {
-        graph: ember_core::mtp::SpecGraph::from_name(&name)
-            .unwrap_or_else(|| panic!("{name} is a valid speculative shape")),
-        device_prefix: name.starts_with("packed-"),
-        name,
-        ..template.clone()
-    })
-    .collect();
+    catalog.graphs = names
+        .iter()
+        .map(|name| NamedSpecGraph {
+            graph: ember_core::mtp::SpecGraph::from_name(name)
+                .unwrap_or_else(|| panic!("{name} is a valid speculative shape")),
+            device_prefix: name.starts_with("packed-"),
+            name: name.clone(),
+            ..template.clone()
+        })
+        .collect();
     catalog
 }
 
@@ -91,20 +75,28 @@ fn matrix_contracts() -> crate::contract_stage::PackageContracts {
 }
 
 fn matrix_serving(rank: usize, lanes: usize, world: &Arc<crate::rank_group::RankWorld>) -> Serving {
+    world_serving(rank, matrix_catalog(lanes), lanes * 8, world)
+}
+
+pub(super) fn world_serving(
+    rank: usize,
+    catalog: crate::mtp_serve::SpeculativeCatalog,
+    max_verification_tokens: usize,
+    world: &Arc<crate::rank_group::RankWorld>,
+) -> Serving {
     let mut serving = replay_serving(false, &[], false);
     serving.contracts = matrix_contracts();
-    let catalog = matrix_catalog(lanes);
     serving.mtp = true;
     serving.mtp_catalog = Some(catalog.clone());
     serving.mtp_policy = crate::mtp_serve::VerificationPolicy {
         adaptive: true,
         alpha: 0.6,
-        max_verification_tokens: lanes * 8,
+        max_verification_tokens,
         ..mtp_seam_policy(&catalog)
     };
     serving.mtp_costs.cohort_mask_limit = usize::MAX;
-    let mut costs = crate::mtp_serve::RoundCosts::new();
-    for named in &catalog.graphs {
+    let mut costs = crate::mtp_serve::RoundCosts::new().with_ttl(Duration::MAX);
+    for named in catalog.graphs() {
         let micros = if named.graph.width == 1 {
             1_000_000
         } else {
@@ -128,7 +120,7 @@ fn matrix_serving(rank: usize, lanes: usize, world: &Arc<crate::rank_group::Rank
 
 /// One lane at the boundary. `committed` carries one finished speculative
 /// round, whose committed prefix is the mid-request starting position.
-fn matrix_lane(slot: usize, committed: bool) -> Live {
+pub(super) fn matrix_lane(slot: usize, committed: bool) -> Live {
     let rounds: &[(Vec<u32>, usize, u32)] = if committed {
         &[(vec![10, 11], 2, 12)]
     } else {
@@ -176,8 +168,30 @@ struct RankRun {
     staging_stream_waits: u32,
 }
 
+pub(super) type LaunchLog = Arc<Mutex<Vec<(u64, u64, String)>>>;
+
+pub(super) fn rank_hooks(
+    world: &Arc<crate::rank_group::RankWorld>,
+    rank: usize,
+    log: &LaunchLog,
+) -> Hooks {
+    Hooks {
+        world: Arc::clone(world),
+        rank,
+        ordinal: 0,
+        launches: Arc::clone(log),
+        prefill_delay: Duration::ZERO,
+        decode_delay: Arc::new(|_| Duration::ZERO),
+        refuse_next_state: std::cell::Cell::new(false),
+        perturbation: None,
+        perturb_calls: std::cell::Cell::new(0),
+        perturb_fired: Arc::new(AtomicBool::new(false)),
+    }
+}
+
 fn run_rank(
     world: Arc<crate::rank_group::RankWorld>,
+    ready: &Barrier,
     rank: usize,
     lanes: usize,
     boundary: Boundary,
@@ -185,18 +199,7 @@ fn run_rank(
     staged: bool,
 ) -> RankRun {
     let log = Arc::new(Mutex::new(Vec::new()));
-    let hooks = Hooks {
-        world: Arc::clone(&world),
-        rank,
-        ordinal: 0,
-        launches: Arc::clone(&log),
-        prefill_delay: Duration::ZERO,
-        decode_delay: Arc::new(|_| Duration::ZERO),
-        refuse_next_state: std::cell::Cell::new(false),
-        perturbation: None,
-        perturb_calls: std::cell::Cell::new(0),
-        perturb_fired: Arc::new(AtomicBool::new(false)),
-    };
+    let hooks = rank_hooks(&world, rank, &log);
     with_hooks(hooks, || {
         let mut serving = matrix_serving(rank, lanes, &world);
         let mut lives: Vec<Live> = (0..lanes)
@@ -209,6 +212,8 @@ fn run_rank(
         }
         let joiners = boundary.joiners(lanes);
         let split = lanes - joiners;
+        // The board times peer arrival, not construction of another rank's lanes.
+        ready.wait();
         let plan = serving
             .submit_step_plan(
                 &lives[..split],
@@ -304,11 +309,13 @@ fn run_four(lanes: usize, boundary: Boundary, control: bool, staged: bool) -> Ve
     let world =
         crate::rank_group::RankWorld::with_gate_timeout(vec![0, 1, 2, 3], Duration::from_secs(10))
             .expect("a four-rank decode matrix world");
+    let ready = Barrier::new(4);
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..4)
             .map(|rank| {
                 let world = Arc::clone(&world);
-                scope.spawn(move || run_rank(world, rank, lanes, boundary, control, staged))
+                let ready = &ready;
+                scope.spawn(move || run_rank(world, ready, rank, lanes, boundary, control, staged))
             })
             .collect();
         handles
@@ -438,48 +445,241 @@ fn a_degraded_boundary_fences_the_unlaunched_successor() {
     check_cell(Boundary::First, 8, true);
 }
 
-/// The successor a round staged for its lane, with the exact slot and request
-/// generation the production stager records.
-fn staged_successor_for(
-    lane: &Live,
-    catalog: &crate::mtp_serve::SpeculativeCatalog,
-) -> crate::serve::StagedSpecRound {
-    let named = catalog
-        .graphs()
-        .iter()
-        .find(|named| named.graph.width > 1)
-        .expect("the catalogue declares a wide speculative graph")
-        .clone();
-    let width = named.graph.width;
-    let sidecar = lane
-        .mtp
-        .as_ref()
-        .expect("the staged lane carries a sidecar");
-    crate::serve::StagedSpecRound {
-        plan: crate::mtp_serve::RoundPlan {
-            named: named.clone(),
-            lengths: vec![Some(width)],
-            submitted: vec![0],
-            total_rows: width,
-        },
-        graph: named.name.clone(),
-        sequence: 3,
-        frame: 0,
-        lengths: vec![Some(width)],
-        slots: vec![usize::try_from(lane.slot).expect("the lane has a physical slot")],
-        generations: vec![sidecar.lane.generation],
-        exec: 0,
-        staged: None,
-        zeros: Vec::new(),
-        engram: None,
-        ticket: None,
-        upload_event: None,
-        stage_began: std::time::Instant::now(),
-        launched_at: std::time::Instant::now(),
-        plan_us: 0,
-        stage_us: 0,
-        builds_before: 0,
-        queued: false,
-        launch_us: 0,
+/// What one rank saw at the split boundary of
+/// [`a_pipelining_split_on_a_package_without_dense_graphs_keeps_the_lane`].
+#[derive(Debug)]
+struct SplitRun {
+    paired: Vec<String>,
+    finished: Vec<String>,
+    survivor_out: (usize, usize),
+    sidecar: bool,
+    graphs: Vec<String>,
+    degraded: u64,
+    by_reason: [u64; 4],
+    /// The surviving lane's request-record stamp.
+    stamp: (u32, Option<crate::rank_group::DegradeReason>),
+}
+
+fn run_split_rank(world: Arc<crate::rank_group::RankWorld>, rank: usize) -> SplitRun {
+    let log: LaunchLog = Arc::new(Mutex::new(Vec::new()));
+    with_hooks(rank_hooks(&world, rank, &log), || {
+        let catalog = catalog_of(&[
+            "speculative2x1".to_string(),
+            "packed-speculative1x8-drafts7-tokens8".to_string(),
+            "packed-speculative2x8-drafts7-tokens16".to_string(),
+        ]);
+        let mut serving = world_serving(rank, catalog, 16, &world);
+        serving.contracts.model.graphs.clear();
+        serving.dense_decode = false;
+        // Two lanes share the wave (`lanes_at_admission 2`). The one at slot 0
+        // finishes (server.log 6303-6306), and the survivor at slot 1 is a
+        // lone speculative lane at the next boundary.
+        let mut lives = vec![matrix_lane(0, true), matrix_lane(1, true)];
+        serving
+            .submit_step_plan(&lives, &[], 1, false, &BTreeSet::new())
+            .expect("the two-lane plan decides");
+        let done = serving
+            .decode_step_ready(&mut lives, 1)
+            .expect("the two-lane boundary runs");
+        assert!(done.is_empty(), "rank {rank}: {} lane(s) ended", done.len());
+        let paired = dense_graphs(&log);
+        lives.remove(0);
+        log.lock().expect("launch log").clear();
+        let before = lives[0].out.len();
+        serving
+            .submit_step_plan(&lives, &[], 2, false, &BTreeSet::new())
+            .expect("the boundary plan decides");
+        // Pipelining is decided from rank-local facts. Ranks 0 and 1 vote the
+        // pipelined round, ranks 2 and 3 the serial one (line 6307).
+        crate::serve::sim4::arm_pipeline_intent(rank < 2);
+        let done = serving
+            .decode_step_ready(&mut lives, 2)
+            .expect("the degraded boundary runs");
+        SplitRun {
+            paired,
+            finished: done
+                .iter()
+                .map(|lane| {
+                    lane.failure
+                        .as_ref()
+                        .map_or_else(|| "finished".to_string(), |error| format!("{error:#}"))
+                })
+                .collect(),
+            survivor_out: (before, lives.first().map_or(0, |lane| lane.out.len())),
+            sidecar: lives.first().is_some_and(|lane| lane.mtp.is_some()),
+            graphs: dense_graphs(&log),
+            degraded: serving.metrics.gate_degraded_total,
+            by_reason: serving.metrics.gate_degraded_by_reason,
+            stamp: lives.first().map_or((0, None), |lane| {
+                (
+                    lane.per_request.gate_degrades,
+                    lane.per_request.gate_degrade_reason,
+                )
+            }),
+        }
+    })
+}
+
+#[test]
+fn a_pipelining_split_on_a_package_without_dense_graphs_keeps_the_lane() {
+    let world =
+        crate::rank_group::RankWorld::with_gate_timeout(vec![0, 1, 2, 3], Duration::from_secs(10))
+            .expect("a four-rank world");
+    let runs: Vec<SplitRun> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|rank| {
+                let world = Arc::clone(&world);
+                scope.spawn(move || run_split_rank(world, rank))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a split rank"))
+            .collect()
+    });
+    assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
+    for (rank, run) in runs.iter().enumerate() {
+        assert_eq!(
+            run.paired,
+            ["packed-speculative2x8-drafts7-tokens16"],
+            "rank {rank} did not run the two-lane round: {run:?}"
+        );
+        assert!(
+            run.finished.is_empty(),
+            "rank {rank} ended the lane: {run:?}"
+        );
+        assert_eq!(
+            run.survivor_out.1,
+            run.survivor_out.0 + 1,
+            "rank {rank} did not step the lane: {run:?}"
+        );
+        assert!(run.sidecar, "rank {rank} dropped the sidecar: {run:?}");
+        assert_eq!(
+            run.graphs,
+            ["speculative2x1"],
+            "rank {rank} did not run the width-one cover: {run:?}"
+        );
+        assert_eq!(run.degraded, u64::from(rank == 0), "rank {rank}: {run:?}");
+        // Counted by reason on the leader; every rank stamps the lane.
+        let expected = if rank == 0 { [1, 0, 0, 0] } else { [0; 4] };
+        assert_eq!(run.by_reason, expected, "rank {rank}: {run:?}");
+        assert_eq!(
+            run.stamp,
+            (1, Some(crate::rank_group::DegradeReason::PipelineSplit)),
+            "rank {rank}: {run:?}"
+        );
+    }
+}
+
+/// What one rank decided at the boundary of
+/// [`a_join_sampled_on_one_rank_does_not_split_the_pipelining_vote`].
+#[derive(Debug, PartialEq)]
+struct JoinRun {
+    world_join_pending: bool,
+    refusal: Option<QueueRefusal>,
+}
+
+fn run_join_sample_rank(
+    world: &Arc<crate::rank_group::RankWorld>,
+    admission: &crate::continuous::WorldAdmission,
+    ready: &std::sync::Barrier,
+    rank: usize,
+) -> JoinRun {
+    let catalog = catalog_of(&["packed-speculative1x8-drafts7-tokens8".to_string()]);
+    let mut serving = world_serving(rank, catalog, 8, world);
+    // One slot, held by the lone lane: a join waits at the boundary.
+    serving.max_batch = 1;
+    let mut lives = vec![matrix_lane(0, true)];
+    admission.enter_wave(rank, 1).expect("rank enters");
+    admission.set_live(rank, 1);
+    ready.wait();
+    // The front announces (or not) between the two barriers.
+    ready.wait();
+    serving.admission_join_active = rank == 2;
+    let mut held = std::collections::VecDeque::new();
+    let mut joining = Vec::new();
+    let mut deferred = DeferredWave::default();
+    let ctx = WaveAdmissionContext {
+        admission,
+        rank,
+        wave: 2,
+    };
+    let mut step = 0u64;
+    let mut admitted_here = 0usize;
+    let mut oldest_admitted = None;
+    let mut first_error = None;
+    serving
+        .continuous_boundary(
+            &mut held,
+            &mut lives,
+            &mut joining,
+            &mut deferred,
+            &ctx,
+            &mut step,
+            &mut admitted_here,
+            &mut oldest_admitted,
+            &mut first_error,
+        )
+        .unwrap_or_else(|error| panic!("rank {rank}: {error:#}"));
+    assert!(first_error.is_none(), "rank {rank}: {first_error:#?}");
+    assert_eq!(admitted_here, 0, "rank {rank}: no slot for the join");
+    // The refusal production votes: past the CPU replay's own refusal.
+    crate::serve::sim4::set_replay_votes_pipeline(true);
+    let refusal = serving.spec_pipeline_refusal(&lives);
+    crate::serve::sim4::set_replay_votes_pipeline(false);
+    JoinRun {
+        world_join_pending: serving.world_join_pending,
+        refusal,
+    }
+}
+
+#[test]
+fn a_join_sampled_on_one_rank_does_not_split_the_pipelining_vote() {
+    const RANKS: usize = 4;
+    for announced in [true, false] {
+        let world = crate::rank_group::RankWorld::with_gate_timeout(
+            (0..RANKS as i32).collect(),
+            Duration::from_secs(10),
+        )
+        .expect("a four-rank world");
+        let admission =
+            crate::continuous::WorldAdmission::with_timeout(RANKS, Duration::from_secs(10));
+        admission
+            .announce_initial(1, 1, &[false; RANKS])
+            .expect("the initial wave");
+        let ready = std::sync::Barrier::new(RANKS + 1);
+        let runs: Vec<JoinRun> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..RANKS)
+                .map(|rank| {
+                    let (world, admission, ready) = (&world, &admission, &ready);
+                    scope.spawn(move || run_join_sample_rank(world, admission, ready, rank))
+                })
+                .collect();
+            ready.wait();
+            if announced {
+                assert!(
+                    admission.announce_join(2, 1, &[false; RANKS]),
+                    "a one-lane join is announced"
+                );
+            }
+            ready.wait();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a rank thread"))
+                .collect()
+        });
+        assert_eq!(world.abort_reason(), None);
+        for (rank, run) in runs.iter().enumerate() {
+            assert_eq!(
+                run.world_join_pending, announced,
+                "announced={announced} rank {rank}: {runs:?}"
+            );
+            assert_eq!(
+                run.refusal == Some(QueueRefusal::JoinPending),
+                announced,
+                "announced={announced} rank {rank}: {runs:?}"
+            );
+            assert_eq!(run, &runs[0], "announced={announced} rank {rank}: {runs:?}");
+        }
     }
 }

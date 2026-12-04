@@ -1,4 +1,3 @@
-//! The `prefix_cache` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::protocol::status_line;
 use super::*;
 #[test]
@@ -161,7 +160,7 @@ fn the_no_speech_floor_is_configurable_at_the_seam() {
 
 #[test]
 fn a_request_error_message_drops_host_paths() {
-    let err = anyhow::anyhow!("reading image /home/someone/private.png");
+    let err = anyhow::anyhow!("reading image /example/private.png");
     assert_eq!(safe_request_message(&err), "invalid request");
     let err = anyhow::anyhow!("image is not valid base64");
     assert_eq!(
@@ -189,31 +188,6 @@ pub(crate) fn test_boot(content: u8, page_tokens: u32) -> PrefixBoot {
         capacity_pages: Some(64),
         page_bytes: 65_536,
     }
-}
-
-#[test]
-fn the_world_domain_is_shared_by_ranks_and_still_names_the_package() {
-    let rank0 = test_boot(0x11, 16);
-    // The mapped weights plan is the one per-rank fact in this key; two ranks
-    // of one world differ there and nowhere else.
-    let mut rank1 = test_boot(0x11, 16);
-    rank1.weights = Some(ContentDigest::new([0x44; 32]));
-    assert_eq!(
-        rank0.world_domain_digest(test_render()),
-        rank1.world_domain_digest(test_render()),
-        "the checkpoint name must not depend on the per-rank weights plan"
-    );
-    assert_ne!(
-        identity_for(&rank0, &[]).domain_digest(),
-        identity_for(&rank1, &[]).domain_digest(),
-        "the per-rank KV domain must still differ"
-    );
-    let other_package = test_boot(0x12, 16);
-    assert_ne!(
-        rank0.world_domain_digest(test_render()),
-        other_package.world_domain_digest(test_render()),
-        "another package must still name another checkpoint"
-    );
 }
 
 pub(crate) fn test_render() -> RenderIdentity {
@@ -266,6 +240,8 @@ pub(crate) fn cached_for(
         shared_readers: 0,
         row_reuse_inflight: false,
         poisoned: false,
+        host_origin: None,
+        writer: None,
         seq: slot as u64,
         last_used: slot as u64,
         last_active_ms: 0,
@@ -292,6 +268,8 @@ pub(crate) fn duplicate(entry: &CachedPrefix) -> CachedPrefix {
         shared_readers: entry.shared_readers,
         row_reuse_inflight: entry.row_reuse_inflight,
         poisoned: entry.poisoned,
+        host_origin: entry.host_origin,
+        writer: entry.writer,
         seq: entry.seq,
         last_used: entry.last_used,
         last_active_ms: entry.last_active_ms,
@@ -486,6 +464,92 @@ fn released_entry_pages_drop_ids_a_surviving_entry_still_owns() {
     let (prefix, alias) = released_entry_pages(&first, &std::collections::VecDeque::new());
     assert_eq!(prefix, vec![0, 1, 2]);
     assert!(alias.is_empty());
+}
+
+#[test]
+fn released_entry_pages_with_resident_index_matches_linear_oracle() {
+    let reference = |entry: &CachedPrefix,
+                     live: &std::collections::VecDeque<CachedPrefix>|
+     -> (Vec<i32>, Vec<i32>) {
+        let mut prefix = std::collections::BTreeSet::new();
+        if entry.pages.is_empty() {
+            let lo = entry.page_base.max(0);
+            let hi = entry
+                .page_base
+                .saturating_add(entry.stored_pages as i64)
+                .max(lo);
+            for page in lo..hi {
+                if let Ok(page) = i32::try_from(page) {
+                    prefix.insert(page);
+                }
+            }
+        } else {
+            prefix.extend(entry.pages.iter().copied());
+        }
+        let named = |id: i32| {
+            let id_u32 = id as u32;
+            live.iter().any(|other| {
+                other.owns_page(i64::from(id)) || other.snapshot_pages.contains(&id_u32)
+            })
+        };
+        prefix.retain(|id| !named(*id));
+        let alias = entry
+            .snapshot_pages
+            .clone()
+            .map(|p| p as i32)
+            .filter(|id| !named(*id))
+            .collect();
+        (prefix.into_iter().collect(), alias)
+    };
+
+    // Mix pooled (including negative + huge sparse-fallback ids), legacy ranges
+    // (overlapping spans that coalesce), and snapshot aliases.
+    for sparse_high in [false, true] {
+        let mut live = std::collections::VecDeque::new();
+        let mut pooled_surv = cached(&[1u32; 48], 1, 0, 4);
+        pooled_surv.pages = if sparse_high {
+            vec![10, 20, -3, i32::MAX - 2]
+        } else {
+            vec![10, 20, -3, 128]
+        };
+        pooled_surv.snapshot_pages = 50..54;
+        live.push_back(pooled_surv);
+
+        let mut legacy_a = cached(&[2u32; 64], 2, 100, 4);
+        legacy_a.snapshot_pages = 52..56;
+        live.push_back(legacy_a);
+
+        let legacy_b = cached(&[3u32; 64], 3, 102, 4);
+        live.push_back(legacy_b);
+
+        let resident = ResidentOwnedPages::build(&live);
+
+        let mut evicted_pooled = cached(&[4u32; 48], 9, 0, 4);
+        evicted_pooled.pages = vec![
+            105,
+            10,
+            -3,
+            -2,
+            10,
+            51,
+            55,
+            56,
+            100,
+            104,
+            if sparse_high { i32::MAX - 2 } else { 128 },
+            if sparse_high { i32::MAX - 1 } else { 129 },
+        ];
+        evicted_pooled.snapshot_pages = 49..58;
+
+        let mut evicted_legacy = cached(&[5u32; 128], 10, 99, 4);
+        evicted_legacy.snapshot_pages = 19..22;
+
+        for evicted in [&evicted_pooled, &evicted_legacy] {
+            let expected = reference(evicted, &live);
+            assert_eq!(released_entry_pages(evicted, &live), expected);
+            assert_eq!(released_entry_pages_with(evicted, &resident), expected);
+        }
+    }
 }
 
 #[test]
@@ -776,6 +840,7 @@ fn engram_resident_series_are_gated_and_carry_the_pass() {
         warmed_bytes: 3 << 30,
         resident_bytes: 2 << 30,
         locked_bytes: 1 << 30,
+        ..EngramResidentCounters::default()
     };
     let body = metrics_body_serving(
         &Metrics::default(),
@@ -977,8 +1042,15 @@ fn a_pooled_restore_composes_a_non_contiguous_page_table() {
         generation: 2,
         page_base: i64::from(prefix_pages[0]),
     };
-    let window = restore_destination(&entry, 100, 32, page_tokens, Some(64))
-        .expect("a pooled entry is a hit without base arithmetic");
+    let window = restore_destination(
+        &entry,
+        100,
+        32,
+        page_tokens,
+        Some(64),
+        crate::serve::PrefixExact::Off,
+    )
+    .expect("a pooled entry is a hit without base arithmetic");
     assert_eq!(window.restored_pages, 4);
     assert_eq!(window.total_pages, total);
     assert_eq!(window.page_base, i64::from(prefix_pages[0]));
@@ -1587,6 +1659,8 @@ fn a_decode_step_failure_closes_started_streams_and_releases_leases() {
         &mut Vec::new(),
         &mut deferred,
         &mut held,
+        None,
+        &mut crate::admission::Queue::new(),
         &mut entries,
         &mut reserved,
         &mut hook,
@@ -1686,6 +1760,8 @@ fn an_unstarted_wave_abort_answers_each_admitted_lane() {
         &mut Vec::new(),
         &mut deferred,
         &mut held,
+        None,
+        &mut crate::admission::Queue::new(),
         &mut entries,
         &mut reserved,
         &mut hook,
@@ -1738,6 +1814,8 @@ fn a_held_joiner_is_answered_by_a_decode_abort() {
         &mut joining,
         &mut deferred,
         &mut held,
+        None,
+        &mut crate::admission::Queue::new(),
         &mut entries,
         &mut reserved,
         &mut hook,
@@ -1747,6 +1825,7 @@ fn a_held_joiner_is_answered_by_a_decode_abort() {
     );
     assert!(result.is_err());
     assert!(joining.is_empty(), "the abort consumed the joining set");
+    drop(lives);
     let reply = read_reply(client);
     assert!(
         reply.starts_with("HTTP/1.1 200"),
@@ -1779,7 +1858,6 @@ fn a_held_joiner_is_answered_by_a_decode_abort() {
         crate::serve_log::take_last_request_line().is_none(),
         "an abort publishes no [ request ] line"
     );
-    drop(lives);
 }
 
 /// A joiner whose `prepare_live` fails after its 200 was committed, and
@@ -1856,10 +1934,6 @@ fn page_leases_round_up_prompt_plus_answer() {
     assert_eq!(page_count_for(16, 32, 1), 3);
 }
 
-/// Selection rejects a busy source, a different conversation and an entry
-/// whose recorded window is shorter than its own stored span. It does **not**
-/// reject a prompt that needs more pages than the stored window: those extra
-/// pages belong to the new request (PX7).
 #[test]
 fn cache_selection_rejects_in_use_identity_and_a_lying_window() {
     let ids = vec![7u32; 40];
@@ -2040,28 +2114,6 @@ fn candidate_kv_is_checked_against_live_snapshot_aliases() {
     assert!(validate_wave_aliases(&reversed, 9, &aliases).is_err());
 }
 
-/// An earlier boot refused `--kv-pool-pages` with `--mtp` while the design
-/// notes claimed pooled MTP page lists. The refusal is gone: an `--mtp` boot
-/// takes the same paged path, and the historical statements are pinned behind
-/// an amendment banner and.
-#[test]
-fn the_mtp_page_list_scope_shares_the_paged_boot() {
-    let boot = kv_pool_boot(
-        1,
-        true,
-        false,
-        16,
-        16,
-        true,
-        16_384,
-        40_000,
-        Some(backed_pages(8)),
-    )
-    .expect("an MTP boot takes the paged path")
-    .expect("a positive capacity boots");
-    assert_eq!(boot.capacity_pages, 1, "the requested page is the capacity");
-}
-
 #[test]
 fn kv_pool_boot_requests_dedicated_state_geometry() {
     assert_eq!(
@@ -2090,66 +2142,6 @@ fn kv_pool_boot_requests_dedicated_state_geometry() {
         cache_state_rows_for(false, 4, 33, 0, false, None).unwrap(),
         None,
         "template snapshot1 destinations are outside the contract ownership protocol"
-    );
-}
-
-/// `EMBER_STATE_BLOCK_ROWS=1` is an ABI-6 layout request: it selects the
-/// same catalogue-wide block the `--mtp` boot uses, and does nothing without
-/// the value, on a dense-only package, or on an ABI-4 catalogue.
-#[test]
-fn the_state_block_rows_switch_needs_an_eligible_abi6_catalogue() {
-    let bind = |name: &str, source: u64, indexing: u64, padding: i64| {
-        ember_core::contract::ContractInput {
-            name: name.to_string(),
-            source,
-            indexing,
-            value_offset: 0,
-            padding,
-            tensor: None,
-        }
-    };
-    let mut model = replay_contracts(false).model;
-    model.cache.page_tables = vec![ember_core::contract::PageTableView {
-        buffer: "page_tables".to_string(),
-        page_offset: 0,
-    }];
-    model.cache.regions = 1;
-    model.graphs.push(ember_core::GraphContract {
-        pending_token: None,
-        name: "speculative1x1".to_string(),
-        kind: 8,
-        state_rows_per_request: 8,
-        draft_cursor_lag: Some(0),
-        inputs: vec![
-            bind("request_state_rows", 15, 3, 0),
-            bind("row_slot_ids", 2, 2, -1),
-            bind("row_generations", 3, 2, 0),
-            bind("live_rows", 4, 1, 0),
-            bind("query_lengths", 5, 2, 0),
-            bind("page_tables", 14, 3, 0),
-            bind("sample_enabled", 6, 2, 0),
-            bind("sampling_grammar_mask", 29, 3, 0),
-        ],
-    });
-    assert_eq!(
-        state_block_rows_opt_in(Some("1"), &model),
-        Some(8),
-        "the switch takes the ABI-6 catalogue's execution block"
-    );
-    assert_eq!(
-        state_block_rows_opt_in(None, &model),
-        None,
-        "the default boot keeps the dense/ABI-4 number"
-    );
-    assert_eq!(
-        state_block_rows_opt_in(Some("0"), &model),
-        None,
-        "only the documented value enables the experiment"
-    );
-    assert_eq!(
-        state_block_rows_opt_in(Some("1"), &replay_contracts(false).model),
-        None,
-        "a package with no speculative graphs has no ABI-6 block"
     );
 }
 
@@ -2188,15 +2180,15 @@ fn abi6_boot_geometry_uses_the_block_not_a_row_count_sentinel() {
         "the dense/ABI-4 two-row geometry uses the declared 256-row ring"
     );
     assert_eq!(
-        snapshot_ring_for_boot(false, 256, None, 32, Some(8)).unwrap(),
+        snapshot_ring_for_boot(false, 256, 32, Some(8)).unwrap(),
         (257, 512)
     );
     assert_eq!(
-        snapshot_ring_for_boot(false, 256, None, 32, Some(1)).unwrap(),
+        snapshot_ring_for_boot(false, 256, 32, Some(1)).unwrap(),
         (33, 288)
     );
     assert_eq!(
-        snapshot_ring_for_boot(false, 256, None, 32, None).unwrap(),
+        snapshot_ring_for_boot(false, 256, 32, None).unwrap(),
         (65, 256)
     );
 }
@@ -2328,7 +2320,7 @@ fn dsv41_boot_ring_is_192_dense_and_256_abi6() {
         .unwrap()
         .expect("dense contract boot has a shared ring");
     assert_eq!((dense.execution, dense.rows), (65, 257));
-    let (lo, hi) = snapshot_ring_for_boot(true, 256, None, 32, None).unwrap();
+    let (lo, hi) = snapshot_ring_for_boot(true, 256, 32, None).unwrap();
     assert_eq!((lo, hi), (65, 256));
     assert_eq!(backed_snapshot_hi(lo, hi, Some(192)), 256);
     assert_eq!(hi - lo + 1, 192);
@@ -2337,7 +2329,7 @@ fn dsv41_boot_ring_is_192_dense_and_256_abi6() {
         .unwrap()
         .expect("ABI-6 contract boot has a shared ring");
     assert_eq!((abi6.execution, abi6.rows), (257, 513));
-    let (lo, hi) = snapshot_ring_for_boot(false, 256, None, 32, Some(8)).unwrap();
+    let (lo, hi) = snapshot_ring_for_boot(false, 256, 32, Some(8)).unwrap();
     assert_eq!((lo, hi), (257, 512));
     assert_eq!(backed_snapshot_hi(lo, hi, Some(256)), 512);
     assert_eq!(hi - lo + 1, 256);
@@ -2353,6 +2345,7 @@ fn an_alias_conflict_on_a_reclaimable_ring_uses_a_scratch_row() {
     let mut reserved = std::collections::BTreeSet::new();
     let mut next = 9;
     let mut released = Vec::new();
+    let mut park_victims = Vec::new();
     let mut ring = SnapshotRing {
         slot_lo: 9,
         slot_hi: 10,
@@ -2364,6 +2357,7 @@ fn an_alias_conflict_on_a_reclaimable_ring_uses_a_scratch_row() {
         cached: &mut cached,
         reserved_snapshots: &mut reserved,
         released: &mut released,
+        park_victims: &mut park_victims,
     };
     let (slot, removed) = ring.fresh_slot(&[], 0, &[1, 2], 4, 0);
     assert_eq!(slot, Some(2), "a conflicting alias falls back to scratch");
@@ -2382,6 +2376,7 @@ fn an_alias_conflict_on_a_reclaimable_ring_uses_a_scratch_row() {
         cached: &mut cached,
         reserved_snapshots: &mut reserved,
         released: &mut released,
+        park_victims: &mut park_victims,
     };
     let (slot, _) = ring.fresh_slot(&[], 0, &[1, 2], 4, 0);
     assert_eq!(slot, None, "a fully reserved ring is the typed refusal");
@@ -2510,34 +2505,25 @@ fn a_boot_refuses_page_sizes_that_would_restore_the_wrong_stride() {
     // The subject is the page-size refusal; the ring range is the boot
     // decision's own (declared 64 rows), so derive it instead of pinning a
     // row constant this change could invalidate again.
-    let (slot_lo, slot_hi) = snapshot_ring_for_boot(true, 64, None, 1, None)
+    let (slot_lo, slot_hi) = snapshot_ring_for_boot(true, 64, 1, None)
         .expect("a 64-row declaration fits above one live row");
     let expected = BootCache { slot_lo, slot_hi };
     assert_eq!(expected.slot_lo, 3);
     assert_eq!(expected.slot_hi, 64);
-    assert_eq!(
-        boot_cache(true, 16, 16, 64, None, 1, None).unwrap(),
-        expected
-    );
+    assert_eq!(boot_cache(true, 16, 16, 64, 1, None).unwrap(), expected);
     // A zero serving value means the declaration is absent, not zero-sized.
-    assert_eq!(
-        boot_cache(true, 16, 0, 64, None, 1, None).unwrap(),
-        expected
-    );
+    assert_eq!(boot_cache(true, 16, 0, 64, 1, None).unwrap(), expected);
     // Without reuse no entry names a page, so the serving sizing is allowed
     // to differ.
-    assert_eq!(
-        boot_cache(false, 16, 32, 64, None, 1, None).unwrap(),
-        expected
-    );
-    let err = boot_cache(true, 16, 32, 64, None, 1, None)
+    assert_eq!(boot_cache(false, 16, 32, 64, 1, None).unwrap(), expected);
+    let err = boot_cache(true, 16, 32, 64, 1, None)
         .expect_err("a disagreeing page size must refuse the boot");
     assert!(
         err.contains("page size disagrees"),
         "the refusal names the mismatch: {err}"
     );
     assert!(
-        boot_cache(true, 16, 16, 0, None, 1, None).is_err(),
+        boot_cache(true, 16, 16, 0, 1, None).is_err(),
         "a ring refusal must reach the boot seam too"
     );
 }
@@ -2649,9 +2635,9 @@ fn a_session_cache_without_the_paged_prerequisites_names_the_static_fallback() {
     );
     assert_eq!(
         session_cache_auto_pool_note("the plan declares no page_tables buffer"),
-        "[  NOTE  ] KV pool. --session-cache on cannot auto-page this package (the plan \
-             declares no page_tables buffer); the session cache stays on the legacy static \
-             slices and its hits will restore but not grow"
+        "[  NOTE  ] KV pool. the session cache cannot auto-page this package (the plan \
+             declares no page_tables buffer); it stays on the legacy static slices and its \
+             hits will restore but not grow"
     );
     // Explicit capacity and the off switch are not fallbacks.
     assert!(!session_cache_auto_pool(4_096, true, true, 128, 128, true));
@@ -2661,107 +2647,64 @@ fn a_session_cache_without_the_paged_prerequisites_names_the_static_fallback() {
 /// I9 at the boot seam: the snapshot ring starts above every live state
 /// row, with or without reuse, and a package that cannot provide the rows
 /// is refused instead of having a row invented or borrowed. With reuse on
-/// the ring keeps the two rows I8 assumes; `EMBER_CACHE_SLOTS` shrinks it
-/// but cannot widen the declared pool or shrink it below the live-row floor.
+/// the ring keeps the two rows I8 assumes and never widens the declared pool
+/// or shrinks below the live-row floor.
 #[test]
 fn the_boot_ring_is_disjoint_from_live_rows_and_reuse_never_fabricates() {
     for batch in 1..=8usize {
-        let (lo, hi) = snapshot_ring_for_boot(true, 64, None, batch, None).unwrap();
+        let (lo, hi) = snapshot_ring_for_boot(true, 64, batch, None).unwrap();
         assert!(
             lo > batch as i64,
             "prefix-cache live rows overlap: {lo}..={hi}"
         );
         assert!(hi > lo, "prefix-cache needs two ring rows: {lo}..={hi}");
-        let (lo, hi) = snapshot_ring_for_boot(false, 64, None, batch, None).unwrap();
+        let (lo, hi) = snapshot_ring_for_boot(false, 64, batch, None).unwrap();
         assert!(
             lo > batch as i64,
             "cache-off live rows overlap: {lo}..={hi}"
         );
         assert!(hi >= lo, "cache-off ring is empty: {lo}..={hi}");
     }
-    // A declared two-row pool gives a one-row ring above live row 1; it is
-    // not widened to row 3 (asserted with the off-cache cases below).
+    assert_eq!(snapshot_ring_for_boot(true, 18, 8, None).unwrap(), (17, 18));
     assert_eq!(
-        snapshot_ring_for_boot(true, 8, Some(3), 1, None).unwrap(),
-        (3, 4)
-    );
-    assert_eq!(
-        snapshot_ring_for_boot(true, 18, None, 8, None).unwrap(),
-        (17, 18)
-    );
-    assert_eq!(
-        snapshot_ring_for_boot(true, 118, None, 1, None).unwrap(),
+        snapshot_ring_for_boot(true, 118, 1, None).unwrap(),
         (3, 118)
     );
     assert_eq!(
-        snapshot_ring_for_boot(true, 118, None, 4, None).unwrap(),
+        snapshot_ring_for_boot(true, 118, 4, None).unwrap(),
         (9, 118)
     );
     for batch in [1, 4] {
-        let (_, hi) = snapshot_ring_for_boot(true, 118, None, batch, None).unwrap();
+        let (_, hi) = snapshot_ring_for_boot(true, 118, batch, None).unwrap();
         assert_eq!(hi, 118, "the declared ring end is not capped by a constant");
     }
     assert!(
-        snapshot_ring_for_boot(true, 2, None, 1, None).is_err(),
+        snapshot_ring_for_boot(true, 2, 1, None).is_err(),
         "a one-row declared ring is not the two rows reuse needs"
     );
     assert!(
-        snapshot_ring_for_boot(true, 0, Some(2), 1, None).is_err(),
-        "an override cannot invent a ring the package does not declare"
-    );
-    assert!(
-        snapshot_ring_for_boot(true, 8, Some(100), 1, None).is_err(),
-        "the override must not widen the declared pool"
-    );
-    assert!(
-        snapshot_ring_for_boot(true, 64, Some(2), 4, None).is_err(),
-        "an override below the live rows is an inverted ring, not a shrink"
-    );
-    assert!(
-        snapshot_ring_for_boot(true, 64, Some(4), 4, None).is_err(),
-        "an override that leaves one ring row is not the I8 floor"
-    );
-    assert!(
-        snapshot_ring_for_boot(false, 1, Some(100), 1, None).is_err(),
-        "the override must not widen a one-row declaration without reuse"
-    );
-    assert!(
-        snapshot_ring_for_boot(false, 8, Some(100), 1, None).is_err(),
-        "the override must not widen the declared pool without reuse either"
-    );
-    assert!(
-        snapshot_ring_for_boot(false, 8, None, 8, None).is_err(),
+        snapshot_ring_for_boot(false, 8, 8, None).is_err(),
         "live state rows would overlap the legacy ring start"
     );
     assert_eq!(
-        snapshot_ring_for_boot(false, 3, None, 1, None).unwrap(),
+        snapshot_ring_for_boot(false, 3, 1, None).unwrap(),
         (3, 3),
         "a declared row above the single lane's scratch row is usable"
     );
     assert!(
-        snapshot_ring_for_boot(false, 1, None, 1, None).is_err(),
+        snapshot_ring_for_boot(false, 1, 1, None).is_err(),
         "a declared one-row ring does not reach the first ring row above live row 1"
     );
     assert!(
-        snapshot_ring_for_boot(false, 2, None, 2, None).is_err(),
+        snapshot_ring_for_boot(false, 2, 2, None).is_err(),
         "a two-row declaration does not reach the first ring row above live row 2"
     );
-    let err = snapshot_ring_for_boot(false, 0, Some(100), 1, None)
-        .expect_err("an override cannot invent a ring the package does not declare");
     assert!(
-        err.contains("no snapshot rows"),
-        "the refusal names the absent declaration: {err}"
-    );
-    assert!(
-        snapshot_ring_for_boot(false, 0, Some(2), 1, None).is_err(),
-        "an override cannot invent a ring the package does not declare without reuse"
-    );
-    assert!(
-        snapshot_ring_for_boot(true, 9, None, 8, None).is_err(),
+        snapshot_ring_for_boot(true, 9, 8, None).is_err(),
         "one ring row cannot satisfy I8"
     );
     assert!(
-        snapshot_ring_for_boot(false, 0, None, 4, None).is_err(),
+        snapshot_ring_for_boot(false, 0, 4, None).is_err(),
         "no declared ring exists above four live rows"
     );
 }
@@ -2797,6 +2740,53 @@ fn snapshot_allocation_fails_closed_when_every_row_is_reserved() {
     );
 }
 
+#[test]
+fn snapshot_allocation_retires_an_outside_reply_leaf_for_its_parents_row() {
+    let link = |parent, reply| {
+        Some(crate::serve::cache::ChainLink {
+            parent,
+            reply,
+            stored_alloc: 0,
+            stored_turns: 0,
+            had_child: false,
+            shared_or_forked: false,
+        })
+    };
+    let mut entries = std::collections::VecDeque::new();
+    for (slot, parent, reply, last_used) in [
+        (9, None, false, 1),
+        (10, None, false, 2),
+        (11, None, false, 3),
+        // 9's leaf is the oldest but pinned by a live restore.
+        (100, Some(9), true, 4),
+        (101, Some(10), true, 5),
+        (102, Some(11), true, 6),
+        // 11 also parents an exact child outside the ring.
+        (103, Some(11), false, 7),
+    ] {
+        let mut entry = cached(&[slot as u32], slot, 0, 1);
+        entry.link = link(parent, reply);
+        entry.last_used = last_used;
+        entry.in_use = slot == 100;
+        entries.push_back(entry);
+    }
+    let mut reserved = std::collections::BTreeSet::new();
+    let mut next = 9;
+    assert_eq!(
+        allocate_snapshot_slot_where(9, 11, &mut next, &mut entries, &mut reserved, |_| true),
+        Some(10),
+        "the unpinned LRU pair whose leaf is its parent's only child"
+    );
+    let slots: Vec<i64> = entries.iter().map(|entry| entry.slot).collect();
+    assert_eq!(slots, vec![9, 11, 100, 102, 103], "10 and its leaf left");
+    assert_eq!(reserved, std::collections::BTreeSet::from([10]));
+    assert_eq!(
+        allocate_snapshot_slot_where(9, 11, &mut next, &mut entries, &mut reserved, |_| true),
+        None,
+        "no other pair qualifies: 9's leaf is pinned, 11 has two children"
+    );
+}
+
 /// A pinned LRU row is not a reclamation candidate. Once the only other
 /// row is reserved, allocation fails instead of evicting the live source.
 #[test]
@@ -2817,10 +2807,6 @@ fn snapshot_allocation_never_reclaims_a_live_restore() {
     );
 }
 
-/// F2/PX7: a fresh lane skips an entry's **stored** pages when its slice has
-/// room above them; a genuinely full slice keeps the eviction fallback. The
-/// storing request's larger window used to be skipped even though its tail
-/// was not stored.
 #[test]
 fn fresh_lane_skips_a_published_stored_page() {
     let mut entries = std::collections::VecDeque::from([cached(&[1], 9, 0, 2)]);
@@ -3315,19 +3301,12 @@ pub(crate) fn tag_probe_inflight(
     }
 }
 
-///  GPU: the serial group round served the one-lane
-/// C1 cells and priced `RoundCosts::observe` only, so the width
-/// controller's `rounds()` stayed 0 and every choice stayed in
-/// `CostCalibration` at the widest rung. This drives the production
-/// planner and the serial commit's record method with the recorded
-/// acceptance: the sampled cell must leave calibration and hold width 2-3,
-/// the agent cell must move to and hold width 8.
 #[test]
 fn a_serial_group_round_feeds_the_width_controller() {
     use crate::mtp_serve::{RoundCosts, RoundKind};
     use crate::mtp_width::WIDTH_COST_CALIBRATION_SAMPLES;
 
-    /// The P8 arm's post-sweep round p50 per width, µs.
+    /// The wide verification arm's post-sweep round p50 per width, µs.
     fn round_cost(width: usize) -> u64 {
         match width {
             2 => 8_620,
@@ -3342,11 +3321,11 @@ fn a_serial_group_round_feeds_the_width_controller() {
 
     /// The recorded P8 post-sweep acceptance histogram, 650 width-8 rounds
     /// counts for `accepted = 0..=7`.
-    const P8_ACCEPTED: [usize; 8] = [139, 84, 48, 45, 33, 71, 68, 162];
+    const ACCEPTED_COUNTS: [usize; 8] = [139, 84, 48, 45, 33, 71, 68, 162];
 
-    fn p8_sequence() -> Vec<usize> {
+    fn acceptance_sequence() -> Vec<usize> {
         let mut sequence = Vec::new();
-        for (accepted, count) in P8_ACCEPTED.iter().enumerate() {
+        for (accepted, count) in ACCEPTED_COUNTS.iter().enumerate() {
             sequence.extend(std::iter::repeat_n(accepted, *count));
         }
         sequence
@@ -3378,8 +3357,9 @@ fn a_serial_group_round_feeds_the_width_controller() {
     // leave the cold prior and hold 2-3; the wide recensor probe is one
     // round in nine, so the narrow rung keeps >= 80 % post-calibration.
     let mut sampled = replay_serving(false, &[1, 2, 3], false);
-    sampled.mtp_round_costs = RoundCosts::new().with_width_controller(true);
-    sampled.measured_round_costs = RoundCosts::new().with_width_controller(true);
+    let costs = RoundCosts::new().with_ttl(Duration::MAX);
+    sampled.mtp_round_costs = costs.clone();
+    sampled.measured_round_costs = costs.clone();
     let mut sampled_widths = Vec::new();
     for _ in 0..101 {
         let plan = catalog
@@ -3388,7 +3368,7 @@ fn a_serial_group_round_feeds_the_width_controller() {
                 &policy,
                 &sampled.serial_round_costs(),
             )
-            .expect("the sampled cell plans");
+            .expect("the low-acceptance sample plans");
         let width = plan.lengths[0].expect("one live lane is planned");
         let accepted = 2.min(width.saturating_sub(1));
         sampled.record_serial_spec_round(
@@ -3423,7 +3403,7 @@ fn a_serial_group_round_feeds_the_width_controller() {
     let narrow = post.iter().filter(|width| **width <= 3).count();
     assert!(
         narrow * 5 >= post.len() * 4,
-        "the sampled cell must choose <= 3 on >= 80 % of post-calibration \
+        "the low-acceptance sample must choose <= 3 on >= 80 % of post-calibration \
              rounds: {narrow}/{} ({sampled_widths:?})",
         post.len()
     );
@@ -3431,10 +3411,10 @@ fn a_serial_group_round_feeds_the_width_controller() {
     // Agent acceptance: the recorded P8 histogram, spread over the cell by
     // a fixed coprime stride so the EWMA sees the recorded distribution
     // rather than one turn's run of rejects.
-    let sequence = p8_sequence();
+    let sequence = acceptance_sequence();
     let mut agent = replay_serving(false, &[1, 2, 3], false);
-    agent.mtp_round_costs = RoundCosts::new().with_width_controller(true);
-    agent.measured_round_costs = RoundCosts::new().with_width_controller(true);
+    agent.mtp_round_costs = costs.clone();
+    agent.measured_round_costs = costs;
     let mut agent_widths = Vec::new();
     for round in 0..sequence.len() {
         let plan = catalog
@@ -3443,7 +3423,7 @@ fn a_serial_group_round_feeds_the_width_controller() {
                 &policy,
                 &agent.serial_round_costs(),
             )
-            .expect("the agent cell plans");
+            .expect("the high-acceptance sample plans");
         let width = plan.lengths[0].expect("one live lane is planned");
         let accepted = sequence[(round * 271) % sequence.len()].min(width.saturating_sub(1));
         agent.record_serial_spec_round(
@@ -3469,7 +3449,7 @@ fn a_serial_group_round_feeds_the_width_controller() {
     );
     assert!(
         agent_widths.iter().rev().take(20).all(|width| *width == 8),
-        "the agent cell holds the widest rung at the end: {:?}",
+        "the high-acceptance sample holds the widest rung at the end: {:?}",
         &agent_widths[agent_widths.len() - 20..]
     );
 }
@@ -3497,4 +3477,577 @@ fn an_idle_window_is_split_at_the_staging_start() {
         },
         "a cold pipe reports no inherited window"
     );
+}
+
+/// An async-capable in-memory `KvClearDevice` mirroring `ember_cuda::Cuda`
+/// (`supports_async_clear() == true`), recording stream-tagged async clears,
+/// legacy sync clears, and stream fences separately.
+struct AsyncRecordingClear {
+    inner: RecordingClear,
+    async_clears: std::cell::RefCell<Vec<(u64, u64, usize)>>,
+    sync_clears: std::cell::RefCell<Vec<(u64, usize)>>,
+}
+
+impl AsyncRecordingClear {
+    fn over(ranges: &[(u64, u64)]) -> Self {
+        Self {
+            inner: RecordingClear::over(ranges),
+            async_clears: std::cell::RefCell::new(Vec::new()),
+            sync_clears: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn zeroed(&self, va: u64, len: u64) -> bool {
+        self.inner.zeroed(va, len)
+    }
+
+    fn untouched(&self, va: u64, len: u64) -> bool {
+        self.inner.untouched(va, len)
+    }
+
+    fn fences(&self) -> Vec<u64> {
+        self.inner.fences.borrow().clone()
+    }
+}
+
+impl crate::session::KvClearDevice for AsyncRecordingClear {
+    fn clear_bytes(&self, va: u64, len: usize) -> anyhow::Result<()> {
+        self.sync_clears.borrow_mut().push((va, len));
+        self.inner.clear_bytes(va, len)
+    }
+
+    fn fence_stream(&self, stream: u64) -> anyhow::Result<()> {
+        self.inner.fence_stream(stream)
+    }
+
+    fn supports_async_clear(&self) -> bool {
+        true
+    }
+
+    fn clear_bytes_on(&self, stream: u64, va: u64, len: usize) -> anyhow::Result<()> {
+        self.async_clears.borrow_mut().push((stream, va, len));
+        self.inner.clear_bytes(va, len)
+    }
+}
+
+#[test]
+fn async_strict_clear_ops_collapse_fences_to_one_stream_sync_and_match_bytes() {
+    let planes = two_planes();
+    let ranges = &[(0x1000, 8 * 16), (0x2000, 8 * 32)];
+    let legacy = RecordingClear::over(ranges);
+    let async_dev = AsyncRecordingClear::over(ranges);
+    let window: Vec<i32> = (0..4).collect();
+    let empty = std::collections::VecDeque::new();
+
+    assert_eq!(
+        strict_clear_window_with(&legacy, 7, &planes, 16, 16, &window).unwrap(),
+        strict_clear_window_with(&async_dev, 7, &planes, 16, 16, &window).unwrap()
+    );
+    assert_eq!(*legacy.fences.borrow(), vec![7, 0]);
+    assert_eq!(async_dev.fences(), vec![7]);
+    assert!(async_dev.sync_clears.borrow().is_empty());
+    assert!(async_dev
+        .async_clears
+        .borrow()
+        .iter()
+        .all(|&(s, _, _)| s == 7));
+    assert_eq!(*legacy.bytes.borrow(), *async_dev.inner.bytes.borrow());
+
+    let legacy_span = RecordingClear::over(ranges);
+    let async_span = AsyncRecordingClear::over(ranges);
+    assert_eq!(
+        strict_clear_span_with(&legacy_span, 3, &planes, 2, 4).unwrap(),
+        strict_clear_span_with(&async_span, 3, &planes, 2, 4).unwrap()
+    );
+    assert_eq!(*legacy_span.fences.borrow(), vec![3, 0]);
+    assert_eq!(async_span.fences(), vec![3]);
+    assert_eq!(
+        *legacy_span.bytes.borrow(),
+        *async_span.inner.bytes.borrow()
+    );
+
+    let legacy_alias = RecordingClear::over(ranges);
+    let async_alias = AsyncRecordingClear::over(ranges);
+    assert_eq!(
+        strict_release_alias_with(&legacy_alias, 5, &planes, Some(1..3), &empty).unwrap(),
+        strict_release_alias_with(&async_alias, 5, &planes, Some(1..3), &empty).unwrap()
+    );
+    assert_eq!(*legacy_alias.fences.borrow(), vec![5, 0]);
+    assert_eq!(async_alias.fences(), vec![5]);
+    assert_eq!(
+        *legacy_alias.bytes.borrow(),
+        *async_alias.inner.bytes.borrow()
+    );
+}
+
+#[test]
+fn async_strict_batch_lanes_coalesces_pooled_and_static_with_zero_syncs() {
+    let planes = two_planes();
+    let ranges = &[(0x1000, 8 * 16), (0x2000, 8 * 32)];
+    let pool = PagePool::with_hygiene(8, KvHygiene::Strict);
+    let seed = pool.lease(3).unwrap();
+    drop(seed);
+
+    let make_lanes = || {
+        let lease = pool.lease(3).unwrap();
+        let pooled_ids: Vec<i32> = lease.pages().iter().map(|p| *p as i32).collect();
+        let (c0, _k0) = pair();
+        let mut l0 = test_live(c0);
+        l0.resume.prefix_len = 16; // first page restored, next two newly owned
+        l0.pages = pooled_ids;
+        l0.pool_lease = Some(lease);
+
+        let (c1, _k1) = pair();
+        let mut l1 = test_live(c1);
+        l1.resume.page_base = 4;
+        l1.resume.prefix_len = 0;
+        l1.pages = vec![4, 5, 6];
+        vec![l0, l1]
+    };
+
+    let legacy = RecordingClear::over(ranges);
+    let mut legacy_lanes = make_lanes();
+    let legacy_cleared =
+        strict_clear_batch_lanes_with(&legacy, 7, &planes, 16, &mut legacy_lanes).unwrap();
+    // Re-dirty the pool pages so the async run starts from the exact same dirty state.
+    drop(legacy_lanes);
+    let re_seed = pool.lease(3).unwrap();
+    drop(re_seed);
+
+    let async_dev = AsyncRecordingClear::over(ranges);
+    let mut async_lanes = make_lanes();
+    let async_cleared =
+        strict_clear_batch_lanes_with(&async_dev, 7, &planes, 16, &mut async_lanes).unwrap();
+
+    assert_eq!(async_cleared, legacy_cleared);
+    assert_eq!(
+        *legacy.bytes.borrow(),
+        *async_dev.inner.bytes.borrow(),
+        "async coalesced batch clear must zero the exact same VRAM bytes as legacy"
+    );
+    assert!(
+        async_dev.fences().is_empty(),
+        "stream-ordered batch admission clear needs zero host syncs: {:?}",
+        async_dev.fences()
+    );
+    assert_eq!(
+        async_dev.async_clears.borrow().len(),
+        planes.len(),
+        "adjacent pooled [2,3] and static [4,5,6] lanes coalesce into 1 async memset per plane"
+    );
+    assert!(
+        legacy.fences.borrow().len() >= 3,
+        "legacy path performed per-lane syncs"
+    );
+    assert!(
+        async_lanes[0]
+            .pool_lease
+            .as_ref()
+            .unwrap()
+            .clear_list()
+            .is_empty(),
+        "successful batch clear must consume pooled lease dirty marks"
+    );
+    // Out-of-bounds lane must refuse before writing any byte or clearing lease marks.
+    let err_dev = AsyncRecordingClear::over(ranges);
+    let (c_bad, _k_bad) = pair();
+    let mut bad_lane = test_live(c_bad);
+    bad_lane.resume.page_base = 7;
+    bad_lane.pages = vec![7, 8]; // page 8 is OOB for 8-page plane
+    let mut bad_lanes = vec![bad_lane];
+    assert!(strict_clear_batch_lanes_with(&err_dev, 7, &planes, 16, &mut bad_lanes).is_err());
+    assert!(err_dev.untouched(0x1000, 8 * 16));
+    assert!(err_dev.untouched(0x2000, 8 * 32));
+}
+
+#[test]
+fn async_clear_released_entries_batches_burst_to_one_fence_and_isolates_errors() {
+    let planes = two_planes();
+    let ranges = &[(0x1000, 8 * 16), (0x2000, 8 * 32)];
+    let make_serving = || {
+        let mut s = replay_serving(false, &[], false);
+        s.hygiene = KvHygiene::Strict;
+        s.kv_planes = planes.clone();
+        s.stream = 11;
+        // Survivor owns page 0 and alias 7..8.
+        let mut surv = cached(&[1u32; 16], 1, 0, 1);
+        surv.pages = vec![0];
+        surv.snapshot_pages = 7..8;
+        s.cached.push_back(surv);
+        s
+    };
+    let make_entries = || {
+        let mut e0 = cached(&[2u32; 32], 2, 0, 2);
+        e0.pages = vec![0, 1, 2]; // 0 owned by survivor; 1, 2 clearable
+        e0.snapshot_pages = 5..6;
+        let mut e1 = cached(&[3u32; 32], 3, 0, 2);
+        e1.pages = vec![2, 3]; // shares page 2 with e0
+        e1.snapshot_pages = 6..8; // 7 owned by survivor; 6 clearable
+        vec![e0, e1]
+    };
+
+    let legacy_dev = RecordingClear::over(ranges);
+    let mut s_legacy = make_serving();
+    s_legacy.clear_released_entries_with(&legacy_dev, make_entries());
+
+    let async_dev = AsyncRecordingClear::over(ranges);
+    let mut s_async = make_serving();
+    s_async.clear_released_entries_with(&async_dev, make_entries());
+
+    assert_eq!(
+        *legacy_dev.bytes.borrow(),
+        *async_dev.inner.bytes.borrow(),
+        "batched async eviction burst must match legacy cleared bytes bit-for-bit"
+    );
+    assert_eq!(
+        s_async.pages_cleared_on_reuse,
+        s_legacy.pages_cleared_on_reuse
+    );
+    assert_eq!(s_async.alias_pages_cleared, s_legacy.alias_pages_cleared);
+    assert_eq!(
+        async_dev.fences(),
+        vec![11],
+        "entire 2-entry prefix+alias eviction burst fences once instead of 8 times"
+    );
+    assert_eq!(legacy_dev.fences.borrow().len(), 8);
+    // Pages 1,2,3 and 5,6 are contiguous runs [1..4) and [5..7) -> 2 calls per plane = 4 calls.
+    assert_eq!(async_dev.async_clears.borrow().len(), 4);
+    assert!(async_dev.untouched(0x1000, 16), "survivor page 0 untouched");
+    assert!(
+        async_dev.untouched(0x1000 + 7 * 16, 16),
+        "survivor alias 7 untouched"
+    );
+
+    // Partial error isolation: one bad entry (OOB page 9) must fall back so the
+    // valid entry still clears cleanly while the bad entry is left failed.
+    let err_dev = AsyncRecordingClear::over(ranges);
+    let mut s_err = make_serving();
+    let mut good = cached(&[4u32; 16], 4, 0, 1);
+    good.pages = vec![4];
+    let mut bad = cached(&[5u32; 16], 5, 0, 1);
+    bad.pages = vec![9];
+    s_err.clear_released_entries_with(&err_dev, vec![good, bad]);
+    assert!(err_dev.zeroed(0x1000 + 4 * 16, 16));
+    assert!(err_dev.zeroed(0x2000 + 4 * 32, 32));
+    assert_eq!(s_err.pages_cleared_on_reuse, 1);
+}
+
+#[test]
+fn async_clear_abandoned_lanes_batches_leases_and_aliases_to_one_fence() {
+    let planes = two_planes();
+    let ranges = &[(0x1000, 8 * 16), (0x2000, 8 * 32)];
+    let dev = Rc::new(AsyncRecordingClear::over(ranges));
+    let mut s = replay_serving(false, &[], false);
+    s.hygiene = KvHygiene::Strict;
+    s.kv_planes = planes.clone();
+    s.stream = 13;
+    s.snapshot_row_lo = 1;
+    s.snapshot_pages = vec![5..6, 6..7];
+    // Survivor owns alias 6..7 (slot 2), so only alias 5..6 (slot 1) may be cleared.
+    let mut surv = cached(&[9u32; 16], 2, 0, 1);
+    surv.snapshot_pages = 6..7;
+    s.cached.push_back(surv);
+    s.clear_probe = Some(dev.clone());
+
+    let (c0, _k0) = pair();
+    let mut l0 = test_live(c0);
+    l0.resume.prefix_len = 16;
+    l0.resume.snapshot_slot = 1;
+    l0.pages = vec![0, 1, 2];
+
+    let (c1, _k1) = pair();
+    let mut l1 = test_live(c1);
+    l1.resume.prefix_len = 0;
+    l1.resume.snapshot_slot = 2;
+    l1.pages = vec![3, 4];
+
+    let mut lives = vec![l0, l1];
+    s.clear_abandoned_lanes(&mut lives);
+
+    assert_eq!(
+        dev.fences(),
+        vec![13],
+        "abandoned wave clears all lanes + unowned aliases in one single fence"
+    );
+    for plane in &planes {
+        assert!(
+            dev.untouched(plane.va, plane.page_bytes),
+            "restored page 0 survives"
+        );
+        assert!(
+            dev.zeroed(plane.va + plane.page_bytes, 4 * plane.page_bytes),
+            "pages 1..5 zeroed"
+        );
+        assert!(
+            dev.zeroed(plane.va + 5 * plane.page_bytes, plane.page_bytes),
+            "unowned alias 5 zeroed"
+        );
+        assert!(
+            dev.untouched(plane.va + 6 * plane.page_bytes, plane.page_bytes),
+            "survivor alias 6 untouched"
+        );
+    }
+    assert_eq!(s.pages_cleared_on_reuse, 5);
+    assert_eq!(s.alias_pages_cleared, 1);
+}
+
+#[test]
+fn batched_idle_eviction_matches_sequential_oracle_across_chains_aliases_and_collapses_fences() {
+    let planes = vec![
+        crate::session::KvPlane {
+            va: 0x1000,
+            page_bytes: 16,
+            pages: 32,
+        },
+        crate::session::KvPlane {
+            va: 0x2000,
+            page_bytes: 32,
+            pages: 32,
+        },
+    ];
+    let ranges = &[(0x1000, 32 * 16), (0x2000, 32 * 32)];
+
+    let build_fixture = |use_async: bool| -> (
+        Serving,
+        Option<Rc<AsyncRecordingClear>>,
+        Option<Rc<RecordingClear>>,
+    ) {
+        let mut s = replay_serving(false, &[], false);
+        s.page_tokens = 16;
+        s.stream = 19;
+        s.cache_now_override = Some(100_000);
+        s.hygiene = KvHygiene::Strict;
+        s.kv_planes = planes.clone();
+        let (async_dev, sync_dev) = if use_async {
+            let d = Rc::new(AsyncRecordingClear::over(ranges));
+            s.clear_probe = Some(d.clone());
+            (Some(d), None)
+        } else {
+            let d = Rc::new(RecordingClear::over(ranges));
+            s.clear_probe = Some(d.clone());
+            (None, Some(d))
+        };
+        // Capacity 25 under Strict => 24 usable pages (pages 0..24; canary at 24).
+        let pool = PagePool::with_hygiene(25, KvHygiene::Strict);
+
+        // Chain A (inactive, depth 3, reply leaf on turn 2; 0-page exact leaf on turn 3):
+        // evicting turn 3 (0 pages) + turn 2 (reply, 2 pages) unlocks turn 1 (2 pages) -> turn 0 (2 pages).
+        let mut accum_a = Vec::new();
+        for (depth, (slot, last_used, pages_n, reply, alias)) in [
+            (10i64, 5u64, 2usize, false, 25u32..26),
+            (11, 6, 2, false, 26..27),
+            (12, 7, 2, true, 26..27), // shares alias 26..27 with slot 11
+            (13, 8, 0, true, 27..28), // 0-page entry (lease: None)
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lease = if pages_n > 0 {
+                let hold = pool.lease(pages_n).expect("chain A pages");
+                accum_a.extend(hold.pages().iter().map(|&p| p as i32));
+                Some(hold)
+            } else {
+                None
+            };
+            let mut e = cached(&[1], slot, 0, accum_a.len());
+            e.pages = accum_a.clone();
+            e.stored_pages = accum_a.len();
+            e.lease = lease;
+            e.snapshot_pages = alias;
+            e.seq = depth as u64 + 1;
+            e.last_used = last_used;
+            e.last_active_ms = 10_000;
+            e.link = Some(ChainLink {
+                parent: if depth == 0 { None } else { Some(slot - 1) },
+                reply,
+                stored_alloc: depth as u64 + 1,
+                stored_turns: depth as u64 + 1,
+                had_child: false,
+                shared_or_forked: false,
+            });
+            s.cached.push_back(e);
+        }
+
+        // Chain B (inactive, depth 2, interleaved priorities):
+        let mut accum_b = Vec::new();
+        for (depth, (slot, last_used, alias)) in [(20i64, 1u64, 28u32..29), (21, 9, 29..30)]
+            .into_iter()
+            .enumerate()
+        {
+            let hold = pool.lease(3).expect("chain B pages");
+            accum_b.extend(hold.pages().iter().map(|&p| p as i32));
+            let mut e = cached(&[2], slot, 0, accum_b.len());
+            e.pages = accum_b.clone();
+            e.stored_pages = accum_b.len();
+            e.lease = Some(hold);
+            e.snapshot_pages = alias;
+            e.seq = 10 + depth as u64;
+            e.last_used = last_used;
+            e.last_active_ms = 10_000;
+            e.link = Some(ChainLink {
+                parent: if depth == 0 { None } else { Some(20) },
+                reply: false,
+                stored_alloc: 10 + depth as u64,
+                stored_turns: depth as u64 + 1,
+                had_child: false,
+                shared_or_forked: false,
+            });
+            s.cached.push_back(e);
+        }
+
+        // Chain C (active window, unpinned, 2 turns × 3 pages):
+        let mut accum_c = Vec::new();
+        for (depth, (slot, last_used)) in [(30i64, 2u64), (31, 3)].into_iter().enumerate() {
+            let hold = pool.lease(3).expect("chain C pages");
+            accum_c.extend(hold.pages().iter().map(|&p| p as i32));
+            let mut e = cached(&[3], slot, 0, accum_c.len());
+            e.pages = accum_c.clone();
+            e.stored_pages = accum_c.len();
+            e.lease = Some(hold);
+            e.seq = 20 + depth as u64;
+            e.last_used = last_used;
+            e.last_active_ms = 95_000; // inside CACHE_ACTIVE_WINDOW_MS
+            e.link = Some(ChainLink {
+                parent: if depth == 0 { None } else { Some(30) },
+                reply: false,
+                stored_alloc: 20 + depth as u64,
+                stored_turns: depth as u64 + 1,
+                had_child: false,
+                shared_or_forked: false,
+            });
+            s.cached.push_back(e);
+        }
+
+        // Chain D (pinned leaf blocks parent from eviction):
+        let mut accum_d = Vec::new();
+        for (depth, (slot, in_use)) in [(40i64, false), (41, true)].into_iter().enumerate() {
+            let hold = pool.lease(3).expect("chain D pages");
+            accum_d.extend(hold.pages().iter().map(|&p| p as i32));
+            let mut e = cached(&[4], slot, 0, accum_d.len());
+            e.pages = accum_d.clone();
+            e.stored_pages = accum_d.len();
+            e.lease = Some(hold);
+            e.seq = 30 + depth as u64;
+            e.last_used = 1;
+            e.last_active_ms = 1_000;
+            e.in_use = in_use;
+            e.link = Some(ChainLink {
+                parent: if depth == 0 { None } else { Some(40) },
+                reply: false,
+                stored_alloc: 30 + depth as u64,
+                stored_turns: depth as u64 + 1,
+                had_child: false,
+                shared_or_forked: false,
+            });
+            s.cached.push_back(e);
+        }
+
+        assert_eq!(pool.free_pages(), 0);
+        s.kv_pool = Some(pool);
+        (s, async_dev, sync_dev)
+    };
+
+    let run_oracle = |s: &mut Serving, want_free: usize| -> usize {
+        let mut evicted = 0;
+        while s
+            .kv_pool
+            .as_ref()
+            .is_some_and(|pool| pool.free_pages() < want_free)
+        {
+            let Some(index) = idle_victim_index(&s.cached, s.cache_now_ms()) else {
+                break;
+            };
+            let slot = s.cached[index].slot;
+            let mut removed = take_with_descendants(&mut s.cached, |entry| entry.slot == slot);
+            s.prefix_hook.evicted();
+            s.note_reply_releases(&removed, "idle");
+            s.park_policy_victims(&mut removed);
+            s.clear_released_entries_caused(removed, "idle");
+            evicted += 1;
+        }
+        evicted
+    };
+
+    // 1. Async batched eviction vs sequential oracle across 14 pages (evicts 7 entries across chains A, B, C).
+    let (mut oracle, oracle_dev, _) = build_fixture(true);
+    let (mut batched, batched_dev, _) = build_fixture(true);
+    let oracle_evicted = run_oracle(&mut oracle, 14);
+    let batched_evicted = batched.evict_idle_prefixes_until(14);
+    assert_eq!(batched_evicted, oracle_evicted);
+    assert!(batched_evicted >= 6, "multi-victim batch exercised");
+    assert_eq!(
+        batched.cached.iter().map(|e| e.slot).collect::<Vec<_>>(),
+        oracle.cached.iter().map(|e| e.slot).collect::<Vec<_>>(),
+        "surviving deque order must match oracle exactly"
+    );
+    assert_eq!(
+        batched.pages_cleared_on_reuse, oracle.pages_cleared_on_reuse,
+        "parent-child chains must not double-count cleared prefix pages"
+    );
+    assert_eq!(
+        batched.alias_pages_cleared, oracle.alias_pages_cleared,
+        "shared aliases across evicted chain members must not double-count"
+    );
+    assert_eq!(
+        batched.kv_pool.as_ref().unwrap().free_pages(),
+        oracle.kv_pool.as_ref().unwrap().free_pages()
+    );
+    assert_eq!(
+        *batched_dev.as_ref().unwrap().inner.bytes.borrow(),
+        *oracle_dev.as_ref().unwrap().inner.bytes.borrow(),
+        "cleared KV plane bytes must match byte-for-byte"
+    );
+    assert_eq!(
+        batched_dev.as_ref().unwrap().fences(),
+        vec![19],
+        "multi-victim eviction collapses K fences into 1 stream sync"
+    );
+    assert!(
+        oracle_dev.as_ref().unwrap().fences().len() > 1,
+        "oracle used multiple fences"
+    );
+
+    // 2. Sync device fallback (`supports_async_clear() == false`) matches exact bytes and counts.
+    let (mut sync_batched, _, sync_dev) = build_fixture(false);
+    let sync_evicted = sync_batched.evict_idle_prefixes_until(14);
+    assert_eq!(sync_evicted, oracle_evicted);
+    assert_eq!(
+        sync_batched.pages_cleared_on_reuse,
+        oracle.pages_cleared_on_reuse
+    );
+    assert_eq!(sync_batched.alias_pages_cleared, oracle.alias_pages_cleared);
+    assert_eq!(
+        *sync_dev.as_ref().unwrap().bytes.borrow(),
+        *oracle_dev.as_ref().unwrap().inner.bytes.borrow()
+    );
+
+    // 3. Frozen pool drains every unpinned entry cleanly without looping forever.
+    let (mut frozen_s, _, _) = build_fixture(true);
+    frozen_s.kv_pool.as_ref().unwrap().freeze();
+    let frozen_evicted = frozen_s.evict_idle_prefixes_until(14);
+    assert_eq!(
+        frozen_evicted, 8,
+        "all 8 unpinned entries drain while pinned chain D (slots 40, 41) survives"
+    );
+    assert_eq!(
+        frozen_s.cached.iter().map(|e| e.slot).collect::<Vec<_>>(),
+        vec![40, 41]
+    );
+
+    // 4. Synthetic duplicate-slot cache exercises the single-victim fallback identically.
+    let mut dup_s = replay_serving(false, &[], false);
+    let dup_pool = PagePool::new(4);
+    for seq in [1u64, 2] {
+        let hold = dup_pool.lease(1).unwrap();
+        let mut e = cached(&[seq as u32], 7, 0, 1);
+        e.pages = hold.pages().iter().map(|&p| p as i32).collect();
+        e.stored_pages = 1;
+        e.lease = Some(hold);
+        e.seq = seq;
+        e.last_used = seq;
+        dup_s.cached.push_back(e);
+    }
+    dup_s.kv_pool = Some(dup_pool);
+    assert_eq!(dup_s.evict_idle_prefixes_until(4), 1);
+    assert!(dup_s.cached.is_empty());
 }

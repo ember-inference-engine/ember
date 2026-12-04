@@ -9,7 +9,10 @@ impl Serving {
     /// Whether this graph is one of the official runtime's Engram-consuming
     /// kinds (prefill, scored prefill, decode, speculative, mixed).
     pub(crate) fn engram_consumes(&self, graph: &str) -> bool {
-        self.s.engram_ready_graphs.contains(graph)
+        self.s
+            .session
+            .as_ref()
+            .is_some_and(|s| s.engram_ready_graphs.contains(graph))
     }
 
     /// The packed-token rows a graph's `_hash` node writes. The signed token
@@ -21,6 +24,14 @@ impl Serving {
     /// packed input: staging its mailbox needs the count its hash grid writes,
     /// and guessing another capacity would read ids the graph never wrote.
     pub(crate) fn engram_rows_for(&self, graph: &str) -> Result<usize> {
+        if let Some(delivery) = self.engram_delivery.as_ref() {
+            if let Some(rows) = delivery.cached_graph_rows(graph) {
+                return Ok(rows);
+            }
+            let rows = engram_tokens_for(&self.contracts, &self.s.plan, graph)?;
+            delivery.cache_graph_rows(graph, rows);
+            return Ok(rows);
+        }
         engram_tokens_for(&self.contracts, &self.s.plan, graph)
     }
 
@@ -86,7 +97,10 @@ impl Serving {
                 return Err(error);
             }
         };
-        match self.launch(exec, graph) {
+        let span = self.acct(RoundSpan::Launch);
+        let launched = self.launch(exec, graph);
+        self.acct(span);
+        match launched {
             Ok(()) => {
                 // Only the launch that armed a frame records its consumer
                 // event. A launch with no rows (`begin` returned `None`) must
@@ -186,18 +200,23 @@ impl Serving {
         // consumer edge the next launch's HtoD waits on; a failure to record
         // it leaves the device plane unguarded, so fail closed.
         let stream = self.stream;
-        if let Some(delivery) = self.engram_delivery.as_mut() {
-            if let Err(error) = delivery.record_consumer(&self.s, stream) {
-                // No consumer event names this graph, so the next copy would
-                // not be ordered after it. Drain the serving stream before
-                // aborting: even if serving continues on a dead context, the
-                // graph has finished reading the plane before any later HtoD
-                // can run.
-                let _ = self.s.cuda.stream_sync(stream);
+        let consumer = match self.engram_delivery.as_mut() {
+            Some(delivery) => delivery.record_consumer(&self.s, stream).err(),
+            None => None,
+        };
+        if let Some(error) = consumer {
+            // No consumer event names this graph, so the next copy would
+            // not be ordered after it. Drain the serving stream before
+            // aborting: even if serving continues on a dead context, the
+            // graph has finished reading the plane before any later HtoD
+            // can run.
+            let _ = self
+                .sync_stream_watched("engram consumer fence", super::stall::RoundShape::default());
+            if let Some(delivery) = self.engram_delivery.as_mut() {
                 delivery.abort();
-                self.context_dead = true;
-                return Err(error);
             }
+            self.context_dead = true;
+            return Err(error);
         }
         Ok(())
     }
@@ -217,8 +236,7 @@ impl Serving {
     /// consumer event. A chunk-stepped continuous join (`whole_ladder == false`)
     /// interleaves decode launches, so it gathers into a host lookahead buffer
     /// instead and copies it into a frame at the rung's own launch
-    /// . `EMBER_NO_PREFILL_ENGRAM_PREFETCH` selects the captured
-    /// mailbox for every rung instead.
+    ///. Ineligible rungs retain the captured mailbox handshake.
     pub(crate) fn prefetch_prefill_lookahead(
         &mut self,
         ids: &[u32],
@@ -229,12 +247,8 @@ impl Serving {
         whole_ladder: bool,
         prearmed: &mut Option<PrearmedEngram>,
     ) -> Result<()> {
-        let arm = crate::engram_delivery::prefill_lookahead_arm(
-            crate::engram_delivery::prefill_lookahead_enabled(),
-            whole_ladder,
-        );
+        let arm = crate::engram_delivery::prefill_lookahead_arm(whole_ladder);
         if prearmed.is_some()
-            || arm == crate::engram_delivery::PrefillLookahead::Off
             || !self.engram_full()
             || !self.engram_consumes(graph)
             || start >= end
@@ -289,7 +303,6 @@ impl Serving {
                     pending,
                 });
             }
-            crate::engram_delivery::PrefillLookahead::Off => return Ok(()),
         }
         Ok(())
     }
@@ -326,7 +339,7 @@ impl Serving {
     /// A chunk-stepped continuous join interleaves decode launches before its
     /// first rung, so `whole_ladder == false` selects the deferred arm: the
     /// rows stay in the host lookahead buffer until the rung's own launch
-    /// . The callers are `prefill_begin`,
+    ///. The callers are `prefill_begin`,
     /// `prefill_begin_with_cap` and `mtp_prefill_lane`.
     pub(crate) fn prefetch_first_engram_rung(
         &mut self,
@@ -403,33 +416,6 @@ impl Serving {
         }
     }
 
-    /// Fetch and stage the rows the last launch asked for. A package with no Engram
-    /// table, or a launch that asked for nothing, costs one copy back and nothing else.
-    pub(crate) fn serve_ple(&mut self) {
-        if std::env::var("EMBER_SERVE_PLE").is_err() {
-            return;
-        }
-        if self.ple.is_none() {
-            self.ple = self
-                .s
-                .pkg
-                .metadata_of(&self.s.man_raw)
-                .ok()
-                .and_then(|m| ember_core::PleTable::from_metadata(&m).ok());
-        }
-        let Some(table) = self.ple.as_mut() else {
-            if std::env::var("EMBER_TRACE_PLE").is_ok() {
-                serve_out!("[    OK    ] Ple.     no table in this package");
-            }
-            return;
-        };
-        match crate::session::serve_ple_rows(&mut self.s, table, 1) {
-            Ok(0) => {}
-            Ok(n) => serve_out!("[    OK    ] Ple.     served {n} row(s)"),
-            Err(e) => serve_err!("[  warn  ] ple: {e}"),
-        }
-    }
-
     /// Stage one frame and launch it block by block, then keep decoding until
     /// the budget is spent or the record reports the request finished.
     pub(crate) fn run_frame(
@@ -469,10 +455,42 @@ impl Serving {
         // looping forever.
         let mut decode_launches = 0usize;
         let trace = std::env::var("EMBER_TRACE_RESUME").is_ok();
+        let skip_staging = std::env::var_os("EMBER_SKIP_STAGING").is_some();
+        // `run_frame_with_engram` writes staging buffers directly; invalidate
+        // the grouped-wave shadow so later waves cannot trust stale entries.
+        self.wave_resident.invalidate();
+        let allow_static_elision = self.dense_resident.is_enabled();
+        let launch_index = fr.launch_index();
+        let mut zero_buf: Vec<u8> = Vec::new();
+        let mut block_writes: Vec<&ember_core::FrameWrite> = Vec::new();
+        let mut arena_copies: Vec<(u64, usize, usize)> = Vec::new();
+
         for (k, name) in names[..launches].iter().enumerate() {
-            for w in unskipped(fr.block(k), &self.s.dir) {
-                let va = staging_va(w, &self.s.plan, &self.s.dir)?;
-                let data = w.data.clone().unwrap_or_else(|| vec![0u8; w.len]);
+            block_writes.clear();
+            unskipped_into(
+                launch_index.indices(k).iter().map(|&i| &fr.writes[i]),
+                &self.s.dir,
+                skip_staging,
+                &mut block_writes,
+            );
+            let mut max_zero = 0usize;
+            for w in &block_writes {
+                if w.data.is_none() {
+                    max_zero = max_zero.max(w.len);
+                }
+            }
+            if zero_buf.len() < max_zero {
+                zero_buf.resize(max_zero, 0);
+            }
+            let mut stage_items: Vec<(u64, usize, usize, (&[u8], &str))> =
+                Vec::with_capacity(block_writes.len());
+            let mut total_bytes = 0usize;
+            for (idx, w) in block_writes.iter().enumerate() {
+                let va = self.s.staging.staging_va(w)?;
+                let data: &[u8] = match w.data.as_deref() {
+                    Some(d) => d,
+                    None => &zero_buf[..w.len],
+                };
                 // The probe the packager asked for: on the launch that restores a
                 // prefix, the rows it reads, the row it writes into, and the
                 // consumption it expects. A restore that looks right here and answers
@@ -496,34 +514,122 @@ impl Serving {
                         .collect();
                     serve_err!("[ resume ] launch {k} {name} {} = {words:?}", w.buffer);
                 }
-                self.s
-                    .cuda
-                    .copy_htod(va, &data)
-                    .with_context(|| format!("serve staging {} at {va:#x}", w.buffer))?;
+                if data.is_empty() {
+                    continue;
+                }
+                total_bytes = total_bytes
+                    .checked_add(data.len())
+                    .ok_or_else(|| anyhow::anyhow!("engram staging bytes overflow usize"))?;
+                stage_items.push((va, data.len(), idx, (data, w.buffer.as_str())));
+            }
+            super::mtp::wave_upload::sort_disjoint_va_ops(&mut stage_items);
+            if !stage_items.is_empty()
+                && self.mtp_upload_arena.is_none()
+                && !self.mtp_upload_arena_failed
+            {
+                match crate::session::RoundUploadArena::new(total_bytes.max(128 << 10)) {
+                    Ok(arena) => self.mtp_upload_arena = Some(arena),
+                    Err(_) => self.mtp_upload_arena_failed = true,
+                }
+            }
+            let mut async_in_flight = false;
+            if !stage_items.is_empty() && self.mtp_upload_arena.is_some() {
+                {
+                    let arena = self
+                        .mtp_upload_arena
+                        .as_mut()
+                        .expect("arena checked Some above");
+                    arena.begin_round(total_bytes)?;
+                    arena_copies.clear();
+                    for &(va, len, _, (data, _)) in &stage_items {
+                        let offset = arena.put(data)?;
+                        super::mtp::wave_upload::push_coalesced_copy(
+                            &mut arena_copies,
+                            va,
+                            offset,
+                            len,
+                        );
+                    }
+                }
+                for &(va, offset, len) in &arena_copies {
+                    let copy_res = {
+                        let arena = self
+                            .mtp_upload_arena
+                            .as_ref()
+                            .expect("arena present during enqueue");
+                        self.s
+                            .cuda
+                            .copy_htod_async(self.stream, va, arena.get(offset, len))
+                            .with_context(|| format!("serve staging at {va:#x}"))
+                    };
+                    async_in_flight = true;
+                    if let Err(error) = copy_res {
+                        if self
+                            .sync_stream_watched(
+                                "engram run-frame staging abort",
+                                super::stall::RoundShape::default(),
+                            )
+                            .is_err()
+                        {
+                            std::mem::forget(self.mtp_upload_arena.take());
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                for &(va, _, _, (data, label)) in &stage_items {
+                    self.s
+                        .cuda
+                        .copy_htod(va, data)
+                        .with_context(|| format!("serve staging {label} at {va:#x}"))?;
+                }
             }
             let sampling_launch = is_sampling_launch(&self.contracts, name);
-            if sampling_launch {
-                let left = budget.saturating_sub(generated as i64).max(0) as usize;
-                let lanes = [RequestedLane {
-                    lane: 0,
-                    slot: 0,
-                    generation,
-                    sequence: None,
-                    request: logprob_request,
-                    max_tokens: logprob_request.map(|_| left),
-                }];
-                crate::logprobs_live::stage_requests(
-                    &mut self.s,
-                    self.logprob_geometry.as_ref(),
-                    &lanes,
-                )?;
+            let launch_res: Result<()> = (|| {
+                if sampling_launch {
+                    let left = budget.saturating_sub(generated as i64).max(0) as usize;
+                    let lanes = [RequestedLane {
+                        lane: 0,
+                        slot: 0,
+                        generation,
+                        sequence: None,
+                        request: logprob_request,
+                        max_tokens: logprob_request.map(|_| left),
+                    }];
+                    crate::logprobs_live::stage_requests(
+                        &mut self.s,
+                        self.logprob_geometry.as_ref(),
+                        &lanes,
+                    )?;
+                }
+                let exec = *self
+                    .built
+                    .get(name)
+                    .ok_or_else(|| anyhow::anyhow!("graph {name} was never instantiated"))?;
+                self.launch(exec, name)
+            })();
+            if let Err(error) = launch_res {
+                if async_in_flight
+                    && self
+                        .sync_stream_watched(
+                            "engram run-frame launch abort",
+                            super::stall::RoundShape::default(),
+                        )
+                        .is_err()
+                {
+                    std::mem::forget(self.mtp_upload_arena.take());
+                }
+                return Err(error);
             }
-            let exec = *self
-                .built
-                .get(name)
-                .ok_or_else(|| anyhow::anyhow!("graph {name} was never instantiated"))?;
-            self.launch(exec, name)?;
-            self.s.cuda.stream_sync(self.stream)?;
+            if let Err(error) = self.sync_stream_watched(
+                "engram run-frame launch",
+                super::stall::RoundShape::default(),
+            ) {
+                if async_in_flight {
+                    std::mem::forget(self.mtp_upload_arena.take());
+                }
+                return Err(error);
+            }
             if sampling_launch {
                 self.dump_logits()?;
             }
@@ -575,9 +681,8 @@ impl Serving {
                 let mut matched_stop = false;
                 for (token, entry) in publication.tokens.into_iter().zip(publication.entries) {
                     consumed += 1;
-                    let (visible, matched) = holdback.push(token, Some(entry));
-                    append_answer_tokens(&mut out, Some(&mut logprob_entries), visible);
-                    if matched {
+                    if holdback.push_into(token, Some(entry), &mut out, Some(&mut logprob_entries))
+                    {
                         matched_stop = true;
                         break;
                     }
@@ -624,6 +729,21 @@ impl Serving {
         // CLI's loops do.
         let last = names[launches.saturating_sub(1)].clone();
         let mut sub = read_record_full(&self.s, 0).map(|r| r.1).unwrap_or(0);
+        #[derive(Clone, Copy)]
+        enum DecodeOverride {
+            Static,
+            SubmissionSequence,
+            PleWeights,
+            PleScales,
+        }
+        let mut decode_template: Vec<(u64, &ember_core::FrameWrite, DecodeOverride)> = Vec::new();
+        let mut decode_elidable: Vec<bool> = Vec::new();
+        let mut decode_ops: Vec<(u64, usize, usize, usize)> = Vec::new();
+        let mut decode_template_built = false;
+        let mut static_resident = false;
+        let mut weights = Vec::new();
+        let mut scales = Vec::new();
+        let sampling_decode = is_sampling_launch(&self.contracts, &last);
         while generated < budget as usize {
             // A single-request decode round is one more step the world's plan
             // board can be waiting behind.
@@ -638,55 +758,219 @@ impl Serving {
                 }
             }
             let Some(hash_va) = self.hash_va else { break };
-            let mut hb = vec![0u8; 16 * 8];
-            self.s.cuda.copy_dtoh(&mut hb, hash_va)?;
-            let ids: Vec<u64> = hb
-                .chunks_exact(8)
-                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-                .collect();
+            let mut hb = [0u8; 16 * 8];
+            self.s.readback().read(
+                crate::session::readback::Site::EngramHashes,
+                &mut hb,
+                hash_va,
+            )?;
+            let mut ids = [0u64; 16];
+            for (dst, chunk) in ids.iter_mut().zip(hb.chunks_exact(8)) {
+                *dst = u64::from_le_bytes(chunk.try_into().unwrap());
+            }
             if ids.iter().all(|&x| x == 0) {
                 break;
             }
             let table = self.table.as_mut().ok_or_else(|| {
                 anyhow::anyhow!("this frame stages PLE rows but the package has no Engram table")
             })?;
-            let (weights, scales) =
-                table.fetch_rows(&mut self.s.pkg, std::slice::from_ref(&ids))?;
+            table.fetch_rows_into(&mut self.s.pkg, &ids, &mut weights, &mut scales)?;
             sub += 1;
-            for w in unskipped(fr.block(fr.launches - 1), &self.s.dir) {
-                let mut data = w.data.clone().unwrap_or_else(|| vec![0u8; w.len]);
-                match w.buffer.as_str() {
-                    "submission_sequence" => data = sub.to_le_bytes().to_vec(),
-                    "ple_weights" => data = weights.clone(),
-                    "ple_scales" => data = scales.clone(),
-                    _ => {}
+            let sub_bytes = sub.to_le_bytes();
+            if !decode_template_built {
+                block_writes.clear();
+                unskipped_into(
+                    launch_index
+                        .indices(fr.launches - 1)
+                        .iter()
+                        .map(|&i| &fr.writes[i]),
+                    &self.s.dir,
+                    skip_staging,
+                    &mut block_writes,
+                );
+                let mut max_zero = zero_buf.len();
+                decode_template.reserve(block_writes.len());
+                let mut meta: Vec<(u64, usize, &str, bool)> =
+                    Vec::with_capacity(block_writes.len());
+                for &w in &block_writes {
+                    let va = self.s.staging.staging_va(w)?;
+                    let kind = match w.buffer.as_str() {
+                        "submission_sequence" => DecodeOverride::SubmissionSequence,
+                        "ple_weights" => DecodeOverride::PleWeights,
+                        "ple_scales" => DecodeOverride::PleScales,
+                        _ => {
+                            if w.data.is_none() {
+                                max_zero = max_zero.max(w.len);
+                            }
+                            DecodeOverride::Static
+                        }
+                    };
+                    let len = match kind {
+                        DecodeOverride::SubmissionSequence => sub_bytes.len(),
+                        DecodeOverride::PleWeights => weights.len(),
+                        DecodeOverride::PleScales => scales.len(),
+                        DecodeOverride::Static => w.data.as_ref().map_or(w.len, Vec::len),
+                    };
+                    meta.push((
+                        va,
+                        len,
+                        w.buffer.as_str(),
+                        matches!(kind, DecodeOverride::Static),
+                    ));
+                    decode_template.push((va, w, kind));
                 }
-                let va = staging_va(w, &self.s.plan, &self.s.dir)?;
-                self.s.cuda.copy_htod(va, &data)?;
+                if zero_buf.len() < max_zero {
+                    zero_buf.resize(max_zero, 0);
+                }
+                decode_elidable = compute_decode_static_elidable(&meta);
+                decode_template_built = true;
             }
-            let sampling_launch = is_sampling_launch(&self.contracts, &last);
-            if sampling_launch {
-                let left = budget.saturating_sub(generated as i64).max(0) as usize;
-                let lanes = [RequestedLane {
-                    lane: 0,
-                    slot: 0,
-                    generation,
-                    sequence: None,
-                    request: logprob_request,
-                    max_tokens: logprob_request.map(|_| left),
-                }];
-                crate::logprobs_live::stage_requests(
-                    &mut self.s,
-                    self.logprob_geometry.as_ref(),
-                    &lanes,
-                )?;
+            decode_ops.clear();
+            let mut total_bytes = 0usize;
+            for (idx, &(va, w, kind)) in decode_template.iter().enumerate() {
+                if static_resident && allow_static_elision && decode_elidable[idx] {
+                    continue;
+                }
+                let len = match kind {
+                    DecodeOverride::SubmissionSequence => sub_bytes.len(),
+                    DecodeOverride::PleWeights => weights.len(),
+                    DecodeOverride::PleScales => scales.len(),
+                    DecodeOverride::Static => w.data.as_ref().map_or(w.len, Vec::len),
+                };
+                if len == 0 {
+                    continue;
+                }
+                total_bytes = total_bytes
+                    .checked_add(len)
+                    .ok_or_else(|| anyhow::anyhow!("engram decode staging bytes overflow usize"))?;
+                decode_ops.push((va, len, idx, idx));
             }
-            let exec = *self
-                .built
-                .get(&last)
-                .ok_or_else(|| anyhow::anyhow!("graph {last} was never instantiated"))?;
-            self.launch(exec, &last)?;
-            self.s.cuda.stream_sync(self.stream)?;
+            super::mtp::wave_upload::sort_disjoint_va_ops(&mut decode_ops);
+            if !decode_ops.is_empty()
+                && self.mtp_upload_arena.is_none()
+                && !self.mtp_upload_arena_failed
+            {
+                match crate::session::RoundUploadArena::new(total_bytes.max(128 << 10)) {
+                    Ok(arena) => self.mtp_upload_arena = Some(arena),
+                    Err(_) => self.mtp_upload_arena_failed = true,
+                }
+            }
+            let mut async_in_flight = false;
+            if !decode_ops.is_empty() && self.mtp_upload_arena.is_some() {
+                {
+                    let arena = self
+                        .mtp_upload_arena
+                        .as_mut()
+                        .expect("arena checked Some above");
+                    arena.begin_round(total_bytes)?;
+                    arena_copies.clear();
+                    for &(va, len, _, idx) in &decode_ops {
+                        let (_, w, kind) = decode_template[idx];
+                        let data: &[u8] = match kind {
+                            DecodeOverride::SubmissionSequence => &sub_bytes,
+                            DecodeOverride::PleWeights => &weights,
+                            DecodeOverride::PleScales => &scales,
+                            DecodeOverride::Static => match w.data.as_deref() {
+                                Some(d) => d,
+                                None => &zero_buf[..w.len],
+                            },
+                        };
+                        let offset = arena.put(data)?;
+                        super::mtp::wave_upload::push_coalesced_copy(
+                            &mut arena_copies,
+                            va,
+                            offset,
+                            len,
+                        );
+                    }
+                }
+                for &(va, offset, len) in &arena_copies {
+                    let copy_res = {
+                        let arena = self
+                            .mtp_upload_arena
+                            .as_ref()
+                            .expect("arena present during enqueue");
+                        self.s
+                            .cuda
+                            .copy_htod_async(self.stream, va, arena.get(offset, len))
+                            .with_context(|| format!("decode staging at {va:#x}"))
+                    };
+                    async_in_flight = true;
+                    if let Err(error) = copy_res {
+                        if self
+                            .sync_stream_watched(
+                                "engram run-frame decode abort",
+                                super::stall::RoundShape::default(),
+                            )
+                            .is_err()
+                        {
+                            std::mem::forget(self.mtp_upload_arena.take());
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                for &(_, _, _, idx) in &decode_ops {
+                    let (va, w, kind) = decode_template[idx];
+                    let data: &[u8] = match kind {
+                        DecodeOverride::SubmissionSequence => &sub_bytes,
+                        DecodeOverride::PleWeights => &weights,
+                        DecodeOverride::PleScales => &scales,
+                        DecodeOverride::Static => match w.data.as_deref() {
+                            Some(d) => d,
+                            None => &zero_buf[..w.len],
+                        },
+                    };
+                    self.s.cuda.copy_htod(va, data)?;
+                }
+            }
+            let sampling_launch = sampling_decode;
+            let launch_res: Result<()> = (|| {
+                if sampling_launch {
+                    let left = budget.saturating_sub(generated as i64).max(0) as usize;
+                    let lanes = [RequestedLane {
+                        lane: 0,
+                        slot: 0,
+                        generation,
+                        sequence: None,
+                        request: logprob_request,
+                        max_tokens: logprob_request.map(|_| left),
+                    }];
+                    crate::logprobs_live::stage_requests(
+                        &mut self.s,
+                        self.logprob_geometry.as_ref(),
+                        &lanes,
+                    )?;
+                }
+                let exec = *self
+                    .built
+                    .get(&last)
+                    .ok_or_else(|| anyhow::anyhow!("graph {last} was never instantiated"))?;
+                self.launch(exec, &last)
+            })();
+            if let Err(error) = launch_res {
+                if async_in_flight
+                    && self
+                        .sync_stream_watched(
+                            "engram run-frame decode launch abort",
+                            super::stall::RoundShape::default(),
+                        )
+                        .is_err()
+                {
+                    std::mem::forget(self.mtp_upload_arena.take());
+                }
+                return Err(error);
+            }
+            if let Err(error) = self.sync_stream_watched(
+                "engram run-frame decode",
+                super::stall::RoundShape::default(),
+            ) {
+                if async_in_flight {
+                    std::mem::forget(self.mtp_upload_arena.take());
+                }
+                return Err(error);
+            }
+            static_resident = true;
             if sampling_launch {
                 self.dump_logits()?;
             }
@@ -738,9 +1022,8 @@ impl Serving {
                 let mut matched_stop = false;
                 for (token, entry) in publication.tokens.into_iter().zip(publication.entries) {
                     consumed += 1;
-                    let (visible, matched) = holdback.push(token, Some(entry));
-                    append_answer_tokens(&mut out, Some(&mut logprob_entries), visible);
-                    if matched {
+                    if holdback.push_into(token, Some(entry), &mut out, Some(&mut logprob_entries))
+                    {
                         matched_stop = true;
                         break;
                     }
@@ -778,24 +1061,15 @@ impl Serving {
         }
         // A held token-stop suffix that never completed a sequence is content;
         // release it so the buffered body and the final SSE flush agree.
-        let released = holdback.finish();
-        if !released.is_empty() {
-            if logprob_request.is_some() {
-                append_answer_tokens(&mut out, Some(&mut logprob_entries), released);
-            } else {
-                append_answer_tokens(&mut out, None, released);
-            }
+        let rows = logprob_request.is_some().then_some(&mut logprob_entries);
+        if holdback.finish_into(&mut out, rows) > 0 {
             on_token(&out, &logprob_entries)?;
         }
-        // A default request keeps the pre-gate counter (`out.len()`), which is
-        // what this path returned before EOS suppression existed. With a gate
-        // policy the count includes every sampled terminal, suppressed or not.
-        let usage_generated = if policy == EosPolicy::default() {
-            out.len()
-        } else {
-            generated
-        };
-        Ok((out, stopped, logprob_entries, usage_generated))
+        // Return the raw sample count: every token this request generated,
+        // including a terminal the gate suppressed and fed back. The request
+        // boundary applies the EOS policy (`chat_completion_tokens`) to choose
+        // between `out.len()` and this count for published usage.
+        Ok((out, stopped, logprob_entries, generated))
     }
 
     /// Build the frame for one prompt: a full request the first time, and a
@@ -825,15 +1099,13 @@ impl Serving {
         // carries the prefix's partial tail page and a continuation vector
         // (`partial_prefix_state`); this package cannot, so a hit that is not
         // page-aligned and does not leave a token is refused and re-prefilled.
-        // EMBER_PARTIAL_PREFIX=1 opts back into the wider behaviour.
-        let partial = std::env::var("EMBER_PARTIAL_PREFIX").is_ok();
         let resumed = match self.cache {
             Some((_, consumed, _, _)) => {
                 let whole = ember_core::stage::hit_is_whole(
                     consumed as u64,
                     ids.len(),
                     ember_core::stage::PAGE_TOKENS,
-                    partial,
+                    false,
                 );
                 whole
                     && ids.len() >= consumed
@@ -877,7 +1149,7 @@ impl Serving {
                 .names
                 .iter()
                 .filter_map(|g| {
-                    g.strip_prefix("prefill")
+                    crate::prefill_policy::prefill_rung_tail(g)
                         .and_then(|n| n.parse::<usize>().ok())
                 })
                 .fold(None::<(usize, usize)>, |acc, n| match acc {
@@ -897,7 +1169,7 @@ impl Serving {
             let prefill = self
                 .names
                 .iter()
-                .find(|n| n.starts_with("prefill"))
+                .find(|n| crate::prefill_policy::prefill_rung_tail(n).is_some())
                 .cloned()
                 .unwrap_or_else(|| "prefill128".to_string());
             let mut list = vec!["init1".to_string(), prefill, "snapshot1".to_string()];
@@ -927,5 +1199,77 @@ impl Serving {
             resumed,
             resume.map_or(1, |resume| resume.generation),
         ))
+    }
+}
+
+/// Compute which entries of a single-request Engram decode template may be
+/// elided on decode steps `2..N` after step 1 synced cleanly: only `is_static`
+/// entries whose buffer is in `wave_upload::is_resident_eligible`, whose
+/// `[va, va + len)` does not wrap `u64`, and whose byte span does not overlap
+/// any always-uploaded (dynamic or non-eligible or wrapping) write in the same
+/// template.
+pub(crate) fn compute_decode_static_elidable(entries: &[(u64, usize, &str, bool)]) -> Vec<bool> {
+    let mut out = vec![false; entries.len()];
+    for (i, &(va_i, len_i, buf_i, is_static_i)) in entries.iter().enumerate() {
+        if !is_static_i || len_i == 0 || !super::mtp::wave_upload::is_resident_eligible(buf_i) {
+            continue;
+        }
+        let Some(end_i) = va_i.checked_add(len_i as u64) else {
+            continue;
+        };
+        let overlaps_dynamic =
+            entries
+                .iter()
+                .enumerate()
+                .any(|(j, &(va_j, len_j, buf_j, is_static_j))| {
+                    if i == j || len_j == 0 {
+                        return false;
+                    }
+                    let Some(end_j) = va_j.checked_add(len_j as u64) else {
+                        return true;
+                    };
+                    let always_uploaded =
+                        !is_static_j || !super::mtp::wave_upload::is_resident_eligible(buf_j);
+                    always_uploaded && va_i < end_j && va_j < end_i
+                });
+        out[i] = !overlaps_dynamic;
+    }
+    out
+}
+
+#[cfg(test)]
+mod decode_elision_tests {
+    use super::compute_decode_static_elidable;
+
+    #[test]
+    fn compute_decode_static_elidable_elides_only_disjoint_resident_eligible_static_writes() {
+        let entries = [
+            // 0: dynamic submission_sequence -> never elided
+            (0x1000u64, 8usize, "submission_sequence", false),
+            // 1: static non-eligible query_lengths -> never elided (device-mutated)
+            (0x1008, 8, "query_lengths", true),
+            // 2: static resident-eligible disjoint -> elidable
+            (0x2000, 16384, "page_tables", true),
+            // 3: static resident-eligible disjoint -> elidable
+            (0x10000, 131_072, "sampling_grammar_mask", true),
+            // 4: static resident-eligible overlapping dynamic ple_weights -> NOT elidable
+            (0x30000, 128, "draft_page_tables", true),
+            // 5: dynamic ple_weights overlapping entry 4
+            (0x30040, 4096, "ple_weights", false),
+        ];
+        assert_eq!(
+            compute_decode_static_elidable(&entries),
+            vec![false, false, true, true, false, false]
+        );
+
+        // Any wrapping u64::MAX interval in the template fails closed (elides nothing).
+        let with_wrap = [
+            (0x2000u64, 16384usize, "page_tables", true),
+            (u64::MAX - 4, 16, "row_slot_ids", true),
+        ];
+        assert_eq!(
+            compute_decode_static_elidable(&with_wrap),
+            vec![false, false]
+        );
     }
 }

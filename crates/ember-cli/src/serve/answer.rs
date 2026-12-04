@@ -1,31 +1,205 @@
-//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
-//!
 //! Answer hold-back, sampling/pending application, `split_answer`, the Ollama/NDJSON/SSE reply writers and the CUDA-context-death helpers; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
 
-/// The official token-stop hold-back (`helios/src/server/stops.rs:9-57`).
+/// One node in the compact CSR Aho-Corasick stop automaton.
+#[derive(Clone, Copy, Default)]
+struct TrieNode {
+    edges_start: u32,
+    edges_len: u32,
+    fail: u32,
+    depth: u32,
+    /// Length of the longest declared stop ending at this state (0 = none).
+    match_len: u32,
+}
+
+/// Compact CSR Aho-Corasick automaton for the declared client stop sequences.
 ///
-/// `push` releases only the tokens that cannot be the start of a client stop
-/// sequence. A sequence that completes drops every token it matched; a suffix
-/// that still could become a stop stays `held` and is released by `finish`
-/// when generation ends without a match. The answer vector is therefore
-/// append-only: a sink that already consumed it never sees a shrunken prefix.
+/// Every non-empty stop sequence is inserted into a flat trie with BFS failure
+/// links and propagated longest-match lengths (`match_len`). Tracking the
+/// automaton's current state turns both "does a stop end here?" and "how long
+/// is the longest held suffix that still starts a stop?" into O(1) table
+/// lookups per token regardless of the number or length of stop sequences.
+#[derive(Default)]
+struct StopIndex {
+    nodes: Vec<TrieNode>,
+    edges: Vec<(u32, u32)>,
+    longest: usize,
+}
+
+impl StopIndex {
+    fn new(sequences: &[Vec<u32>]) -> Self {
+        let mut total_tokens = 0usize;
+        let mut longest = 0usize;
+        for sequence in sequences {
+            if !sequence.is_empty() {
+                total_tokens = total_tokens.saturating_add(sequence.len());
+                longest = longest.max(sequence.len());
+            }
+        }
+        if longest == 0 {
+            return Self::default();
+        }
+
+        // Build trie adjacency lists first, then pack into a single flat CSR
+        // edge vector so runtime lookups touch one contiguous cache-hot array.
+        let mut adj: Vec<Vec<(u32, u32)>> = Vec::with_capacity(total_tokens.saturating_add(1));
+        let mut nodes: Vec<TrieNode> = Vec::with_capacity(total_tokens.saturating_add(1));
+        adj.push(Vec::new());
+        nodes.push(TrieNode::default());
+
+        for sequence in sequences.iter().filter(|sequence| !sequence.is_empty()) {
+            let mut cur = 0usize;
+            for (i, &token) in sequence.iter().enumerate() {
+                let next = match adj[cur].binary_search_by_key(&token, |&(k, _)| k) {
+                    Ok(pos) => adj[cur][pos].1 as usize,
+                    Err(pos) => {
+                        let id = nodes.len() as u32;
+                        adj[cur].insert(pos, (token, id));
+                        adj.push(Vec::new());
+                        nodes.push(TrieNode {
+                            depth: (i + 1) as u32,
+                            ..TrieNode::default()
+                        });
+                        id as usize
+                    }
+                };
+                cur = next;
+            }
+            let seq_len = sequence.len() as u32;
+            if seq_len > nodes[cur].match_len {
+                nodes[cur].match_len = seq_len;
+            }
+        }
+
+        let mut edges = Vec::with_capacity(nodes.len().saturating_sub(1));
+        for (idx, children) in adj.into_iter().enumerate() {
+            nodes[idx].edges_start = edges.len() as u32;
+            nodes[idx].edges_len = children.len() as u32;
+            edges.extend(children);
+        }
+
+        let mut index = Self {
+            nodes,
+            edges,
+            longest,
+        };
+        index.build_failure_links();
+        index
+    }
+
+    fn build_failure_links(&mut self) {
+        let mut queue = std::collections::VecDeque::new();
+        let root_start = self.nodes[0].edges_start as usize;
+        let root_end = root_start + self.nodes[0].edges_len as usize;
+        for i in root_start..root_end {
+            let child = self.edges[i].1;
+            self.nodes[child as usize].fail = 0;
+            queue.push_back(child);
+        }
+        while let Some(u) = queue.pop_front() {
+            let start = self.nodes[u as usize].edges_start as usize;
+            let end = start + self.nodes[u as usize].edges_len as usize;
+            let u_fail = self.nodes[u as usize].fail;
+            for i in start..end {
+                let (token, child) = self.edges[i];
+                let mut f = u_fail;
+                let fail_state = loop {
+                    if let Some(next) = self.child_of(f, token) {
+                        break next;
+                    }
+                    if f == 0 {
+                        break 0;
+                    }
+                    f = self.nodes[f as usize].fail;
+                };
+                self.nodes[child as usize].fail = fail_state;
+                let inherited = self.nodes[fail_state as usize].match_len;
+                if inherited > self.nodes[child as usize].match_len {
+                    self.nodes[child as usize].match_len = inherited;
+                }
+                queue.push_back(child);
+            }
+        }
+    }
+
+    #[inline]
+    fn child_of(&self, state: u32, token: u32) -> Option<u32> {
+        let node = self.nodes[state as usize];
+        let start = node.edges_start as usize;
+        let len = node.edges_len as usize;
+        let slice = &self.edges[start..start + len];
+        if len <= 8 {
+            for &(k, next) in slice {
+                if k == token {
+                    return Some(next);
+                }
+                if k > token {
+                    return None;
+                }
+            }
+            None
+        } else {
+            slice
+                .binary_search_by_key(&token, |&(k, _)| k)
+                .ok()
+                .map(|pos| slice[pos].1)
+        }
+    }
+
+    /// Advance from `state` on `token`, returning `(next_state, match_len, depth)`.
+    #[inline]
+    fn step(&self, mut state: u32, token: u32) -> (u32, usize, usize) {
+        if self.nodes.is_empty() {
+            return (0, 0, 0);
+        }
+        loop {
+            if let Some(next) = self.child_of(state, token) {
+                let node = self.nodes[next as usize];
+                return (next, node.match_len as usize, node.depth as usize);
+            }
+            if state == 0 {
+                return (0, 0, 0);
+            }
+            state = self.nodes[state as usize].fail;
+        }
+    }
+}
+
+/// The client token-stop hold-back.
 ///
-/// `entries` is parallel to `held` so a logprob publication's token and entry
+/// A stop is a contiguous run of answer tokens. `push_into` / `push` publishes
+/// only what can no longer begin one: the longest suffix that is still a prefix
+/// of a declared sequence waits, everything before it is content. When a whole
+/// sequence ends at the new token, its ids are the stop and not content: the
+/// tokens before them are published and the matched ids are dropped. `finish`
+/// publishes a waiting suffix that never completed a stop. The answer vector is
+/// therefore append-only: a sink that already consumed it never sees a
+/// retracted prefix.
+///
+/// `entries` is parallel to `held` so a logprob publication's token and row
 /// vectors stay aligned while a suffix waits.
 #[derive(Default)]
 pub(crate) struct TokenHoldback {
     pub(crate) sequences: Vec<Vec<u32>>,
     pub(crate) held: Vec<u32>,
     pub(crate) entries: Vec<Option<TokenLogprob>>,
+    index: StopIndex,
+    state: u32,
 }
 
 impl TokenHoldback {
     pub(crate) fn new(sequences: &[Vec<u32>]) -> Self {
+        if sequences.is_empty() {
+            return Self::default();
+        }
+        let index = StopIndex::new(sequences);
+        let cap = index.longest.min(64);
         Self {
             sequences: sequences.to_vec(),
-            held: Vec::with_capacity(64),
-            entries: Vec::with_capacity(64),
+            held: Vec::with_capacity(cap),
+            entries: Vec::with_capacity(cap),
+            index,
+            state: 0,
         }
     }
 
@@ -35,56 +209,130 @@ impl TokenHoldback {
         !self.sequences.is_empty()
     }
 
+    /// Push one sampled token, appending any newly publishable tokens directly
+    /// into `out` (and optional parallel `rows`) with zero intermediate `Vec`
+    /// allocation. Returns whether this token completed a stop sequence.
+    #[inline]
+    pub(crate) fn push_into(
+        &mut self,
+        token: u32,
+        entry: Option<TokenLogprob>,
+        out: &mut Vec<u32>,
+        rows: Option<&mut Vec<TokenLogprob>>,
+    ) -> bool {
+        if self.held.is_empty() && self.state == 0 {
+            let (next_state, match_len, depth) = self.index.step(0, token);
+            if match_len > 0 {
+                return true;
+            }
+            if depth == 0 {
+                out.push(token);
+                if let (Some(rows), Some(entry)) = (rows, entry) {
+                    rows.push(entry);
+                }
+                return false;
+            }
+            self.state = next_state;
+            self.held.push(token);
+            self.entries.push(entry);
+            return false;
+        }
+        self.held.push(token);
+        self.entries.push(entry);
+        let (next_state, match_len, depth) = self.index.step(self.state, token);
+        if match_len > 0 {
+            let before_stop = self.held.len() - match_len;
+            self.drain_visible_into(before_stop, out, rows);
+            self.held.clear();
+            self.entries.clear();
+            self.state = 0;
+            return true;
+        }
+        self.state = next_state;
+        let visible = self.held.len() - depth;
+        if visible > 0 {
+            self.drain_visible_into(visible, out, rows);
+        }
+        false
+    }
+
+    /// Release every held token directly into `out` (and optional `rows`).
+    /// Returns the number of tokens released.
+    pub(crate) fn finish_into(
+        &mut self,
+        out: &mut Vec<u32>,
+        rows: Option<&mut Vec<TokenLogprob>>,
+    ) -> usize {
+        self.state = 0;
+        let count = self.held.len();
+        if count > 0 {
+            self.drain_visible_into(count, out, rows);
+        }
+        count
+    }
+
     /// Push one sampled token. Returns the tokens that became publishable and
     /// whether this token completed a stop sequence.
+    #[cfg(test)]
     pub(crate) fn push(
         &mut self,
         token: u32,
         entry: Option<TokenLogprob>,
     ) -> (Vec<(u32, Option<TokenLogprob>)>, bool) {
+        if self.held.is_empty() && self.state == 0 {
+            let (next_state, match_len, depth) = self.index.step(0, token);
+            if match_len > 0 {
+                return (Vec::new(), true);
+            }
+            if depth == 0 {
+                return (vec![(token, entry)], false);
+            }
+            self.state = next_state;
+            self.held.push(token);
+            self.entries.push(entry);
+            return (Vec::new(), false);
+        }
         self.held.push(token);
         self.entries.push(entry);
-        if !self.sequences.is_empty() {
-            if let Some(length) = self
-                .sequences
-                .iter()
-                .filter(|sequence| !sequence.is_empty() && self.held.ends_with(sequence))
-                .map(Vec::len)
-                .max()
-            {
-                // The matched sequence is the stop, not content: release the
-                // tokens before it and drop the rest, exactly as the official
-                // `push` drains `held.len() - length` and clears.
-                let visible = self.held.len() - length;
-                let released = self.drain_visible(visible);
-                self.held.clear();
-                self.entries.clear();
-                return (released, true);
-            }
+        let (next_state, match_len, depth) = self.index.step(self.state, token);
+        if match_len > 0 {
+            let before_stop = self.held.len() - match_len;
+            let released = self.drain_visible(before_stop);
+            self.held.clear();
+            self.entries.clear();
+            self.state = 0;
+            return (released, true);
         }
-        let retain = self
-            .sequences
-            .iter()
-            .flat_map(|sequence| {
-                (1..sequence.len())
-                    .rev()
-                    .filter(|length| self.held.ends_with(&sequence[..*length]))
-                    .take(1)
-            })
-            .max()
-            .unwrap_or(0);
-        let visible = self.held.len().saturating_sub(retain);
+        self.state = next_state;
+        let visible = self.held.len() - depth;
         (self.drain_visible(visible), false)
     }
 
     /// Release every held token: a suffix that never became a stop is content.
+    #[cfg(test)]
     pub(crate) fn finish(&mut self) -> Vec<(u32, Option<TokenLogprob>)> {
-        let released = self.drain_visible(self.held.len());
-        self.entries.clear();
-        released
+        self.state = 0;
+        self.drain_visible(self.held.len())
     }
 
-    pub(crate) fn drain_visible(&mut self, count: usize) -> Vec<(u32, Option<TokenLogprob>)> {
+    fn drain_visible_into(
+        &mut self,
+        count: usize,
+        out: &mut Vec<u32>,
+        mut rows: Option<&mut Vec<TokenLogprob>>,
+    ) {
+        for (token, entry) in self.held.drain(..count).zip(self.entries.drain(..count)) {
+            out.push(token);
+            if let Some(rows) = rows.as_deref_mut() {
+                if let Some(entry) = entry {
+                    rows.push(entry);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn drain_visible(&mut self, count: usize) -> Vec<(u32, Option<TokenLogprob>)> {
         self.held
             .drain(..count)
             .zip(self.entries.drain(..count))
@@ -94,20 +342,20 @@ impl TokenHoldback {
 
 /// Append the publishable tokens of a hold-back step, keeping a logprob entry
 /// beside each token when the lane requested them.
+#[cfg(test)]
 pub(crate) fn append_answer_tokens(
     out: &mut Vec<u32>,
-    entries: Option<&mut Vec<TokenLogprob>>,
+    mut rows: Option<&mut Vec<TokenLogprob>>,
     visible: Vec<(u32, Option<TokenLogprob>)>,
 ) {
-    let mut entries = entries;
     for (token, entry) in visible {
         out.push(token);
-        if let Some(entries) = entries.as_deref_mut() {
-            // A logprob lane holds one entry per token; the callers that can
-            // reach here without one fail the later length invariant with a
-            // typed error. Never panic the rank over a bookkeeping mismatch.
+        if let Some(rows) = rows.as_deref_mut() {
+            // A logprob lane holds one row per token; a caller that cannot
+            // supply one fails the later length invariant with a typed error,
+            // so this never panics the rank over a bookkeeping mismatch.
             if let Some(entry) = entry {
-                entries.push(entry);
+                rows.push(entry);
             }
         }
     }
@@ -134,24 +382,22 @@ pub(crate) fn extend_answer_with(
 ) -> (bool, usize, usize) {
     let mut sampled = 0usize;
     let mut suppressed = 0usize;
-    for t in toks {
-        if eos.contains(t) {
-            sampled += 1;
+    let stops_enabled = holdback.enabled();
+    for &token in toks {
+        sampled += 1;
+        if eos.contains(&token) {
             if policy.suppresses(generated + sampled - 1) {
                 suppressed += 1;
                 continue;
             }
             return (true, sampled, suppressed);
         }
-        sampled += 1;
-        if !holdback.enabled() {
-            out.push(*t);
-            continue;
-        }
-        let (visible, matched) = holdback.push(*t, None);
-        append_answer_tokens(out, None, visible);
-        if matched {
-            return (true, sampled, suppressed);
+        if stops_enabled {
+            if holdback.push_into(token, None, out, None) {
+                return (true, sampled, suppressed);
+            }
+        } else {
+            out.push(token);
         }
     }
     (false, sampled, suppressed)
@@ -268,9 +514,7 @@ pub(crate) fn apply_template_pending(
     }
     match template_sampled_token(pending as u32, eos, policy, generated) {
         TemplateSample::Content(token) => {
-            let (visible, matched) = holdback.push(token, None);
-            append_answer_tokens(out, None, visible);
-            if matched {
+            if holdback.push_into(token, None, out, None) {
                 TemplatePending::Stop
             } else {
                 TemplatePending::Handled
@@ -479,10 +723,23 @@ pub(crate) fn apply_parked_recency(
     );
     restored.sort_by_key(|(parked, seq)| (*parked, *seq));
     let mut survivors = 0usize;
-    for (rank, (_, seq)) in restored.into_iter().enumerate() {
-        if let Some(entry) = cached.iter_mut().find(|entry| entry.seq == seq) {
-            entry.last_used = rank as u64 + 1;
-            survivors += 1;
+    if cached.len() >= 16 {
+        let mut by_seq = std::collections::HashMap::with_capacity(cached.len());
+        for (idx, entry) in cached.iter().enumerate() {
+            by_seq.entry(entry.seq).or_insert(idx);
+        }
+        for (rank, (_, seq)) in restored.into_iter().enumerate() {
+            if let Some(&idx) = by_seq.get(&seq) {
+                cached[idx].last_used = rank as u64 + 1;
+                survivors += 1;
+            }
+        }
+    } else {
+        for (rank, (_, seq)) in restored.into_iter().enumerate() {
+            if let Some(entry) = cached.iter_mut().find(|entry| entry.seq == seq) {
+                entry.last_used = rank as u64 + 1;
+                survivors += 1;
+            }
         }
     }
     survivors
@@ -526,22 +783,64 @@ pub(crate) fn split_answer(
     tokenizer: &ember_core::Tokenizer,
     ids: &[u32],
 ) -> Result<(Option<String>, String)> {
+    let (_, reasoning, answer) = split_answer_close(tokenizer, ids)?;
+    Ok((reasoning, answer))
+}
+
+/// [`split_answer`] with the close it used. The Responses projection and the
+/// reasoning-token count need the same boundary the chat body publishes.
+///
+/// The text close is decided by [`ember_core::reasoning::reasoning_close`]:
+/// the first marker that is not a backtick citation or a closed-fence example.
+/// When this tokenizer carries a close marker as an added token, the marker
+/// must also arrive as that added token; a spelling made of ordinary BPE
+/// tokens is text, exactly as the frame parser treats its markers.
+pub(crate) fn split_answer_close(
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+) -> Result<(
+    Option<ember_core::reasoning::ReasoningClose>,
+    Option<String>,
+    String,
+)> {
     let text = tokenizer.decode_visible(ids)?;
-    let (reasoning, answer) = split_reasoning(&text);
-    if reasoning.is_some() {
-        return Ok((reasoning, answer));
+    let added = ember_core::reasoning::added_close_offsets(tokenizer, ids);
+    split_answer_close_from(tokenizer, ids, &text, added.as_deref())
+}
+
+/// [`split_answer_close`] reusing an already-decoded visible string and
+/// precomputed added-close offsets.
+pub(crate) fn split_answer_close_from(
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+    text: &str,
+    added: Option<&[usize]>,
+) -> Result<(
+    Option<ember_core::reasoning::ReasoningClose>,
+    Option<String>,
+    String,
+)> {
+    let close = ember_core::reasoning::reasoning_close_with_tokens(text, added);
+    if let Some(close) = close {
+        let reasoning = text[..close.at].trim_end().to_string();
+        let answer = answer_after_marker(text, close.at, close.len);
+        return Ok((
+            Some(close),
+            Some(reasoning).filter(|text| !text.is_empty()),
+            answer,
+        ));
     }
-    let (Some(open), Some(close)) = (
+    let (Some(open), Some(channel_close)) = (
         tokenizer.special_id("<|channel>"),
         tokenizer.special_id("<channel|>"),
     ) else {
-        return Ok((None, answer));
+        return Ok((None, None, text.to_owned()));
     };
     let Some(at) = ids.iter().position(|id| *id == open) else {
-        return Ok((None, answer));
+        return Ok((None, None, text.to_owned()));
     };
     let after = &ids[at + 1..];
-    let (thought, rest) = match after.iter().position(|id| *id == close) {
+    let (thought, rest) = match after.iter().position(|id| *id == channel_close) {
         Some(k) => (&after[..k], &after[k + 1..]),
         None => (after, &[][..]),
     };
@@ -552,52 +851,80 @@ pub(crate) fn split_answer(
         .unwrap_or(&thought)
         .to_string();
     Ok((
+        None,
         Some(thought).filter(|r| !r.trim().is_empty()),
         tokenizer.decode_visible(rest)?,
     ))
 }
 
-pub(crate) fn split_reasoning(text: &str) -> (Option<String>, String) {
-    // Whichever close marker completes first closes the reasoning; array order
-    // must not make a later `</think>` override an earlier end-marker form.
-    let Some((at, len)) = earliest_text_marker(text) else {
-        return (None, text.to_string());
+/// Owned variant of [`split_answer_close_from`] that moves `text` directly on
+/// the common plain-answer path without allocating a duplicate `String`.
+pub(crate) fn split_answer_close_owned(
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+    text: String,
+    added: Option<&[usize]>,
+) -> Result<(
+    Option<ember_core::reasoning::ReasoningClose>,
+    Option<String>,
+    String,
+)> {
+    let close = ember_core::reasoning::reasoning_close_with_tokens(&text, added);
+    if let Some(close) = close {
+        let reasoning = text[..close.at].trim_end().to_string();
+        let answer = answer_after_marker(&text, close.at, close.len);
+        return Ok((
+            Some(close),
+            Some(reasoning).filter(|text| !text.is_empty()),
+            answer,
+        ));
+    }
+    let (Some(open), Some(channel_close)) = (
+        tokenizer.special_id("<|channel>"),
+        tokenizer.special_id("<channel|>"),
+    ) else {
+        return Ok((None, None, text));
     };
-    (
-        Some(text[..at].trim_end().to_string()).filter(|r| !r.is_empty()),
-        answer_after_marker(text, at, len),
-    )
+    let Some(at) = ids.iter().position(|id| *id == open) else {
+        return Ok((None, None, text));
+    };
+    let after = &ids[at + 1..];
+    let (thought, rest) = match after.iter().position(|id| *id == channel_close) {
+        Some(k) => (&after[..k], &after[k + 1..]),
+        None => (after, &[][..]),
+    };
+    let thought = tokenizer.decode_visible(thought)?;
+    let thought = thought
+        .strip_prefix("thought\n")
+        .unwrap_or(&thought)
+        .to_string();
+    Ok((
+        None,
+        Some(thought).filter(|r| !r.trim().is_empty()),
+        tokenizer.decode_visible(rest)?,
+    ))
 }
 
-/// The id index of the token that completes the earliest text close marker.
+/// The id index of the token that completes `close`.
 ///
 /// The marker may be split across token boundaries, so the search runs over the
 /// concatenated token bytes (the same bytes `decode_visible` renders before its
 /// lossy UTF-8 conversion) and credits every token up to the one that completes
 /// it. A close delimiter belongs to the reasoning region: the parser consumes
 /// it in that mode, matching the reference decoder's delimiter precedent.
-pub(crate) fn text_marker_token_end(
+pub(crate) fn close_token_end(
     tokenizer: &ember_core::Tokenizer,
     ids: &[u32],
+    close: ember_core::reasoning::ReasoningClose,
 ) -> Option<usize> {
-    let mut raw = Vec::new();
-    let mut ends = Vec::with_capacity(ids.len());
-    for &id in ids {
+    let mut at = 0usize;
+    let end = close.end();
+    ids.iter().position(|&id| {
         if !tokenizer.is_special(id) {
-            raw.extend_from_slice(&tokenizer.token_bytes(id).unwrap_or_default());
+            at += tokenizer.token_bytes_slice(id).map_or(0, <[u8]>::len);
         }
-        ends.push(raw.len());
-    }
-    let (start, len) = RESPONSES_TEXT_MARKERS
-        .iter()
-        .filter_map(|marker| {
-            raw.windows(marker.len())
-                .position(|window| window == marker.as_bytes())
-                .map(|at| (at, marker.len()))
-        })
-        .min_by_key(|(at, _)| *at)?;
-    let end = start + len;
-    ends.iter().position(|bytes| *bytes >= end)
+        at >= end
+    })
 }
 
 /// Generated tokens the output pipeline published as reasoning.
@@ -618,13 +945,28 @@ pub(crate) fn reasoning_token_count(
     ids: &[u32],
     earliest_close: bool,
 ) -> usize {
-    let Ok((reasoning, _)) = split_answer(tokenizer, ids) else {
+    let Ok((close, reasoning, _)) = split_answer_close(tokenizer, ids) else {
         return 0;
     };
-    if reasoning.is_none() {
+    reasoning_token_count_from(tokenizer, ids, close, reasoning.is_some(), earliest_close)
+}
+
+pub(crate) fn reasoning_token_count_from(
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+    close: Option<ember_core::reasoning::ReasoningClose>,
+    has_reasoning: bool,
+    earliest_close: bool,
+) -> usize {
+    if !has_reasoning {
         return 0;
     }
-    let text_end = text_marker_token_end(tokenizer, ids);
+    let text_end = close.and_then(|close| close_token_end(tokenizer, ids, close));
+    if !earliest_close {
+        if let Some(end) = text_end {
+            return end + 1;
+        }
+    }
     let channel_open = tokenizer
         .special_id("<|channel>")
         .and_then(|open| ids.iter().position(|id| *id == open));
@@ -632,20 +974,26 @@ pub(crate) fn reasoning_token_count(
     let channel_start = channel_open.unwrap_or(0);
     let text = text_end.map(|end| (0, end));
     let channel = channel_end.map(|end| (channel_start, end));
-    let boundary = if earliest_close {
+    let (boundary, from_text) = if earliest_close {
         match (text, channel) {
-            (Some(t), Some(c)) if c.1 < t.1 => Some(c),
-            (Some(t), _) => Some(t),
-            (None, c) => c,
+            (Some(t), Some(c)) if c.1 < t.1 => (Some(c), false),
+            (Some(t), _) => (Some(t), true),
+            (None, c) => (c, false),
         }
     } else {
-        text.or(channel)
+        match text {
+            Some(t) => (Some(t), true),
+            None => (channel, false),
+        }
     };
     let Some((start, end)) = boundary else {
         // An opened thinking channel with no close publishes its content as
         // reasoning and answers nothing, exactly as `split_answer` does.
         return channel_open.map_or(0, |open| ids.len() - open);
     };
+    if from_text {
+        return end.saturating_sub(start) + 1;
+    }
     // A close delimiter with nothing before it publishes no reasoning event;
     // the reference decoder credits no token in that case.
     let Ok((at_boundary, _)) = split_answer(tokenizer, &ids[..=end]) else {
@@ -659,7 +1007,9 @@ pub(crate) fn reasoning_token_count(
 
 /// The id index of the token that completes a published text span. This is used
 /// only for a native parser's unclosed reasoning prefix, which has no close
-/// delimiter for `reasoning_token_count` to find.
+/// delimiter for `reasoning_token_count` to find. That prefix ends at the first
+/// native tool marker (`chat_reply` cuts it there), or at the end of the
+/// generated text when no call was opened.
 pub(crate) fn text_span_token_end(
     tokenizer: &ember_core::Tokenizer,
     ids: &[u32],
@@ -668,18 +1018,30 @@ pub(crate) fn text_span_token_end(
     if text.is_empty() {
         return None;
     }
-    let mut raw = Vec::new();
+    let mut raw = Vec::with_capacity(ids.len().saturating_mul(4));
     let mut ends = Vec::with_capacity(ids.len());
     for &id in ids {
         if !tokenizer.is_special(id) {
-            raw.extend_from_slice(&tokenizer.token_bytes(id).unwrap_or_default());
+            if let Some(bytes) = tokenizer.token_bytes_slice(id) {
+                raw.extend_from_slice(bytes);
+            }
         }
         ends.push(raw.len());
     }
+    // Bound the search by the span's known end, the first tool marker (the
+    // `native_tool_marker` rule), so the same text repeated inside the call's
+    // name or arguments is never mistaken for the reasoning.
+    let bound = NATIVE_TOOL_MARKERS
+        .iter()
+        .find_map(|marker| {
+            raw.windows(marker.len())
+                .position(|window| window == marker.as_bytes())
+        })
+        .unwrap_or(raw.len());
     // The opener can contain the reasoning text (`<think>hi` contains "hi"
-    // inside "think"); an unclosed native reasoning span runs to the end, so
-    // the last match is the published content, not a substring of the marker.
-    let at = raw
+    // inside "think"); the span runs to that bound, so the last match before
+    // it is the published content, not a substring of the marker.
+    let at = raw[..bound]
         .windows(text.len())
         .rposition(|window| window == text.as_bytes())?;
     let end = at + text.len();
@@ -707,6 +1069,26 @@ pub(crate) fn chat_reasoning_tokens_for_reply(
     text_span_token_end(tokenizer, ids, reasoning).map_or(0, |end| (end + 1) as u64)
 }
 
+/// [`chat_reasoning_tokens_for_reply`] reusing an already-computed close
+/// boundary from [`split_answer_close_from`].
+pub(crate) fn chat_reasoning_tokens_for_reply_from(
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+    close: Option<ember_core::reasoning::ReasoningClose>,
+    base_has_reasoning: bool,
+    reasoning: Option<&str>,
+) -> u64 {
+    let Some(reasoning) = reasoning.filter(|text| !text.trim().is_empty()) else {
+        return 0;
+    };
+    let closed =
+        reasoning_token_count_from(tokenizer, ids, close, base_has_reasoning, false) as u64;
+    if closed > 0 {
+        return closed;
+    }
+    text_span_token_end(tokenizer, ids, reasoning).map_or(0, |end| (end + 1) as u64)
+}
+
 /// One Ollama streamed response's content offset and plan. The plan owns the
 /// wire route (generate/chat) and the one `created_at` every chunk repeats.
 pub(crate) struct OllamaStreamState<'a> {
@@ -715,6 +1097,9 @@ pub(crate) struct OllamaStreamState<'a> {
     /// Chat uses the package's reasoning split; generate is a literal
     /// completion and never withholds a preamble as thinking.
     pub(crate) reasoning: bool,
+    /// Incremental publication cursors so Ollama NDJSON streaming advances in
+    /// O(1) amortized time per token instead of re-decoding the prefix.
+    pub(crate) publication: PublicationState,
 }
 
 /// The buffered/terminal material for one Ollama request.
@@ -779,26 +1164,38 @@ pub(crate) fn write_ndjson_line<W: std::io::Write + ?Sized>(
 }
 
 pub(crate) fn write_ollama_chunk(
-    stream: &mut std::net::TcpStream,
+    stream: &mut dyn std::io::Write,
     plan: &protocols::OllamaGeneration,
     delta: &str,
 ) -> std::io::Result<()> {
-    let value = match plan.route {
+    let mut line = Vec::with_capacity(128 + plan.model.len() + plan.created_at.len() + delta.len());
+    match plan.route {
         protocols::OllamaGenerationRoute::Generate => {
-            protocols::ollama_generate_chunk(&plan.model, &plan.created_at, delta)
+            protocols::write_ollama_generate_chunk_into(
+                &mut line,
+                &plan.model,
+                &plan.created_at,
+                delta,
+            );
         }
         protocols::OllamaGenerationRoute::Chat => {
-            protocols::ollama_chat_chunk(&plan.model, &plan.created_at, delta)
+            protocols::write_ollama_chat_chunk_into(
+                &mut line,
+                &plan.model,
+                &plan.created_at,
+                delta,
+            );
         }
-    };
-    write_ndjson_line(stream, &value.to_string())
+    }
+    stream.write_all(&line)?;
+    stream.flush()
 }
 
 /// A chunk write failure is the client-gone cancellation the rest of the
 /// streaming path already handles; no device or protocol failure is inferred
 /// from a socket error.
 pub(crate) fn stream_ollama_chunk(
-    stream: &mut std::net::TcpStream,
+    stream: &mut dyn std::io::Write,
     plan: &protocols::OllamaGeneration,
     delta: &str,
 ) -> Result<()> {
@@ -807,7 +1204,7 @@ pub(crate) fn stream_ollama_chunk(
 
 /// The terminal `done` object. A failed write is a client-gone cancellation;
 /// the caller has already recorded the answer, and the writer only logs.
-pub(crate) fn write_ollama_done(stream: &mut std::net::TcpStream, reply: &OllamaReply<'_>) {
+pub(crate) fn write_ollama_done(stream: &mut dyn std::io::Write, reply: &OllamaReply<'_>) {
     let value = match reply.plan.route {
         protocols::OllamaGenerationRoute::Generate => protocols::ollama_generate_done(
             &reply.plan.model,
@@ -827,7 +1224,7 @@ pub(crate) fn write_ollama_done(stream: &mut std::net::TcpStream, reply: &Ollama
     }
 }
 
-/// A post-header Ollama failure is one `{"error":...}` line, never a second
+/// A post-header Ollama failure is one `{"error": ...}` line, never a second
 /// status line and never a `done:true` success object.
 pub(crate) fn write_ollama_failure(
     conn: &mut NetConn,

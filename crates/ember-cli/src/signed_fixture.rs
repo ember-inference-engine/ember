@@ -1,13 +1,4 @@
-//! Test-only builder for disposable **signed** format-4 packages
-//! . The rank-guard suites build unsigned manifests because the guard
-//! fires before any key is read; the serving-verification suites need the
-//! opposite: a package whose four sections carry real Ed25519 signatures over
-//! the exact `flare-package-signature-v4` transcript, so a flipped body byte,
-//! a dropped signature or a foreign publisher key is caught by the same
-//! `crypto::verify_section` call the product uses.
-//!
-//! Nothing here is linked into the binary: the module is declared
-//! `#[cfg(test)]` in `main.rs`, and `ed25519-dalek` is a dev-dependency.
+
 
 use ed25519_dalek::{Signer, SigningKey};
 use ember_core::manifest::CudaContext;
@@ -64,11 +55,6 @@ pub(crate) struct Opts {
     pub context: Option<CudaContext>,
 }
 
-/// The v4 signature transcript, rebuilt standalone because
-/// `crypto::signature_message` needs a parsed `Manifest`. `verify_section`
-/// itself is the arbiter: every fixture built here is cross-checked against
-/// `crypto::verify_all` in the tests, so a framing drift fails the good case
-/// first.
 fn sign_section(
     key: &SigningKey,
     hash_a: &[u8; 32],
@@ -200,30 +186,6 @@ pub(crate) fn publisher_profile_with(
         "namespace": namespace,
         "public_key": pk.to_vec(),
         "development": development,
-    }))
-    .unwrap()
-}
-
-/// A production trust root listing `(name, namespace, key, development, revoked)`
-/// entries. The fingerprint is computed, never supplied, so a test cannot
-/// accidentally pin a key that does not match its fingerprint.
-pub(crate) fn trust_root(entries: &[(&str, &str, &[u8; 32], bool, bool)]) -> Vec<u8> {
-    let publishers: Vec<serde_json::Value> = entries
-        .iter()
-        .map(|(name, namespace, key, development, revoked)| {
-            serde_json::json!({
-                "name": name,
-                "namespace": namespace,
-                "public_key": key.to_vec(),
-                "fingerprint": hex::encode(ember_core::crypto::sha256(*key)),
-                "development": development,
-                "revoked": revoked,
-            })
-        })
-        .collect();
-    serde_json::to_vec(&serde_json::json!({
-        "schema": ember_core::TRUST_ROOT_SCHEMA,
-        "publishers": publishers,
     }))
     .unwrap()
 }

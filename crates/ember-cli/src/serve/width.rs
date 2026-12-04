@@ -101,13 +101,8 @@ pub(crate) fn batch_prefill_ladder(
         return (names, windows);
     }
     if windows.is_empty() {
-        return (
-            names
-                .into_iter()
-                .filter(|name| !name.starts_with("snapshot"))
-                .collect(),
-            windows,
-        );
+        names.retain(|name| !name.starts_with("snapshot"));
+        return (names, windows);
     }
     let mut kept = Vec::with_capacity(names.len());
     let mut kept_windows = Vec::with_capacity(windows.len());
@@ -135,10 +130,110 @@ pub(crate) fn dense_graph_groups(model: &ember_core::ModelContract, lanes: usize
     dense_graph_groups_with(model, lanes, &DecodeExclusions::default())
 }
 
-/// `dense_graph_groups` with captured widths removed by
-/// [`DecodeExclusions`]. Filtering the width set is exactly the ticket's
-/// "excluded `W` runs as the next smaller widths": the greedy ladder then
-/// composes `W` from the remaining widths.
+/// Stack-backed buffer for declared numeric decode widths (almost every
+/// package has <= 16 decode graphs), avoiding per-step `Vec` allocations.
+enum DecodeWidthsBuf {
+    Stack { data: [usize; 16], len: usize },
+    Heap(Vec<usize>),
+}
+
+impl DecodeWidthsBuf {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Stack { data, len } => &data[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [usize] {
+        match self {
+            Self::Stack { data, len } => &mut data[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+
+    fn push(&mut self, value: usize) {
+        match self {
+            Self::Stack { data, len } if *len < data.len() => {
+                data[*len] = value;
+                *len += 1;
+            }
+            Self::Stack { data, len } => {
+                let mut vec = Vec::with_capacity(*len + 4);
+                vec.extend_from_slice(&data[..*len]);
+                vec.push(value);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(value),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    fn sort_desc_dedup(&mut self) {
+        match self {
+            Self::Stack { data, len } => {
+                data[..*len].sort_unstable_by(|a, b| b.cmp(a));
+                let mut write = 0usize;
+                for read in 0..*len {
+                    if write == 0 || data[read] != data[write - 1] {
+                        data[write] = data[read];
+                        write += 1;
+                    }
+                }
+                *len = write;
+            }
+            Self::Heap(vec) => {
+                vec.sort_unstable_by(|a, b| b.cmp(a));
+                vec.dedup();
+            }
+        }
+    }
+
+    fn retain_usable(&mut self, excluded: &DecodeExclusions) {
+        match self {
+            Self::Stack { data, len } => {
+                let mut write = 0usize;
+                for read in 0..*len {
+                    if !excluded.contains(data[read]) {
+                        data[write] = data[read];
+                        write += 1;
+                    }
+                }
+                *len = write;
+            }
+            Self::Heap(vec) => vec.retain(|width| !excluded.contains(*width)),
+        }
+    }
+
+    fn reverse(&mut self) {
+        self.as_mut_slice().reverse();
+    }
+}
+
+fn collect_decode_widths_desc(model: &ember_core::ModelContract) -> DecodeWidthsBuf {
+    let mut buf = DecodeWidthsBuf::Stack {
+        data: [0; 16],
+        len: 0,
+    };
+    for g in &model.graphs {
+        if let Some(width) = g
+            .name
+            .strip_prefix("decode")
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+        {
+            buf.push(width);
+        }
+    }
+    buf.sort_desc_dedup();
+    buf
+}
+
+/// Partition a batch using only non-excluded capture widths. The greedy
+/// ladder composes an excluded width from smaller available widths.
 pub(crate) fn dense_graph_groups_with(
     model: &ember_core::ModelContract,
     lanes: usize,
@@ -147,14 +242,12 @@ pub(crate) fn dense_graph_groups_with(
     if lanes == 0 {
         return Vec::new();
     }
-    let declared = decode_widths(model);
-    if declared.is_empty() {
+    let mut widths = collect_decode_widths_desc(model);
+    if widths.is_empty() {
         return vec![lanes];
     }
-    let widths: Vec<usize> = declared
-        .into_iter()
-        .filter(|width| !excluded.contains(*width))
-        .collect();
+    widths.retain_usable(excluded);
+    let widths = widths.as_slice();
     if widths.is_empty() {
         // Every declared width is excluded: no group can honour the switch,
         // and `decode_graph_for` would select an excluded graph. Keep the
@@ -214,6 +307,65 @@ pub(crate) fn usable_widths(
     widths
 }
 
+/// Allocation-free launch count of [`dense_graph_groups_with`].
+fn dense_graph_groups_count_with(
+    model: &ember_core::ModelContract,
+    lanes: usize,
+    excluded: &DecodeExclusions,
+) -> usize {
+    if lanes == 0 {
+        return 0;
+    }
+    let mut widths = collect_decode_widths_desc(model);
+    if widths.is_empty() {
+        return 1;
+    }
+    widths.retain_usable(excluded);
+    let widths = widths.as_slice();
+    if widths.is_empty() {
+        return 1;
+    }
+    let mut count = 0usize;
+    let mut remaining = lanes;
+    while remaining > 0 {
+        match widths.iter().copied().find(|width| *width <= remaining) {
+            Some(width) => {
+                count += 1;
+                remaining -= width;
+            }
+            None => {
+                count += 1;
+                break;
+            }
+        }
+    }
+    count
+}
+
+/// Zero-allocation stack-first cover plan for `lanes` live rows, priced by `costs`.
+pub(crate) fn cover_plan_with(
+    model: &ember_core::ModelContract,
+    lanes: usize,
+    excluded: &DecodeExclusions,
+    costs: &crate::decode_cover::CoverCosts,
+) -> crate::decode_cover::CoverPlan {
+    let mut widths = collect_decode_widths_desc(model);
+    if widths.is_empty() {
+        return if lanes == 0 {
+            crate::decode_cover::CoverPlan::Empty
+        } else {
+            crate::decode_cover::CoverPlan::Single(crate::decode_cover::CoverLaunch {
+                width: lanes,
+                live: lanes,
+            })
+        };
+    }
+    widths.retain_usable(excluded);
+    widths.reverse();
+    crate::decode_cover::cover_plan(lanes, widths.as_slice(), costs)
+        .unwrap_or(crate::decode_cover::CoverPlan::Empty)
+}
+
 /// The cover launches for `lanes` live rows, priced by `costs`.
 ///
 /// A package whose decode graphs are not named `decodeN` has no width to price:
@@ -227,17 +379,7 @@ pub(crate) fn cover_launches_with(
     excluded: &DecodeExclusions,
     costs: &crate::decode_cover::CoverCosts,
 ) -> Vec<crate::decode_cover::CoverLaunch> {
-    if decode_widths(model).is_empty() {
-        return if lanes == 0 {
-            Vec::new()
-        } else {
-            vec![crate::decode_cover::CoverLaunch {
-                width: lanes,
-                live: lanes,
-            }]
-        };
-    }
-    crate::decode_cover::cover(lanes, &usable_widths(model, excluded), costs).unwrap_or_default()
+    cover_plan_with(model, lanes, excluded, costs).into_vec()
 }
 
 /// How many decode launches the configured policy stages for `lanes` rows.
@@ -269,29 +411,19 @@ pub(crate) fn planned_decode_launches(
         // An empty cover means the package declares no width that covers the
         // cohort; the step refuses that shape by name, and a refusal is not a
         // lookahead hazard.
-        return cover_launches_with(model, lanes, excluded, costs)
-            .len()
-            .max(1);
+        return cover_plan_with(model, lanes, excluded, costs).len().max(1);
     }
     if wave.padded() {
         // `padded` always stages one covering launch, whatever the ladder says.
         return 1;
     }
-    dense_graph_groups_with(model, lanes, excluded).len().max(1)
+    dense_graph_groups_count_with(model, lanes, excluded).max(1)
 }
 
 /// The dense decode launch groups for a wave of `lanes` live rows under the
 /// configured scheduler with the full package ladder (no exclusion).
 /// Test-facing shorthand for [`decode_graph_groups_with`]; the serving path
 /// always passes the configured exclusions.
-///
-/// `padded` is the official Flare policy: one launch per scheduler step, the
-/// smallest captured width that covers the live cohort, and the captured
-/// buffer capacity's trailing rows staged as padding
-/// (`/tmp/flare-18b16e17/helios/src/scheduler/policy.rs:1164-1184` iterates the
-/// chosen cohort in ascending slot order; `policy.rs:1203-1205` records the
-/// candidate's captured batch as `batch_capacity`). Every other mode keeps the
-/// exact-width ladder.
 #[cfg(test)]
 pub(crate) fn decode_graph_groups(
     model: &ember_core::ModelContract,
@@ -332,7 +464,7 @@ pub(crate) fn decode_graph_groups_with(
     if lanes == 0 {
         return Vec::new();
     }
-    let widths: Vec<usize> = model
+    let min_width = model
         .graphs
         .iter()
         .filter_map(|g| {
@@ -341,13 +473,42 @@ pub(crate) fn decode_graph_groups_with(
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|n| *n >= lanes)
         })
-        .collect();
-    match widths.iter().copied().min() {
+        .min();
+    match min_width {
         Some(width) => vec![width],
         // Keep the lane count so `decode_graph_for` refuses by name instead of
         // launching a narrower graph.
         None => vec![lanes],
     }
+}
+
+/// Borrowed zero-allocation counterpart of [`padded_launch_graph`].
+pub(crate) fn padded_launch_graph_name<'a>(
+    model: &'a ember_core::ModelContract,
+    lanes: usize,
+    wave: DecodeWave,
+    excluded: &DecodeExclusions,
+) -> Option<&'a str> {
+    if lanes == 0 {
+        return None;
+    }
+    if wave.padded() {
+        return decode_graph_name_for(model, lanes);
+    }
+    if wave.cover() {
+        let plan = cover_plan_with(
+            model,
+            lanes,
+            excluded,
+            &crate::decode_cover::CoverCosts::new(),
+        );
+        let width = plan.as_slice().first()?.width;
+        return decode_graph_name_for(model, width);
+    }
+    let width = decode_graph_groups_with(model, lanes, wave, excluded)
+        .first()
+        .copied()?;
+    decode_graph_name_for(model, width)
 }
 
 /// The single graph a padded dense step launches for `lanes` live rows. The
@@ -360,10 +521,7 @@ pub(crate) fn padded_launch_graph(
     wave: DecodeWave,
     excluded: &DecodeExclusions,
 ) -> Option<String> {
-    let width = decode_graph_groups_with(model, lanes, wave, excluded)
-        .first()
-        .copied()?;
-    decode_graph_for(model, width)
+    padded_launch_graph_name(model, lanes, wave, excluded).map(str::to_owned)
 }
 
 /// Launch order for the per-lane wave: one `decode1` per lane, highest
@@ -378,9 +536,7 @@ pub(crate) fn fanout_order(slots: &[i64]) -> Vec<usize> {
 /// One action in a dense scheduler step's launch/drain order.
 ///
 /// The low-load rule is a property of this order, not a wall-clock delay: the
-/// successor step's launch must not sit behind this step's readback, and a
-/// group must not sit behind the previous group's readback when the two are
-/// independent lanes.
+/// successor step's launch must not sit behind this step's readback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DenseStepAction {
     /// Stage and enqueue one exact-width group.
@@ -394,24 +550,17 @@ pub(crate) enum DenseStepAction {
 /// The launch/drain order for one dense scheduler step.
 ///
 /// `groups` is the exact-width partition of the live lanes. `prefetch` permits
-/// the successor step to be enqueued before this step's drain; `pipeline` lets
-/// every group be enqueued before the first drain. Either choice changes only
+/// the successor step to be enqueued before this step's drain; it changes only
 /// *when* a launch is issued: the graph, the group order and the staged bytes
-/// stay exactly what the ladder already selected.
+/// are unchanged.
 ///
 /// One active lane is `groups == 1, prefetch == true`:
 /// `Launch(0), Prefetch, Drain(0)`. The successor is enqueued at the same
 /// instant as this step's launch, so no wait separates the two; the only wait
 /// is the drain, which the successor's device work overlaps. A split ladder is
-/// `groups > 1, pipeline == true`: `Launch(0..n), Drain(0..n)`, so the second
-/// group's launch does not wait for the first group's readback. The old order
-/// was `Launch, Drain, Launch, Drain`, which left the device idle for every
-/// group's readback and made a lone lane's step fully serial.
-pub(crate) fn dense_step_schedule(
-    groups: usize,
-    prefetch: bool,
-    pipeline: bool,
-) -> Vec<DenseStepAction> {
+/// `groups > 1`: `Launch, Drain, Launch, Drain`, so each group's readback
+/// completes before the next group is staged.
+pub(crate) fn dense_step_schedule(groups: usize, prefetch: bool) -> Vec<DenseStepAction> {
     let groups = groups.max(1);
     let mut out = Vec::with_capacity(groups * 2 + usize::from(prefetch));
     if groups == 1 {
@@ -422,18 +571,6 @@ pub(crate) fn dense_step_schedule(
         out.push(DenseStepAction::Drain(0));
         return out;
     }
-    if pipeline {
-        for group in 0..groups {
-            out.push(DenseStepAction::Launch(group));
-        }
-        if prefetch {
-            out.push(DenseStepAction::Prefetch);
-        }
-        for group in 0..groups {
-            out.push(DenseStepAction::Drain(group));
-        }
-        return out;
-    }
     for group in 0..groups {
         out.push(DenseStepAction::Launch(group));
         out.push(DenseStepAction::Drain(group));
@@ -442,60 +579,6 @@ pub(crate) fn dense_step_schedule(
         out.push(DenseStepAction::Prefetch);
     }
     out
-}
-
-/// Whether a split ladder may enqueue every group before the first drain.
-///
-/// The double-buffered completion table is what makes the order safe: group
-/// N+1 must write a frame no queued group has written. With fewer frames than
-/// groups, a later group would overwrite rows that have not been read yet, so
-/// that boot keeps the sequential order.
-pub(crate) fn dense_pipeline_fits(frames: usize, groups: usize) -> bool {
-    groups > 1 && frames >= groups
-}
-
-/// Frames a split ladder may use when full Engram delivery also cycles its
-/// host staging frames.
-///
-/// The smaller bound wins. A group's failure slot, statistics and ticket frame
-/// are per Engram frame, so more in-flight groups than frames would let a later
-/// group clear an earlier, undrained group's failure. The consumer event orders
-/// the device copy; it does not make the host frame accounting deeper.
-pub(crate) fn dense_group_pipeline_frames(
-    completion_frames: usize,
-    engram_delivery: bool,
-) -> usize {
-    if engram_delivery {
-        completion_frames.min(crate::engram_delivery::STAGING_FRAMES)
-    } else {
-        completion_frames
-    }
-}
-
-/// Whether a split ladder may pipeline: the one-frame-per-group fit and the
-/// boot's explicit opt-in must both hold.
-///
-/// The group pipeline has no GPU measurement yet, so it is off by
-/// default. A boot that does not set `EMBER_DENSE_PREFETCH` keeps the base
-/// `Launch, Drain, Launch, Drain` order exactly.
-pub(crate) fn dense_group_pipeline_choice(
-    opt_in: bool,
-    sizes: usize,
-    frames: Option<usize>,
-) -> bool {
-    sizes > 1 && opt_in && frames.is_some_and(|frames| dense_pipeline_fits(frames, sizes))
-}
-
-/// Whether the split-ladder group pipeline is enabled for this boot.
-///
-/// The group pipeline is opt-in until its GPU gate passes:
-/// `EMBER_DENSE_PREFETCH=1` enables it and `EMBER_NO_DENSE_PREFETCH` (the
-/// existing A/B control) disables every dense prefetch, including the
-/// pre-existing multi-lane one. Neither variable means the base behaviour. The
-/// one-lane and same-step prefetches no longer read this switch.
-pub(crate) fn dense_prefetch_opt_in() -> bool {
-    std::env::var_os("EMBER_NO_DENSE_PREFETCH").is_none()
-        && std::env::var_os("EMBER_DENSE_PREFETCH").is_some()
 }
 
 /// One action in the steady-state dense drain's launch/wait order.
@@ -518,13 +601,13 @@ pub(crate) enum DenseDrainAction {
 /// The drain's successor-launch and wait order.
 ///
 /// `prefetch_first` is false only when the drain must expose device state after
-/// the wait before a later launch can overwrite it: a lane with a non-default
-/// EOS policy reads the device `request_pending_token` page there, and the
-/// logits verifier reads its gather comparison at the same seam. The default
-/// dense path has none of those and issues the successor before the wait.
-/// Full Engram delivery no longer forces the wait-first order: the consumer
-/// event orders the successor's copy, and the launch guard owns the ticket
-/// regardless of the order.
+/// the wait before a later launch can overwrite it: a gated drain with no
+/// `request_pending_token` snapshot reads that page there, and the logits
+/// verifier reads its gather comparison at the same seam. A drain that
+/// snapshotted the page, and the default dense path, issue the successor
+/// before the wait. Full Engram delivery no longer forces the wait-first order:
+/// the consumer event orders the successor's copy, and the launch guard owns
+/// the ticket regardless of the order.
 pub(crate) fn dense_drain_schedule(prefetch_first: bool) -> [DenseDrainAction; 2] {
     if prefetch_first {
         [DenseDrainAction::Prefetch, DenseDrainAction::Wait]
@@ -540,8 +623,9 @@ pub(crate) fn dense_drain_schedule(prefetch_first: bool) -> [DenseDrainAction; 2
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DenseDrainFacts {
     pub(crate) lanes: usize,
-    /// A lane with a non-default EOS policy: the drain reads the device
-    /// `request_pending_token` page after the wait to recover a terminal id.
+    /// A gated drain with no snapshot of the device `request_pending_token`
+    /// page: it must read that page after the wait, before a successor can
+    /// overwrite it.
     pub(crate) pending_page_lane: bool,
     /// `EMBER_LOGITS_VERIFY` reads the gather comparison after the wait.
     pub(crate) verify: bool,
@@ -567,22 +651,88 @@ pub(crate) fn dense_prefetch_first(facts: &DenseDrainFacts) -> bool {
 /// writes. Exactly those boundaries keep the serial order. This is the growth
 /// rule itself, not a heuristic — same position helper, same counters — so the
 /// other `page_tokens - 1` steps may prefetch even under a KV pool.
+#[inline]
+pub(crate) fn lane_grows_page(lane: &Live, page: usize) -> bool {
+    lane.pool_lease.is_some()
+        && !lane.done
+        && !lane.stopped
+        && !lane.gone
+        && lane.failure.is_none()
+        && pages_through(
+            page,
+            lane.ids
+                .len()
+                .saturating_add(lane_committed(lane))
+                .saturating_add(2),
+        ) > lane.pages.len()
+}
+
+#[cfg(test)]
 pub(crate) fn pooled_lane_grows_page(live: &[&Live], page_tokens: usize) -> bool {
     let page = page_tokens.max(1);
-    live.iter().any(|lane| {
-        lane.pool_lease.is_some()
-            && !lane.done
-            && !lane.stopped
-            && !lane.gone
-            && lane.failure.is_none()
-            && pages_through(
-                page,
-                lane.ids
-                    .len()
-                    .saturating_add(lane_committed(lane))
-                    .saturating_add(2),
-            ) > lane.pages.len()
-    })
+    live.iter().any(|lane| lane_grows_page(lane, page))
+}
+
+impl Serving {
+    /// R and its successor both write from the currently leased page table.
+    /// The ordinary boundary can grow it for R, but not for an already
+    /// staged successor. Use the allocator's exact two-step horizon.
+    pub(crate) fn pooled_spec_refusal(&self, lane: &Live) -> Option<QueueRefusal> {
+        if lane.pool_lease.is_none() {
+            return self
+                .kv_pool
+                .is_some()
+                .then_some(QueueRefusal::PooledNoLease);
+        }
+        if self.lane_pages_needed_for(lane, 2) > lane.pages.len() {
+            return Some(QueueRefusal::PooledPage);
+        }
+        None
+    }
+
+    /// The pages a lone pipelined lane's successor still needs that the
+    /// device window may fund, or `None` when there is no such deficit.
+    ///
+    /// The deficit is `lane_pages_needed_for(lane, 2)` over the leased row:
+    /// the round in flight at its widest outcome plus the successor's
+    /// reservation. Every input is the same on every rank (the row's length,
+    /// the committed count, the catalogue width, the boot's hygiene and page
+    /// reach), so every rank finds the same deficit. Whether the world can
+    /// pay for it is the window board's free count
+    /// ([`Self::fund_window_pages`]), never this rank's pool.
+    ///
+    /// A strict-hygiene boot keeps the serial page boundary: clearing a new
+    /// lease fences the serving stream, which would wait out the round in
+    /// flight. A row the package's page table cannot extend is the context
+    /// end, not a deficit.
+    pub(crate) fn window_page_deficit(&self, lane: &Live) -> Option<usize> {
+        if self.kv_pool.is_none()
+            || lane.pool_lease.is_none()
+            || lane.done
+            || lane.stopped
+            || lane.failure.is_some()
+            || self.hygiene == KvHygiene::Strict
+        {
+            return None;
+        }
+        let target = self.lane_pages_needed_for(lane, 2);
+        if self.page_table_reach != 0 && target as u64 > self.page_table_reach {
+            return None;
+        }
+        Some(target.saturating_sub(lane.pages.len())).filter(|&missing| missing > 0)
+    }
+
+    /// [`Self::pooled_spec_refusal`] for a gate whose successor is prepared
+    /// in the device window: a page deficit the window can fund is not a
+    /// refusal there. The successor's board decides the funding from the
+    /// world's free count, and its launch still refuses a row short of the
+    /// horizon ([`Self::queued_launch_refusal`]).
+    pub(crate) fn pooled_window_refusal(&self, lane: &Live) -> Option<QueueRefusal> {
+        match self.pooled_spec_refusal(lane) {
+            Some(QueueRefusal::PooledPage) if self.window_page_deficit(lane).is_some() => None,
+            refusal => refusal,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -614,9 +764,8 @@ pub(crate) fn run_dense_schedule<B: DenseScheduleBackend>(
     backend: &mut B,
     groups: usize,
     prefetch: bool,
-    pipeline: bool,
 ) -> Result<()> {
-    let schedule = dense_step_schedule(groups, prefetch, pipeline);
+    let schedule = dense_step_schedule(groups, prefetch);
     let mut launched: Vec<Option<B::Launched>> = (0..groups.max(1)).map(|_| None).collect();
     for action in schedule {
         match action {
@@ -690,46 +839,17 @@ pub(crate) struct LaunchedDenseGroup {
 }
 
 /// Return every lane a split dense step still owns to its caller after an
-/// error, and retain every launch it enqueued but never drained.
+/// error.
 ///
-/// The current group may have committed no token, and earlier groups may have
-/// launched but not drained; all of their lanes must reach `abandon_wave` so
-/// their prefix leases, page leases and permits are released. Their *launches*,
-/// however, cannot be proven complete: a pipelined group stages its bytes with
-/// `copy_htod_async` and its `Frame` is the source of those queued copies
-/// (`DenseInflight.staged`). Dropping the record here frees that frame while the
-/// driver may still read it, and returns the group's rows to a graph that can
-/// still write them — the rule, and the disposition /3642 names.
-/// Each undrained record therefore takes [`Serving::abandon_unproven_launch`]:
-/// retained in `retired_launches` for the final leak, its rows' pages withheld
-/// by the frozen pool, its Engram ticket cleared without a stream wait.
-///
-/// The drain that failed already abandoned its own record; this owns the later
-/// pipelined groups. The sequential schedule has none (its next group is not
-/// launched until the previous drain returns), so the default path retains
-/// nothing here.
+/// The current group may have committed no token; its lanes must reach
+/// `abandon_wave` so their prefix leases, page leases and permits are released.
 pub(crate) fn restore_dense_groups(
-    serving: &mut Serving,
     slots: &mut [Option<Live>],
-    launched: &mut [Option<LaunchedDenseGroup>],
     lanes: Vec<Live>,
     keyed: Vec<(i64, usize)>,
 ) {
     for (lane, (_, index)) in lanes.into_iter().zip(keyed) {
         slots[index] = Some(lane);
-    }
-    for pending in launched.iter_mut().filter_map(Option::take) {
-        let LaunchedDenseGroup {
-            inflight,
-            lanes,
-            keyed,
-            ..
-        } = pending;
-        serving
-            .abandon_unproven_launch(inflight, "a pipelined group was abandoned before its drain");
-        for (lane, (_, index)) in lanes.into_iter().zip(keyed) {
-            slots[index] = Some(lane);
-        }
     }
 }
 
@@ -740,6 +860,7 @@ pub(crate) fn restore_dense_groups(
 /// CUDA context. A one-lane wave is a legitimate prefetch: the successor's row
 /// fits the same double-buffered completion frame, and its input token is the
 /// device pending page, exactly as for a wider wave.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DenseLookaheadFacts {
     pub(crate) lanes: usize,
@@ -775,6 +896,7 @@ pub(crate) struct DenseLookaheadFacts {
 /// device pending-token view whose graph kind consumes the pending page, a
 /// double-buffered completion table and no lane state that is predicted
 /// host-side.
+#[cfg(test)]
 pub(crate) fn dense_lookahead_verdict(facts: &DenseLookaheadFacts) -> Option<&'static str> {
     if facts.lanes == 0 {
         return Some("no live lane");
@@ -782,17 +904,6 @@ pub(crate) fn dense_lookahead_verdict(facts: &DenseLookaheadFacts) -> Option<&'s
     if facts.join_active {
         return Some("a continuous join is pending or prefilling");
     }
-    // History: a boot-level `mtp` fact used to refuse here. It predates the
-    // arm policy — the era when `--mtp` meant every step ran the speculative
-    // runner. Under `mtp_serve::DenseFallbackPolicy` (`reason=multi-lane` /
-    // `measured-dense`) an `--mtp` boot's dense wave is dense-prefilled lanes
-    // with `lane.mtp == None` on the same `decodeN` graphs, so the boot flag
-    // is not a fact the prefetch reads; the refusal killed the successor
-    // prefetch on every step of an `--mtp` boot: 0/42216
-    // `(prefetch)` step lines, C8-C32 -22.9..-31.8% steps). The per-lane
-    // `mtp_lane` refusal below still refuses a lane with a sidecar, and
-    // `decode_step_ready` drains any armed successor before a speculative
-    // wave can launch over it.
     if !facts.has_session {
         return Some("no CUDA session");
     }
@@ -837,39 +948,8 @@ pub(crate) fn dense_lookahead_verdict(facts: &DenseLookaheadFacts) -> Option<&'s
 
 /// Whether the boundary may fence the armed successor before the join
 /// rendezvous.
-///
-/// `join_active` is a rank-local sample: the wave loop reads this rank's
-/// `joining` vector and the front's live `WorldAdmission::pending_joins()`
-/// counter before the blocking boundary call, so the front's announcement can
-/// land on one rank first. The fence it gates discards the armed successor,
-/// and a launch discarded while a live lane reads it leaves the device pending
-/// page naming the discarded step's token; the sibling seam
-/// (`prefill_joiner_turns`) refuses exactly that and keeps the join waiting one
-/// step instead. The live set is the plan's, so a boundary with a lane keeps
-/// the launch on every rank; only an empty live set may drop it, and a rank
-/// with no lane cannot launch the synchronous entry that would shift the
-/// world's gate.
 pub(crate) fn boundary_fences_join(join_active: bool, inflight: bool, lives: usize) -> bool {
     join_active && inflight && lives == 0
-}
-
-/// Decode steps a boundary runs after its prefill turns.
-///
-/// The plan carries the share's count. A boundary whose planned turn list the
-/// prefetch guard deferred launched no rung, so the share has no rung to price:
-/// it keeps the pre-change one step. A plan with no joining lane (no work) is
-/// one step as well.
-pub(crate) fn boundary_decode_steps(
-    work: Option<&crate::launch_plan::StepWork>,
-    prefill_deferred: bool,
-) -> u64 {
-    work.map_or(1, |work| {
-        if prefill_deferred {
-            1
-        } else {
-            work.decode_steps.max(1)
-        }
-    })
 }
 
 /// The lane's committed position past its prompt, in tokens.
@@ -877,7 +957,7 @@ pub(crate) fn boundary_decode_steps(
 /// A dense lane publishes at most one token per step, so `steps` is the
 /// position. A speculative lane advances `steps` once per round and commits up
 /// to the catalogue width per round, so its committed position is `generated`
-/// a restored lane's first round has
+/// (never the round count); a restored lane's first round has
 /// neither yet.
 pub(crate) fn lane_committed(lane: &Live) -> usize {
     if lane.mtp.is_some() {

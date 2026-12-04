@@ -1,4 +1,3 @@
-//! Mid-wave admission for a multi-rank world.
 //!
 //! The world front used to admit one wave at a time: a request that arrived
 //! while a cohort decoded waited for the whole cohort. This module carries the
@@ -42,24 +41,31 @@
 //! fake ranks with a fake launch backend that records the lane set of every
 //! decode launch, so the agreement property is exercised without a device.
 
+use ember_cuda::SpinBudget;
+use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+mod refill;
+
+thread_local! {
+    /// How many times this thread parked on an admission condvar in
+    /// [`WorldAdmission`]'s protocol waits. A rank thread reads its own count
+    /// for the step profile's `acct_admit_parks`; spin-only waits never count.
+    static ADMIT_PARKS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The calling thread's admission parks so far (see `ADMIT_PARKS`).
+pub(crate) fn admit_parks() -> u64 {
+    ADMIT_PARKS.get()
+}
 
 /// How a boot admits work (`--admission`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum AdmissionMode {
-    /// One wave at a time, the pre-change behaviour. A request that arrives
-    /// while a cohort decodes waits for the cohort to finish. This is the
-    /// explicit control arm and the default for a one-device or
-    /// `--rank`/`--peer` boot, which has no world front.
     Wave,
-    /// A new cohort joins a running wave at the next decode boundary. The
-    /// default for a multi-rank `--gpus` world: the earlier replay measured 5.37 lanes
-    /// per cohort against a wide idle machine, and the continuous front is
-    /// what closes the handoff gap. A boot with no world front
-    /// refuses an explicit request for it; the one-device world front
-    /// (`--gpus <device>`, named explicitly) can carry it.
     #[default]
     Continuous,
 }
@@ -91,7 +97,7 @@ const LEAVE_GRACE: Duration = Duration::from_secs(5);
 /// batching window.
 const ANNOUNCE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// The measured prefill-launch cost table, ascending by staged token width.
+/// Legacy prices from the older TP4 run, by staged token width.
 /// A launch whose next window has no token count (init, snapshot, or an MTP
 /// helper) is charged the narrowest measured prefill cost rather than zero:
 /// no launch is assumed free.
@@ -110,10 +116,6 @@ const MEASURED_LAUNCH_COSTS_US: &[(usize, u64)] = &[
 /// beyond the last row extrapolates at the measured 2048 -> 4096 slope. A
 /// zero width is a non-prefill launch and takes the 128-token cost, so an
 /// init/snapshot launch is never assumed free.
-///
-/// The step plan charges this table when it selects a joiner's turns
-/// (`launch_plan::plan_work`); the boundary itself no longer owns a budget or
-/// a cursor.
 #[must_use]
 pub fn prefill_launch_cost_us(tokens: usize) -> u64 {
     let tokens = tokens.max(1);
@@ -132,6 +134,17 @@ pub fn prefill_launch_cost_us(tokens: usize) -> u64 {
     last_cost.saturating_add(
         u64::try_from(extra_tokens as u128 * slope / u128::from(span)).unwrap_or(u64::MAX),
     )
+}
+
+fn busy_join_limit(resident: usize, eligible: usize) -> usize {
+    let refill = refill::WIDTH.saturating_sub(resident);
+    if eligible <= refill.max(1) {
+        return eligible;
+    }
+    let decode_us = crate::decode_cover::seed_step_us(resident);
+    let stall_us = crate::launch_plan::prefill_stall_us(decode_us);
+    let turns = usize::try_from(stall_us / prefill_launch_cost_us(0)).unwrap_or(usize::MAX);
+    eligible.min(refill.max(turns.max(1)))
 }
 
 /// One lane's stable identity across the front and every rank.
@@ -176,19 +189,36 @@ pub struct StaleStep {
     pub refused: Vec<LaneKey>,
 }
 
+/// Current decoding occupancy (OR across ranks). Pending prefills reserve
+/// slots but are not decoding peers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JoinPeers {
+    pub decoding: bool,
+}
+
 /// What one boundary decided for every rank.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Decision {
+    pub peers: JoinPeers,
     /// Lane keys to admit, in cohort lane order. Empty means "no membership
     /// change"; the running lane set continues unchanged.
     pub admit: Vec<LaneKey>,
+    /// Otherwise eligible lanes of the oldest delivered cohort held back by
+    /// the busy-width limit (excludes unavailable slots and later cohorts).
+    pub width_deferred: usize,
     /// Membership epoch after the decision. Every rank sees the same value.
     pub epoch: u64,
+    pub joins_pending: bool,
     /// Set when the caller asked for a generation the world has already
     /// consumed. The rank must refuse `refused` (if it holds those lanes) and
     /// retry the boundary at `resume`. A stale call never creates a round and
     /// never poisons the world.
     pub stale: Option<StaleStep>,
+    /// This step consumed the world-agreed no-join word instead of taking the
+    /// boundary. `admit` is empty, `epoch` is the word's epoch and
+    /// `joins_pending` is `false`: a join that arrived after the word was
+    /// written is adopted at the next real boundary, not at this step.
+    pub quiet: bool,
 }
 
 /// The confirmation of one boundary's admission attempts.
@@ -291,6 +321,15 @@ impl Cohort {
         (0..self.lanes).all(|lane| self.canceled[lane] || self.settled[lane])
     }
 
+    /// Whether this cohort is still wholly unadopted: no lane was canceled,
+    /// handed to a rank, or settled. Only such a cohort can be re-run whole
+    /// as the next initial wave; a partially adopted one has already consumed
+    /// a rank's stream or slots and keeps the failed wave's failure.
+    fn wholly_unadopted(&self) -> bool {
+        (0..self.lanes)
+            .all(|lane| !self.canceled[lane] && !self.reserved[lane] && !self.settled[lane])
+    }
+
     /// Reserve up to `limit` lanes in lane order. The coordinator hands these
     /// out; none is settled until `confirm`.
     fn reserve(&mut self, limit: usize) -> Vec<LaneKey> {
@@ -335,9 +374,14 @@ enum Phase {
 #[derive(Debug)]
 struct Round {
     step: u64,
+    peers: JoinPeers,
     free: Vec<usize>,
     local: Vec<BTreeSet<LaneKey>>,
     arrived: usize,
+    /// When the last rank arrived, before `decide` ran. The account's
+    /// `admit_wait` ends here; a rank that arrived earlier reads the same
+    /// instant.
+    arrived_at: Option<Instant>,
     /// Which ranks already contributed to this round. A second call from the
     /// same rank for one step is a protocol fault (the departure barrier
     /// releases a rank only after it read the decision).
@@ -352,8 +396,87 @@ struct ConfirmRound {
     results: Vec<Option<Vec<(LaneKey, Outcome)>>>,
     arrived: usize,
     seen: Vec<bool>,
+    /// When the last rank's outcome was resolved, before the waiting ranks
+    /// wake. The account's `admit_wake` ends here.
+    outcome_at: Option<Instant>,
     outcome: Option<Confirmation>,
     readers: usize,
+}
+
+/// Per-rank consumption flags for one [`QuietStep`]. Uses an inline `u64`
+/// bitmask for `degree <= 64` to avoid a heap allocation on every quiet step.
+#[derive(Debug)]
+enum QuietConsumed {
+    Mask { bits: u64, all: u64 },
+    Wide(Vec<bool>),
+}
+
+impl QuietConsumed {
+    fn new(degree: usize) -> Self {
+        if degree <= 64 {
+            let all = if degree == 64 {
+                u64::MAX
+            } else {
+                (1u64 << degree) - 1
+            };
+            Self::Mask { bits: 0, all }
+        } else {
+            Self::Wide(vec![false; degree])
+        }
+    }
+
+    fn get(&self, rank: usize) -> bool {
+        match self {
+            Self::Mask { bits, .. } => (*bits & (1u64 << rank)) != 0,
+            Self::Wide(flags) => flags[rank],
+        }
+    }
+
+    fn set(&mut self, rank: usize) {
+        match self {
+            Self::Mask { bits, .. } => *bits |= 1u64 << rank,
+            Self::Wide(flags) => flags[rank] = true,
+        }
+    }
+
+    fn any(&self) -> bool {
+        match self {
+            Self::Mask { bits, .. } => *bits != 0,
+            Self::Wide(flags) => flags.iter().any(|consumed| *consumed),
+        }
+    }
+
+    fn all(&self) -> bool {
+        match self {
+            Self::Mask { bits, all } => *bits == *all,
+            Self::Wide(flags) => flags.iter().all(|consumed| *consumed),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WaitQueue {
+    Main,
+    Live,
+}
+
+/// The world-agreed no-join word for one step.
+///
+/// It is written once, under the admission mutex, by the rank that completed
+/// step `step - 1`: every rank had arrived there, so the word is a world fact
+/// before any rank can read it. A rank that reaches `step` consumes the word
+/// instead of taking the boundary; the word stays readable until every rank
+/// has consumed it, so no rank can be told it skipped a boundary that a peer
+/// took.
+#[derive(Debug)]
+struct QuietStep {
+    step: u64,
+    /// Which ranks have read the word. The word is retired only when every
+    /// rank has, so a late rank still finds it after an early peer has moved
+    /// on (the plan board bounds that skew to one step).
+    consumed: QuietConsumed,
+    peers: JoinPeers,
+    epoch: u64,
 }
 
 struct State {
@@ -370,7 +493,17 @@ struct State {
     /// classifies the next cohort Initial instead of waiting for an exit that
     /// cannot publish one.
     finished: Vec<bool>,
-    initial: Option<Cohort>,
+    /// Announced but not yet started initial waves, in start order. A normal
+    /// front classification appends only after the queue drains
+    /// ([`WorldAdmission::announce_cohort`] waits); a failed wave appends the
+    /// join cohorts it could not adopt ([`WorldAdmission::promote_pending_joins`]).
+    /// Only the front may start.
+    initial: VecDeque<Cohort>,
+    /// Every wave the front classified as an initial wave, normal or promoted.
+    /// It survives `enter_wave` so the front can re-read a promoted cohort's
+    /// kind after the ranks failed its original wave; only
+    /// [`WorldAdmission::forget_wave`] clears it.
+    initial_kinds: std::collections::BTreeMap<u64, CohortKind>,
     joins: VecDeque<Cohort>,
     /// Cancellations that outlive their cohort object (a cohort can settle on
     /// its other lanes while the front still waits on a canceled lane's EOF).
@@ -379,21 +512,31 @@ struct State {
     /// this to answer those lanes even when a rank dropped its job before the
     /// stale call reached it. Cleared with the wave's cancellations.
     refused: std::collections::BTreeMap<LaneKey, String>,
-    /// Whether each rank has a media/non-chat row parked in its wave's
-    /// `deferred` queue. A park is a world fact: the front writes every lane
-    /// to every rank, so the same row is parked everywhere. While every rank
-    /// reports one, the boundary withholds new join admissions so the running
-    /// cohort drains and the single path can own the state row and page
-    /// window it needs.
     deferred: Vec<bool>,
     epoch: u64,
     round: Option<Round>,
     confirm: Option<ConfirmRound>,
+    /// The no-join word for the next step, written once by the boundary that
+    /// completed the previous one. `None` means the next step takes a real
+    /// boundary.
+    quiet: Option<QuietStep>,
     /// The last boundary step whose round was created. A new round may only
     /// be step N+1; anything else is a skipped or replayed boundary.
     last_step: Option<u64>,
     /// The same generation guard for the confirmation barrier.
     last_confirm_step: Option<u64>,
+    /// When the current boundary / confirmation decision was stored. A
+    /// waiter reads it before the next one: that round needs its arrival.
+    decided_at: [Option<Instant>; 2],
+    /// Number of threads currently parked on `WorldAdmission::cv`.
+    cv_waiters: usize,
+    /// Number of threads spinning in [`WorldAdmission::wait_on`] before they
+    /// park on `cv`. While non-zero, `notify_locked` advances `wake_seq`.
+    cv_spinners: usize,
+    /// Number of threads currently parked on `WorldAdmission::live_cv`.
+    live_cv_waiters: usize,
+    #[cfg(test)]
+    paused_boundary_reader: Option<usize>,
 }
 
 impl State {
@@ -447,6 +590,42 @@ pub struct WorldAdmission {
     /// boundary/confirmation/leave waiters for a count they do not read would
     /// turn every rank's live-count republish into a scheduling event.
     live_cv: Condvar,
+    /// Atomic mirrors of `State` predicates updated under `self.state` so
+    /// steady-state per-step queries and unchanged publishes avoid mutex traffic.
+    pending_joins_count: AtomicUsize,
+    drain_waiting_flag: AtomicBool,
+    initial_empty: AtomicBool,
+    live_mirror: Vec<AtomicUsize>,
+    deferred_mirror: Vec<AtomicBool>,
+    finished_mirror: Vec<AtomicBool>,
+    /// Each rank's last released `[boundary, confirm]` split in ns:
+    /// `[boundary_wait, boundary_wake, confirm_wait, confirm_wake]`.
+    split_ns: Vec<[AtomicU64; 4]>,
+    /// The last successful [`Self::boundary`]'s wait, per rank, in
+    /// microseconds: entry to the last rank's arrival (the account's
+    /// `admit_wait`). One relaxed store per call, read by the step profile and
+    /// the simulator bench; nothing branches on it.
+    boundary_wait_us: Vec<AtomicU64>,
+    /// The last successful [`Self::confirm`]'s wait, per rank, in
+    /// microseconds: entry to the last rank's outcome (`admit_wake`).
+    confirm_wake_us: Vec<AtomicU64>,
+    /// The spin before a protocol wait parks on `cv` (`EMBER_ADMIT_SPIN_US`,
+    /// none by default).
+    spin: SpinBudget,
+    /// Advanced by `notify_locked` while a waiter spins, so the spinner sees
+    /// every wake it would have taken from `cv` without holding the mutex.
+    wake_seq: AtomicU64,
+    /// Test-only baseline switch: `false` disables the no-join word and the
+    /// empty-confirmation fast path so the simulator can price the
+    /// pre-change round. Production always reads `true`.
+    #[cfg(test)]
+    fast_admission: AtomicBool,
+    /// Test-only: how many boundaries took the no-join word, across ranks.
+    #[cfg(test)]
+    quiet_steps: AtomicU64,
+    /// Lets a test observe a parked thread without waking protocol waiters.
+    #[cfg(test)]
+    parked: std::sync::OnceLock<Condvar>,
 }
 
 impl std::fmt::Debug for WorldAdmission {
@@ -483,7 +662,8 @@ impl WorldAdmission {
                 phases: vec![Phase::Idle; degree],
                 live: vec![0; degree],
                 finished: vec![false; degree],
-                initial: None,
+                initial: VecDeque::new(),
+                initial_kinds: std::collections::BTreeMap::new(),
                 joins: VecDeque::new(),
                 canceled: BTreeSet::new(),
                 refused: std::collections::BTreeMap::new(),
@@ -491,12 +671,54 @@ impl WorldAdmission {
                 epoch: 0,
                 round: None,
                 confirm: None,
+                quiet: None,
                 last_step: None,
                 last_confirm_step: None,
+                decided_at: [None; 2],
+                cv_waiters: 0,
+                cv_spinners: 0,
+                live_cv_waiters: 0,
+                #[cfg(test)]
+                paused_boundary_reader: None,
             }),
             cv: Condvar::new(),
             live_cv: Condvar::new(),
+            pending_joins_count: AtomicUsize::new(0),
+            drain_waiting_flag: AtomicBool::new(false),
+            initial_empty: AtomicBool::new(true),
+            live_mirror: (0..degree).map(|_| AtomicUsize::new(0)).collect(),
+            deferred_mirror: (0..degree).map(|_| AtomicBool::new(false)).collect(),
+            finished_mirror: (0..degree).map(|_| AtomicBool::new(false)).collect(),
+            split_ns: (0..degree)
+                .map(|_| {
+                    [
+                        AtomicU64::new(0),
+                        AtomicU64::new(0),
+                        AtomicU64::new(0),
+                        AtomicU64::new(0),
+                    ]
+                })
+                .collect(),
+            boundary_wait_us: (0..degree).map(|_| AtomicU64::new(0)).collect(),
+            confirm_wake_us: (0..degree).map(|_| AtomicU64::new(0)).collect(),
+            spin: SpinBudget::admit(),
+            wake_seq: AtomicU64::new(0),
+            #[cfg(test)]
+            fast_admission: AtomicBool::new(true),
+            #[cfg(test)]
+            quiet_steps: AtomicU64::new(0),
+            #[cfg(test)]
+            parked: std::sync::OnceLock::new(),
         }
+    }
+
+    /// This world with an explicit admission spin instead of the process's
+    /// `EMBER_ADMIT_SPIN_US`.
+    #[cfg(test)]
+    #[must_use]
+    fn with_spin(mut self, spin: SpinBudget) -> Self {
+        self.spin = spin;
+        self
     }
 
     /// The number of ranks taking part.
@@ -506,15 +728,123 @@ impl WorldAdmission {
         self.degree
     }
 
+    /// Whether the no-join word and the empty-confirmation fast path are on.
+    /// Production has no way to turn them off; the simulator bench does.
+    fn fast_admission(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.fast_admission.load(Ordering::Relaxed)
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    /// The simulator's pre-change baseline. Never reachable in a production
+    /// build: the field it writes exists only under `cfg(test)`.
+    #[cfg(test)]
+    pub(crate) fn set_fast_admission(&self, enabled: bool) {
+        self.fast_admission.store(enabled, Ordering::Relaxed);
+    }
+
+    /// The last successful boundary's `admit_wait`, in microseconds.
+    #[cfg(test)]
+    pub(crate) fn last_boundary_wait_us(&self, rank: usize) -> u64 {
+        self.boundary_wait_us
+            .get(rank)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed))
+    }
+
+    /// The last successful confirmation's `admit_wake`, in microseconds.
+    #[cfg(test)]
+    pub(crate) fn last_confirm_wake_us(&self, rank: usize) -> u64 {
+        self.confirm_wake_us
+            .get(rank)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed))
+    }
+
+    /// Test-only: how many boundaries took the world-agreed word.
+    #[cfg(test)]
+    pub(crate) fn quiet_steps(&self) -> u64 {
+        self.quiet_steps.load(Ordering::Relaxed)
+    }
+
+    fn store_boundary_wait(&self, rank: usize, micros: u64) {
+        if let Some(slot) = self.boundary_wait_us.get(rank) {
+            slot.store(micros, Ordering::Relaxed);
+        }
+    }
+
+    /// Whole microseconds elapsed since `entered`, saturated for the u64 slot.
+    fn since_us(entered: Instant) -> u64 {
+        Self::between_us(entered, Instant::now())
+    }
+
+    fn between_us(from: Instant, to: Instant) -> u64 {
+        u64::try_from(to.saturating_duration_since(from).as_micros()).unwrap_or(u64::MAX)
+    }
+
+    fn store_confirm_wake(&self, rank: usize, micros: u64) {
+        if let Some(slot) = self.confirm_wake_us.get(rank) {
+            slot.store(micros, Ordering::Relaxed);
+        }
+    }
+
+    /// Record `rank`'s split for barrier `which` (0 boundary, 1 confirm) as
+    /// it reads the stored decision.
+    fn note_release(&self, state: &State, which: usize, rank: usize, entered: Instant) {
+        let now = Instant::now();
+        let decided = state.decided_at[which].unwrap_or(now);
+        let ns = |span: Duration| u64::try_from(span.as_nanos()).unwrap_or(u64::MAX);
+        if let Some(split) = self.split_ns.get(rank) {
+            let base = which * 2;
+            split[base].store(
+                ns(decided.saturating_duration_since(entered)),
+                Ordering::Release,
+            );
+            split[base + 1].store(
+                ns(now.saturating_duration_since(decided)),
+                Ordering::Release,
+            );
+        }
+    }
+
+    /// `rank`'s last released `[boundary, confirm]` wait split, `(entry ->
+    /// the world's decision, decision -> this rank's wake)`, in nanoseconds.
+    #[must_use]
+    pub fn last_wait_ns(&self, rank: usize) -> [(u64, u64); 2] {
+        let Some(split) = self.split_ns.get(rank) else {
+            return [(0, 0); 2];
+        };
+        [
+            (
+                split[0].load(Ordering::Acquire),
+                split[1].load(Ordering::Acquire),
+            ),
+            (
+                split[2].load(Ordering::Acquire),
+                split[3].load(Ordering::Acquire),
+            ),
+        ]
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn notify(&self) {
-        self.cv.notify_all();
-        self.live_cv.notify_all();
+    fn notify_locked(&self, state: &State) {
+        if state.cv_spinners > 0 {
+            self.wake_seq.fetch_add(1, Ordering::Release);
+        }
+        if state.cv_waiters > 0 {
+            self.cv.notify_all();
+        }
+        if state.live_cv_waiters > 0 {
+            self.live_cv.notify_all();
+        }
     }
 
     fn abort_locked(state: &mut State, reason: impl Into<String>) -> WorldError {
@@ -529,7 +859,7 @@ impl WorldAdmission {
     fn poison(&self, reason: impl Into<String>) -> WorldError {
         let mut state = self.lock();
         let error = Self::abort_locked(&mut state, reason);
-        self.notify();
+        self.notify_locked(&state);
         error
     }
 
@@ -540,22 +870,22 @@ impl WorldAdmission {
     /// Wait on the condition variable until `deadline`, turning a timeout into
     /// a poisoned world. The return is the reacquired guard.
     fn wait<'a>(
-        &self,
+        &'a self,
         state: std::sync::MutexGuard<'a, State>,
         deadline: Instant,
         what: &str,
     ) -> Result<std::sync::MutexGuard<'a, State>> {
-        self.wait_on(&self.cv, state, deadline, what)
+        self.wait_on(WaitQueue::Main, state, deadline, what)
     }
 
     fn wait_on<'a>(
-        &self,
-        cv: &Condvar,
-        state: std::sync::MutexGuard<'a, State>,
+        &'a self,
+        queue: WaitQueue,
+        mut state: std::sync::MutexGuard<'a, State>,
         deadline: Instant,
         what: &str,
     ) -> Result<std::sync::MutexGuard<'a, State>> {
-        let now = Instant::now();
+        let mut now = Instant::now();
         if now >= deadline {
             // `poison` takes the same mutex: release the guard first or the
             // timeout path deadlocks instead of failing typed.
@@ -565,9 +895,57 @@ impl WorldAdmission {
                 self.timeout
             )));
         }
-        let (state, timed) = cv
+        // Opt-in spin before the park (`EMBER_ADMIT_SPIN_US`). The spinner
+        // registers under the mutex, so every `notify_locked` from here on
+        // advances `wake_seq`; one that lands before the re-lock is seen
+        // there, and a later one needs the mutex this thread then holds into
+        // its park. A wake returns to the caller's loop, which re-checks its
+        // predicate exactly as after a condvar wake. Only the main queue
+        // spins: the live queue has wakes that bypass `notify_locked`.
+        if matches!(queue, WaitQueue::Main) && !self.spin.is_zero() {
+            let seq = self.wake_seq.load(Ordering::Acquire);
+            state.cv_spinners += 1;
+            drop(state);
+            self.spin.spin(now, deadline, || {
+                self.wake_seq.load(Ordering::Acquire) != seq
+            });
+            state = self.lock();
+            state.cv_spinners -= 1;
+            if self.wake_seq.load(Ordering::Acquire) != seq {
+                if let Some(error) = self.aborted(&state) {
+                    return Err(error);
+                }
+                return Ok(state);
+            }
+            now = Instant::now();
+            if now >= deadline {
+                drop(state);
+                return Err(self.poison(format!(
+                    "stream admission timed out after {:?} waiting for {what}",
+                    self.timeout
+                )));
+            }
+        }
+        ADMIT_PARKS.set(ADMIT_PARKS.get() + 1);
+        let cv = match queue {
+            WaitQueue::Main => {
+                state.cv_waiters += 1;
+                &self.cv
+            }
+            WaitQueue::Live => {
+                state.live_cv_waiters += 1;
+                &self.live_cv
+            }
+        };
+        #[cfg(test)]
+        self.notify_parked();
+        let (mut state, timed) = cv
             .wait_timeout(state, deadline - now)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match queue {
+            WaitQueue::Main => state.cv_waiters -= 1,
+            WaitQueue::Live => state.live_cv_waiters -= 1,
+        }
         if timed.timed_out() {
             if let Some(error) = self.aborted(&state) {
                 return Err(error);
@@ -590,7 +968,8 @@ impl WorldAdmission {
         if state.aborted.is_none() {
             state.aborted = Some(reason.into());
         }
-        self.notify();
+        state.quiet = None;
+        self.notify_locked(&state);
     }
 
     #[must_use]
@@ -612,7 +991,7 @@ impl WorldAdmission {
     #[must_use]
     #[allow(dead_code)] // read by the front trace and the protocol tests
     pub fn pending_joins(&self) -> usize {
-        self.lock().joins.len()
+        self.pending_joins_count.load(Ordering::Acquire)
     }
 
     /// Whether `key` is a lane of a pending join cohort that this rank has not
@@ -621,22 +1000,41 @@ impl WorldAdmission {
     /// a boundary.
     #[must_use]
     pub fn is_pending_join(&self, key: LaneKey) -> bool {
+        if self.pending_joins_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let state = self.lock();
         state.joins.iter().any(|cohort| {
             cohort.wave == key.wave && key.lane < cohort.lanes && cohort.is_ready_lane(key.lane)
         })
     }
 
-    /// Whether `rank` is blocked entering `wave`. The staggered-restart tests
-    /// use this to hold a peer in its old wave until one rank has entered the
-    /// next one, which is the ordering the production threads produce when
-    /// they leave at different times.
     #[cfg(test)]
-    pub fn waiting_to_enter(&self, rank: usize, wave: u64) -> bool {
-        matches!(
-            self.lock().phases.get(rank),
-            Some(Phase::Starting(current)) if *current == wave
-        )
+    fn notify_parked(&self) {
+        if let Some(observer) = self.parked.get() {
+            observer.notify_all();
+        }
+    }
+
+    /// The deadline is a hang diagnostic, never evidence that a peer is parked.
+    #[cfg(test)]
+    fn wait_for_park(&self, what: &str, ready: impl Fn(&State) -> bool) {
+        let observer = self.parked.get_or_init(Condvar::new);
+        let (state, _) = observer
+            .wait_timeout_while(self.lock(), self.timeout, |s| {
+                !ready(s) && s.aborted.is_none()
+            })
+            .unwrap();
+        assert!(
+            ready(&state),
+            "did not observe {what}; abort: {:?}",
+            state.aborted
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_live_waiter(&self) {
+        self.wait_for_park("a waiter on the live-lane queue", |s| s.live_cv_waiters > 0);
     }
 
     /// Whether a join cohort may be announced now: every rank is running and
@@ -648,7 +1046,7 @@ impl WorldAdmission {
         state.aborted.is_none()
             && state.all_running()
             && state.all_live()
-            && state.initial.is_none()
+            && state.initial.is_empty()
     }
 
     /// Announce a cohort that the front is about to write to every rank while
@@ -660,13 +1058,16 @@ impl WorldAdmission {
         if state.aborted.is_some()
             || !state.all_running()
             || !state.all_live()
-            || state.initial.is_some()
+            || state.initial.iter().any(|cohort| cohort.wave == wave)
             || state.joins.iter().any(|cohort| cohort.wave == wave)
         {
             return false;
         }
+        Self::clear_unconsumed_quiet(&mut state);
         state.joins.push_back(Cohort::new(wave, lanes, canceled));
-        self.notify();
+        self.pending_joins_count
+            .store(state.joins.len(), Ordering::Release);
+        self.notify_locked(&state);
         true
     }
 
@@ -675,15 +1076,6 @@ impl WorldAdmission {
     /// one announced while the world is settling, or after a running rank has
     /// withdrawn its last lane and left, becomes the next initial wave.
     ///
-    /// A running world that has not advertised a live lane yet is waited on,
-    /// not classified Initial: the cohort the front just wrote is at the ranks
-    /// but has not reached a boundary, and calling the next one the next
-    /// initial wave would park it behind the predecessor's whole response —
-    /// the one-whole-request stagger removes. `finish_wave`
-    /// withdraws the rank's live count atomically with its pending-join check,
-    /// so the wait ends as a join when a lane lands and as an initial wave when
-    /// every rank leaves. Waiting for an outstanding initial wave to start is
-    /// what serialises two initial dispatches.
     pub fn announce_cohort(
         &self,
         wave: u64,
@@ -696,13 +1088,18 @@ impl WorldAdmission {
             if let Some(error) = self.aborted(&state) {
                 return Err(error);
             }
-            if state.joins.iter().any(|cohort| cohort.wave == wave) {
+            // Any announced cohort is a membership arrival: it retires a word
+            // no rank has read yet, so every rank takes the next boundary.
+            Self::clear_unconsumed_quiet(&mut state);
+            if state.initial.iter().any(|cohort| cohort.wave == wave)
+                || state.joins.iter().any(|cohort| cohort.wave == wave)
+            {
                 return Err(Self::abort_locked(
                     &mut state,
                     format!("wave {wave} was announced twice"),
                 ));
             }
-            if state.initial.is_some() {
+            if !state.initial.is_empty() {
                 // The previous initial wave has not started on every rank yet.
                 // Its membership and this one must not overlap.
                 state = self.wait(state, deadline, "the outstanding initial wave to start")?;
@@ -711,7 +1108,9 @@ impl WorldAdmission {
             if state.all_running() {
                 if state.all_live() {
                     state.joins.push_back(Cohort::new(wave, lanes, canceled));
-                    self.notify();
+                    self.pending_joins_count
+                        .store(state.joins.len(), Ordering::Release);
+                    self.notify_locked(&state);
                     return Ok(CohortKind::Join);
                 }
                 // Running, but no rank has published a live lane: either the
@@ -722,20 +1121,24 @@ impl WorldAdmission {
                 // `finish_wave` returned true cannot publish a lane or adopt a
                 // join, so `all_live` can never become true again in this wave.
                 if state.any_finished() {
-                    state.initial = Some(Cohort::new(wave, lanes, canceled));
-                    self.notify();
+                    state.initial_kinds.insert(wave, CohortKind::Initial);
+                    state.initial.push_back(Cohort::new(wave, lanes, canceled));
+                    self.initial_empty.store(false, Ordering::Release);
+                    self.notify_locked(&state);
                     return Ok(CohortKind::Initial);
                 }
                 state = self.wait_on(
-                    &self.live_cv,
+                    WaitQueue::Live,
                     state,
                     deadline,
                     "a live lane before this cohort can join",
                 )?;
                 continue;
             }
-            state.initial = Some(Cohort::new(wave, lanes, canceled));
-            self.notify();
+            state.initial_kinds.insert(wave, CohortKind::Initial);
+            state.initial.push_back(Cohort::new(wave, lanes, canceled));
+            self.initial_empty.store(false, Ordering::Release);
+            self.notify_locked(&state);
             return Ok(CohortKind::Initial);
         }
     }
@@ -745,7 +1148,70 @@ impl WorldAdmission {
     #[must_use]
     #[allow(dead_code)] // lower-level primitive used by the front/tests
     pub fn outstanding_initial(&self) -> Option<u64> {
-        self.lock().initial.as_ref().map(|cohort| cohort.wave)
+        if self.initial_empty.load(Ordering::Acquire) {
+            return None;
+        }
+        self.lock().initial.front().map(|cohort| cohort.wave)
+    }
+
+    /// The next initial wave this rank must start, with its announced lane
+    /// count. `None` means no initial is queued: the dispatch loop takes the
+    /// oldest tagged wave, as a world with no promoted cohort always did.
+    #[must_use]
+    pub fn next_initial(&self) -> Option<(u64, usize)> {
+        if self.initial_empty.load(Ordering::Acquire) {
+            return None;
+        }
+        self.lock()
+            .initial
+            .front()
+            .map(|cohort| (cohort.wave, cohort.lanes))
+    }
+
+    /// Every initial wave that has been announced and not started. A rank's
+    /// boundary pulls no held job of these waves: their lanes were written
+    /// while a previous wave was running, and only `enter_wave` may adopt
+    /// them.
+    #[must_use]
+    pub fn initial_waves(&self) -> BTreeSet<u64> {
+        if self.initial_empty.load(Ordering::Acquire) {
+            return BTreeSet::new();
+        }
+        self.lock()
+            .initial
+            .iter()
+            .map(|cohort| cohort.wave)
+            .collect()
+    }
+
+    /// Whether `wave` is an announced initial wave that has not started.
+    #[must_use]
+    pub fn is_initial_pending(&self, wave: u64) -> bool {
+        if self.initial_empty.load(Ordering::Acquire) {
+            return false;
+        }
+        self.lock().initial.iter().any(|cohort| cohort.wave == wave)
+    }
+
+    /// How the front announced `wave`, as the coordinator knows it now.
+    ///
+    /// A promoted join is an `Initial` from the moment its failed wave could
+    /// not adopt it, even though the front originally dispatched it as a
+    /// `Join`: the front re-reads this after the rank answers and takes the
+    /// initial witness/classification path. `None` means the coordinator has
+    /// no record (a settled join, or a wave already forgotten), and the
+    /// caller keeps the kind it announced.
+    #[must_use]
+    pub fn cohort_kind(&self, wave: u64) -> Option<CohortKind> {
+        let state = self.lock();
+        if let Some(kind) = state.initial_kinds.get(&wave) {
+            return Some(*kind);
+        }
+        state
+            .joins
+            .iter()
+            .any(|cohort| cohort.wave == wave)
+            .then_some(CohortKind::Join)
     }
 
     /// Announce the next wave that will be dispatched whole to every rank.
@@ -756,7 +1222,7 @@ impl WorldAdmission {
         if let Some(error) = self.aborted(&state) {
             return Err(error);
         }
-        if state.initial.is_some() {
+        if !state.initial.is_empty() {
             return Err(Self::abort_locked(
                 &mut state,
                 format!("a second initial wave was announced before wave {wave} started"),
@@ -768,8 +1234,10 @@ impl WorldAdmission {
                 format!("wave {wave} was announced both as an initial wave and as a join"),
             ));
         }
-        state.initial = Some(Cohort::new(wave, lanes, canceled));
-        self.notify();
+        state.initial_kinds.insert(wave, CohortKind::Initial);
+        state.initial.push_back(Cohort::new(wave, lanes, canceled));
+        self.initial_empty.store(false, Ordering::Release);
+        self.notify_locked(&state);
         Ok(())
     }
 
@@ -821,7 +1289,7 @@ impl WorldAdmission {
             }
             _ => state.phases[rank] = Phase::Starting(wave),
         }
-        self.notify();
+        self.notify_locked(&state);
         loop {
             if let Some(error) = self.aborted(&state) {
                 return Err(error);
@@ -845,7 +1313,7 @@ impl WorldAdmission {
                 return Err(Self::abort_locked(&mut state, reason));
             }
             if state.all_same_start(wave) {
-                match state.initial.as_ref() {
+                match state.initial.front() {
                     Some(initial) if initial.wave != wave => {
                         let reason = format!(
                             "rank {rank} started wave {wave} but the front announced wave {} \
@@ -855,11 +1323,15 @@ impl WorldAdmission {
                         return Err(Self::abort_locked(&mut state, reason));
                     }
                     Some(_) => {
-                        state.initial = None;
+                        // Only the front of the queue may start: a later
+                        // announced initial waits for this one to finish.
+                        state.initial.pop_front();
+                        self.initial_empty
+                            .store(state.initial.is_empty(), Ordering::Release);
                     }
                     None => {
                         // A join cohort cannot become the next initial wave
-                        // unless the front re-announced it. Fail closed rather
+                        // unless the front promoted it. Fail closed rather
                         // than run two rank loops with different ownership.
                         let reason =
                             format!("rank {rank} started wave {wave} with no initial announcement");
@@ -876,6 +1348,7 @@ impl WorldAdmission {
                 // is Starting(wave) here, so no rank is reading the old round.
                 state.round = None;
                 state.confirm = None;
+                state.quiet = None;
                 state.last_step = None;
                 state.last_confirm_step = None;
                 for phase in &mut state.phases {
@@ -883,9 +1356,16 @@ impl WorldAdmission {
                 }
                 // A new wave has no parked single-path row and no rank has
                 // withdrawn from it yet.
-                state.deferred = vec![false; self.degree];
-                state.finished = vec![false; self.degree];
-                self.notify();
+                state.deferred.fill(false);
+                state.finished.fill(false);
+                for slot in &self.deferred_mirror {
+                    slot.store(false, Ordering::Release);
+                }
+                for slot in &self.finished_mirror {
+                    slot.store(false, Ordering::Release);
+                }
+                self.drain_waiting_flag.store(false, Ordering::Release);
+                self.notify_locked(&state);
                 return Ok(());
             }
             state = self.wait(state, deadline, "the initial wave to start on every rank")?;
@@ -899,30 +1379,53 @@ impl WorldAdmission {
     /// between a wave's admission and its first boundary joins it instead of
     /// becoming a serialised initial wave.
     pub fn set_live(&self, rank: usize, lanes: usize) {
+        if lanes > 0
+            && self
+                .live_mirror
+                .get(rank)
+                .is_some_and(|slot| slot.load(Ordering::Acquire) == lanes)
+            && self
+                .finished_mirror
+                .get(rank)
+                .is_some_and(|slot| !slot.load(Ordering::Acquire))
+        {
+            return;
+        }
         // Only a change that crosses zero can change `all_live`, the predicate
         // the front waits on; a boundary's 8 -> 7 republish does not wake every
         // waiter. A count that goes 1 -> 0 is still notified: it makes the
         // join impossible, and the wait then ends by timeout or a withdrawal.
-        let crossed_zero = {
+        let notify_live = {
             let mut state = self.lock();
+            // A rank that publishes no lane has drained its last cohort: the
+            // next boundary is where the world agrees the wave is idle and
+            // where a join (impossible now) would be classified. Retire a word
+            // no rank has read yet; a word already consumed stays, because
+            // every rank will read the same value and no join can move on it.
+            if lanes == 0 {
+                Self::clear_unconsumed_quiet(&mut state);
+            }
             // A rank that publishes a lane is not finished: `finish_wave` may
             // have recorded a withdrawal while the rank still had boundaries
             // to run, and that terminal fact must not outlive a later lane.
             if lanes > 0 {
                 if let Some(finished) = state.finished.get_mut(rank) {
                     *finished = false;
+                    self.finished_mirror[rank].store(false, Ordering::Release);
                 }
             }
-            match state.live.get_mut(rank) {
+            let crossed_zero = match state.live.get_mut(rank) {
                 Some(slot) if *slot != lanes => {
                     let crossed = (*slot == 0) != (lanes == 0);
                     *slot = lanes;
+                    self.live_mirror[rank].store(lanes, Ordering::Release);
                     crossed
                 }
                 _ => false,
-            }
+            };
+            crossed_zero && state.live_cv_waiters > 0
         };
-        if crossed_zero {
+        if notify_live {
             self.live_cv.notify_all();
         }
     }
@@ -930,22 +1433,40 @@ impl WorldAdmission {
     /// Publish whether this rank has a media/non-chat row parked in the
     /// wave's `deferred` queue.
     ///
-    /// A parked row cannot join a decode step: the single path owns its own
-    /// state row, page window and feature slot, and no lane may hold those
-    /// when it runs. A continuous wave can be kept alive forever by joins, so
-    /// the parked row would otherwise wait out the whole arrival stream
-    /// (known risk 5). The world therefore treats a park as a fact it acts
-    /// on: while every rank reports one, [`Self::drain_waiting`] is true, the
-    /// boundary withholds new join admissions, and the current cohort is
-    /// finite. The parked rows run at the first boundary whose published step
-    /// plan reports the world drained, and joins resume once they have run.
     ///
     /// The front writes every lane to every rank, so all ranks park the same
     /// row at the same boundary. The flag is cleared when the rank leaves or
     /// enters a wave.
     pub fn set_deferred(&self, rank: usize, parked: bool) {
-        if let Some(slot) = self.lock().deferred.get_mut(rank) {
-            *slot = parked;
+        if !parked
+            && self
+                .deferred_mirror
+                .get(rank)
+                .is_some_and(|slot| !slot.load(Ordering::Acquire))
+        {
+            return;
+        }
+        let notify_drain = {
+            let mut state = self.lock();
+            if parked {
+                // The single path needs the running cohort to drain; no further
+                // join may be adopted. A word nobody has read yet must not hide
+                // the boundary that withholds them.
+                Self::clear_unconsumed_quiet(&mut state);
+            }
+            if let Some(slot) = state.deferred.get_mut(rank) {
+                *slot = parked;
+                self.deferred_mirror[rank].store(parked, Ordering::Release);
+                let all_deferred =
+                    !state.deferred.is_empty() && state.deferred.iter().all(|flag| *flag);
+                let was_waiting = self.drain_waiting_flag.swap(all_deferred, Ordering::AcqRel);
+                was_waiting && !all_deferred && state.live_cv_waiters > 0
+            } else {
+                false
+            }
+        };
+        if notify_drain {
+            self.live_cv.notify_all();
         }
     }
 
@@ -958,8 +1479,29 @@ impl WorldAdmission {
     /// ranks arrive at the round.
     #[must_use]
     pub fn drain_waiting(&self) -> bool {
-        let state = self.lock();
-        !state.deferred.is_empty() && state.deferred.iter().all(|parked| *parked)
+        self.drain_waiting_flag.load(Ordering::Acquire)
+    }
+
+    /// Wait until [`Self::drain_waiting`] clears, the world aborts, or
+    /// `timeout` elapses, waking immediately on the condition variable instead
+    /// of polling with a 1 ms sleep.
+    pub fn wait_drain_clear(&self, timeout: Duration) -> bool {
+        if !self.drain_waiting() {
+            return true;
+        }
+        let mut state = self.lock();
+        if !self.drain_waiting_flag.load(Ordering::Acquire) || state.aborted.is_some() {
+            return !self.drain_waiting_flag.load(Ordering::Acquire);
+        }
+        state.live_cv_waiters += 1;
+        #[cfg(test)]
+        self.notify_parked();
+        let (mut state, _) = self
+            .live_cv
+            .wait_timeout(state, timeout)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.live_cv_waiters -= 1;
+        !self.drain_waiting_flag.load(Ordering::Acquire)
     }
 
     /// Withdraw this rank's live count and say whether it may leave the wave.
@@ -975,48 +1517,83 @@ impl WorldAdmission {
     /// settles.
     pub fn finish_wave(&self, rank: usize) -> bool {
         let mut state = self.lock();
+        // A withdrawal is a membership arrival: the wave may end here, so a
+        // word no rank has read yet must not let a peer skip the boundary
+        // that agrees the idle world.
+        Self::clear_unconsumed_quiet(&mut state);
         if let Some(slot) = state.live.get_mut(rank) {
             *slot = 0;
+            self.live_mirror[rank].store(0, Ordering::Release);
         }
         let finished = state.aborted.is_none() && state.joins.is_empty();
         if finished {
             if let Some(slot) = state.finished.get_mut(rank) {
                 *slot = true;
+                self.finished_mirror[rank].store(true, Ordering::Release);
             }
         }
         // A front waiting at the exit seam must see the withdrawal: with this
         // rank unable to publish a lane, the cohort is the next initial wave,
         // not a join to wait for. Only the live-lane waiter reads it.
-        self.live_cv.notify_all();
+        if state.live_cv_waiters > 0 {
+            self.live_cv.notify_all();
+        }
         finished
     }
 
-    /// Refuse every announced join cohort because the running wave ended
-    /// without a boundary that could adopt it.
+    /// Take the announced join cohorts a failed wave could not adopt and make
+    /// them the next initial waves, instead of failing their requests.
     ///
-    /// A wave can fail at a plan round. The rank then has no boundary loop to
-    /// adopt a promised cohort, and `leave_wave` would otherwise wait the
-    /// leave grace and abort the world — the continuous front's stop. Draining
-    /// the cohorts here is the typed alternative: every lane is canceled (so
-    /// the front reads a missing rank response as absence) and carries the
-    /// same reason. The front answers a buffered lane, and a stream before its
-    /// 200 header, with one typed 500; a stream that already started is closed
-    /// (a truncated stream, not a hang). The world stays up and the next
-    /// cohort is a normal initial wave.
+    /// A wave can fail at a plan round, a launch, or a decode step. The rank
+    /// then has no boundary loop to adopt a promised cohort, and `leave_wave`
+    /// would wait the leave grace and abort the world — the continuous front's
+    /// stop. A cohort no rank adopted is still exactly the request the front
+    /// wrote: its lanes are in every rank's admission queue, nothing launched,
+    /// and no answer was written. Moving it to the back of the initial queue
+    /// re-runs it whole under the same wave id. The front reads
+    /// [`Self::cohort_kind`] and takes the initial witness/classification path
+    /// after the ranks answer.
+    ///
+    /// A cohort that is not wholly unadopted keeps the old failure: a lane that
+    /// was reserved, admitted, refused or canceled has already consumed a rank
+    /// slot, page window or client stream, and re-running the fixed lane set
+    /// would double-admit it or wait for a lane nobody will answer. Those lanes
+    /// are canceled (the front reads a missing rank response as absence) and
+    /// carry `reason`; a buffered lane, and a stream before its 200 header,
+    /// gets one typed 500.
+    ///
+    /// Every rank calls this independently after the same failed wave. The
+    /// move happens once; the return value is the **full** initial set (an
+    /// earlier initial plus every promoted cohort), so a rank that arrives
+    /// after the first has already drained `joins` still learns every wave the
+    /// front will start.
     ///
     /// This is only for a wave that is not aborting the world. A real world
     /// abort poisons the state and every waiter is released by `aborted`.
-    pub fn fail_pending_joins(&self, reason: &str) {
+    pub fn promote_pending_joins(&self, reason: &str) -> BTreeSet<u64> {
         let mut state = self.lock();
+        // A promoted cohort is the next initial wave, a membership change
+        // every rank starts whole; no quiet word may skip that decision.
+        Self::clear_unconsumed_quiet(&mut state);
         let cohorts = std::mem::take(&mut state.joins);
+        self.pending_joins_count.store(0, Ordering::Release);
         for cohort in cohorts {
-            for lane in 0..cohort.lanes {
-                let key = cohort.key(lane);
-                state.canceled.insert(key);
-                state.refused.insert(key, reason.to_string());
+            if cohort.wholly_unadopted() {
+                state.initial_kinds.insert(cohort.wave, CohortKind::Initial);
+                state.initial.push_back(cohort);
+            } else {
+                for lane in 0..cohort.lanes {
+                    let key = cohort.key(lane);
+                    state.canceled.insert(key);
+                    state.refused.insert(key, reason.to_string());
+                }
             }
         }
-        self.notify();
+        self.initial_empty
+            .store(state.initial.is_empty(), Ordering::Release);
+        let initial = state.initial.iter().map(|cohort| cohort.wave).collect();
+        self.notify_locked(&state);
+        initial
     }
 
     /// Leave the running wave on one rank. A rank may not leave while a join
@@ -1052,13 +1629,22 @@ impl WorldAdmission {
                     ));
                 }
                 state.deferred[rank] = false;
+                self.deferred_mirror[rank].store(false, Ordering::Release);
+                if self.drain_waiting_flag.swap(false, Ordering::AcqRel)
+                    && state.live_cv_waiters > 0
+                {
+                    self.live_cv.notify_all();
+                }
                 return Ok(());
             }
             if state.joins.is_empty() {
                 state.phases[rank] = Phase::Idle;
                 state.live[rank] = 0;
                 state.deferred[rank] = false;
-                self.notify();
+                self.live_mirror[rank].store(0, Ordering::Release);
+                self.deferred_mirror[rank].store(false, Ordering::Release);
+                self.drain_waiting_flag.store(false, Ordering::Release);
+                self.notify_locked(&state);
                 return Ok(());
             }
             let now = Instant::now();
@@ -1069,13 +1655,17 @@ impl WorldAdmission {
                         "rank {rank} cannot leave wave {wave}: a join cohort is still pending                          and this rank has no boundary loop to adopt it"
                     ),
                 );
-                self.notify();
+                self.notify_locked(&state);
                 return Err(error);
             }
-            let (next, timed) = self
+            state.cv_waiters += 1;
+            #[cfg(test)]
+            self.notify_parked();
+            let (mut next, timed) = self
                 .cv
                 .wait_timeout(state, deadline - now)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            next.cv_waiters -= 1;
             state = next;
             if timed.timed_out() && !state.joins.is_empty() {
                 let error = Self::abort_locked(
@@ -1084,9 +1674,175 @@ impl WorldAdmission {
                         "rank {rank} cannot leave wave {wave}: a join cohort is still pending                          and this rank has no boundary loop to adopt it"
                     ),
                 );
-                self.notify();
+                self.notify_locked(&state);
                 return Err(error);
             }
+        }
+    }
+
+    /// Consume the world-agreed no-join word for `step`, if it names it.
+    ///
+    /// `None` means this step takes a real boundary. `Some(decision)` is the
+    /// same empty decision on every rank that reads the word, returned without
+    /// waiting for a peer. `Err` is a protocol fault: a rank that skipped the
+    /// word, read it twice, or reached it before the previous round's
+    /// departure barrier was consumed fails the world closed rather than
+    /// taking a boundary a peer skipped.
+    fn consume_quiet(
+        state: &mut State,
+        degree: usize,
+        rank: usize,
+        step: u64,
+        fast_admission: bool,
+    ) -> Result<Option<Decision>> {
+        let Some(quiet) = state.quiet.as_ref() else {
+            return Ok(None);
+        };
+        if quiet.step < step {
+            let reason = format!(
+                "rank {rank} called boundary step {step} after the quiet step {}; a rank \
+                 skipped the world-agreed no-join word",
+                quiet.step
+            );
+            return Err(Self::abort_locked(state, reason));
+        }
+        if quiet.step > step {
+            return Ok(None);
+        }
+        if quiet.consumed.get(rank) {
+            let reason = format!("rank {rank} consumed the quiet boundary step {step} twice");
+            return Err(Self::abort_locked(state, reason));
+        }
+        // The word replaces this step's boundary, not the previous round's
+        // departure barrier. Every rank must have read the previous decision
+        // and confirmation before one may skip the next boundary.
+        if let Some(round) = state.round.as_ref() {
+            if round.step < step && !(round.decision.is_some() && round.readers >= degree) {
+                let reason = format!(
+                    "rank {rank} skipped the departure barrier of boundary step {} to \
+                     consume quiet step {step}",
+                    round.step
+                );
+                return Err(Self::abort_locked(state, reason));
+            }
+        }
+        if let Some(confirm) = state.confirm.as_ref() {
+            if confirm.step < step && !(confirm.outcome.is_some() && confirm.readers >= degree) {
+                let reason = format!(
+                    "rank {rank} skipped the departure barrier of confirmation step {} to \
+                     consume quiet step {step}",
+                    confirm.step
+                );
+                return Err(Self::abort_locked(state, reason));
+            }
+        }
+        let (peers, epoch, retired) = {
+            let quiet = state.quiet.as_mut().expect("quiet checked");
+            quiet.consumed.set(rank);
+            (quiet.peers, quiet.epoch, quiet.consumed.all())
+        };
+        if retired {
+            state.quiet = None;
+        }
+        // The skip advances both generations once. The value is the same on
+        // every rank, so the next real boundary and confirmation are N+1.
+        state.last_step = Some(step);
+        state.last_confirm_step = Some(step);
+        if state.round.as_ref().is_some_and(|round| round.step < step) {
+            state.round = None;
+        }
+        if state
+            .confirm
+            .as_ref()
+            .is_some_and(|confirm| confirm.step < step)
+        {
+            state.confirm = None;
+        }
+        // The last consumer extends the word one step. Every rank has consumed
+        // this step before the plan board releases any of them to the next, so
+        // the extension is complete before a rank can read it; an arrival
+        // during the plan clears it (`clear_unconsumed_quiet`), and no rank has
+        // consumed it yet, so all ranks take the real boundary together.
+        if retired && fast_admission {
+            Self::write_quiet(state, step, peers, epoch, degree);
+        }
+        Ok(Some(Decision {
+            peers,
+            admit: Vec::new(),
+            width_deferred: 0,
+            epoch,
+            joins_pending: false,
+            stale: None,
+            quiet: true,
+        }))
+    }
+
+    /// Whether the world can go a whole step without the boundary.
+    ///
+    /// Fail-closed: every input a boundary would read and the quiet path would
+    /// not must be inert. Any announced join, a pending initial wave, a parked
+    /// single-path row (drain), a rank with no live lane, a withdrawn rank and
+    /// an abort all force the next step to take the real boundary. Membership
+    /// arrivals clear the written word; this predicate is the second gate.
+    fn quiet_steady(state: &State, degree: usize) -> bool {
+        state.aborted.is_none()
+            && state.joins.is_empty()
+            && state.initial.is_empty()
+            && state.live.len() == degree
+            && state.live.iter().all(|lanes| *lanes > 0)
+            && state.deferred.len() == degree
+            && state.deferred.iter().all(|parked| !*parked)
+            && !state.any_finished()
+    }
+
+    /// A real boundary may publish the next step's word only when its own
+    /// decision was empty and nothing was waiting.
+    fn quiet_eligible(state: &State, decision: &Decision, degree: usize) -> bool {
+        decision.admit.is_empty()
+            && decision.stale.is_none()
+            && !decision.joins_pending
+            && Self::quiet_steady(state, degree)
+    }
+
+    /// Retire a word nobody has read yet when a membership arrival lands.
+    ///
+    /// This is the whole arrival rule: before the first rank consumes the
+    /// word, an arrival removes it, so the next step takes the real boundary
+    /// on every rank; once any rank has consumed it, the word is frozen and
+    /// the arrival is parked for the next real boundary. Both the clear and
+    /// the first consume hold the state lock, so a rank never sees a word a
+    /// peer does not.
+    fn clear_unconsumed_quiet(state: &mut State) {
+        if state
+            .quiet
+            .as_ref()
+            .is_some_and(|quiet| !quiet.consumed.any())
+        {
+            state.quiet = None;
+        }
+    }
+
+    /// Write the next step's word from the facts of the step that just
+    /// completed. The caller holds the lock.
+    fn write_quiet(state: &mut State, step: u64, peers: JoinPeers, epoch: u64, degree: usize) {
+        if Self::quiet_steady(state, degree) {
+            let Some(next) = step.checked_add(1) else {
+                return;
+            };
+            // A rank without the plan barrier may already have installed the
+            // next round. The word is a skip, never a replacement for a round
+            // a peer is waiting in: leave that round real for everyone.
+            if state.last_step.is_some_and(|last| last >= next)
+                || state.round.as_ref().is_some_and(|round| round.step >= next)
+            {
+                return;
+            }
+            state.quiet = Some(QuietStep {
+                step: next,
+                consumed: QuietConsumed::new(degree),
+                peers,
+                epoch,
+            });
         }
     }
 
@@ -1099,6 +1855,7 @@ impl WorldAdmission {
         step: u64,
         free: usize,
         local: &BTreeSet<LaneKey>,
+        peers: JoinPeers,
     ) -> Result<Decision> {
         if rank >= self.degree {
             return Err(WorldError(format!(
@@ -1106,11 +1863,60 @@ impl WorldAdmission {
                 self.degree
             )));
         }
-        let deadline = Instant::now() + self.timeout;
+        let entered = Instant::now();
+        let deadline = entered + self.timeout;
         let mut state = self.lock();
         loop {
             if let Some(error) = self.aborted(&state) {
+                self.store_boundary_wait(rank, Self::since_us(entered));
                 return Err(error);
+            }
+            // A caller without the plan barrier (the protocol tests) can reach
+            // the next step's word before every peer has read the previous
+            // decision. The word is already frozen, so wait for that departure
+            // instead of clearing the round under a peer or splitting it.
+            loop {
+                // A rank that already read this word may reach a later step
+                // before every peer has read it: the peers still own the word
+                // for the skipped step. Wait for them instead of starting a
+                // real boundary they would skip.
+                let waiting_for_peers = state
+                    .quiet
+                    .as_ref()
+                    .is_some_and(|quiet| quiet.step < step && quiet.consumed.get(rank));
+                if waiting_for_peers {
+                    state = self.wait(state, deadline, "peers to consume the quiet step")?;
+                    continue;
+                }
+                let pending = state.round.as_ref().is_some_and(|round| {
+                    round.step < step && (round.decision.is_none() || round.readers < self.degree)
+                }) || state.confirm.as_ref().is_some_and(|confirm| {
+                    confirm.step < step
+                        && (confirm.outcome.is_none() || confirm.readers < self.degree)
+                });
+                let named = state.quiet.as_ref().is_some_and(|quiet| quiet.step == step);
+                if !pending || !named {
+                    break;
+                }
+                state = self.wait(state, deadline, "peers to consume the previous boundary")?;
+            }
+            match Self::consume_quiet(&mut state, self.degree, rank, step, self.fast_admission()) {
+                Ok(Some(decision)) => {
+                    // Consuming retires or advances the shared word and may
+                    // clear the previous round; wake any peer waiting for that
+                    // departure before it reads the word itself.
+                    #[cfg(test)]
+                    self.quiet_steps.fetch_add(1, Ordering::Relaxed);
+                    self.notify_locked(&state);
+                    self.store_boundary_wait(rank, Self::since_us(entered));
+                    return Ok(decision);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.notify_locked(&state);
+                    self.store_boundary_wait(rank, Self::since_us(entered));
+                    return Err(error);
+                }
             }
             match state.round.as_ref().map(|round| round.step) {
                 Some(current) if current == step => break,
@@ -1125,8 +1931,24 @@ impl WorldAdmission {
                         round.decision.is_some() && round.readers >= self.degree
                     });
                     if drained {
-                        state.round = None;
-                        continue;
+                        // Reuse the completed round's buffers in place rather
+                        // than dropping and reallocating `free`/`local`/`seen`.
+                        if let Some(round) = state.round.as_mut() {
+                            round.step = step;
+                            round.peers = JoinPeers::default();
+                            round.free.fill(usize::MAX);
+                            for local_set in &mut round.local {
+                                local_set.clear();
+                            }
+                            round.arrived = 0;
+                            round.arrived_at = None;
+                            round.seen.fill(false);
+                            round.decision = None;
+                            round.readers = 0;
+                        }
+                        state.last_step = Some(step);
+                        self.notify_locked(&state);
+                        break;
                     }
                     state = self.wait(
                         state,
@@ -1145,7 +1967,10 @@ impl WorldAdmission {
                         }
                         _ => current,
                     };
-                    return Ok(Self::stale_decision(&mut state, step, resume));
+                    let decision = Self::stale_decision(&mut state, step, resume);
+                    self.pending_joins_count
+                        .store(state.joins.len(), Ordering::Release);
+                    return Ok(decision);
                 }
                 Some(current) => {
                     // A rank that jumped past the next step is a genuine
@@ -1162,11 +1987,11 @@ impl WorldAdmission {
                         if step <= last {
                             // The last round was already consumed and removed.
                             // Retry at the next generation instead of aborting.
-                            return Ok(Self::stale_decision(
-                                &mut state,
-                                step,
-                                last.saturating_add(1),
-                            ));
+                            let decision =
+                                Self::stale_decision(&mut state, step, last.saturating_add(1));
+                            self.pending_joins_count
+                                .store(state.joins.len(), Ordering::Release);
+                            return Ok(decision);
                         }
                         if step > last.saturating_add(1) {
                             let reason = format!(
@@ -1177,20 +2002,18 @@ impl WorldAdmission {
                         }
                     }
                     state.last_step = Some(step);
-                    let mut free_by_rank = vec![usize::MAX; self.degree];
-                    free_by_rank[rank] = free;
-                    let mut local_by_rank = vec![BTreeSet::new(); self.degree];
-                    local_by_rank[rank] = local.clone();
                     state.round = Some(Round {
                         step,
-                        free: free_by_rank,
-                        local: local_by_rank,
+                        peers: JoinPeers::default(),
+                        free: vec![usize::MAX; self.degree],
+                        local: vec![BTreeSet::new(); self.degree],
                         arrived: 0,
+                        arrived_at: None,
                         seen: vec![false; self.degree],
                         decision: None,
                         readers: 0,
                     });
-                    self.notify();
+                    self.notify_locked(&state);
                     break;
                 }
             }
@@ -1206,6 +2029,7 @@ impl WorldAdmission {
                 return Err(Self::abort_locked(&mut state, reason));
             }
             round.seen[rank] = true;
+            round.peers.decoding |= peers.decoding;
             round.free[rank] = free;
             round.local[rank] = local.clone();
             round.arrived += 1;
@@ -1215,20 +2039,51 @@ impl WorldAdmission {
             .as_ref()
             .is_some_and(|round| round.arrived >= self.degree)
         {
-            let decision = match Self::decide(&mut state, self.announce_deadline) {
+            let arrived_at = Instant::now();
+            if let Some(round) = state.round.as_mut() {
+                round.arrived_at = Some(arrived_at);
+            }
+            let mut decision = match Self::decide(&mut state, self.announce_deadline) {
                 Ok(decision) => decision,
                 Err(error) => {
-                    self.notify();
+                    self.notify_locked(&state);
                     return Err(error);
                 }
             };
+            refill::complete(&mut state, &mut decision);
+            // An empty delta carries no cross-rank confirmation input: the
+            // confirmation is the unchanged epoch. Advance the confirmation
+            // generation here, under the same lock every rank reads, so the
+            // caller does not take the barrier. This is not the no-join word:
+            // that is published only for a round that is also steady.
+            if self.fast_admission() && decision.admit.is_empty() && decision.stale.is_none() {
+                state.last_confirm_step = Some(step);
+                if state
+                    .confirm
+                    .as_ref()
+                    .is_some_and(|confirm| confirm.step < step)
+                {
+                    state.confirm = None;
+                }
+            }
+            if self.fast_admission() && Self::quiet_eligible(&state, &decision, self.degree) {
+                Self::write_quiet(
+                    &mut state,
+                    step,
+                    decision.peers,
+                    decision.epoch,
+                    self.degree,
+                );
+            }
             if let Some(round) = state.round.as_mut() {
                 round.decision = Some(decision);
             }
-            self.notify();
+            state.decided_at[0] = Some(Instant::now());
+            self.notify_locked(&state);
         }
         loop {
             if let Some(error) = self.aborted(&state) {
+                self.store_boundary_wait(rank, Self::since_us(entered));
                 return Err(error);
             }
             let ready = state.round.as_ref().and_then(|round| {
@@ -1237,10 +2092,22 @@ impl WorldAdmission {
                     .flatten()
             });
             if let Some(decision) = ready {
+                #[cfg(test)]
+                while state.paused_boundary_reader == Some(rank) {
+                    state =
+                        self.wait(state, deadline, "the test to release the boundary reader")?;
+                }
+                let arrived = state
+                    .round
+                    .as_ref()
+                    .and_then(|round| round.arrived_at)
+                    .unwrap_or_else(Instant::now);
+                self.store_boundary_wait(rank, Self::between_us(entered, arrived));
                 if let Some(round) = state.round.as_mut() {
                     round.readers += 1;
                 }
-                self.notify();
+                self.note_release(&state, 0, rank, entered);
+                self.notify_locked(&state);
                 return Ok(decision);
             }
             state = self.wait(state, deadline, "every rank to reach the decode boundary")?;
@@ -1255,75 +2122,97 @@ impl WorldAdmission {
     /// A cohort that is never delivered aborts the world here instead of
     /// leaving a rank in an empty-boundary loop forever.
     fn decide(state: &mut State, announce_deadline: Duration) -> Result<Decision> {
-        if state.round.is_none() {
+        let peers = state
+            .round
+            .as_ref()
+            .map(|round| round.peers)
+            .unwrap_or_default();
+        let joins_pending = !state.joins.is_empty();
+        if !joins_pending || state.round.is_none() {
             return Ok(Decision {
+                peers,
                 admit: Vec::new(),
+                width_deferred: 0,
                 epoch: state.epoch,
+                joins_pending,
                 stale: None,
+                quiet: false,
             });
         }
-        let (free, drained, ready_by_cohort) = {
-            // The guard immediately above returned when `state.round` was
-            // `None`; `state` is borrowed mutably for this whole function.
+        let free = {
             let round = state.round.as_ref().expect("round checked");
-            let free = round
+            round
                 .free
                 .iter()
                 .copied()
                 .min()
                 .unwrap_or(0)
-                .min(usize::MAX - 1);
-            // A rank publishes its live lane count before the boundary. When
-            // every rank reports zero, no lane is decoding: the wave drained.
-            // A drained world admits every waiting cohort up to the free rows
-            // in one decision, exactly as a wave would, instead of spending
-            // one boundary per announced cohort. `live` includes prefilling
-            // joiners; the rank's local `lives.is_empty()` check inside the
-            // same boundary runs their ladders whole.
-            let drained = !state.live.is_empty() && state.live.iter().all(|lanes| *lanes == 0);
-            let ready_by_cohort: Vec<Vec<LaneKey>> = if drained {
-                state.joins.iter().map(Cohort::ready_keys).collect()
-            } else {
-                state
-                    .joins
-                    .front()
-                    .map(|front| vec![front.ready_keys()])
-                    .unwrap_or_default()
-            };
-            (free, drained, ready_by_cohort)
+                .min(usize::MAX - 1)
         };
-        let delivered_by: Vec<bool> = ready_by_cohort
-            .iter()
-            .map(|needed| {
-                needed.iter().all(|key| {
-                    state
-                        .round
-                        .as_ref()
-                        .is_some_and(|round| round.local.iter().all(|local| local.contains(key)))
-                })
-            })
-            .collect();
-        // The first time every rank reports a cohort's ready lanes, the cohort
-        // is marked delivered and the dead-front deadline stops applying. In
-        // the drained path this covers every cohort in the same boundary.
-        for (index, delivered) in delivered_by.iter().enumerate() {
-            if !*delivered {
-                break;
+        // A rank publishes its live lane count before the boundary. When
+        // every rank reports zero, no lane is decoding: the wave drained.
+        // A drained world admits every waiting cohort up to the free rows
+        // in one decision, exactly as a wave would, instead of spending
+        // one boundary per announced cohort. `live` includes prefilling
+        // joiners; the rank's local `lives.is_empty()` check inside the
+        // same boundary runs their ladders whole.
+        let resident = state.live.iter().copied().max().unwrap_or(0);
+        let drained = resident == 0;
+        let mut front_ready = 0;
+        let front_delivered = if drained {
+            let round = state.round.as_ref().expect("round checked");
+            let mut delivered_count = 0usize;
+            for cohort in &state.joins {
+                let delivered = (0..cohort.lanes)
+                    .filter(|&lane| cohort.is_ready_lane(lane))
+                    .all(|lane| {
+                        let key = cohort.key(lane);
+                        round.local.iter().all(|local| local.contains(&key))
+                    });
+                if !delivered {
+                    break;
+                }
+                delivered_count += 1;
             }
-            if let Some(cohort) = state.joins.get_mut(index) {
+            for cohort in state.joins.iter_mut().take(delivered_count) {
                 cohort.delivered = true;
             }
-        }
+            delivered_count > 0
+        } else {
+            let delivered = {
+                let round = state.round.as_ref().expect("round checked");
+                state.joins.front().is_some_and(|front| {
+                    (0..front.lanes)
+                        .filter(|&lane| front.is_ready_lane(lane))
+                        .all(|lane| {
+                            front_ready += 1;
+                            let key = front.key(lane);
+                            round.local.iter().all(|local| local.contains(&key))
+                        })
+                })
+            };
+            if delivered {
+                if let Some(front) = state.joins.front_mut() {
+                    front.delivered = true;
+                }
+            }
+            delivered
+        };
         if let Some(error) = Self::expire_undelivered(state, announce_deadline) {
             return Err(error);
         }
-        if free == 0 || !delivered_by.first().copied().unwrap_or(false) {
+        if free == 0 || !front_delivered {
             return Ok(Decision {
+                peers,
                 admit: Vec::new(),
+                width_deferred: 0,
                 epoch: state.epoch,
+                joins_pending,
                 stale: None,
+                quiet: false,
             });
         }
+        let mut width_deferred = 0;
         let admit = if drained {
             let mut admit = Vec::new();
             for cohort in state.joins.iter_mut() {
@@ -1342,25 +2231,44 @@ impl WorldAdmission {
         } else {
             let Some(front) = state.joins.front_mut() else {
                 return Ok(Decision {
+                    peers,
                     admit: Vec::new(),
+                    width_deferred: 0,
                     epoch: state.epoch,
+                    joins_pending,
                     stale: None,
+                    quiet: false,
                 });
             };
-            front.reserve(free)
+            let eligible = free.min(front_ready);
+            let limit = if peers.decoding {
+                busy_join_limit(resident, eligible)
+            } else {
+                eligible
+            };
+            width_deferred = eligible - limit;
+            front.reserve(limit)
         };
         if admit.is_empty() {
             return Ok(Decision {
+                peers,
                 admit,
+                width_deferred: 0,
                 epoch: state.epoch,
+                joins_pending,
                 stale: None,
+                quiet: false,
             });
         }
         let epoch = state.epoch + admit.len() as u64;
         Ok(Decision {
+            peers,
             admit,
+            width_deferred,
             epoch,
+            joins_pending,
             stale: None,
+            quiet: false,
         })
     }
 
@@ -1387,13 +2295,17 @@ impl WorldAdmission {
         }
         state.joins.retain(|cohort| !cohort.settled());
         Decision {
+            peers: JoinPeers::default(),
             admit: Vec::new(),
+            width_deferred: 0,
             epoch: state.epoch,
+            joins_pending: false,
             stale: Some(StaleStep {
                 requested,
                 resume,
                 refused: keys,
             }),
+            quiet: false,
         }
     }
 
@@ -1440,14 +2352,44 @@ impl WorldAdmission {
                 self.degree
             )));
         }
-        let deadline = Instant::now() + self.timeout;
+        let entered = Instant::now();
+        let deadline = entered + self.timeout;
         let mut state = self.lock();
+        // A boundary whose delta was empty has nothing to confirm: every rank
+        // reports an empty list, so the lane-set check has no input and the
+        // world's membership is unchanged. The boundary already advanced the
+        // confirmation generation under the lock. Return the same empty value
+        // without a barrier; a caller that still asks for the confirmation
+        // reads it here, so both orders are safe.
+        if results.is_empty() && self.fast_admission() {
+            if let Some(error) = self.aborted(&state) {
+                self.store_confirm_wake(rank, Self::since_us(entered));
+                return Err(error);
+            }
+            // A peer can consume the next quiet step before this rank confirms
+            // the previous one. But opening a real confirmation also advances
+            // the generation: its reports must meet at the barrier, empty or not.
+            if state.last_confirm_step.is_some_and(|last| step <= last)
+                && state
+                    .confirm
+                    .as_ref()
+                    .is_none_or(|round| round.step != step)
+            {
+                let epoch = state.epoch;
+                self.store_confirm_wake(rank, 0);
+                return Ok(Confirmation {
+                    epoch,
+                    ..Confirmation::default()
+                });
+            }
+        }
         loop {
             if let Some(error) = self.aborted(&state) {
+                self.store_confirm_wake(rank, Self::since_us(entered));
                 return Err(error);
             }
             if let Some(error) = Self::expire_undelivered(&mut state, self.announce_deadline) {
-                self.notify();
+                self.notify_locked(&state);
                 return Err(error);
             }
             match state.confirm.as_ref().map(|round| round.step) {
@@ -1489,17 +2431,16 @@ impl WorldAdmission {
                         }
                     }
                     state.last_confirm_step = Some(step);
-                    let mut by_rank = vec![None; self.degree];
-                    by_rank[rank] = Some(results.to_vec());
                     state.confirm = Some(ConfirmRound {
                         step,
-                        results: by_rank,
+                        results: vec![None; self.degree],
                         arrived: 0,
                         seen: vec![false; self.degree],
+                        outcome_at: None,
                         outcome: None,
                         readers: 0,
                     });
-                    self.notify();
+                    self.notify_locked(&state);
                     break;
                 }
             }
@@ -1526,19 +2467,25 @@ impl WorldAdmission {
         {
             match Self::apply_confirm(&mut state) {
                 Ok(outcome) => {
+                    self.pending_joins_count
+                        .store(state.joins.len(), Ordering::Release);
+                    let resolved = Instant::now();
                     if let Some(round) = state.confirm.as_mut() {
+                        round.outcome_at = Some(resolved);
                         round.outcome = Some(outcome);
                     }
-                    self.notify();
+                    state.decided_at[1] = Some(Instant::now());
+                    self.notify_locked(&state);
                 }
                 Err(error) => {
-                    self.notify();
+                    self.notify_locked(&state);
                     return Err(error);
                 }
             }
         }
         loop {
             if let Some(error) = self.aborted(&state) {
+                self.store_confirm_wake(rank, Self::since_us(entered));
                 return Err(error);
             }
             let ready = state.confirm.as_ref().and_then(|round| {
@@ -1547,10 +2494,17 @@ impl WorldAdmission {
                     .flatten()
             });
             if let Some(outcome) = ready {
+                let resolved = state
+                    .confirm
+                    .as_ref()
+                    .and_then(|round| round.outcome_at)
+                    .unwrap_or_else(Instant::now);
+                self.store_confirm_wake(rank, Self::between_us(entered, resolved));
                 if let Some(round) = state.confirm.as_mut() {
                     round.readers += 1;
                 }
-                self.notify();
+                self.note_release(&state, 1, rank, entered);
+                self.notify_locked(&state);
                 return Ok(outcome);
             }
             state = self.wait(state, deadline, "every rank to confirm the boundary delta")?;
@@ -1566,7 +2520,7 @@ impl WorldAdmission {
     ///
     /// * every rank admitted the lane → it is live and the epoch advances;
     /// * every rank refused the lane → it is refused (each rank already holds
-    ///   its typed answer;
+    ///   its typed answer);
     /// * any other combination → the lane is retried at a later boundary, and
     ///   the ranks that admitted it withdraw their reservation.
     ///
@@ -1645,32 +2599,34 @@ impl WorldAdmission {
     /// Mark a lane canceled. A lane that is already reserved or settled cannot
     /// be withdrawn: its state row/pages are already part of the wave.
     pub fn cancel(&self, key: LaneKey) {
-        fn cancel_in(cohort: &mut Cohort, key: LaneKey) {
+        fn cancel_in(cohort: &mut Cohort, key: LaneKey) -> bool {
             if cohort.wave == key.wave
                 && key.lane < cohort.lanes
                 && !cohort.reserved[key.lane]
                 && !cohort.settled[key.lane]
+                && !cohort.canceled[key.lane]
             {
                 cohort.canceled[key.lane] = true;
+                true
+            } else {
+                false
             }
         }
         let mut state = self.lock();
         let mut was_live = false;
         for cohort in state.joins.iter_mut() {
-            let before = cohort.canceled.clone();
-            cancel_in(cohort, key);
-            was_live |= cohort.canceled != before;
+            was_live |= cancel_in(cohort, key);
         }
-        if let Some(cohort) = state.initial.as_mut() {
-            let before = cohort.canceled.clone();
-            cancel_in(cohort, key);
-            was_live |= cohort.canceled != before;
+        for cohort in state.initial.iter_mut() {
+            was_live |= cancel_in(cohort, key);
         }
         if was_live {
             state.canceled.insert(key);
         }
         state.joins.retain(|cohort| !cohort.settled());
-        self.notify();
+        self.pending_joins_count
+            .store(state.joins.len(), Ordering::Release);
+        self.notify_locked(&state);
     }
 
     /// Whether `key` was canceled before it was reserved. Diagnostic: the front
@@ -1687,1999 +2643,18 @@ impl WorldAdmission {
                 .is_some_and(|cohort| key.lane < cohort.lanes && cohort.canceled[key.lane])
     }
 
-    /// Release the cancellation and typed-refusal records for one finished
-    /// front wave.
+    /// Release the cancellation, typed-refusal and initial-kind records for
+    /// one finished front wave. The wave's initial-queue entry, if any, is
+    /// consumed by `enter_wave`; a promoted cohort's kind must survive until
+    /// its re-run answers, which is why only this front seam clears it.
     pub fn forget_wave(&self, wave: u64) {
         let mut state = self.lock();
         state.canceled.retain(|key| key.wave != wave);
         state.refused.retain(|key, _| key.wave != wave);
+        state.initial_kinds.remove(&wave);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc;
-    use std::sync::{Arc, Barrier};
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum LaunchKind {
-        Prefill,
-        Decode,
-    }
-
-    /// The fake rank's own bounded-prefill cadence. The serving path's turns
-    /// are plan-owned (`launch_plan::plan_work`); this double keeps the
-    /// membership tests' two-launch boundary without importing the planner.
-    const FAKE_JOIN_BUDGET_US: u64 = 200_000;
-
-    /// Which fake joiners advance one launch inside `budget_us`, starting at
-    /// `cursor` and wrapping. At least one lane always advances.
-    fn fake_prefill_turns(costs: &[u64], cursor: usize, budget_us: u64) -> Vec<usize> {
-        if costs.is_empty() {
-            return Vec::new();
-        }
-        let mut order = Vec::with_capacity(costs.len());
-        let mut spent = 0u64;
-        for turn in 0..costs.len() {
-            let index = (cursor % costs.len() + turn) % costs.len();
-            let cost = costs[index];
-            if !order.is_empty() && spent.saturating_add(cost) > budget_us {
-                break;
-            }
-            spent = spent.saturating_add(cost);
-            order.push(index);
-        }
-        order
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct Launch {
-        rank: usize,
-        step: u64,
-        kind: LaunchKind,
-        lanes: Vec<LaneKey>,
-    }
-
-    /// One fake rank's engine. It owns the lane set, a FIFO of admitted lanes
-    /// whose (fake) prefill needs `chunks` launches, and the set of tagged
-    /// lanes delivered by the front. Every launch is recorded in `trace`.
-    struct FakeRank {
-        rank: usize,
-        live: Vec<LaneKey>,
-        joining: Vec<(LaneKey, usize)>,
-        held: BTreeSet<LaneKey>,
-        trace: Arc<Mutex<Vec<Launch>>>,
-        outcomes: Vec<(LaneKey, Outcome)>,
-        /// The first joining lane the next boundary tries, so a wide lane
-        /// cannot starve the lanes behind it.
-        cursor: usize,
-    }
-
-    impl FakeRank {
-        fn new(rank: usize, trace: Arc<Mutex<Vec<Launch>>>) -> Self {
-            Self {
-                rank,
-                live: Vec::new(),
-                joining: Vec::new(),
-                held: BTreeSet::new(),
-                trace,
-                outcomes: Vec::new(),
-                cursor: 0,
-            }
-        }
-
-        fn record(&self, step: u64, kind: LaunchKind, lanes: Vec<LaneKey>) {
-            self.trace.lock().unwrap().push(Launch {
-                rank: self.rank,
-                step,
-                kind,
-                lanes,
-            });
-        }
-
-        fn free(&self, max_batch: usize) -> usize {
-            // A joining lane owns its physical row: the production boundary
-            // appends `joining` to `lives` before it computes its free slots.
-            max_batch.saturating_sub(self.live.len() + self.joining.len())
-        }
-
-        /// Every fake prefill chunk is a 1024-token launch, the measured
-        /// joiner cap. Two fit the 200 ms boundary budget (178 ms).
-        const CHUNK_COST_US: u64 = 89_000;
-
-        /// One boundary iteration: finish the scripted lane, deliver the
-        /// scripted arrivals, ask the coordinator, admit and confirm, then
-        /// advance every admitted joiner the budget allows and one decode
-        /// launch. When no lane decodes (`live` empty) the whole ladder of
-        /// every joining lane runs at once, exactly as a wave would prefill.
-        fn step(
-            &mut self,
-            world: &WorldAdmission,
-            step: u64,
-            max_batch: usize,
-            finish: Option<LaneKey>,
-            deliver: &[LaneKey],
-            chunks: &std::collections::HashMap<LaneKey, usize>,
-        ) -> Result<()> {
-            if let Some(done) = finish {
-                self.live.retain(|key| *key != done);
-            }
-            for key in deliver {
-                self.held.insert(*key);
-            }
-            let decision = world.boundary(self.rank, step, self.free(max_batch), &self.held)?;
-            self.outcomes.clear();
-            for key in &decision.admit {
-                self.held.remove(key);
-                let result = if chunks.contains_key(key) {
-                    Outcome::Admitted
-                } else {
-                    Outcome::Refused
-                };
-                self.outcomes.push((*key, result));
-                if result == Outcome::Admitted {
-                    let count = chunks.get(key).copied().unwrap_or(1).max(1);
-                    self.joining.push((*key, count));
-                }
-            }
-            world.confirm(self.rank, step, &self.outcomes)?;
-            self.prefill(step);
-            if !self.live.is_empty() {
-                self.record(step, LaunchKind::Decode, self.live.clone());
-            }
-            Ok(())
-        }
-
-        /// Advance the joining lanes: the whole set when the wave drained (no
-        /// decode lane), otherwise `fake_prefill_turns`' budgeted turns.
-        fn prefill(&mut self, step: u64) {
-            if self.live.is_empty() {
-                // A drained continuous server must not be slower than wave
-                // mode: every admitted lane's whole ladder runs now.
-                while !self.joining.is_empty() {
-                    let mut completed = Vec::new();
-                    for index in 0..self.joining.len() {
-                        let key = self.joining[index].0;
-                        self.record(step, LaunchKind::Prefill, vec![key]);
-                        let (_, left) = &mut self.joining[index];
-                        *left = left.saturating_sub(1);
-                        if *left == 0 {
-                            completed.push((index, key));
-                        }
-                    }
-                    for (index, key) in completed.into_iter().rev() {
-                        self.joining.remove(index);
-                        self.live.push(key);
-                    }
-                }
-                self.cursor = 0;
-                return;
-            }
-            let costs = vec![Self::CHUNK_COST_US; self.joining.len()];
-            let turns = fake_prefill_turns(&costs, self.cursor, FAKE_JOIN_BUDGET_US);
-            let original_len = self.joining.len();
-            let mut completed = Vec::new();
-            for index in &turns {
-                let key = self.joining[*index].0;
-                self.record(step, LaunchKind::Prefill, vec![key]);
-                let (_, left) = &mut self.joining[*index];
-                *left = left.saturating_sub(1);
-                if *left == 0 {
-                    completed.push((*index, key));
-                }
-            }
-            // `turns` wraps from a rotating cursor, so completed indices are
-            // not ascending. Remove from the back of an ascending list or a
-            // later removal reads past the shortened vector.
-            completed.sort_by_key(|(index, _)| *index);
-            for (index, key) in completed.into_iter().rev() {
-                self.joining.remove(index);
-                self.live.push(key);
-            }
-            self.cursor = match turns.last() {
-                Some(last) if !self.joining.is_empty() => {
-                    ((last + 1) % original_len.max(1)).min(self.joining.len() - 1)
-                }
-                _ => 0,
-            };
-        }
-    }
-
-    fn keys(wave: u64, lanes: usize) -> Vec<LaneKey> {
-        (0..lanes).map(|lane| LaneKey::new(wave, lane)).collect()
-    }
-
-    /// Publish a live lane on every fake rank: a join requires one on each.
-    fn set_live_all(world: &WorldAdmission) {
-        for rank in 0..world.degree() {
-            world.set_live(rank, 1);
-        }
-    }
-
-    fn boundary_pair(
-        world: &WorldAdmission,
-        step: u64,
-        free: usize,
-        local0: &BTreeSet<LaneKey>,
-        local1: &BTreeSet<LaneKey>,
-    ) -> (Result<Decision>, Result<Decision>) {
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.boundary(0, step, free, local0));
-            let other = world.boundary(1, step, free, local1);
-            (one.join().unwrap(), other)
-        })
-    }
-
-    fn confirm_pair(
-        world: &WorldAdmission,
-        step: u64,
-        r0: &[(LaneKey, Outcome)],
-        r1: &[(LaneKey, Outcome)],
-    ) -> (Result<Confirmation>, Result<Confirmation>) {
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.confirm(0, step, r0));
-            let other = world.confirm(1, step, r1);
-            (one.join().unwrap(), other)
-        })
-    }
-
-    /// Run `degree` fake ranks over `steps` boundaries with scripted arrivals
-    /// and returns the launch trace per rank.
-    fn run(
-        degree: usize,
-        steps: u64,
-        max_batch: usize,
-        initial: Vec<LaneKey>,
-        joins: Vec<(Vec<LaneKey>, u64)>, // (lanes, deliver_before_step)
-        finish: Vec<(LaneKey, u64)>,
-        chunks: std::collections::HashMap<LaneKey, usize>,
-    ) -> (Vec<Vec<Launch>>, Arc<WorldAdmission>) {
-        let world = Arc::new(WorldAdmission::with_timeout(
-            degree,
-            Duration::from_secs(10),
-        ));
-        let wave = initial[0].wave;
-        world
-            .announce_initial(wave, initial.len(), &vec![false; initial.len()])
-            .expect("initial announcement");
-        let trace = Arc::new(Mutex::new(Vec::new()));
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let go = Arc::new(Barrier::new(degree + 1));
-        let mut rank_threads = Vec::new();
-        for rank in 0..degree {
-            let world = Arc::clone(&world);
-            let trace = Arc::clone(&trace);
-            let go = Arc::clone(&go);
-            let entered_tx = entered_tx.clone();
-            let initial = initial.clone();
-            let joins = joins.clone();
-            let finish = finish.clone();
-            let chunks = chunks.clone();
-            rank_threads.push(std::thread::spawn(move || {
-                let mut fake = FakeRank::new(rank, trace);
-                let mut initial_keys = initial.clone();
-                initial_keys.sort();
-                fake.live = initial_keys;
-                world.enter_wave(rank, wave).expect("enter initial wave");
-                world.set_live(rank, initial.len().max(1));
-                entered_tx.send(()).expect("entered");
-                go.wait();
-                for step in 0..steps {
-                    let deliver: Vec<LaneKey> = joins
-                        .iter()
-                        .filter(|(_, at)| *at == step)
-                        .flat_map(|(lanes, _)| lanes.iter().copied())
-                        .collect();
-                    let done = finish
-                        .iter()
-                        .find(|(_, at)| *at == step)
-                        .map(|(key, _)| *key);
-                    fake.step(&world, step, max_batch, done, &deliver, &chunks)
-                        .expect("fake rank boundary");
-                }
-                fake
-            }));
-        }
-        drop(entered_tx);
-        for _ in 0..degree {
-            entered_rx.recv().expect("every rank entered");
-        }
-        assert!(world.joinable(), "every rank is running");
-        // Announce every cohort before the first step. A cohort whose lanes are
-        // not delivered yet is simply not adopted: delivery is scripted per
-        // step, exactly as an HTTP front would deliver it.
-        for (lanes, _) in &joins {
-            let mut canceled = vec![false; lanes.len()];
-            if world.is_canceled(lanes[0]) {
-                canceled[0] = true;
-            }
-            assert!(
-                world.announce_join(lanes[0].wave, lanes.len(), &canceled),
-                "join announced"
-            );
-        }
-        go.wait();
-        let _ranks: Vec<FakeRank> = rank_threads
-            .into_iter()
-            .map(|thread| thread.join().expect("fake rank thread"))
-            .collect();
-        let trace = trace.lock().unwrap().clone();
-        let mut per_rank = vec![Vec::new(); degree];
-        for mut launch in trace {
-            if let Some(slot) = per_rank.get_mut(launch.rank) {
-                // The rank id is trace metadata, not part of the lane-set
-                // agreement this backend tests; normalize it so two ranks'
-                // traces compare directly.
-                launch.rank = 0;
-                slot.push(launch);
-            }
-        }
-        (per_rank, world)
-    }
-
-    /// A request that arrives while a wave decodes is adopted on every rank at
-    /// the next boundary, prefills once, and joins the following decode step.
-    #[test]
-    fn a_mid_wave_join_prefills_at_the_next_boundary_and_joins_on_every_rank() {
-        let initial = keys(1, 2);
-        let join = keys(2, 1);
-        let mut chunks = std::collections::HashMap::new();
-        chunks.insert(join[0], 1);
-        let (ranks, world) = run(
-            3,
-            4,
-            8,
-            initial.clone(),
-            vec![(join.clone(), 1)],
-            Vec::new(),
-            chunks,
-        );
-        for rank in 1..3 {
-            assert_eq!(ranks[0], ranks[rank], "rank {rank} diverged");
-        }
-        assert!(
-            !ranks[0]
-                .iter()
-                .any(|launch| launch.step == 0 && launch.kind == LaunchKind::Prefill),
-            "the join must not prefill before its boundary"
-        );
-        let prefill_at_one = ranks[0]
-            .iter()
-            .find(|launch| launch.step == 1 && launch.kind == LaunchKind::Prefill)
-            .expect("the join prefills at the next boundary");
-        assert_eq!(prefill_at_one.lanes, join);
-        let decode_at_one = ranks[0]
-            .iter()
-            .find(|launch| launch.step == 1 && launch.kind == LaunchKind::Decode)
-            .expect("the joined step decodes");
-        assert_eq!(
-            decode_at_one.lanes,
-            vec![initial[0], initial[1], join[0]],
-            "the join is live in the following decode step"
-        );
-        assert!(world.aborted_reason().is_none());
-    }
-
-    /// Two live lanes select one exact-width decode graph, the width at which
-    /// `Serving::dense_lookahead_possible` prefetches. A join announced into
-    /// that wave must still be admitted at the next boundary and the wave must
-    /// keep decoding: the production gate refuses the prefetch while the join
-    /// is pending or prefilling, so the join prefill cannot race a prefetched
-    /// step. This is the fake-rank half of the regression (the predicate half
-    /// is `a_join_refuses_the_dense_lookahead_at_a_two_lane_width`).
-    #[test]
-    fn a_join_at_a_two_lane_lookahead_width_is_admitted_without_an_abort() {
-        let initial = keys(21, 2);
-        let join = keys(22, 1);
-        let mut chunks = std::collections::HashMap::new();
-        chunks.insert(join[0], 1);
-        let (ranks, world) = run(
-            2,
-            3,
-            8,
-            initial.clone(),
-            vec![(join.clone(), 1)],
-            Vec::new(),
-            chunks,
-        );
-        assert_eq!(ranks[0], ranks[1], "both ranks agree on every launch");
-        let decode_at_zero = ranks[0]
-            .iter()
-            .find(|launch| launch.step == 0 && launch.kind == LaunchKind::Decode)
-            .expect("the two-lane wave decodes");
-        assert_eq!(
-            decode_at_zero.lanes, initial,
-            "two lanes are the lookahead width"
-        );
-        let prefill_at_one = ranks[0]
-            .iter()
-            .find(|launch| launch.step == 1 && launch.kind == LaunchKind::Prefill)
-            .expect("the join prefills at its first boundary");
-        assert_eq!(prefill_at_one.lanes, join);
-        let decode_at_one = ranks[0]
-            .iter()
-            .find(|launch| launch.step == 1 && launch.kind == LaunchKind::Decode)
-            .expect("the wave continues with the joiner");
-        assert_eq!(
-            decode_at_one.lanes,
-            vec![initial[0], initial[1], join[0]],
-            "the joiner is live beside both running lanes"
-        );
-        assert_eq!(world.epoch(), 1, "exactly one lane was admitted");
-        assert!(
-            world.aborted_reason().is_none(),
-            "the join must not abort the world: {:?}",
-            world.aborted_reason()
-        );
-    }
-
-    /// The running lanes' decode sequence is unchanged by a join: same launch
-    /// order, same survivors; the join is appended in cohort order.
-    #[test]
-    fn the_running_lanes_launch_sequence_is_otherwise_unchanged() {
-        let initial = keys(7, 3);
-        let join = keys(8, 1);
-        let mut chunks = std::collections::HashMap::new();
-        chunks.insert(join[0], 1);
-        let (with_join, _) = run(
-            2,
-            4,
-            8,
-            initial.clone(),
-            vec![(join.clone(), 2)],
-            Vec::new(),
-            chunks,
-        );
-        let (baseline, _) = run(
-            2,
-            4,
-            8,
-            initial.clone(),
-            Vec::new(),
-            Vec::new(),
-            Default::default(),
-        );
-        let decodes: Vec<Vec<LaneKey>> = with_join[0]
-            .iter()
-            .filter(|launch| launch.kind == LaunchKind::Decode)
-            .map(|launch| launch.lanes.clone())
-            .collect();
-        let baseline_decodes: Vec<Vec<LaneKey>> = baseline[0]
-            .iter()
-            .filter(|launch| launch.kind == LaunchKind::Decode)
-            .map(|launch| launch.lanes.clone())
-            .collect();
-        assert_eq!(decodes[..2], baseline_decodes[..2], "pre-join steps match");
-        for (joined, base) in decodes.iter().zip(baseline_decodes.iter()) {
-            assert_eq!(
-                &joined[..base.len()],
-                base.as_slice(),
-                "the surviving lanes keep their order; only the tail is new"
-            );
-        }
-    }
-
-    /// A lane finishing and a lane joining in the same boundary reuse the freed
-    /// slot; the decode step runs survivors plus the new lane.
-    #[test]
-    fn a_finish_and_a_join_in_one_boundary_use_the_same_slot() {
-        let initial = keys(10, 2);
-        let join = keys(11, 1);
-        let mut chunks = std::collections::HashMap::new();
-        chunks.insert(join[0], 1);
-        let (ranks, _) = run(
-            2,
-            3,
-            2,
-            initial.clone(),
-            vec![(join.clone(), 1)],
-            vec![(initial[0], 1)],
-            chunks,
-        );
-        let decode = ranks[0]
-            .iter()
-            .find(|launch| launch.step == 1 && launch.kind == LaunchKind::Decode)
-            .expect("a decode step");
-        assert_eq!(decode.lanes, vec![initial[1], join[0]]);
-        assert_eq!(
-            decode.lanes.len(),
-            2,
-            "the freed slot is refilled at the boundary"
-        );
-    }
-
-    /// An eight-client closed loop stays at eight live lanes: one lane finishes
-    /// and one queued lane joins in each boundary.
-    #[test]
-    fn refill_keeps_an_eight_client_closed_loop_at_eight_lanes() {
-        let initial = keys(20, 8);
-        let mut joins = Vec::new();
-        let mut finish = Vec::new();
-        for i in 0..6u64 {
-            let wave = 21 + i;
-            joins.push((keys(wave, 1), i));
-            finish.push((initial[i as usize], i));
-        }
-        let mut chunks = std::collections::HashMap::new();
-        for (lanes, _) in &joins {
-            for key in lanes {
-                chunks.insert(*key, 1);
-            }
-        }
-        let (ranks, _) = run(2, 7, 8, initial.clone(), joins, finish, chunks);
-        let decodes: Vec<usize> = ranks[0]
-            .iter()
-            .filter(|launch| launch.kind == LaunchKind::Decode)
-            .map(|launch| launch.lanes.len())
-            .collect();
-        assert_eq!(decodes, vec![8, 8, 8, 8, 8, 8, 8]);
-    }
-
-    /// A canceled queued lane is removed before admission. It never prefills and
-    /// never appears in a decode launch; its siblings are unaffected.
-    #[test]
-    fn a_canceled_join_is_not_admitted() {
-        let initial = keys(30, 2);
-        let join = keys(31, 2);
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        // A join announced while idle is refused; joins need every rank running.
-        assert!(!world.announce_join(31, 2, &[false, false]));
-        world.announce_initial(30, 2, &[false, false]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 30));
-            world.enter_wave(1, 30).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(31, 2, &[false, false]));
-        world.cancel(LaneKey::new(31, 1));
-        let local: BTreeSet<LaneKey> = join.iter().copied().collect();
-        let (d0, d1) = boundary_pair(&world, 0, 8, &local, &local);
-        let d0 = d0.unwrap();
-        let d1 = d1.unwrap();
-        assert_eq!(d0.admit, vec![join[0]]);
-        assert_eq!(d0, d1);
-        let one = [(join[0], Outcome::Admitted)];
-        let (c0, c1) = confirm_pair(&world, 0, &one, &one);
-        let c0 = c0.unwrap();
-        let c1 = c1.unwrap();
-        assert_eq!(c0, c1);
-        assert_eq!(
-            world.pending_joins(),
-            0,
-            "the canceled lane settles the cohort"
-        );
-        let _ = initial;
-    }
-
-    /// A join that cannot be admitted yet is retried on the next boundary and
-    /// is not checked off the cohort.
-    #[test]
-    fn a_retry_keeps_the_cohort_for_the_next_boundary() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(40, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 40));
-            world.enter_wave(1, 40).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(41, 1, &[false]));
-        let key = LaneKey::new(41, 0);
-        let local: BTreeSet<LaneKey> = [key].into_iter().collect();
-        let (d0, d1) = boundary_pair(&world, 0, 1, &local, &local);
-        assert_eq!(d0.unwrap().admit, vec![key]);
-        assert_eq!(d1.unwrap().admit, vec![key]);
-        let retry = [(key, Outcome::Retry)];
-        let (c0, c1) = confirm_pair(&world, 0, &retry, &retry);
-        let c0 = c0.unwrap();
-        let c1 = c1.unwrap();
-        assert_eq!(c0.retry, vec![key]);
-        assert_eq!(c0, c1);
-        assert_eq!(world.pending_joins(), 1);
-        let (d0, d1) = boundary_pair(&world, 1, 1, &local, &local);
-        assert_eq!(d0.unwrap().admit, vec![key]);
-        assert_eq!(d1.unwrap().admit, vec![key]);
-    }
-
-    /// A rank that is missing one lane of the announced cohort cannot have it
-    /// adopted: the boundary is empty on every rank until delivery is complete.
-    /// This is what keeps HTTP arrival order out of membership.
-    #[test]
-    fn a_partially_delivered_cohort_is_not_adopted() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(50, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 50));
-            world.enter_wave(1, 50).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(51, 2, &[false, false]));
-        let late = LaneKey::new(51, 1);
-        let rank0: BTreeSet<LaneKey> = [LaneKey::new(51, 0), late].into_iter().collect();
-        let rank1: BTreeSet<LaneKey> = [LaneKey::new(51, 0)].into_iter().collect();
-        let (d0, d1) = boundary_pair(&world, 0, 2, &rank0, &rank1);
-        assert!(d0.unwrap().admit.is_empty());
-        assert!(d1.unwrap().admit.is_empty());
-        let (c0, c1) = confirm_pair(&world, 0, &[], &[]);
-        assert_eq!(c0.unwrap(), c1.unwrap());
-        assert_eq!(world.pending_joins(), 1);
-    }
-
-    /// Rank-local capacity differences are normal: a rank that admitted the
-    /// lane and a rank that could not place it yet resolve to a retry, not a
-    /// world abort. The admitted rank withdraws; the lane is handed out again.
-    #[test]
-    fn a_rank_local_retry_against_an_admission_is_retried_not_aborted() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(60, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 60));
-            world.enter_wave(1, 60).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(61, 1, &[false]));
-        let key = LaneKey::new(61, 0);
-        let local: BTreeSet<LaneKey> = [key].into_iter().collect();
-        let (d0, d1) = boundary_pair(&world, 0, 1, &local, &local);
-        assert_eq!(d0.unwrap().admit, vec![key]);
-        assert_eq!(d1.unwrap().admit, vec![key]);
-        let admitted = [(key, Outcome::Admitted)];
-        let wait = [(key, Outcome::Retry)];
-        let (c0, c1) = confirm_pair(&world, 0, &admitted, &wait);
-        let c0 = c0.unwrap();
-        let c1 = c1.unwrap();
-        assert_eq!(c0, c1, "both ranks see the same retry");
-        assert_eq!(c0.retry, vec![key]);
-        assert!(c0.admitted.is_empty());
-        assert_eq!(world.epoch(), 0, "a retry does not advance membership");
-        assert_eq!(world.pending_joins(), 1, "the cohort stays for the retry");
-        assert!(world.aborted_reason().is_none());
-        // The next boundary hands the same lane out again and both ranks now
-        // admit it.
-        let (d0, d1) = boundary_pair(&world, 1, 1, &local, &local);
-        assert_eq!(d0.unwrap().admit, vec![key]);
-        assert_eq!(d1.unwrap().admit, vec![key]);
-        let both = [(key, Outcome::Admitted)];
-        let (c0, c1) = confirm_pair(&world, 1, &both, &both);
-        assert_eq!(c0.unwrap().admitted, vec![key]);
-        assert_eq!(c1.unwrap().admitted, vec![key]);
-        assert_eq!(world.epoch(), 1);
-        assert_eq!(world.pending_joins(), 0);
-    }
-
-    /// A refusal on one rank against an admission on another is also a
-    /// capacity difference: the lane is retried, not dropped and not fatal.
-    #[test]
-    fn a_rank_local_refusal_against_an_admission_is_retried_not_aborted() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(62, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 62));
-            world.enter_wave(1, 62).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(63, 1, &[false]));
-        let key = LaneKey::new(63, 0);
-        let local: BTreeSet<LaneKey> = [key].into_iter().collect();
-        let (d0, d1) = boundary_pair(&world, 0, 1, &local, &local);
-        d0.unwrap();
-        d1.unwrap();
-        let admitted = [(key, Outcome::Admitted)];
-        let refused = [(key, Outcome::Refused)];
-        let (c0, c1) = confirm_pair(&world, 0, &admitted, &refused);
-        let c0 = c0.unwrap();
-        let c1 = c1.unwrap();
-        assert_eq!(c0, c1);
-        assert_eq!(c0.retry, vec![key]);
-        assert!(c0.refused.is_empty());
-        assert_eq!(world.pending_joins(), 1);
-        assert!(world.aborted_reason().is_none());
-    }
-
-    /// Every rank refusing is a settled refusal: the cohort drops the lane and
-    /// the epoch does not advance.
-    #[test]
-    fn an_all_rank_refusal_settles_the_lane() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(64, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 64));
-            world.enter_wave(1, 64).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(65, 1, &[false]));
-        let key = LaneKey::new(65, 0);
-        let local: BTreeSet<LaneKey> = [key].into_iter().collect();
-        let (d0, d1) = boundary_pair(&world, 0, 1, &local, &local);
-        d0.unwrap();
-        d1.unwrap();
-        let refused = [(key, Outcome::Refused)];
-        let (c0, c1) = confirm_pair(&world, 0, &refused, &refused);
-        assert_eq!(c0.unwrap().refused, vec![key]);
-        assert_eq!(c1.unwrap().refused, vec![key]);
-        assert_eq!(world.pending_joins(), 0);
-        assert_eq!(world.epoch(), 0);
-    }
-
-    /// A different lane set (not a different outcome) is still a boundary
-    /// protocol fault: two ranks cannot launch different lane shapes.
-    #[test]
-    fn a_confirmed_lane_set_mismatch_aborts_the_world() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(66, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 66));
-            world.enter_wave(1, 66).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(67, 1, &[false]));
-        let key = LaneKey::new(67, 0);
-        let local: BTreeSet<LaneKey> = [key].into_iter().collect();
-        let (d0, d1) = boundary_pair(&world, 0, 1, &local, &local);
-        d0.unwrap();
-        d1.unwrap();
-        let one = [(key, Outcome::Admitted)];
-        let other: [(LaneKey, Outcome); 0] = [];
-        let (c0, c1) = confirm_pair(&world, 0, &one, &other);
-        assert!(c0.is_err(), "the first confirmer wakes with the abort");
-        assert!(c1.is_err(), "the mismatching confirmer fails typed");
-        assert!(world.aborted_reason().is_some(), "the world is poisoned");
-        assert!(world.boundary(0, 1, 1, &local).is_err());
-    }
-
-    /// A rank that has read step N must be able to start step N+1 while a peer
-    /// is still reading N. The consumption barrier makes the fast rank wait
-    /// instead of reporting a step mismatch; the world never aborts.
-    #[test]
-    fn a_fast_rank_waits_for_peers_to_consume_step_n_before_step_n_plus_one() {
-        let degree = 8;
-        let world = Arc::new(WorldAdmission::with_timeout(degree, Duration::from_secs(5)));
-        world.announce_initial(1, 1, &[false]).unwrap();
-        for result in enter_all(&world, 1) {
-            result.unwrap();
-        }
-        for rank in 0..degree {
-            world.set_live(rank, 1);
-        }
-        let local = BTreeSet::new();
-        let go = Arc::new(Barrier::new(degree));
-        let mut results = Vec::new();
-        std::thread::scope(|scope| {
-            let mut peers = Vec::new();
-            for rank in 1..degree {
-                let world = Arc::clone(&world);
-                let go = Arc::clone(&go);
-                let local = local.clone();
-                peers.push(scope.spawn(move || {
-                    go.wait();
-                    let first = world.boundary(rank, 0, 1, &local);
-                    let second = world.boundary(rank, 1, 1, &local);
-                    (rank, first, second)
-                }));
-            }
-            go.wait();
-            // Rank 0 arrives last at step 0, then immediately calls step 1.
-            std::thread::sleep(Duration::from_millis(40));
-            let first = world.boundary(0, 0, 1, &local);
-            let second = world.boundary(0, 1, 1, &local);
-            results.push((0, first, second));
-            for peer in peers {
-                results.push(peer.join().expect("a peer rank"));
-            }
-        });
-        results.sort_by_key(|(rank, _, _)| *rank);
-        assert_eq!(results.len(), degree);
-        for (rank, first, second) in results {
-            first.unwrap_or_else(|error| panic!("rank {rank} step 0: {error}"));
-            second.unwrap_or_else(|error| panic!("rank {rank} step 1: {error}"));
-        }
-        assert!(
-            world.aborted_reason().is_none(),
-            "a fast rank never poisons the world"
-        );
-    }
-
-    /// A join that the front announces but never delivers must fail the world
-    /// closed instead of leaving a rank in an empty-boundary loop forever. A
-    /// degree-1 world has no peer whose step mismatch could wake it.
-    #[test]
-    fn a_promised_join_that_is_never_delivered_fails_the_world_closed() {
-        let world =
-            WorldAdmission::with_deadlines(1, Duration::from_secs(5), Duration::from_millis(50));
-        world.announce_initial(1, 1, &[false]).unwrap();
-        world.enter_wave(0, 1).unwrap();
-        world.set_live(0, 1);
-        assert!(world.announce_join(2, 1, &[false]));
-        assert!(
-            !world.finish_wave(0),
-            "the promised join keeps the rank in its boundary loop"
-        );
-        let local = BTreeSet::new();
-        let mut error = None;
-        for step in 0..200u64 {
-            match world.boundary(0, step, 1, &local) {
-                Ok(_) => {
-                    let _ = world.confirm(0, step, &[]);
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(e) => {
-                    error = Some(e.to_string());
-                    break;
-                }
-            }
-        }
-        let error = error.expect("the undelivered join aborts the empty loop");
-        assert!(
-            error.contains("did not reach every rank"),
-            "typed dead-front reason, got: {error}"
-        );
-        assert!(world.aborted_reason().is_some());
-    }
-
-    /// A rank cannot leave while a join is outstanding; otherwise the front's
-    /// promised cohort could be dropped.
-    #[test]
-    fn leaving_a_wave_waits_for_an_outstanding_join() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(70, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 70));
-            world.enter_wave(1, 70).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(71, 1, &[false]));
-        let leaving = {
-            let world = Arc::clone(&world);
-            std::thread::spawn(move || world.leave_wave(0, 70))
-        };
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(world.pending_joins(), 1);
-        world.cancel(LaneKey::new(71, 0));
-        leaving.join().unwrap().unwrap();
-    }
-
-    /// A rank with no boundary loop left cannot adopt a promised join; it
-    /// must fail the world closed instead of letting its peers block at the
-    /// next boundary forever.
-    #[test]
-    fn leaving_with_an_unadoptable_join_fails_the_world_closed() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_millis(100)));
-        world.announce_initial(120, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 120));
-            world.enter_wave(1, 120).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(121, 1, &[false]));
-        let result = world.leave_wave(0, 120);
-        assert!(result.is_err(), "an unadoptable join must fail closed");
-        assert!(world.aborted_reason().is_some());
-    }
-
-    /// A wave that fails at a plan round has no boundary loop left to adopt a
-    /// promised join. Refusing the cohort typed keeps `leave_wave` from
-    /// waiting out the grace and aborting the world: every rank leaves, the
-    /// front has a refusal for every lane, and the next cohort is a normal
-    /// initial wave.
-    #[test]
-    fn a_failed_wave_refuses_its_pending_join_instead_of_stopping_the_world() {
-        let world = Arc::new(WorldAdmission::with_timeout(4, Duration::from_millis(100)));
-        world.announce_initial(130, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let mut entered = Vec::new();
-            for rank in 0..4 {
-                let world = Arc::clone(&world);
-                entered.push(scope.spawn(move || world.enter_wave(rank, 130)));
-            }
-            for handle in entered {
-                handle.join().unwrap().unwrap();
-            }
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(131, 2, &[false, false]));
-        let reason = "the running wave ended before this join could be admitted";
-        world.fail_pending_joins(reason);
-        assert_eq!(world.pending_joins(), 0);
-        for lane in 0..2 {
-            let key = LaneKey::new(131, lane);
-            assert!(
-                world.is_canceled(key),
-                "lane {lane} is absence for the front"
-            );
-            assert_eq!(world.refusal(key).as_deref(), Some(reason));
-        }
-        for rank in 0..4 {
-            world
-                .leave_wave(rank, 130)
-                .unwrap_or_else(|error| panic!("rank {rank} leaves: {error}"));
-        }
-        assert!(
-            world.aborted_reason().is_none(),
-            "a failed wave is not a world abort: {:?}",
-            world.aborted_reason()
-        );
-    }
-
-    /// The mode predicate is the single gate the integration uses, and the
-    /// flip's default is the continuous arm.
-    #[test]
-    fn admission_mode_predicate_and_default() {
-        assert!(!AdmissionMode::Wave.is_continuous());
-        assert!(AdmissionMode::Continuous.is_continuous());
-        assert_eq!(
-            AdmissionMode::default(),
-            AdmissionMode::Continuous,
-            "the continuous-admission flip installs continuous as the default"
-        );
-    }
-
-    /// One fake launch backend over several fake ranks: a join recorded on one
-    /// rank must be recorded identically on every rank at the same step.
-    #[test]
-    fn every_fake_rank_records_the_same_lane_sets_per_launch() {
-        let initial = keys(80, 2);
-        let join = keys(81, 2);
-        let mut chunks = std::collections::HashMap::new();
-        for key in &join {
-            chunks.insert(*key, 1);
-        }
-        let (ranks, _) = run(4, 3, 8, initial, vec![(join, 1)], Vec::new(), chunks);
-        let first = &ranks[0];
-        assert!(!first.is_empty());
-        for rank in &ranks[1..] {
-            assert_eq!(first, rank);
-        }
-        for launch in first.iter().filter(|l| l.kind == LaunchKind::Decode) {
-            // Boundary 1 adopts both lanes and both one-chunk prefills fit the
-            // 200 ms budget (2 x 89 ms), so the whole cohort is live in that
-            // boundary's decode launch.
-            let expected = match launch.step {
-                0 => 2,
-                _ => 4,
-            };
-            assert_eq!(launch.lanes.len(), expected, "{launch:?}");
-        }
-    }
-
-    /// A running wave that has not advertised a live lane yet is waited on: the
-    /// predecessor cohort is at the ranks but has not reached a boundary. The
-    /// first live lane makes the next cohort a join, so a backlog overlaps the
-    /// running wave instead of parking one whole response per cohort.
-    #[test]
-    fn a_cohort_waits_for_the_running_waves_first_live_lane() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(115, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 115));
-            world.enter_wave(1, 115).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        assert!(!world.joinable(), "no live lane yet");
-        std::thread::scope(|scope| {
-            let announce = scope.spawn(|| world.announce_cohort(116, 1, &[false]));
-            std::thread::sleep(Duration::from_millis(20));
-            assert!(
-                !announce.is_finished(),
-                "the announcement waits for the live count"
-            );
-            set_live_all(&world);
-            assert_eq!(announce.join().unwrap(), Ok(CohortKind::Join));
-        });
-        assert_eq!(world.pending_joins(), 1);
-        assert_eq!(world.outstanding_initial(), None);
-    }
-
-    /// An announced next initial wave must not keep a finishing wave alive: if
-    /// it did, the last running rank would wait for itself to leave and the
-    /// initial could never start.
-    #[test]
-    fn an_initial_wave_does_not_keep_a_finishing_wave_alive() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(1, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 1));
-            world.enter_wave(1, 1).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        world.leave_wave(1, 1).unwrap();
-        assert_eq!(
-            world.announce_cohort(2, 1, &[false]).unwrap(),
-            CohortKind::Initial
-        );
-        assert_eq!(world.pending_joins(), 0, "an initial wave is not a join");
-        assert_eq!(world.outstanding_initial(), Some(2));
-        world.leave_wave(0, 1).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 2));
-            world.enter_wave(1, 2).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert_eq!(world.pending_joins(), 0);
-    }
-
-    /// A cohort is a join only while every rank is running; one idle rank
-    /// makes it the next initial wave.
-    #[test]
-    fn a_cohort_is_a_join_only_while_every_rank_runs() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(10, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 10));
-            world.enter_wave(1, 10).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert_eq!(
-            world.announce_cohort(11, 1, &[false]).unwrap(),
-            CohortKind::Join
-        );
-        // Cancel the join so the rank may leave (a promised join blocks a
-        // leave by design). The next cohort then arrives while one rank is
-        // idle and must be initial, not a join.
-        world.cancel(LaneKey::new(11, 0));
-        world.leave_wave(1, 10).unwrap();
-        assert_eq!(
-            world.announce_cohort(12, 1, &[false]).unwrap(),
-            CohortKind::Initial
-        );
-        assert_eq!(world.pending_joins(), 0);
-    }
-
-    /// A duplicate announcement is refused; the front uses the `false` result
-    /// to fall back to an initial wave instead of forming two memberships.
-    #[test]
-    fn a_duplicate_join_announcement_is_refused() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(90, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 90));
-            world.enter_wave(1, 90).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(91, 1, &[false]));
-        assert!(!world.announce_join(91, 1, &[false]));
-        assert_eq!(world.pending_joins(), 1);
-    }
-
-    /// The epoch advances by exactly one per admitted lane, independently of
-    /// the rank that observed the confirmation.
-    #[test]
-    fn the_epoch_advances_once_per_admitted_lane() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(100, 0, &[]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 100));
-            world.enter_wave(1, 100).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        assert!(world.announce_join(101, 2, &[false, false]));
-        let local: BTreeSet<LaneKey> = keys(101, 2).into_iter().collect();
-        let (d0, d1) = boundary_pair(&world, 0, 2, &local, &local);
-        d0.unwrap();
-        d1.unwrap();
-        let results = vec![
-            (LaneKey::new(101, 0), Outcome::Admitted),
-            (LaneKey::new(101, 1), Outcome::Admitted),
-        ];
-        assert_eq!(world.epoch(), 0);
-        let (c0, c1) = confirm_pair(&world, 0, &results, &results);
-        let c0 = c0.unwrap();
-        let c1 = c1.unwrap();
-        assert_eq!(c0.epoch, 2);
-        assert_eq!(c0, c1);
-        assert_eq!(world.epoch(), 2);
-    }
-
-    /// A single-rank continuous boot still uses the same barrier, which
-    /// releases immediately and does not need a peer.
-    #[test]
-    fn a_single_rank_barrier_releases_on_its_own_arrival() {
-        let world = WorldAdmission::with_timeout(1, Duration::from_secs(5));
-        world.announce_initial(110, 1, &[false]).unwrap();
-        world.enter_wave(0, 110).unwrap();
-        world.set_live(0, 1);
-        assert!(world.announce_join(111, 1, &[false]));
-        let local: BTreeSet<LaneKey> = [LaneKey::new(111, 0)].into_iter().collect();
-        let d = world.boundary(0, 0, 1, &local).unwrap();
-        assert_eq!(d.admit, vec![LaneKey::new(111, 0)]);
-        let c = world
-            .confirm(0, 0, &[(LaneKey::new(111, 0), Outcome::Admitted)])
-            .unwrap();
-        assert_eq!(c.admitted.len(), 1);
-    }
-
-    /// A rank at its exit seam has withdrawn its live count before a join can
-    /// be announced, and `finish_wave` records that it cannot publish another
-    /// lane. The front must not wait for a lane that cannot arrive: the next
-    /// cohort is the initial wave immediately, before the rank's leave. This is
-    /// the seam that hung the staggered-restart stress when the front waited
-    /// for `leave_wave` inside the announcement.
-    #[test]
-    fn a_finished_rank_withdraws_its_live_count_before_a_join_can_be_announced() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(2)));
-        world.announce_initial(1, 1, &[false]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 1));
-            world.enter_wave(1, 1).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        // Both ranks reach the exit seam with their last published live count
-        // still 1 (a joining prefill completed after that publication).
-        assert!(world.finish_wave(0), "no join is pending yet");
-        assert!(world.finish_wave(1), "no join is pending yet");
-        assert!(
-            !world.announce_join(2, 1, &[false]),
-            "a finished rank advertises no live lane"
-        );
-        assert_eq!(
-            world.announce_cohort(2, 1, &[false]).unwrap(),
-            CohortKind::Initial,
-            "a rank with no boundary loop left makes the cohort initial, not a join"
-        );
-        world.leave_wave(0, 1).unwrap();
-        world.leave_wave(1, 1).unwrap();
-        assert_eq!(world.pending_joins(), 0);
-        assert!(world.aborted_reason().is_none());
-    }
-
-    /// A front that announces a join before the rank reaches its exit seam keeps
-    /// that rank in the boundary loop. `finish_wave` reports the promise and the
-    /// rank must adopt the cohort before it may leave; otherwise the front's
-    /// promised lane set would be dropped.
-    #[test]
-    fn a_promised_join_keeps_the_rank_in_its_boundary_loop() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_millis(40)));
-        world.announce_initial(1, 1, &[false]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 1));
-            world.enter_wave(1, 1).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        // The front still sees the stale live count from before the last
-        // prefill completed, so it classifies the arrival as a join.
-        assert!(world.announce_join(2, 1, &[false]));
-        assert!(
-            !world.finish_wave(0),
-            "a promised join forbids leaving the wave"
-        );
-        assert!(!world.finish_wave(1));
-        // The rank stays alive and its next boundary adopts the cohort.
-        let local: BTreeSet<LaneKey> = keys(2, 1).into_iter().collect();
-        let (d0, d1) = boundary_pair(&world, 0, 1, &local, &local);
-        assert_eq!(d0.unwrap().admit, keys(2, 1));
-        assert_eq!(d1.unwrap().admit, keys(2, 1));
-        let results = [(LaneKey::new(2, 0), Outcome::Admitted)];
-        let (c0, c1) = confirm_pair(&world, 0, &results, &results);
-        c0.unwrap();
-        c1.unwrap();
-        assert_eq!(world.pending_joins(), 0, "the cohort settled");
-        assert!(world.finish_wave(0));
-        assert!(world.finish_wave(1));
-        world.leave_wave(0, 1).unwrap();
-        world.leave_wave(1, 1).unwrap();
-        assert!(world.aborted_reason().is_none());
-    }
-
-    /// Deterministic xorshift for the seeded stress; the seed is the only
-    /// source of variation, so a failing schedule is reproducible by number.
-    struct SeedRng(u64);
-
-    impl SeedRng {
-        fn new(seed: u64) -> Self {
-            Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
-        }
-
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        fn below(&mut self, limit: usize) -> usize {
-            (self.next() % limit.max(1) as u64) as usize
-        }
-
-        fn chance(&mut self, percent: u64) -> bool {
-            self.next() % 100 < percent
-        }
-    }
-
-    fn boundary_all(
-        world: &WorldAdmission,
-        step: u64,
-        free: usize,
-        local: &BTreeSet<LaneKey>,
-    ) -> Vec<Result<Decision>> {
-        std::thread::scope(|scope| {
-            let mut peers = Vec::new();
-            for rank in 1..world.degree() {
-                let local = local.clone();
-                peers.push(scope.spawn(move || world.boundary(rank, step, free, &local)));
-            }
-            let mut out = vec![world.boundary(0, step, free, local)];
-            for peer in peers {
-                out.push(peer.join().expect("a fake rank's boundary thread"));
-            }
-            out
-        })
-    }
-
-    fn confirm_all(
-        world: &WorldAdmission,
-        step: u64,
-        results: &[(LaneKey, Outcome)],
-    ) -> Vec<Result<Confirmation>> {
-        std::thread::scope(|scope| {
-            let mut peers = Vec::new();
-            for rank in 1..world.degree() {
-                let results = results.to_vec();
-                peers.push(scope.spawn(move || world.confirm(rank, step, &results)));
-            }
-            let mut out = vec![world.confirm(0, step, results)];
-            for peer in peers {
-                out.push(peer.join().expect("a fake rank's confirm thread"));
-            }
-            out
-        })
-    }
-
-    fn enter_all(world: &WorldAdmission, wave: u64) -> Vec<Result<()>> {
-        std::thread::scope(|scope| {
-            let mut peers = Vec::new();
-            for rank in 1..world.degree() {
-                peers.push(scope.spawn(move || world.enter_wave(rank, wave)));
-            }
-            let mut out = vec![world.enter_wave(0, wave)];
-            for peer in peers {
-                out.push(peer.join().expect("a fake rank's enter thread"));
-            }
-            out
-        })
-    }
-
-    /// Seeded fake-front/fake-rank stress over arrivals, cancellations,
-    /// finishes and joins. Every rank withdraws its live count at its exit seam
-    /// and the front may classify the next cohort in the window between that
-    /// withdrawal and `leave_wave`; the world must never abort or leave a rank
-    /// without a boundary loop for a promised join. Runs thousands of seeds so
-    /// a rare ordering is found by number, not by another GPU run.
-    #[test]
-    fn randomized_arrivals_cancellations_finishes_and_joins_never_abort_the_world() {
-        for seed in 0..2_000u64 {
-            let mut rng = SeedRng::new(seed);
-            let degree = 2 + rng.below(2);
-            let max_batch = 2 + rng.below(3);
-            let world = Arc::new(WorldAdmission::with_timeout(degree, Duration::from_secs(1)));
-            let mut next_wave = 1u64;
-            let mut pending_initial: Option<(u64, usize)> = None;
-            for _round in 0..2 {
-                let (wave, lanes) = match pending_initial.take() {
-                    Some(pending) => pending,
-                    None => {
-                        let wave = next_wave;
-                        next_wave += 1;
-                        let lanes = 1 + rng.below(max_batch);
-                        assert_eq!(
-                            world
-                                .announce_cohort(wave, lanes, &vec![false; lanes])
-                                .unwrap_or_else(|error| panic!(
-                                    "seed {seed}: initial announcement: {error}"
-                                )),
-                            CohortKind::Initial
-                        );
-                        (wave, lanes)
-                    }
-                };
-                for result in enter_all(&world, wave) {
-                    result.unwrap_or_else(|error| panic!("seed {seed}: enter wave: {error}"));
-                }
-                for rank in 0..degree {
-                    world.set_live(rank, lanes);
-                }
-                let mut live = keys(wave, lanes);
-                let mut joining: VecDeque<(LaneKey, usize)> = VecDeque::new();
-                let mut held: BTreeSet<LaneKey> = BTreeSet::new();
-                let mut chunks: std::collections::HashMap<LaneKey, usize> =
-                    std::collections::HashMap::new();
-                let mut canceled: BTreeSet<LaneKey> = BTreeSet::new();
-                // A finite arrival budget bounds the wave's backlog; without
-                // it a dense arrival stream never drains and the test measures
-                // no exit at all.
-                let mut arrivals_left = rng.below(4);
-                let mut step = 0u64;
-                let mut finished = false;
-                while step < 64 {
-                    // A live lane may retire before this boundary.
-                    if !live.is_empty() && rng.chance(60) {
-                        let victim = rng.below(live.len());
-                        live.remove(victim);
-                    }
-                    // A cohort arrives while the wave still runs.
-                    if arrivals_left > 0 && rng.chance(25) && world.joinable() {
-                        arrivals_left -= 1;
-                        let join_lanes = 1 + rng.below(max_batch);
-                        let join_wave = next_wave;
-                        next_wave += 1;
-                        assert_eq!(
-                            world
-                                .announce_cohort(join_wave, join_lanes, &vec![false; join_lanes])
-                                .unwrap_or_else(|error| panic!(
-                                    "seed {seed} step {step}: join announcement: {error}"
-                                )),
-                            CohortKind::Join
-                        );
-                        for key in keys(join_wave, join_lanes) {
-                            held.insert(key);
-                            chunks.insert(key, 1 + rng.below(2));
-                        }
-                    }
-                    // A queued client may disconnect before the boundary.
-                    let cancel_now: Vec<LaneKey> =
-                        held.iter().copied().filter(|_| rng.chance(15)).collect();
-                    for key in &cancel_now {
-                        world.cancel(*key);
-                        canceled.insert(*key);
-                    }
-                    let occupied = live.len() + joining.len();
-                    let free = max_batch.saturating_sub(occupied);
-                    for rank in 0..degree {
-                        world.set_live(rank, occupied);
-                    }
-                    let local = held.clone();
-                    let mut agreed: Option<Decision> = None;
-                    for result in boundary_all(&world, step, free, &local) {
-                        let decision = result.unwrap_or_else(|error| {
-                            panic!("seed {seed} step {step}: boundary: {error}")
-                        });
-                        if let Some(first) = &agreed {
-                            assert_eq!(
-                                *first, decision,
-                                "seed {seed} step {step}: ranks disagreed"
-                            );
-                        } else {
-                            agreed = Some(decision);
-                        }
-                    }
-                    let mut results = Vec::new();
-                    for key in agreed.expect("a boundary decision").admit {
-                        assert!(
-                            held.contains(&key),
-                            "seed {seed} step {step}: admitted unheld {key:?}"
-                        );
-                        match rng.below(10) {
-                            0 => {
-                                held.remove(&key);
-                                results.push((key, Outcome::Refused));
-                            }
-                            1 => results.push((key, Outcome::Retry)),
-                            _ => {
-                                held.remove(&key);
-                                let count = chunks.get(&key).copied().unwrap_or(1);
-                                joining.push_back((key, count));
-                                results.push((key, Outcome::Admitted));
-                            }
-                        }
-                    }
-                    for result in confirm_all(&world, step, &results) {
-                        result.unwrap_or_else(|error| {
-                            panic!("seed {seed} step {step}: confirm: {error}")
-                        });
-                    }
-                    // A canceled lane was never reserved; every rank drops its
-                    // stream after this boundary.
-                    held.retain(|key| !canceled.contains(key));
-                    // One prefill chunk for the head joining lane.
-                    if let Some((_, left)) = joining.front_mut() {
-                        *left = left.saturating_sub(1);
-                        if *left == 0 {
-                            let key = joining.pop_front().expect("the head lane").0;
-                            // A one-token budget finishes during prefill; it
-                            // never reaches the decode set.
-                            if !rng.chance(40) {
-                                live.push(key);
-                            }
-                        }
-                    }
-                    step += 1;
-                    if !live.is_empty() || !joining.is_empty() {
-                        continue;
-                    }
-                    let ready: Vec<bool> =
-                        (0..degree).map(|rank| world.finish_wave(rank)).collect();
-                    if !ready.iter().all(|ready| *ready) {
-                        // A promised join keeps the ranks in the boundary loop;
-                        // the next iteration adopts it.
-                        continue;
-                    }
-                    assert!(
-                        held.is_empty(),
-                        "seed {seed} step {step}: exit with held lanes"
-                    );
-                    // The front may classify the next arrival in the window
-                    // between every rank's withdrawal and `leave_wave`.
-                    if rng.chance(50) {
-                        let next_lanes = 1 + rng.below(max_batch);
-                        let next_id = next_wave;
-                        next_wave += 1;
-                        assert_eq!(
-                            world
-                                .announce_cohort(next_id, next_lanes, &vec![false; next_lanes])
-                                .unwrap_or_else(|error| panic!(
-                                    "seed {seed} step {step}: exit announcement: {error}"
-                                )),
-                            CohortKind::Initial,
-                            "seed {seed} step {step}: a finished rank must not form a join"
-                        );
-                        pending_initial = Some((next_id, next_lanes));
-                    }
-                    for rank in 0..degree {
-                        world.leave_wave(rank, wave).unwrap_or_else(|error| {
-                            panic!("seed {seed} step {step}: leave wave: {error}")
-                        });
-                    }
-                    finished = true;
-                    break;
-                }
-                assert!(
-                    finished,
-                    "seed {seed}: wave {wave} did not finish in {step} boundaries"
-                );
-                assert!(
-                    world.aborted_reason().is_none(),
-                    "seed {seed}: the world aborted"
-                );
-            }
-        }
-    }
-
-    /// A strict closed loop: each of `clients` sends its next request only after
-    /// the answer returns, so a successor cannot be queued (let alone
-    /// prefilled) before its predecessor finishes. The fake backend launches one
-    /// prefill chunk per boundary for the head joining lane and one decode step
-    /// for every live lane; a lane whose prefill completes joins that same
-    /// boundary's decode. Returns the live decode lanes recorded at each
-    /// boundary.
-    fn closed_loop_occupancy(
-        clients: usize,
-        prefill: usize,
-        decode: usize,
-        ticks: usize,
-    ) -> Vec<usize> {
-        let mut queue: VecDeque<usize> = std::iter::repeat_n(prefill, clients).collect();
-        let mut live: Vec<usize> = Vec::new();
-        let mut out = Vec::with_capacity(ticks);
-        for _ in 0..ticks {
-            if let Some(left) = queue.front_mut() {
-                *left = left.saturating_sub(1);
-                if *left == 0 {
-                    queue.pop_front();
-                    live.push(decode);
-                }
-            }
-            out.push(live.len());
-            let mut still = Vec::with_capacity(live.len());
-            for left in live {
-                if left > 1 {
-                    still.push(left - 1);
-                } else {
-                    queue.push_back(prefill);
-                }
-            }
-            live = still;
-        }
-        out
-    }
-
-    /// Observation 3: a strict 8-client closed loop cannot hold 8 live lanes
-    /// when a request's prefill takes a large share of its decode time. One
-    /// prefill chunk is launched per boundary, so while prefill is saturated
-    /// (`decode < 7 * prefill`) the loop settles at `decode / prefill` live
-    /// lanes, alternating between the floor and ceiling. Above that it is
-    /// decode-bound and settles at `8 * decode / (decode + prefill - 1)` (the
-    /// successor's last prefill chunk is also its first decode boundary; the
-    /// other `prefill - 1` boundaries are not live). The GPU's 3-4 lanes for
-    /// short answers is this arithmetic, not a missing overlap: a queued
-    /// successor *is* prefilled while other lanes decode, but a strict client's
-    /// successor does not exist until the answer returns.
-    #[test]
-    fn a_strict_closed_loop_of_eight_clients_is_bounded_by_the_prefill_share() {
-        let cases = [
-            (1usize, 8usize),
-            (2, 8),
-            (2, 16),
-            (2, 64),
-            (3, 8),
-            (4, 8),
-            (4, 32),
-            (8, 32),
-        ];
-        for (prefill, decode) in cases {
-            let occupancy = closed_loop_occupancy(8, prefill, decode, 4_000);
-            let measured: f64 =
-                occupancy[500..].iter().sum::<usize>() as f64 / occupancy[500..].len() as f64;
-            let expected = if decode < 7 * prefill {
-                decode as f64 / prefill as f64
-            } else {
-                8.0 * decode as f64 / (decode + prefill - 1) as f64
-            };
-            assert!(
-                (measured - expected).abs() < 0.15,
-                "prefill {prefill}, decode {decode}: measured {measured:.3}, expected \
-                 {expected:.3} (lanes {occupancy:?})"
-            );
-        }
-    }
-
-    /// The measured launch table is a conservative bucket rule: a width
-    /// between two measured rows takes the next wider row, and a non-prefill
-    /// launch is charged the narrowest measured prefill cost, never zero.
-    #[test]
-    fn measured_launch_costs_price_the_launch_ladder() {
-        assert_eq!(prefill_launch_cost_us(128), 36_000);
-        assert_eq!(prefill_launch_cost_us(1024), 89_000);
-        assert_eq!(prefill_launch_cost_us(129), 64_000);
-        assert_eq!(prefill_launch_cost_us(2049), 265_000);
-        assert_eq!(prefill_launch_cost_us(0), 36_000);
-        assert!(prefill_launch_cost_us(8192) > 265_000);
-    }
-
-    /// A burst joins as many lanes as there are free rows, not one: with two
-    /// running lanes and a batch of eight, the first boundary admits six, and
-    /// the 200 ms budget prefills two 1024-token launches per boundary (178 ms)
-    /// instead of one. The two lanes that did not fit are admitted as the
-    /// running lanes finish.
-    #[test]
-    fn a_burst_of_eight_into_two_running_lanes_fills_every_free_row() {
-        let initial = keys(1, 2);
-        let join = keys(2, 8);
-        let chunks: std::collections::HashMap<LaneKey, usize> =
-            join.iter().map(|key| (*key, 1)).collect();
-        let (ranks, world) = run(
-            2,
-            4,
-            8,
-            initial.clone(),
-            vec![(join.clone(), 0)],
-            vec![(initial[0], 2), (initial[1], 3)],
-            chunks,
-        );
-        assert!(
-            world.aborted_reason().is_none(),
-            "{:?}",
-            world.aborted_reason()
-        );
-        let launches = &ranks[0];
-        let prefills = |at: u64| {
-            launches
-                .iter()
-                .filter(|launch| launch.step == at && launch.kind == LaunchKind::Prefill)
-                .count()
-        };
-        assert_eq!(prefills(0), 2, "two 1024-token launches fit 200 ms");
-        let decode = |at: u64| {
-            launches
-                .iter()
-                .find(|launch| launch.step == at && launch.kind == LaunchKind::Decode)
-                .map_or(0, |launch| launch.lanes.len())
-        };
-        assert_eq!(
-            decode(0),
-            4,
-            "the first boundary admits six joiners, of which two prefill in time"
-        );
-        let prefilled: BTreeSet<LaneKey> = launches
-            .iter()
-            .filter(|launch| launch.kind == LaunchKind::Prefill)
-            .flat_map(|launch| launch.lanes.iter().copied())
-            .collect();
-        assert_eq!(prefilled.len(), 8, "every burst lane is prefilled once");
-        assert_eq!(decode(3), 8, "the drained burst decodes as eight lanes");
-    }
-
-    /// When every rank has no decoding lane, the boundary admits every waiting
-    /// cohort in one decision. Thirty-two arrivals that were announced as four
-    /// eight-lane joins are adopted at once, and a wave-like full prefill makes
-    /// all thirty-two live in that same boundary.
-    #[test]
-    fn thirty_two_arrivals_into_a_drained_server_are_admitted_in_one_boundary() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(10)));
-        world.announce_initial(1, 1, &[false]).unwrap();
-        std::thread::scope(|scope| {
-            let entering = scope.spawn(|| world.enter_wave(0, 1));
-            world.enter_wave(1, 1).unwrap();
-            entering.join().unwrap().unwrap();
-        });
-        world.set_live(0, 1);
-        world.set_live(1, 1);
-        let waves = [2u64, 3, 4, 5];
-        for wave in waves {
-            assert!(world.announce_join(wave, 8, &[false; 8]));
-        }
-        // The running wave drained before any of the announced cohorts were
-        // adopted.
-        world.set_live(0, 0);
-        world.set_live(1, 0);
-
-        let held: BTreeSet<LaneKey> = waves.iter().flat_map(|wave| keys(*wave, 8)).collect();
-        assert_eq!(held.len(), 32);
-        let chunks: std::collections::HashMap<LaneKey, usize> =
-            held.iter().map(|key| (*key, 1)).collect();
-        let trace = Arc::new(Mutex::new(Vec::new()));
-        let go = Arc::new(Barrier::new(3));
-        let mut threads = Vec::new();
-        for rank in 0..2 {
-            let world = Arc::clone(&world);
-            let trace = Arc::clone(&trace);
-            let go = Arc::clone(&go);
-            let held = held.clone();
-            let chunks = chunks.clone();
-            threads.push(std::thread::spawn(move || {
-                let mut fake = FakeRank::new(rank, trace);
-                fake.held = held;
-                go.wait();
-                fake.step(&world, 0, 32, None, &[], &chunks)
-                    .expect("drained boundary");
-            }));
-        }
-        go.wait();
-        for thread in threads {
-            thread.join().expect("fake rank");
-        }
-        assert!(
-            world.aborted_reason().is_none(),
-            "{:?}",
-            world.aborted_reason()
-        );
-        assert_eq!(world.epoch(), 32, "one epoch per admitted lane");
-        assert_eq!(world.pending_joins(), 0, "every cohort is settled");
-        let trace = trace.lock().unwrap();
-        for rank in 0..2 {
-            let rank_trace: Vec<&Launch> = trace.iter().filter(|l| l.rank == rank).collect();
-            let decodes: Vec<&&Launch> = rank_trace
-                .iter()
-                .filter(|launch| launch.kind == LaunchKind::Decode)
-                .collect();
-            assert_eq!(
-                decodes.len(),
-                1,
-                "one decode launch in the admission boundary"
-            );
-            assert_eq!(
-                decodes[0].lanes.len(),
-                32,
-                "all thirty-two lanes live at once"
-            );
-            assert_eq!(
-                rank_trace
-                    .iter()
-                    .filter(|launch| launch.kind == LaunchKind::Prefill)
-                    .count(),
-                32,
-                "a drained server prefills the whole set like a wave"
-            );
-        }
-    }
-
-    /// One two-wave restart: the first cohort drains, every rank leaves it at
-    /// its own time, and the next initial wave starts while one peer is still
-    /// in the old wave. The test front deliberately announces the next wave in
-    /// that window, which is what the production front does when it sees one
-    /// rank's live count drop to zero before its peers have left.
-    struct TwoWavePlan {
-        w1_lanes: usize,
-        w1_last_step: u64,
-        w2_lanes: usize,
-        /// Join cohorts: their lanes and the wave-2 step that first reports
-        /// them at the boundary.
-        joins: Vec<(Vec<LaneKey>, u64)>,
-        w2_last_step: u64,
-        chunks: std::collections::HashMap<LaneKey, usize>,
-    }
-
-    fn run_staggered_restart(
-        degree: usize,
-        plan: &TwoWavePlan,
-    ) -> (
-        Vec<Launch>,
-        Arc<WorldAdmission>,
-        Vec<Result<(), WorldError>>,
-    ) {
-        let world = Arc::new(WorldAdmission::with_timeout(
-            degree,
-            Duration::from_secs(10),
-        ));
-        let w1 = keys(1, plan.w1_lanes);
-        world
-            .announce_initial(1, w1.len(), &vec![false; w1.len()])
-            .expect("wave 1 initial announcement");
-        let trace = Arc::new(Mutex::new(Vec::new()));
-        let w2_live = Arc::new(Barrier::new(degree + 1));
-        let after_step0 = Arc::new(Barrier::new(degree + 1));
-        let join_go = Arc::new(Barrier::new(degree + 1));
-        let rank0_go = Arc::new(Barrier::new(2));
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let mut errors = Vec::new();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for rank in 0..degree {
-                let world = Arc::clone(&world);
-                let trace = Arc::clone(&trace);
-                let w2_live = Arc::clone(&w2_live);
-                let after_step0 = Arc::clone(&after_step0);
-                let join_go = Arc::clone(&join_go);
-                let rank0_go = Arc::clone(&rank0_go);
-                let ready_tx = ready_tx.clone();
-                handles.push(scope.spawn(move || -> Result<(), WorldError> {
-                    world.enter_wave(rank, 1)?;
-                    let mut fake = FakeRank::new(rank, Arc::clone(&trace));
-                    fake.live = keys(1, plan.w1_lanes);
-                    for step in 0..=plan.w1_last_step {
-                        if step == plan.w1_last_step {
-                            fake.live.clear();
-                        }
-                        world.set_live(rank, fake.live.len() + fake.joining.len());
-                        fake.step(&world, step, 32, None, &[], &plan.chunks)?;
-                    }
-                    assert!(world.finish_wave(rank), "wave 1 promised no join");
-                    if rank == 0 {
-                        ready_tx.send(()).expect("the front is collecting");
-                        rank0_go.wait();
-                        world.leave_wave(rank, 1)?;
-                        world.enter_wave(rank, 2)?;
-                    } else {
-                        // Do not leave until rank 0 is blocked entering wave 2.
-                        // That is the production ordering: one rank reaches its
-                        // next dispatch loop while a peer is still finishing the
-                        // old one. It is the window in which the old round can
-                        // outlive its wave.
-                        let mut spins = 0u64;
-                        while !world.waiting_to_enter(0, 2) {
-                            spins += 1;
-                            assert!(spins < 10_000_000, "rank 0 never entered wave 2");
-                            std::thread::yield_now();
-                        }
-                        world.leave_wave(rank, 1)?;
-                        world.enter_wave(rank, 2)?;
-                    }
-                    let mut fake = FakeRank::new(rank, Arc::clone(&trace));
-                    fake.live = keys(2, plan.w2_lanes);
-                    world.set_live(rank, fake.live.len());
-                    w2_live.wait();
-                    world.set_live(rank, fake.live.len() + fake.joining.len());
-                    let first = fake.step(&world, 0, 32, None, &[], &plan.chunks);
-                    // The front's join announcement happens between step 0 and
-                    // step 1; every rank must reach these barriers even when
-                    // step 0 failed, or the reproduction would hang instead of
-                    // reporting the stale boundary.
-                    after_step0.wait();
-                    join_go.wait();
-                    first?;
-                    for step in 1..=plan.w2_last_step {
-                        let deliver: Vec<LaneKey> = plan
-                            .joins
-                            .iter()
-                            .filter(|(_, at)| *at == step)
-                            .flat_map(|(lanes, _)| lanes.iter().copied())
-                            .collect();
-                        world.set_live(rank, fake.live.len() + fake.joining.len());
-                        fake.step(&world, step, 32, None, &deliver, &plan.chunks)?;
-                    }
-                    fake.live.clear();
-                    world.set_live(rank, 0);
-                    let _ = world.boundary(rank, plan.w2_last_step + 1, 32, &BTreeSet::new())?;
-                    let _ = world.confirm(rank, plan.w2_last_step + 1, &[])?;
-                    assert!(world.finish_wave(rank), "every announced join settled");
-                    world.leave_wave(rank, 2)?;
-                    Ok(())
-                }));
-            }
-            drop(ready_tx);
-            ready_rx.recv().expect("rank 0 finished wave 1");
-            let kind = world.announce_cohort(2, plan.w2_lanes, &vec![false; plan.w2_lanes]);
-            rank0_go.wait();
-            w2_live.wait();
-            after_step0.wait();
-            let mut joins_announced = true;
-            for (lanes, _) in &plan.joins {
-                let canceled = vec![false; lanes.len()];
-                joins_announced &= world.announce_join(lanes[0].wave, lanes.len(), &canceled);
-            }
-            // Every rank is waiting at `join_go`; release them even when an
-            // assertion below will fail, or a poisoned world turns the test
-            // into a 20-minute deadlock instead of a failed assertion.
-            join_go.wait();
-            for handle in handles {
-                errors.push(handle.join().expect("a fake rank thread"));
-            }
-            assert_eq!(
-                kind.expect("wave 2 announcement"),
-                CohortKind::Initial,
-                "wave 1 drained, so the next cohort is an initial wave"
-            );
-            assert!(
-                joins_announced,
-                "join announced: {:?}",
-                world.aborted_reason()
-            );
-        });
-        let trace = trace.lock().unwrap().clone();
-        (trace, world, errors)
-    }
-
-    /// Shape (a): sixteen requests arrive as one cohort and decode to step 319;
-    /// a one-lane cohort is the next initial wave. When a fourteen-lane join
-    /// arrives beside it, every rank must still start the one-lane wave at
-    /// boundary 0 (the old round was consumed but not cleared), then adopt the
-    /// join at the next boundary and keep decoding. Before the generation reset
-    /// this aborts every rank with `called boundary step 0 while the world was
-    /// at step 319`, which is the GPU swarm's last warning.
-    #[test]
-    fn sixteen_lane_wave_then_a_fourteen_lane_join_survives_a_staggered_restart() {
-        let join = keys(3, 14);
-        let mut chunks = std::collections::HashMap::new();
-        for key in &join {
-            chunks.insert(*key, 1);
-        }
-        let plan = TwoWavePlan {
-            w1_lanes: 16,
-            w1_last_step: 319,
-            w2_lanes: 1,
-            joins: vec![(join.clone(), 1)],
-            w2_last_step: 12,
-            chunks,
-        };
-        let (trace, world, errors) = run_staggered_restart(4, &plan);
-        for (rank, result) in errors.iter().enumerate() {
-            if let Err(error) = result {
-                panic!("rank {rank}: {error}");
-            }
-        }
-        assert_eq!(world.epoch(), 14, "every fourteen-lane joiner was admitted");
-        assert_eq!(world.pending_joins(), 0, "the join settled");
-        assert!(
-            world.aborted_reason().is_none(),
-            "the staggered restart must not poison the world: {:?}",
-            world.aborted_reason()
-        );
-        assert!(
-            trace
-                .iter()
-                .any(|launch| launch.kind == LaunchKind::Decode && launch.lanes.len() == 15),
-            "the running one-lane cohort and all fourteen joiners decoded together: {:?}",
-            trace
-                .iter()
-                .filter(|launch| launch.kind == LaunchKind::Decode)
-                .map(|launch| launch.lanes.len())
-                .collect::<Vec<_>>()
-        );
-    }
-
-    /// Shape (b): the first cohort finishes after one boundary; eight long
-    /// requests then arrive staggered while each other's prefill is in flight.
-    /// A join delivered after the next initial wave has consumed step 1 must
-    /// not be read as a fresh generation. All seven joiners must be admitted
-    /// and no rank may abort. The stale step in this shape is the one the 8 x
-    /// 20k GPU arm logged as `step 0 while the world was at step 1`.
-    #[test]
-    fn eight_staggered_long_joins_survive_a_staggered_restart() {
-        let mut joins = Vec::new();
-        let mut chunks = std::collections::HashMap::new();
-        for index in 0..7u64 {
-            let lanes = keys(3 + index, 1);
-            chunks.insert(lanes[0], 20);
-            joins.push((lanes, 1 + index));
-        }
-        let plan = TwoWavePlan {
-            w1_lanes: 1,
-            w1_last_step: 1,
-            w2_lanes: 1,
-            joins,
-            w2_last_step: 90,
-            chunks,
-        };
-        let (trace, world, errors) = run_staggered_restart(4, &plan);
-        for (rank, result) in errors.iter().enumerate() {
-            if let Err(error) = result {
-                panic!("rank {rank}: {error}");
-            }
-        }
-        assert_eq!(world.epoch(), 7, "every staggered long joiner was admitted");
-        assert_eq!(world.pending_joins(), 0);
-        assert!(
-            world.aborted_reason().is_none(),
-            "the staggered restart must not poison the world: {:?}",
-            world.aborted_reason()
-        );
-        assert!(
-            trace
-                .iter()
-                .any(|launch| launch.kind == LaunchKind::Decode && launch.lanes.len() == 8),
-            "one initial lane and seven long joiners eventually decoded together: {:?}",
-            trace
-                .iter()
-                .filter(|launch| launch.kind == LaunchKind::Decode)
-                .map(|launch| launch.lanes.len())
-                .collect::<Vec<_>>()
-        );
-    }
-
-    /// A stale boundary is not a world fault. It refuses exactly the announced
-    /// join lanes and reports the next generation; the running cohort continues
-    /// at that step. Before this, the call poisoned the world and every rank
-    /// aborted with `called boundary step 0 while the world was at step N`.
-    #[test]
-    fn a_stale_boundary_refuses_the_join_and_keeps_the_running_cohort() {
-        let world = Arc::new(WorldAdmission::with_timeout(2, Duration::from_secs(5)));
-        world.announce_initial(1, 1, &[false]).unwrap();
-        std::thread::scope(|scope| {
-            let one = scope.spawn(|| world.enter_wave(0, 1));
-            world.enter_wave(1, 1).unwrap();
-            one.join().unwrap().unwrap();
-        });
-        set_live_all(&world);
-        let local = BTreeSet::new();
-        let (d0, d1) = boundary_pair(&world, 5, 8, &local, &local);
-        d0.unwrap();
-        d1.unwrap();
-        let join = keys(2, 2);
-        assert!(world.announce_join(2, 2, &[false, false]));
-        let held: BTreeSet<LaneKey> = join.iter().copied().collect();
-        let (d0, d1) = boundary_pair(&world, 0, 8, &held, &held);
-        let d0 = d0.expect("a stale boundary is a decision, not an abort");
-        let d1 = d1.expect("a stale boundary is a decision, not an abort");
-        assert_eq!(
-            d0.stale.as_ref().map(|stale| stale.resume),
-            Some(6),
-            "the running cohort resumes after its consumed step"
-        );
-        assert_eq!(d1.stale.as_ref().map(|stale| stale.resume), Some(6));
-        assert!(
-            world.aborted_reason().is_none(),
-            "a stale join must not poison the world"
-        );
-        assert_eq!(world.pending_joins(), 0, "the refused cohort settled");
-        for key in &join {
-            assert!(world.is_canceled(*key));
-            assert!(
-                world
-                    .refusal(*key)
-                    .is_some_and(|reason| reason.contains("admission boundary moved past")),
-                "the front must have a typed refusal for {key:?}"
-            );
-        }
-        let (d0, d1) = boundary_pair(&world, 6, 8, &local, &local);
-        assert!(d0.unwrap().admit.is_empty());
-        assert!(d1.unwrap().admit.is_empty());
-        assert!(
-            world.aborted_reason().is_none(),
-            "the running cohort continues after the refusal"
-        );
-    }
-
-    /// The counter is diagnostic; this also catches a state leak between
-    /// constructions.
-    #[test]
-    fn a_new_world_starts_idle() {
-        let world = WorldAdmission::new(4);
-        assert_eq!(world.degree(), 4);
-        assert!(!world.joinable());
-        assert_eq!(world.pending_joins(), 0);
-        assert_eq!(world.epoch(), 0);
-    }
-}
+#[rustfmt::skip]
+mod tests;

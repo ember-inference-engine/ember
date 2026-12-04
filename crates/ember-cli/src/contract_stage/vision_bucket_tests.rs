@@ -64,10 +64,6 @@ fn preprocess(pkg: &PackageContracts, side: usize) -> ember_core::VisionInputs {
 /// upscales every input onto the largest graph. 256 -> 261, 384 -> 1026,
 /// 512 -> 1026, 768 -> 4104.
 ///
-/// The earlier expectation was that 384x384 to select `vision261`. It cannot: 384x384 is
-/// 576 patches and `vision261`'s kernels process 261 patch rows (`widen`
-/// grid 783 = 3 * 261, `pool_pos` grid 29 = 261 / 9). Feeding it a 576-row
-/// image would truncate the image, so the >= rule correctly picks 1026.
 #[test]
 fn the_image_resolution_selects_the_smallest_bucket_at_or_above_its_patches() {
     let pkg = package(

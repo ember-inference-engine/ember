@@ -1,8 +1,3 @@
-//! PP22 rank-0 target rows. A covering bind or sampler can overwrite the fast
-//! gather during the same launch, so copy at its rendezvous, not at host sync.
-//! On a single submitted lane, verification row `j` conditions on the pending
-//! token and the first `j` proposals. The ABI emits accepted proposals followed
-//! by the target correction/bonus, not the input pending token (`mtp::round`).
 
 use super::{Buffers, Plan, Site, WORLD_ROW_BYTES};
 use ember_core::mtp::{is_speculative_name, SpecGraph};
@@ -112,7 +107,7 @@ impl Trace {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_round(
         &mut self,
-        cuda: &ember_cuda::Cuda,
+        device: crate::session::readback::Device<'_>,
         id: &str,
         graph: &str,
         path: &str,
@@ -131,7 +126,11 @@ impl Trace {
         }
         let count = committed.len().min(LAST_POS + 1 - before);
         self.bytes.resize(count * ROW_BYTES, 0);
-        if let Err(error) = cuda.copy_dtoh(&mut self.bytes, self.snapshot) {
+        if let Err(error) = device.read(
+            crate::session::readback::Site::RepeatLogits,
+            &mut self.bytes,
+            self.snapshot,
+        ) {
             serve_err!("[  warn  ] Repeat logits. graph={graph}: {error:#}");
             return;
         }

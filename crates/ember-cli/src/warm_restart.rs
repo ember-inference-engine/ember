@@ -1,13 +1,11 @@
 //! A cache-preserving restart: park resident idle sessions on SIGINT, restore
 //! them on the next boot of the same package and binary.
 //!
-//! This is the first slice / It stores one record per
-//! resident idle session in a single file under the operator's cache directory:
 //!
 //! ```text
-//! header (256 B) magic, version, content id + kind, package domain,
+//! header (256 B)  magic, version, content id + kind, package domain,
 //!                 binary digest, layout digest, page/row geometry, rank/world
-//! record* u64 length, xxh3-128 of the encoded record, encoded record
+//! record*         u64 length, xxh3-128 of the encoded record, encoded record
 //! ```
 //!
 //! One encoded record holds the session-cache metadata (tokens, render style,
@@ -20,25 +18,22 @@
 //! back cold. A single record whose digest does not match refuses the store
 //! too: a partial restore is never attempted.
 //!
-//! The record digest is **xxh3-128**, not SHA-256: the park runs inside the
-//! SIGINT watchdog's 10 s bound, and a hash over the 5.4 GB store must not be
-//! the stop path's long pole chose the same family for the
-//! payload). The identity digests (package domain, binary, layout) stay
-//! SHA-256 because they are computed once.
 //!
 //! The module is pure host code. The device is behind [`ParkIo`], so the record
 //! round trip, the identity refusals and the size bound run on the CPU. The
 //! serving module implements [`ParkIo`] with synchronous D2H/H2D copies.
 
+pub(crate) mod transfer;
+
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use xxhash_rust::xxh3::{xxh3_128, Xxh3};
+use xxhash_rust::xxh3::Xxh3;
 
 /// File name under the cache directory.
 pub(crate) const FILE_NAME: &str = "warm-restart.bin";
@@ -68,24 +63,13 @@ const DIGEST_BYTES: usize = 16;
 /// The frame overhead around one encoded record: its length and its digest.
 const FRAME_OVERHEAD: u64 = 8 + DIGEST_BYTES as u64;
 
-/// The dense decode state-row stride (`STATE_ROW_STRIDE`). The store is enabled
+/// The dense decode state-row stride. The store is enabled
 /// only when the mapped `state_pool.shape[1]` equals this value; see
 /// [`store_row_bytes`].
 pub(crate) const STATE_ROW_BYTES: u64 = 0x2e7200;
 
-/// Default store bound: 6 GiB. The ticket's 36 x 164.5k deployment is
-/// 36 x (1,286 pages x 113,920 B + 3,043,840 B) = 5,383,618,560 B, so the
-/// default leaves ~16 % headroom without asking the operator for a number.
 pub(crate) const DEFAULT_LIMIT_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
-/// The park stops starting I/O this long before the SIGINT watchdog fires.
-/// The margin pays for the last chunk in flight, one record's `sync_data` and
-/// the final `sync_all`/rename. It is sized for this slice's record
-/// (5,383,618,560 B / 36 = 149,544,960 B payload, 150,203,617 B framed): at the
-/// 607 MB/s device measured on this cell that is 0.25 s, and at the target NVMe
-///  it is 0.035 s. A record larger than the margin covers
-/// on the running device is still bounded by the watchdog, which never renames
-/// the temp (docs section 2).
 pub(crate) const PARK_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How many bytes one `write(2)` may cover before the next deadline check.
@@ -313,6 +297,29 @@ pub(crate) fn store_row_bytes(mapped: Option<u64>) -> Result<u64> {
     Ok(mapped)
 }
 
+/// The plan's `state_pool` buffer and the allocation it lives in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StatePool {
+    pub base: u64,
+    pub bytes: u64,
+}
+
+/// The plan's `state_pool` buffer and the allocation it lives in.
+///
+/// The package declares the buffer; the allocation table is the only place its
+/// base address is recorded. A package without a state pool has nothing this
+/// store can park.
+pub(crate) fn state_pool(plan: &ember_core::LoadPlan) -> Option<StatePool> {
+    let buffer = plan.buffers.iter().find(|b| b.name == "state_pool")?;
+    let device = buffer.device.as_deref()?;
+    let allocation = plan.allocations.iter().find(|a| a.name == device)?;
+    let base = allocation.va.checked_add(buffer.offset.unwrap_or(0))?;
+    Some(StatePool {
+        base,
+        bytes: buffer.capacity.max(plan.state_pool_bytes),
+    })
+}
+
 /// One image span in a record. Mirrors `prefix_cache::ImageSpan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ImageRecord {
@@ -391,13 +398,123 @@ pub(crate) trait ParkIo {
     fn read_state_row(&self, slot: i64, out: &mut [u8]) -> Result<()>;
     /// Write one whole state row.
     fn write_state_row(&self, slot: i64, src: &[u8]) -> Result<()>;
+
+    /// Read all planes' pages and the state row for one record. The default
+    /// loops per plane run and state row; CUDA staging overrides this with
+    /// double-buffered pinned async D2H batching.
+    fn read_record_planes_and_row(
+        &self,
+        page_ids: &[u32],
+        plane_widths: &[u64],
+        row_slot: i64,
+        row_bytes: usize,
+        planes: &mut Vec<Vec<u8>>,
+        row: &mut Vec<u8>,
+    ) -> Result<()> {
+        default_read_record_planes_and_row(
+            self,
+            page_ids,
+            plane_widths,
+            row_slot,
+            row_bytes,
+            planes,
+            row,
+        )
+    }
+
+    /// Write all planes' pages and the state row for one record. The default
+    /// loops per plane run and state row; CUDA staging overrides this with
+    /// double-buffered pinned async H2D batching.
+    fn write_record_planes_and_row(
+        &self,
+        page_ids: &[u32],
+        plane_widths: &[u64],
+        row_slot: i64,
+        planes: &[Vec<u8>],
+        row: &[u8],
+    ) -> Result<()> {
+        default_write_record_planes_and_row(self, page_ids, plane_widths, row_slot, planes, row)
+    }
 }
 
-/// Whether the ids name one ascending run. A run can be copied with one device
-/// operation; a fragmented list falls back to the page loop.
-fn is_contiguous(ids: &[u32]) -> bool {
-    ids.windows(2)
-        .all(|pair| pair[1] == pair[0].saturating_add(1))
+/// Legacy per-plane-run synchronous read loop shared by default [`ParkIo`]
+/// implementations and the unpinned fallback path.
+pub(crate) fn default_read_record_planes_and_row<D: ParkIo + ?Sized>(
+    io: &D,
+    page_ids: &[u32],
+    plane_widths: &[u64],
+    row_slot: i64,
+    row_bytes: usize,
+    planes: &mut Vec<Vec<u8>>,
+    row: &mut Vec<u8>,
+) -> Result<()> {
+    planes.clear();
+    planes.reserve(plane_widths.len());
+    for (plane, width) in plane_widths.iter().copied().enumerate() {
+        let width = usize::try_from(width).context("plane page width does not fit usize")?;
+        let mut bytes = vec![
+            0u8;
+            width
+                .checked_mul(page_ids.len())
+                .context("plane length overflows")?
+        ];
+        for_each_page_run(page_ids, |start, first, len| {
+            let dst = &mut bytes[start * width..(start + len) * width];
+            if len > 1 {
+                io.read_plane_run(plane, first, width, dst)
+            } else {
+                io.read_plane_page(plane, first, dst)
+            }
+        })?;
+        planes.push(bytes);
+    }
+    row.resize(row_bytes, 0);
+    io.read_state_row(row_slot, row)
+}
+
+/// Legacy per-plane-run synchronous write loop shared by default [`ParkIo`]
+/// implementations and the unpinned fallback path.
+pub(crate) fn default_write_record_planes_and_row<D: ParkIo + ?Sized>(
+    io: &D,
+    page_ids: &[u32],
+    plane_widths: &[u64],
+    row_slot: i64,
+    planes: &[Vec<u8>],
+    row: &[u8],
+) -> Result<()> {
+    for (plane, (width, bytes)) in plane_widths.iter().copied().zip(planes.iter()).enumerate() {
+        let width = usize::try_from(width).context("plane page width does not fit usize")?;
+        for_each_page_run(page_ids, |start, first, len| {
+            let src = &bytes[start * width..(start + len) * width];
+            if len > 1 {
+                io.write_plane_run(plane, first, width, src)
+            } else {
+                io.write_plane_page(plane, first, src)
+            }
+        })?;
+    }
+    io.write_state_row(row_slot, row)
+}
+
+/// Invoke `f(start_index, first_page, run_len)` for each maximal ascending
+/// contiguous run (`ids[i + 1] == ids[i] + 1`) in `ids`.
+fn for_each_page_run(
+    ids: &[u32],
+    mut f: impl FnMut(usize, u32, usize) -> Result<()>,
+) -> Result<()> {
+    let mut start = 0usize;
+    while start < ids.len() {
+        let first = ids[start];
+        let mut len = 1usize;
+        while start + len < ids.len()
+            && ids[start + len - 1].checked_add(1) == Some(ids[start + len])
+        {
+            len += 1;
+        }
+        f(start, first, len)?;
+        start += len;
+    }
+    Ok(())
 }
 
 /// One parked session: metadata, every KV plane's pages in token order, and the
@@ -514,24 +631,45 @@ impl SessionRecord {
         self.validate()?;
         write_u32(out, self.page_tokens)?;
         write_u32(out, u32::try_from(self.tokens.len())?)?;
-        for token in &self.tokens {
-            write_u32(out, *token)?;
+        // Batch token u32s into 4 KiB chunks so a 164k-token session makes
+        // ~160 `Write::write` calls instead of 164,000 (each of which checks
+        // the park deadline clock and feeds `Xxh3`).
+        let mut tok_buf = [0u8; 4096];
+        for chunk in self.tokens.chunks(1024) {
+            let mut pos = 0usize;
+            for &token in chunk {
+                tok_buf[pos..pos + 4].copy_from_slice(&token.to_le_bytes());
+                pos += 4;
+            }
+            out.write_all(&tok_buf[..pos])?;
         }
-        write_u32(out, self.render_style)?;
-        out.write_all(&[u8::from(self.thinking)])?;
-        out.write_all(&self.domain_digest)?;
-        write_u32(out, u32::try_from(self.images.len())?)?;
+        let mut meta = [0u8; 41];
+        meta[0..4].copy_from_slice(&self.render_style.to_le_bytes());
+        meta[4] = u8::from(self.thinking);
+        meta[5..37].copy_from_slice(&self.domain_digest);
+        meta[37..41].copy_from_slice(&u32::try_from(self.images.len())?.to_le_bytes());
+        out.write_all(&meta)?;
+        let mut img_buf = [0u8; 36];
         for image in &self.images {
-            out.write_all(&image.start.to_le_bytes())?;
-            out.write_all(&image.len.to_le_bytes())?;
-            write_u32(out, image.patches)?;
-            out.write_all(&image.digest)?;
+            img_buf[0..8].copy_from_slice(&image.start.to_le_bytes());
+            img_buf[8..16].copy_from_slice(&image.len.to_le_bytes());
+            img_buf[16..20].copy_from_slice(&image.patches.to_le_bytes());
+            img_buf[20..36].copy_from_slice(&image.digest);
+            out.write_all(&img_buf)?;
         }
-        write_u32(out, self.page_count)?;
-        out.write_all(&self.last_used.to_le_bytes())?;
-        write_u32(out, u32::try_from(self.plane_widths.len())?)?;
-        for width in &self.plane_widths {
-            out.write_all(&width.to_le_bytes())?;
+        let mut tail_meta = [0u8; 16];
+        tail_meta[0..4].copy_from_slice(&self.page_count.to_le_bytes());
+        tail_meta[4..12].copy_from_slice(&self.last_used.to_le_bytes());
+        tail_meta[12..16].copy_from_slice(&u32::try_from(self.plane_widths.len())?.to_le_bytes());
+        out.write_all(&tail_meta)?;
+        let mut width_buf = [0u8; 512];
+        for chunk in self.plane_widths.chunks(64) {
+            let mut pos = 0usize;
+            for &width in chunk {
+                width_buf[pos..pos + 8].copy_from_slice(&width.to_le_bytes());
+                pos += 8;
+            }
+            out.write_all(&width_buf[..pos])?;
         }
         for plane in &self.planes {
             out.write_all(&(plane.len() as u64).to_le_bytes())?;
@@ -543,6 +681,7 @@ impl SessionRecord {
     }
 
     /// Parse one encoded record. Trailing bytes are a corruption, not slack.
+    #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let mut reader = ByteReader::new(bytes);
         let page_tokens = reader.u32()?;
@@ -623,22 +762,17 @@ pub(crate) fn capture<D: ParkIo + ?Sized>(
             spec.page_ids.len()
         );
     }
-    let mut planes = Vec::with_capacity(plane_widths.len());
-    for (plane, width) in plane_widths.iter().copied().enumerate() {
-        let width = usize::try_from(width).context("plane page width does not fit usize")?;
-        let mut bytes = vec![0u8; width.checked_mul(pages).context("plane length overflows")?];
-        if is_contiguous(&spec.page_ids) {
-            io.read_plane_run(plane, spec.page_ids[0], width, &mut bytes)?;
-        } else {
-            for (index, page) in spec.page_ids.iter().copied().enumerate() {
-                let at = index * width;
-                io.read_plane_page(plane, page, &mut bytes[at..at + width])?;
-            }
-        }
-        planes.push(bytes);
-    }
-    let mut row = vec![0u8; usize::try_from(STATE_ROW_BYTES)?];
-    io.read_state_row(row_slot, &mut row)?;
+    let row_bytes = usize::try_from(STATE_ROW_BYTES)?;
+    let mut planes = Vec::new();
+    let mut row = Vec::new();
+    io.read_record_planes_and_row(
+        &spec.page_ids,
+        plane_widths,
+        row_slot,
+        row_bytes,
+        &mut planes,
+        &mut row,
+    )?;
     let record = SessionRecord {
         tokens: spec.tokens.clone(),
         page_tokens: spec.page_tokens,
@@ -672,19 +806,13 @@ pub(crate) fn write_to<D: ParkIo + ?Sized>(
             page_ids.len()
         );
     }
-    for (plane, width) in record.plane_widths.iter().copied().enumerate() {
-        let width = usize::try_from(width).context("plane page width does not fit usize")?;
-        let bytes = &record.planes[plane];
-        if is_contiguous(page_ids) {
-            io.write_plane_run(plane, page_ids[0], width, bytes)?;
-        } else {
-            for (index, page) in page_ids.iter().copied().enumerate() {
-                let at = index * width;
-                io.write_plane_page(plane, page, &bytes[at..at + width])?;
-            }
-        }
-    }
-    io.write_state_row(row_slot, &record.row)
+    io.write_record_planes_and_row(
+        page_ids,
+        &record.plane_widths,
+        row_slot,
+        &record.planes,
+        &record.row,
+    )
 }
 
 /// The store's byte bound was reached. The caller keeps the records already
@@ -762,8 +890,12 @@ pub(crate) struct StoreWriter {
     inner: Option<WriterInner>,
 }
 
+const STORE_IO_BUF_BYTES: usize = 1 << 20;
+
 struct WriterInner {
     file: File,
+    write_buf: Vec<u8>,
+    pos: u64,
     temp: PathBuf,
     final_path: PathBuf,
     identity: StoreIdentity,
@@ -827,6 +959,8 @@ impl StoreWriter {
         file.seek(SeekFrom::Start(0))?;
         let mut inner = WriterInner {
             file,
+            write_buf: Vec::with_capacity(STORE_IO_BUF_BYTES),
+            pos: HEADER_BYTES as u64,
             temp,
             final_path: dir.join(FILE_NAME),
             identity,
@@ -900,15 +1034,22 @@ impl StoreWriter {
         if at_or_past(inner.stop_at, std::time::Instant::now()) {
             return Err(anyhow::Error::new(DeadlineReached));
         }
-        // The frame is written through a one-megabyte buffer: the metadata
-        // (token ids are 4 B each) must not turn into 160,000 syscalls per
-        // record. The hash still sees every byte.
-        let start = inner.file.stream_position()?;
-        let mut buffered = std::io::BufWriter::with_capacity(1 << 20, &mut inner.file);
-        buffered.write_all(&len.to_le_bytes())?;
-        buffered.write_all(&[0u8; DIGEST_BYTES])?;
+        // The frame is written through one persistent 1 MiB buffer owned by
+        // `WriterInner` so neither token metadata (4 B each) nor repeated
+        // records incur per-record 1 MiB allocations/page-faults. The hash
+        // still sees every byte.
+        let start = inner.pos;
+        inner.write_buf.clear();
         let mut deadline_hit = false;
-        let (outcome, digest, written) = {
+        let (outcome, digest, written, flushed_any) = {
+            let mut buffered = ReusableBufWriter {
+                file: &mut inner.file,
+                buf: &mut inner.write_buf,
+                cap: STORE_IO_BUF_BYTES,
+                flushed_any: false,
+            };
+            buffered.write_all(&len.to_le_bytes())?;
+            buffered.write_all(&[0u8; DIGEST_BYTES])?;
             let mut framed_writer = HashingWriter {
                 sink: &mut buffered,
                 hasher: Xxh3::new(),
@@ -919,49 +1060,62 @@ impl StoreWriter {
                 abort_after_bytes: inner.abort_after_bytes,
             };
             let outcome = record.encode_into(&mut framed_writer);
-            (
-                outcome,
-                framed_writer.hasher.digest128(),
-                framed_writer.written,
-            )
+            let digest = framed_writer.hasher.digest128();
+            let written = framed_writer.written;
+            (outcome, digest, written, buffered.flushed_any)
         };
         // Check the cutoff once more before the buffer flush. The chunk writer
         // has already checked every chunk it emitted, but the buffered tail
         // (metadata, at most one buffer) has not been written yet. If the
-        // cutoff passed, discard that tail with `into_parts` instead of
-        // flushing it: nothing this record wrote survives the truncate.
+        // cutoff passed, discard that tail instead of flushing it: nothing this
+        // record wrote survives the truncate.
         if !deadline_hit && at_or_past(inner.stop_at, std::time::Instant::now()) {
             deadline_hit = true;
         }
         if deadline_hit {
             // The record is abandoned. Drop the buffered bytes without writing
-            // them, then truncate the partial frame so the file ends at the
-            // last complete record; the caller publishes those.
-            let (_, pending) = buffered.into_parts();
-            drop(pending);
-            truncate_record(inner, start)?;
+            // them, then truncate any already-flushed prefix so the file ends
+            // at the last complete record; the caller publishes those.
+            inner.write_buf.clear();
+            if flushed_any {
+                truncate_record(inner, start)?;
+            }
             return Err(anyhow::Error::new(DeadlineReached));
         }
-        buffered.flush()?;
-        drop(buffered);
         if let Err(error) = outcome {
             // A partially written frame must not make the next record start
             // mid-frame. Discard it and leave the writer as it was; the caller
             // still decides whether to publish or drop the store.
-            truncate_record(inner, start)?;
+            inner.write_buf.clear();
+            if flushed_any {
+                truncate_record(inner, start)?;
+            }
             return Err(error);
         }
         if written != len {
-            truncate_record(inner, start)?;
+            inner.write_buf.clear();
+            if flushed_any {
+                truncate_record(inner, start)?;
+            }
             anyhow::bail!("record frame length {len} disagrees with the {written} encoded byte(s)");
         }
-        // The digest covers the encoded bytes; patch it into the reserved slot.
-        // A failure here leaves a temp file the caller drops, never a store.
-        inner.file.seek(SeekFrom::Start(start + 8))?;
-        inner.file.write_all(&digest.to_le_bytes())?;
-        inner
-            .file
-            .seek(SeekFrom::Start(start + FRAME_OVERHEAD + len))?;
+        let digest_bytes = digest.to_le_bytes();
+        if !flushed_any {
+            // The entire frame still resides in `write_buf`: patch the digest
+            // in memory and issue one single write syscall with zero seeks.
+            inner.write_buf[8..8 + DIGEST_BYTES].copy_from_slice(&digest_bytes);
+            inner.file.write_all(&inner.write_buf)?;
+            inner.write_buf.clear();
+        } else {
+            if !inner.write_buf.is_empty() {
+                inner.file.write_all(&inner.write_buf)?;
+                inner.write_buf.clear();
+            }
+            // Patch the digest at `start + 8` via `pwrite(2)` so the file
+            // cursor stays at `start + FRAME_OVERHEAD + len` with zero seeks.
+            inner.file.write_all_at(&digest_bytes, start + 8)?;
+        }
+        inner.pos = start + framed;
         // `sync_data` is the one call that can outlast the cutoff: start it
         // only while the margin is still ahead, otherwise discard the record
         // and let the truncate drop its dirty pages instead of waiting on them.
@@ -1029,8 +1183,10 @@ impl<W: Write> HashingWriter<'_, W> {
     /// Whether the park cutoff has passed, including the deterministic test
     /// seam that pretends it passed after a fixed number of encoded bytes.
     fn expired(&self) -> bool {
-        if at_or_past(self.stop_at, std::time::Instant::now()) {
-            return true;
+        if let Some(stop_at) = self.stop_at {
+            if at_or_past(Some(stop_at), std::time::Instant::now()) {
+                return true;
+            }
         }
         #[cfg(test)]
         if self.abort_after_bytes.is_some_and(|at| self.written >= at) {
@@ -1061,11 +1217,48 @@ impl<W: Write> Write for HashingWriter<'_, W> {
     }
 }
 
+/// Buffered writer over a caller-owned reusable `Vec<u8>`, matching
+/// `std::io::BufWriter` flushing behaviour without allocating 1 MiB per record.
+struct ReusableBufWriter<'a> {
+    file: &'a mut File,
+    buf: &'a mut Vec<u8>,
+    cap: usize,
+    flushed_any: bool,
+}
+
+impl Write for ReusableBufWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() + data.len() > self.cap {
+            if !self.buf.is_empty() {
+                self.file.write_all(self.buf)?;
+                self.buf.clear();
+                self.flushed_any = true;
+            }
+            if data.len() >= self.cap {
+                self.flushed_any = true;
+                return self.file.write(data);
+            }
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            self.file.write_all(self.buf)?;
+            self.buf.clear();
+            self.flushed_any = true;
+        }
+        Ok(())
+    }
+}
+
 /// Truncate a record's partial frame so the temp file ends at the previous
 /// complete record.
 fn truncate_record(inner: &mut WriterInner, start: u64) -> Result<()> {
     inner.file.set_len(start)?;
     inner.file.seek(SeekFrom::Start(start))?;
+    inner.pos = start;
     Ok(())
 }
 
@@ -1161,11 +1354,180 @@ impl StoreHeader {
 /// digest is checked before it is handed back.
 #[derive(Debug)]
 pub(crate) struct StoreReader {
-    file: File,
+    file: BufReader<File>,
     expected: StoreIdentity,
     header_count: u32,
     seen: u32,
+    position: u64,
     file_len: u64,
+    /// Exact `(data_offset, len, digest)` of every record, populated by
+    /// [`Self::validate_all`] so the subsequent restore pass can prefetch and
+    /// verify upcoming records in parallel via lock-free `pread`.
+    frame_index: Option<Vec<FrameSpan>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FrameSpan {
+    data_offset: u64,
+    len: u64,
+    digest: [u8; DIGEST_BYTES],
+}
+
+/// Minimum aggregate frame bytes before fanning `validate_all` or Pass-2
+/// restore prefetch across worker threads.
+const PARALLEL_STORE_MIN_BYTES: u64 = 256 << 10;
+
+/// Maximum worker threads for multi-core Pass-1 `validate_all`.
+const PARALLEL_VALIDATE_MAX_WORKERS: usize = 16;
+
+/// Reusable per-worker scratch buffer for positioned `pread` frame streaming.
+const PREAD_SCRATCH_BYTES: usize = 256 << 10;
+
+/// Soft host-RAM budget for Pass-2 prefetched records buffered ahead of GPU
+/// H2D uploads (keeps 150 MiB DSV41 records to 2 in flight and smaller records
+/// up to 4 in flight).
+const PIPELINE_RESTORE_RAM_BUDGET: u64 = 384 << 20;
+
+/// Why [`park_pipelined`] stopped before exhausting every entry.
+pub(crate) enum ParkStopReason {
+    Completed,
+    CutoffBeforeCapture,
+    StoreFull,
+    RecordTooLarge,
+    DeadlineReached,
+    WriteFailed(anyhow::Error),
+}
+
+/// Summary returned by [`park_pipelined`].
+pub(crate) struct ParkLoopOutcome {
+    pub parked: usize,
+    pub skipped: usize,
+    pub stop: ParkStopReason,
+}
+
+/// Overlap GPU/device session capture on the calling thread with disk encoding,
+/// `Xxh3` hashing, writing, and `sync_data` on one bounded background writer
+/// thread (at most 1 record queued in flight).
+///
+/// Stops starting new captures as soon as `cutoff` expires or the writer hits
+/// `StoreFull`, `RecordTooLarge`, `DeadlineReached`, or an I/O error.
+pub(crate) fn park_pipelined<I, T, F>(
+    writer: &mut StoreWriter,
+    cutoff: Option<std::time::Instant>,
+    items: I,
+    mut capture_one: F,
+) -> ParkLoopOutcome
+where
+    I: IntoIterator<Item = T>,
+    F: FnMut(T) -> Option<SessionRecord>,
+{
+    let classify_write_err = |error: anyhow::Error| -> ParkStopReason {
+        if error.downcast_ref::<StoreFull>().is_some() {
+            ParkStopReason::StoreFull
+        } else if error.downcast_ref::<RecordTooLarge>().is_some() {
+            ParkStopReason::RecordTooLarge
+        } else if error.downcast_ref::<DeadlineReached>().is_some() {
+            ParkStopReason::DeadlineReached
+        } else {
+            ParkStopReason::WriteFailed(error)
+        }
+    };
+
+    let mut iter = items.into_iter();
+    let Some(first) = iter.next() else {
+        return ParkLoopOutcome {
+            parked: 0,
+            skipped: 0,
+            stop: ParkStopReason::Completed,
+        };
+    };
+    let Some(second) = iter.next() else {
+        if park_expired(cutoff) {
+            return ParkLoopOutcome {
+                parked: 0,
+                skipped: 0,
+                stop: ParkStopReason::CutoffBeforeCapture,
+            };
+        }
+        let Some(record) = capture_one(first) else {
+            return ParkLoopOutcome {
+                parked: 0,
+                skipped: 1,
+                stop: ParkStopReason::Completed,
+            };
+        };
+        return match writer.write(&record) {
+            Ok(()) => ParkLoopOutcome {
+                parked: 1,
+                skipped: 0,
+                stop: ParkStopReason::Completed,
+            },
+            Err(error) => ParkLoopOutcome {
+                parked: 0,
+                skipped: 0,
+                stop: classify_write_err(error),
+            },
+        };
+    };
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let writer_stopped = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<SessionRecord>(1);
+    let mut skipped = 0usize;
+    let mut hit_cutoff = false;
+
+    let (parked, writer_stop) = std::thread::scope(|scope| {
+        let stopped_ref = &writer_stopped;
+        let writer_handle = scope.spawn(move || -> (usize, ParkStopReason) {
+            let mut parked = 0usize;
+            while let Ok(record) = rx.recv() {
+                if let Err(error) = writer.write(&record) {
+                    stopped_ref.store(true, Ordering::Release);
+                    drop(rx);
+                    return (parked, classify_write_err(error));
+                }
+                parked += 1;
+            }
+            (parked, ParkStopReason::Completed)
+        });
+
+        for item in [first, second].into_iter().chain(iter) {
+            if writer_stopped.load(Ordering::Acquire) {
+                break;
+            }
+            if park_expired(cutoff) {
+                hit_cutoff = true;
+                break;
+            }
+            match capture_one(item) {
+                Some(record) => {
+                    if tx.send(record).is_err() {
+                        break;
+                    }
+                }
+                None => {
+                    skipped += 1;
+                }
+            }
+        }
+        drop(tx);
+        writer_handle.join().unwrap_or_else(|_| {
+            (
+                0,
+                ParkStopReason::WriteFailed(anyhow::anyhow!("warm-restart writer thread panicked")),
+            )
+        })
+    });
+
+    let stop = match writer_stop {
+        ParkStopReason::Completed if hit_cutoff => ParkStopReason::CutoffBeforeCapture,
+        other => other,
+    };
+    ParkLoopOutcome {
+        parked,
+        skipped,
+        stop,
+    }
 }
 
 impl StoreReader {
@@ -1188,11 +1550,13 @@ impl StoreReader {
         header.identity.check(&expected)?;
         let file_len = file.metadata().map_err(|_| Refusal::Io)?.len();
         Ok(Some(Self {
-            file,
+            file: BufReader::with_capacity(STORE_IO_BUF_BYTES, file),
             expected,
             header_count: header.record_count,
             seen: 0,
+            position: HEADER_BYTES as u64,
             file_len,
+            frame_index: None,
         }))
     }
 
@@ -1203,14 +1567,16 @@ impl StoreReader {
         self.file
             .seek(SeekFrom::Start(HEADER_BYTES as u64))
             .map_err(|_| Refusal::Io)?;
+        self.position = HEADER_BYTES as u64;
         self.seen = 0;
         Ok(())
     }
 
-    /// The next record, or `None` at the end. Every record is fully validated;
-    /// a truncated frame, a digest mismatch or a decode failure refuses the
-    /// whole store.
-    pub(crate) fn next_record(&mut self) -> std::result::Result<Option<SessionRecord>, Refusal> {
+    /// Read the next frame header `(len, digest)`, returning `Ok(None)` at
+    /// clean EOF after `header_count` records.
+    fn next_frame_header(
+        &mut self,
+    ) -> std::result::Result<Option<(u64, [u8; DIGEST_BYTES])>, Refusal> {
         if self.seen >= self.header_count {
             let mut extra = [0u8; 1];
             return match self.file.read(&mut extra) {
@@ -1230,6 +1596,7 @@ impl StoreReader {
                 if self.file.read_exact(&mut len_bytes[1..]).is_err() {
                     return Err(Refusal::Corrupt);
                 }
+                self.position = self.position.saturating_add(8);
             }
             Ok(_) | Err(_) => return Err(Refusal::Corrupt),
         }
@@ -1241,20 +1608,482 @@ impl StoreReader {
         if self.file.read_exact(&mut digest).is_err() {
             return Err(Refusal::Corrupt);
         }
-        // Bound the allocation by the bytes actually left in the file. A
-        // forged length in a 32-byte frame must not ask for 2 GiB.
-        let position = self.file.stream_position().map_err(|_| Refusal::Io)?;
-        if len > self.file_len.saturating_sub(position) {
+        self.position = self.position.saturating_add(DIGEST_BYTES as u64);
+        // Bound every read by the bytes actually left in the file. A forged
+        // length in a 32-byte frame must not ask for 2 GiB.
+        if len > self.file_len.saturating_sub(self.position) {
             return Err(Refusal::Corrupt);
         }
-        let mut encoded = vec![0u8; usize::try_from(len).map_err(|_| Refusal::Corrupt)?];
-        if self.file.read_exact(&mut encoded).is_err() {
+        Ok(Some((len, digest)))
+    }
+
+    /// Scan frame headers via O(records) positioned reads without reading frame
+    /// payloads. Collects every valid frame span up to the first framing or
+    /// trailing-byte error (`tail_err`) so callers can validate preceding frames
+    /// first and preserve exact sequential refusal precedence.
+    fn index_frames_from_start(&self) -> (Vec<FrameSpan>, Option<Refusal>, u64) {
+        let file = self.file.get_ref();
+        let mut spans = Vec::with_capacity(self.header_count as usize);
+        let mut pos = HEADER_BYTES as u64;
+        let mut total_bytes = 0u64;
+        for _ in 0..self.header_count {
+            let mut hdr = [0u8; 8 + DIGEST_BYTES];
+            if file.read_exact_at(&mut hdr, pos).is_err() {
+                return (spans, Some(Refusal::Corrupt), total_bytes);
+            }
+            let len = u64::from_le_bytes(hdr[0..8].try_into().expect("eight bytes"));
+            if len == 0 || len > MAX_RECORD_BYTES {
+                return (spans, Some(Refusal::Corrupt), total_bytes);
+            }
+            let data_offset = pos.saturating_add(FRAME_OVERHEAD);
+            if len > self.file_len.saturating_sub(data_offset) {
+                return (spans, Some(Refusal::Corrupt), total_bytes);
+            }
+            let digest: [u8; DIGEST_BYTES] =
+                hdr[8..8 + DIGEST_BYTES].try_into().expect("sixteen bytes");
+            spans.push(FrameSpan {
+                data_offset,
+                len,
+                digest,
+            });
+            total_bytes = total_bytes.saturating_add(len);
+            pos = data_offset.saturating_add(len);
+        }
+        // Refuse any trailing byte past `header_count` frames, matching
+        // `next_frame_header`.
+        if pos != self.file_len {
+            return (spans, Some(Refusal::Corrupt), total_bytes);
+        }
+        let mut extra = [0u8; 1];
+        if !matches!(file.read_at(&mut extra, pos), Ok(0)) {
+            return (spans, Some(Refusal::Corrupt), total_bytes);
+        }
+        (spans, None, total_bytes)
+    }
+
+    /// Stream-validate every remaining frame in the store directly out of
+    /// bounded scratch buffers without allocating plane, token, or whole-frame
+    /// payloads. Multi-record stores (`>= 256 KiB`) validate frames in parallel
+    /// across CPU cores via lock-free `pread` while preserving exact sequential
+    /// refusal precedence. Returns the number of validated records or the exact
+    /// same [`Refusal`] that reading every frame with [`Self::next_record`]
+    /// would return.
+    pub(crate) fn validate_all(&mut self) -> std::result::Result<usize, Refusal> {
+        if self.seen == 0 && self.position == HEADER_BYTES as u64 && self.header_count >= 2 {
+            let (spans, tail_err, total_bytes) = self.index_frames_from_start();
+            let workers = if spans.len() >= 2 && total_bytes >= PARALLEL_STORE_MIN_BYTES {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(PARALLEL_VALIDATE_MAX_WORKERS)
+                    .min(spans.len())
+            } else {
+                1
+            };
+            if workers > 1 {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                use std::sync::Mutex;
+
+                let file = self.file.get_ref();
+                let expected_page_tokens = self.expected.page_tokens;
+                let spans_ref = spans.as_slice();
+                let next = AtomicUsize::new(0);
+                let lowest_err = AtomicUsize::new(spans.len());
+                let first_refusal: Mutex<Option<(usize, Refusal)>> = Mutex::new(None);
+
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next_ref = &next;
+                        let lowest_ref = &lowest_err;
+                        let err_ref = &first_refusal;
+                        scope.spawn(move || {
+                            let mut scratch = vec![0u8; PREAD_SCRATCH_BYTES];
+                            loop {
+                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= spans_ref.len()
+                                    || idx >= lowest_ref.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                if let Err(refusal) = validate_frame_at(
+                                    file,
+                                    spans_ref[idx],
+                                    expected_page_tokens,
+                                    &mut scratch,
+                                ) {
+                                    lowest_ref.fetch_min(idx, Ordering::AcqRel);
+                                    let mut guard = err_ref
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if guard.is_none_or(|(best, _)| idx < best) {
+                                        *guard = Some((idx, refusal));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                if let Some((_, refusal)) = *first_refusal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    return Err(refusal);
+                }
+                if let Some(refusal) = tail_err {
+                    return Err(refusal);
+                }
+                self.frame_index = Some(spans);
+                self.seen = self.header_count;
+                self.position = self.file_len;
+                self.file
+                    .seek(SeekFrom::Start(self.file_len))
+                    .map_err(|_| Refusal::Io)?;
+                return Ok(self.header_count as usize);
+            }
+        }
+
+        let mut validated = 0usize;
+        while let Some((len, digest)) = self.next_frame_header()? {
+            let mut frame = FrameStream::new(&mut self.file, &mut self.position, len);
+            let page_tokens = frame.u32()?;
+            let layout_mismatch = page_tokens != self.expected.page_tokens;
+            let token_count = frame.u32()? as usize;
+            if page_tokens == 0
+                || token_count == 0
+                || token_count > MAX_RECORD_BYTES as usize / 4
+                || !token_count.is_multiple_of(page_tokens as usize)
+            {
+                return Err(Refusal::Corrupt);
+            }
+            let pages = token_count.div_ceil(page_tokens as usize);
+            if pages == 0 {
+                return Err(Refusal::Corrupt);
+            }
+            frame.skip(token_count as u64 * 4)?;
+            // render_style (4) + thinking (1) + domain_digest (32)
+            let mut meta = [0u8; 37];
+            frame.read_exact(&mut meta)?;
+            let image_count = frame.u32()? as usize;
+            if image_count > MAX_IMAGES {
+                return Err(Refusal::Corrupt);
+            }
+            frame.skip(image_count as u64 * 36)?;
+            let page_count = frame.u32()?;
+            if (page_count as usize) < pages {
+                return Err(Refusal::Corrupt);
+            }
+            let _last_used = frame.u64()?;
+            let plane_count = frame.u32()? as usize;
+            if plane_count == 0 || plane_count > MAX_PLANES {
+                return Err(Refusal::Corrupt);
+            }
+            let mut plane_widths = Vec::with_capacity(plane_count);
+            for _ in 0..plane_count {
+                let width = frame.u64()?;
+                if width == 0 {
+                    return Err(Refusal::Corrupt);
+                }
+                let want = width.checked_mul(pages as u64).ok_or(Refusal::Corrupt)?;
+                plane_widths.push(want);
+            }
+            for want in plane_widths {
+                let plane_len = frame.u64()?;
+                if plane_len > MAX_RECORD_BYTES || plane_len != want {
+                    return Err(Refusal::Corrupt);
+                }
+                frame.skip(plane_len)?;
+            }
+            let row_len = frame.u64()?;
+            if row_len > MAX_RECORD_BYTES || row_len != STATE_ROW_BYTES {
+                return Err(Refusal::Corrupt);
+            }
+            frame.skip(row_len)?;
+            if frame.remaining != 0 || frame.digest() != digest {
+                return Err(Refusal::Corrupt);
+            }
+            // Check layout mismatch only after digest verification succeeds so
+            // a corrupted frame retains `Refusal::Corrupt` precedence.
+            if layout_mismatch {
+                return Err(Refusal::LayoutMismatch);
+            }
+            self.seen = self.seen.saturating_add(1);
+            validated += 1;
+        }
+        Ok(validated)
+    }
+
+    /// Stream every remaining record in exact file order to `on_record`.
+    /// When [`Self::validate_all`] has indexed a multi-record store, prefetches
+    /// and verifies upcoming records across a bounded worker pool via lock-free
+    /// `pread` concurrently with `on_record` (e.g. GPU H2D uploads), keeping
+    /// in-flight host memory bounded to [`PIPELINE_RESTORE_RAM_BUDGET`].
+    pub(crate) fn for_each_record_pipelined<F>(
+        &mut self,
+        mut on_record: F,
+    ) -> std::result::Result<(), Refusal>
+    where
+        F: FnMut(SessionRecord),
+    {
+        if self.seen == 0 && self.position == HEADER_BYTES as u64 {
+            if let Some(spans) = self.frame_index.as_deref() {
+                let total_bytes: u64 = spans.iter().fold(0u64, |acc, s| acc.saturating_add(s.len));
+                if spans.len() >= 2 && total_bytes >= PARALLEL_STORE_MIN_BYTES {
+                    let avg_bytes = (total_bytes / spans.len() as u64).max(1);
+                    let window = ((PIPELINE_RESTORE_RAM_BUDGET / avg_bytes) as usize)
+                        .clamp(2, 4)
+                        .min(spans.len());
+                    let workers = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                        .min(window)
+                        .min(4);
+                    if workers >= 2 {
+                        let file = self.file.get_ref();
+                        let expected_page_tokens = self.expected.page_tokens;
+                        let n = spans.len();
+
+                        struct Ring {
+                            slots: Vec<Option<std::result::Result<SessionRecord, Refusal>>>,
+                            head: usize,
+                            claimed: usize,
+                            lowest_err: usize,
+                            cancelled: bool,
+                            live_workers: usize,
+                        }
+                        let shared = std::sync::Mutex::new(Ring {
+                            slots: (0..window).map(|_| None).collect(),
+                            head: 0,
+                            claimed: 0,
+                            lowest_err: usize::MAX,
+                            cancelled: false,
+                            live_workers: workers,
+                        });
+                        let can_produce = std::sync::Condvar::new();
+                        let can_consume = std::sync::Condvar::new();
+
+                        struct WorkerExit<'a> {
+                            shared: &'a std::sync::Mutex<Ring>,
+                            can_consume: &'a std::sync::Condvar,
+                        }
+                        impl Drop for WorkerExit<'_> {
+                            fn drop(&mut self) {
+                                let mut st = self
+                                    .shared
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                st.live_workers = st.live_workers.saturating_sub(1);
+                                if st.live_workers == 0 {
+                                    self.can_consume.notify_all();
+                                }
+                            }
+                        }
+
+                        let mut consumed = 0usize;
+                        let outcome: std::result::Result<(), Refusal> =
+                            std::thread::scope(|scope| {
+                                for _ in 0..workers {
+                                    let shared_ref = &shared;
+                                    let prod_cv = &can_produce;
+                                    let cons_cv = &can_consume;
+                                    scope.spawn(move || {
+                                        let _exit = WorkerExit {
+                                            shared: shared_ref,
+                                            can_consume: cons_cv,
+                                        };
+                                        let mut scratch = vec![0u8; PREAD_SCRATCH_BYTES];
+                                        loop {
+                                            let pos = {
+                                                let mut st = shared_ref.lock().unwrap_or_else(
+                                                    std::sync::PoisonError::into_inner,
+                                                );
+                                                loop {
+                                                    if st.cancelled
+                                                        || st.claimed >= n
+                                                        || st.claimed >= st.lowest_err
+                                                    {
+                                                        return;
+                                                    }
+                                                    if st.claimed - st.head < window {
+                                                        let p = st.claimed;
+                                                        st.claimed += 1;
+                                                        break p;
+                                                    }
+                                                    st = prod_cv.wait(st).unwrap_or_else(
+                                                        std::sync::PoisonError::into_inner,
+                                                    );
+                                                }
+                                            };
+                                            let res = read_record_at(
+                                                file,
+                                                spans[pos],
+                                                expected_page_tokens,
+                                                &mut scratch,
+                                            );
+                                            let mut st = shared_ref
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            if res.is_err() && pos < st.lowest_err {
+                                                st.lowest_err = pos;
+                                                prod_cv.notify_all();
+                                            }
+                                            st.slots[pos % window] = Some(res);
+                                            if pos == st.head {
+                                                cons_cv.notify_one();
+                                            }
+                                        }
+                                    });
+                                }
+
+                                for pos in 0..n {
+                                    let res = {
+                                        let mut st = shared
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        loop {
+                                            if let Some(val) = st.slots[pos % window].take() {
+                                                st.head = pos + 1;
+                                                can_produce.notify_one();
+                                                break val;
+                                            }
+                                            if st.live_workers == 0 {
+                                                break Err(Refusal::Io);
+                                            }
+                                            st = can_consume
+                                                .wait(st)
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        }
+                                    };
+                                    match res {
+                                        Ok(record) => {
+                                            consumed += 1;
+                                            on_record(record);
+                                        }
+                                        Err(refusal) => {
+                                            let mut st = shared
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            st.cancelled = true;
+                                            can_produce.notify_all();
+                                            return Err(refusal);
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            });
+
+                        self.seen = consumed as u32;
+                        if consumed == n {
+                            self.position = self.file_len;
+                            let _ = self.file.seek(SeekFrom::Start(self.file_len));
+                        }
+                        return outcome;
+                    }
+                }
+            }
+        }
+        while let Some(record) = self.next_record()? {
+            on_record(record);
+        }
+        Ok(())
+    }
+
+    /// The next record, or `None` at the end. Streams directly into the final
+    /// `SessionRecord` allocations while hashing with `Xxh3`, avoiding the
+    /// intermediate whole-frame buffer and second payload copy.
+    pub(crate) fn next_record(&mut self) -> std::result::Result<Option<SessionRecord>, Refusal> {
+        let Some((len, digest)) = self.next_frame_header()? else {
+            return Ok(None);
+        };
+        let mut frame = FrameStream::new(&mut self.file, &mut self.position, len);
+        let page_tokens = frame.u32()?;
+        let token_count = frame.u32()? as usize;
+        if token_count > MAX_RECORD_BYTES as usize / 4 {
             return Err(Refusal::Corrupt);
         }
-        if xxh3_128(&encoded).to_le_bytes() != digest {
+        let token_bytes = (token_count as u64)
+            .checked_mul(4)
+            .ok_or(Refusal::Corrupt)?;
+        if token_bytes > frame.remaining {
             return Err(Refusal::Corrupt);
         }
-        let record = SessionRecord::decode(&encoded).map_err(|_| Refusal::Corrupt)?;
+        let mut tokens = Vec::with_capacity(token_count);
+        let mut tok_buf = [0u8; 4096];
+        let mut left = token_count;
+        while left > 0 {
+            let batch = left.min(1024);
+            frame.read_exact(&mut tok_buf[..batch * 4])?;
+            for chunk in tok_buf[..batch * 4].chunks_exact(4) {
+                tokens.push(u32::from_le_bytes(chunk.try_into().expect("four bytes")));
+            }
+            left -= batch;
+        }
+        let render_style = frame.u32()?;
+        let mut thinking_byte = [0u8; 1];
+        frame.read_exact(&mut thinking_byte)?;
+        let thinking = thinking_byte[0] != 0;
+        let mut domain_digest = [0u8; 32];
+        frame.read_exact(&mut domain_digest)?;
+        let image_count = frame.u32()? as usize;
+        if image_count > MAX_IMAGES || (image_count as u64) * 36 > frame.remaining {
+            return Err(Refusal::Corrupt);
+        }
+        let mut images = Vec::with_capacity(image_count);
+        let mut img_buf = [0u8; 36];
+        for _ in 0..image_count {
+            frame.read_exact(&mut img_buf)?;
+            images.push(ImageRecord {
+                start: u64::from_le_bytes(img_buf[0..8].try_into().expect("eight bytes")),
+                len: u64::from_le_bytes(img_buf[8..16].try_into().expect("eight bytes")),
+                patches: u32::from_le_bytes(img_buf[16..20].try_into().expect("four bytes")),
+                digest: img_buf[20..36].try_into().expect("sixteen bytes"),
+            });
+        }
+        let page_count = frame.u32()?;
+        let last_used = frame.u64()?;
+        let plane_count = frame.u32()? as usize;
+        if plane_count > MAX_PLANES || (plane_count as u64) * 8 > frame.remaining {
+            return Err(Refusal::Corrupt);
+        }
+        let mut plane_widths = Vec::with_capacity(plane_count);
+        for _ in 0..plane_count {
+            plane_widths.push(frame.u64()?);
+        }
+        let mut planes = Vec::with_capacity(plane_count.min(64));
+        for _ in 0..plane_count {
+            let plane_len = frame.u64()?;
+            if plane_len > MAX_RECORD_BYTES || plane_len > frame.remaining {
+                return Err(Refusal::Corrupt);
+            }
+            let plane_len = usize::try_from(plane_len).map_err(|_| Refusal::Corrupt)?;
+            let mut bytes = vec![0u8; plane_len];
+            frame.read_exact(&mut bytes)?;
+            planes.push(bytes);
+        }
+        let row_len = frame.u64()?;
+        if row_len > MAX_RECORD_BYTES || row_len > frame.remaining {
+            return Err(Refusal::Corrupt);
+        }
+        let row_len = usize::try_from(row_len).map_err(|_| Refusal::Corrupt)?;
+        let mut row = vec![0u8; row_len];
+        frame.read_exact(&mut row)?;
+        if frame.remaining != 0 || frame.digest() != digest {
+            return Err(Refusal::Corrupt);
+        }
+        let record = SessionRecord {
+            tokens,
+            page_tokens,
+            render_style,
+            thinking,
+            images,
+            page_count,
+            last_used,
+            domain_digest,
+            plane_widths,
+            planes,
+            row,
+        };
+        record.validate().map_err(|_| Refusal::Corrupt)?;
         if record.page_tokens != self.expected.page_tokens {
             return Err(Refusal::LayoutMismatch);
         }
@@ -1263,15 +2092,370 @@ impl StoreReader {
     }
 }
 
+/// Bounded streaming frame reader that feeds every consumed byte to `Xxh3`
+/// without buffering the whole frame in RAM.
+struct FrameStream<'a> {
+    file: &'a mut BufReader<File>,
+    position: &'a mut u64,
+    hasher: Xxh3,
+    remaining: u64,
+}
+
+impl<'a> FrameStream<'a> {
+    fn new(file: &'a mut BufReader<File>, position: &'a mut u64, remaining: u64) -> Self {
+        Self {
+            file,
+            position,
+            hasher: Xxh3::new(),
+            remaining,
+        }
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::result::Result<(), Refusal> {
+        let len = buf.len() as u64;
+        if len > self.remaining {
+            return Err(Refusal::Corrupt);
+        }
+        self.file.read_exact(buf).map_err(|_| Refusal::Corrupt)?;
+        self.hasher.update(buf);
+        *self.position = self.position.saturating_add(len);
+        self.remaining -= len;
+        Ok(())
+    }
+
+    fn u32(&mut self) -> std::result::Result<u32, Refusal> {
+        let mut buf = [0u8; 4];
+        self.read_exact(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn u64(&mut self) -> std::result::Result<u64, Refusal> {
+        let mut buf = [0u8; 8];
+        self.read_exact(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn skip(&mut self, mut n: u64) -> std::result::Result<(), Refusal> {
+        if n > self.remaining {
+            return Err(Refusal::Corrupt);
+        }
+        while n > 0 {
+            let buf = self.file.fill_buf().map_err(|_| Refusal::Corrupt)?;
+            if buf.is_empty() {
+                return Err(Refusal::Corrupt);
+            }
+            let take = (n as usize).min(buf.len());
+            self.hasher.update(&buf[..take]);
+            self.file.consume(take);
+            let take_u64 = take as u64;
+            *self.position = self.position.saturating_add(take_u64);
+            self.remaining -= take_u64;
+            n -= take_u64;
+        }
+        Ok(())
+    }
+
+    fn digest(&self) -> [u8; DIGEST_BYTES] {
+        self.hasher.digest128().to_le_bytes()
+    }
+}
+
+/// Lock-free positioned (`pread`) frame reader backed by a caller-owned scratch
+/// buffer, feeding every consumed byte to `Xxh3`. Small header reads serve from
+/// the scratch buffer; large plane/row reads `pread` directly into the caller's
+/// destination slice with no second copy.
+struct PreadFrame<'a> {
+    file: &'a File,
+    file_pos: u64,
+    remaining: u64,
+    hasher: Xxh3,
+    buf: &'a mut [u8],
+    buf_pos: usize,
+    buf_len: usize,
+}
+
+impl<'a> PreadFrame<'a> {
+    fn new(file: &'a File, offset: u64, remaining: u64, buf: &'a mut [u8]) -> Self {
+        Self {
+            file,
+            file_pos: offset,
+            remaining,
+            hasher: Xxh3::new(),
+            buf,
+            buf_pos: 0,
+            buf_len: 0,
+        }
+    }
+
+    fn read_exact(&mut self, mut dst: &mut [u8]) -> std::result::Result<(), Refusal> {
+        let len = dst.len() as u64;
+        if len > self.remaining {
+            return Err(Refusal::Corrupt);
+        }
+        let avail = self.buf_len - self.buf_pos;
+        if avail > 0 {
+            let take = avail.min(dst.len());
+            let src = &self.buf[self.buf_pos..self.buf_pos + take];
+            dst[..take].copy_from_slice(src);
+            self.hasher.update(src);
+            self.buf_pos += take;
+            self.remaining -= take as u64;
+            dst = &mut dst[take..];
+            if dst.is_empty() {
+                return Ok(());
+            }
+        }
+        if dst.len() >= self.buf.len() {
+            self.file
+                .read_exact_at(dst, self.file_pos)
+                .map_err(|_| Refusal::Corrupt)?;
+            self.hasher.update(dst);
+            let n = dst.len() as u64;
+            self.file_pos = self.file_pos.saturating_add(n);
+            self.remaining -= n;
+            return Ok(());
+        }
+        let refill = (self.buf.len() as u64).min(self.remaining) as usize;
+        self.file
+            .read_exact_at(&mut self.buf[..refill], self.file_pos)
+            .map_err(|_| Refusal::Corrupt)?;
+        self.file_pos = self.file_pos.saturating_add(refill as u64);
+        self.buf_pos = 0;
+        self.buf_len = refill;
+        let take = dst.len();
+        let src = &self.buf[..take];
+        dst.copy_from_slice(src);
+        self.hasher.update(src);
+        self.buf_pos = take;
+        self.remaining -= take as u64;
+        Ok(())
+    }
+
+    fn u32(&mut self) -> std::result::Result<u32, Refusal> {
+        let mut buf = [0u8; 4];
+        self.read_exact(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn u64(&mut self) -> std::result::Result<u64, Refusal> {
+        let mut buf = [0u8; 8];
+        self.read_exact(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn skip(&mut self, mut n: u64) -> std::result::Result<(), Refusal> {
+        if n > self.remaining {
+            return Err(Refusal::Corrupt);
+        }
+        let avail = self.buf_len - self.buf_pos;
+        if avail > 0 {
+            let take = (n as usize).min(avail);
+            self.hasher
+                .update(&self.buf[self.buf_pos..self.buf_pos + take]);
+            self.buf_pos += take;
+            let take_u64 = take as u64;
+            self.remaining -= take_u64;
+            n -= take_u64;
+        }
+        while n > 0 {
+            let chunk = (self.buf.len() as u64).min(n) as usize;
+            self.file
+                .read_exact_at(&mut self.buf[..chunk], self.file_pos)
+                .map_err(|_| Refusal::Corrupt)?;
+            self.hasher.update(&self.buf[..chunk]);
+            let chunk_u64 = chunk as u64;
+            self.file_pos = self.file_pos.saturating_add(chunk_u64);
+            self.remaining -= chunk_u64;
+            n -= chunk_u64;
+        }
+        Ok(())
+    }
+
+    fn digest(&self) -> [u8; DIGEST_BYTES] {
+        self.hasher.digest128().to_le_bytes()
+    }
+}
+
+fn validate_frame_at(
+    file: &File,
+    span: FrameSpan,
+    expected_page_tokens: u32,
+    scratch: &mut [u8],
+) -> std::result::Result<(), Refusal> {
+    let mut frame = PreadFrame::new(file, span.data_offset, span.len, scratch);
+    let page_tokens = frame.u32()?;
+    let layout_mismatch = page_tokens != expected_page_tokens;
+    let token_count = frame.u32()? as usize;
+    if page_tokens == 0
+        || token_count == 0
+        || token_count > MAX_RECORD_BYTES as usize / 4
+        || !token_count.is_multiple_of(page_tokens as usize)
+    {
+        return Err(Refusal::Corrupt);
+    }
+    let pages = token_count.div_ceil(page_tokens as usize);
+    if pages == 0 {
+        return Err(Refusal::Corrupt);
+    }
+    frame.skip(token_count as u64 * 4)?;
+    let mut meta = [0u8; 37];
+    frame.read_exact(&mut meta)?;
+    let image_count = frame.u32()? as usize;
+    if image_count > MAX_IMAGES {
+        return Err(Refusal::Corrupt);
+    }
+    frame.skip(image_count as u64 * 36)?;
+    let page_count = frame.u32()?;
+    if (page_count as usize) < pages {
+        return Err(Refusal::Corrupt);
+    }
+    let _last_used = frame.u64()?;
+    let plane_count = frame.u32()? as usize;
+    if plane_count == 0 || plane_count > MAX_PLANES {
+        return Err(Refusal::Corrupt);
+    }
+    let mut plane_widths = Vec::with_capacity(plane_count);
+    for _ in 0..plane_count {
+        let width = frame.u64()?;
+        if width == 0 {
+            return Err(Refusal::Corrupt);
+        }
+        let want = width.checked_mul(pages as u64).ok_or(Refusal::Corrupt)?;
+        plane_widths.push(want);
+    }
+    for want in plane_widths {
+        let plane_len = frame.u64()?;
+        if plane_len > MAX_RECORD_BYTES || plane_len != want {
+            return Err(Refusal::Corrupt);
+        }
+        frame.skip(plane_len)?;
+    }
+    let row_len = frame.u64()?;
+    if row_len > MAX_RECORD_BYTES || row_len != STATE_ROW_BYTES {
+        return Err(Refusal::Corrupt);
+    }
+    frame.skip(row_len)?;
+    if frame.remaining != 0 || frame.digest() != span.digest {
+        return Err(Refusal::Corrupt);
+    }
+    if layout_mismatch {
+        return Err(Refusal::LayoutMismatch);
+    }
+    Ok(())
+}
+
+fn read_record_at(
+    file: &File,
+    span: FrameSpan,
+    expected_page_tokens: u32,
+    scratch: &mut [u8],
+) -> std::result::Result<SessionRecord, Refusal> {
+    let mut frame = PreadFrame::new(file, span.data_offset, span.len, scratch);
+    let page_tokens = frame.u32()?;
+    let token_count = frame.u32()? as usize;
+    if token_count > MAX_RECORD_BYTES as usize / 4 {
+        return Err(Refusal::Corrupt);
+    }
+    let token_bytes = (token_count as u64)
+        .checked_mul(4)
+        .ok_or(Refusal::Corrupt)?;
+    if token_bytes > frame.remaining {
+        return Err(Refusal::Corrupt);
+    }
+    let mut tokens = Vec::with_capacity(token_count);
+    let mut tok_buf = [0u8; 4096];
+    let mut left = token_count;
+    while left > 0 {
+        let batch = left.min(1024);
+        frame.read_exact(&mut tok_buf[..batch * 4])?;
+        for chunk in tok_buf[..batch * 4].chunks_exact(4) {
+            tokens.push(u32::from_le_bytes(chunk.try_into().expect("four bytes")));
+        }
+        left -= batch;
+    }
+    let render_style = frame.u32()?;
+    let mut thinking_byte = [0u8; 1];
+    frame.read_exact(&mut thinking_byte)?;
+    let thinking = thinking_byte[0] != 0;
+    let mut domain_digest = [0u8; 32];
+    frame.read_exact(&mut domain_digest)?;
+    let image_count = frame.u32()? as usize;
+    if image_count > MAX_IMAGES || (image_count as u64) * 36 > frame.remaining {
+        return Err(Refusal::Corrupt);
+    }
+    let mut images = Vec::with_capacity(image_count);
+    let mut img_buf = [0u8; 36];
+    for _ in 0..image_count {
+        frame.read_exact(&mut img_buf)?;
+        images.push(ImageRecord {
+            start: u64::from_le_bytes(img_buf[0..8].try_into().expect("eight bytes")),
+            len: u64::from_le_bytes(img_buf[8..16].try_into().expect("eight bytes")),
+            patches: u32::from_le_bytes(img_buf[16..20].try_into().expect("four bytes")),
+            digest: img_buf[20..36].try_into().expect("sixteen bytes"),
+        });
+    }
+    let page_count = frame.u32()?;
+    let last_used = frame.u64()?;
+    let plane_count = frame.u32()? as usize;
+    if plane_count > MAX_PLANES || (plane_count as u64) * 8 > frame.remaining {
+        return Err(Refusal::Corrupt);
+    }
+    let mut plane_widths = Vec::with_capacity(plane_count);
+    for _ in 0..plane_count {
+        plane_widths.push(frame.u64()?);
+    }
+    let mut planes = Vec::with_capacity(plane_count.min(64));
+    for _ in 0..plane_count {
+        let plane_len = frame.u64()?;
+        if plane_len > MAX_RECORD_BYTES || plane_len > frame.remaining {
+            return Err(Refusal::Corrupt);
+        }
+        let plane_len = usize::try_from(plane_len).map_err(|_| Refusal::Corrupt)?;
+        let mut bytes = vec![0u8; plane_len];
+        frame.read_exact(&mut bytes)?;
+        planes.push(bytes);
+    }
+    let row_len = frame.u64()?;
+    if row_len > MAX_RECORD_BYTES || row_len > frame.remaining {
+        return Err(Refusal::Corrupt);
+    }
+    let row_len = usize::try_from(row_len).map_err(|_| Refusal::Corrupt)?;
+    let mut row = vec![0u8; row_len];
+    frame.read_exact(&mut row)?;
+    if frame.remaining != 0 || frame.digest() != span.digest {
+        return Err(Refusal::Corrupt);
+    }
+    let record = SessionRecord {
+        tokens,
+        page_tokens,
+        render_style,
+        thinking,
+        images,
+        page_count,
+        last_used,
+        domain_digest,
+        plane_widths,
+        planes,
+        row,
+    };
+    record.validate().map_err(|_| Refusal::Corrupt)?;
+    if record.page_tokens != expected_page_tokens {
+        return Err(Refusal::LayoutMismatch);
+    }
+    Ok(record)
+}
+
 fn write_u32(out: &mut impl Write, value: u32) -> std::io::Result<()> {
     out.write_all(&value.to_le_bytes())
 }
 
 /// A bounds-checked little-endian reader.
+#[cfg(test)]
 struct ByteReader<'a> {
     bytes: &'a [u8],
 }
 
+#[cfg(test)]
 impl<'a> ByteReader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes }
@@ -1338,711 +2522,5 @@ impl<'a> ByteReader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    const PAGE_TOKENS: u32 = 128;
-    const TOKENS: usize = 256;
-    const WIDTHS: [u64; 2] = [32, 16];
-
-    /// An in-memory device: plane pages and state rows keyed by placement.
-    #[derive(Default)]
-    struct FakeIo {
-        pages: std::sync::Mutex<BTreeMap<(usize, u32), Vec<u8>>>,
-        rows: std::sync::Mutex<BTreeMap<i64, Vec<u8>>>,
-    }
-
-    impl FakeIo {
-        fn fill(&self, page_ids: &[u32], row_slot: i64) {
-            for (plane, width) in WIDTHS.iter().copied().enumerate() {
-                for (index, page) in page_ids.iter().copied().enumerate() {
-                    let byte = (plane as u8 + 1) * 10 + index as u8;
-                    self.pages
-                        .lock()
-                        .unwrap()
-                        .insert((plane, page), vec![byte; width as usize]);
-                }
-            }
-            self.rows
-                .lock()
-                .unwrap()
-                .insert(row_slot, vec![0x5a; STATE_ROW_BYTES as usize]);
-        }
-    }
-
-    impl ParkIo for FakeIo {
-        fn read_plane_page(&self, plane: usize, page: u32, out: &mut [u8]) -> Result<()> {
-            let pages = self.pages.lock().unwrap();
-            let bytes = pages
-                .get(&(plane, page))
-                .ok_or_else(|| anyhow::anyhow!("missing plane {plane} page {page}"))?;
-            out.copy_from_slice(bytes);
-            Ok(())
-        }
-
-        fn write_plane_page(&self, plane: usize, page: u32, src: &[u8]) -> Result<()> {
-            self.pages
-                .lock()
-                .unwrap()
-                .insert((plane, page), src.to_vec());
-            Ok(())
-        }
-
-        fn read_state_row(&self, slot: i64, out: &mut [u8]) -> Result<()> {
-            let rows = self.rows.lock().unwrap();
-            let bytes = rows
-                .get(&slot)
-                .ok_or_else(|| anyhow::anyhow!("missing state row {slot}"))?;
-            out.copy_from_slice(bytes);
-            Ok(())
-        }
-
-        fn write_state_row(&self, slot: i64, src: &[u8]) -> Result<()> {
-            self.rows.lock().unwrap().insert(slot, src.to_vec());
-            Ok(())
-        }
-    }
-
-    fn spec() -> SessionSpec {
-        SessionSpec {
-            tokens: (0..TOKENS as u32).collect(),
-            page_tokens: PAGE_TOKENS,
-            render_style: 3,
-            thinking: true,
-            images: vec![ImageRecord {
-                start: 4,
-                len: 16,
-                patches: 64,
-                digest: [7; 16],
-            }],
-            page_count: 4,
-            last_used: 99,
-            domain_digest: [0x33; 32],
-            page_ids: vec![7, 3],
-        }
-    }
-
-    fn record() -> SessionRecord {
-        let io = FakeIo::default();
-        io.fill(&[7, 3], 11);
-        capture(&io, &spec(), &WIDTHS, 11).expect("capture")
-    }
-
-    fn identity(seed: u8) -> StoreIdentity {
-        StoreIdentity {
-            content_id: [seed; 32],
-            content_kind: 1,
-            package_domain: [seed.wrapping_add(1); 32],
-            binary_digest: [seed.wrapping_add(2); 32],
-            layout_digest: [seed.wrapping_add(3); 32],
-            page_tokens: PAGE_TOKENS,
-            state_row_bytes: STATE_ROW_BYTES as u32,
-            rank: 0,
-            world: 1,
-        }
-    }
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "ember-warm-restart-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).expect("temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn a_parked_record_round_trips_through_every_placement() {
-        let record = record();
-        let encoded = record.encode().expect("encode");
-        let decoded = SessionRecord::decode(&encoded).expect("decode");
-        assert_eq!(decoded, record);
-        assert_eq!(decoded.tokens, (0..TOKENS as u32).collect::<Vec<_>>());
-        assert_eq!(decoded.pages(), 2);
-
-        // A restore into different physical ids and a different state row must
-        // reproduce the exact plane bytes and row.
-        let target = FakeIo::default();
-        write_to(&target, &decoded, &[12, 4], 5).expect("restore");
-        for (plane, width) in WIDTHS.iter().copied().enumerate() {
-            for (index, page) in [12u32, 4].into_iter().enumerate() {
-                let got = target
-                    .pages
-                    .lock()
-                    .unwrap()
-                    .get(&(plane, page))
-                    .cloned()
-                    .expect("restored page");
-                let source = decoded.planes[plane]
-                    [index * width as usize..(index + 1) * width as usize]
-                    .to_vec();
-                assert_eq!(got, source, "plane {plane} page {page}");
-            }
-        }
-        assert_eq!(
-            target.rows.lock().unwrap().get(&5).cloned().expect("row"),
-            decoded.row
-        );
-
-        // One flipped byte in the framed file is refused by the record digest,
-        // never decoded into a partial restore.
-        let dir = TempDir::new();
-        let mut writer =
-            StoreWriter::create(&dir.0, identity(5), 1 << 30).expect("corrupt-store writer");
-        writer.write(&record).expect("corrupt-store write");
-        writer.finish().expect("corrupt-store finish");
-        let path = dir.0.join(FILE_NAME);
-        let mut bytes = std::fs::read(&path).expect("read store");
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xff;
-        std::fs::write(&path, bytes).expect("write corrupt store");
-        let mut reader = StoreReader::open(&dir.0, identity(5))
-            .expect("open corrupt store")
-            .expect("store exists");
-        assert_eq!(
-            reader
-                .next_record()
-                .expect_err("corrupt record must refuse"),
-            Refusal::Corrupt
-        );
-    }
-
-    #[test]
-    fn a_store_refuses_another_package_or_binary() {
-        let dir = TempDir::new();
-        let writer_identity = identity(7);
-        let mut writer = StoreWriter::create(&dir.0, writer_identity, 1 << 30).expect("writer");
-        writer.write(&record()).expect("write");
-        let report = writer.finish().expect("finish");
-        assert_eq!(report.records, 1);
-
-        let reader = StoreReader::open(&dir.0, writer_identity).expect("same identity");
-        let mut reader = reader.expect("store exists");
-        assert!(reader.next_record().expect("record").is_some());
-        assert!(reader.next_record().expect("end").is_none());
-
-        let mut other_package = writer_identity;
-        other_package.content_id[0] ^= 1;
-        assert_eq!(
-            StoreReader::open(&dir.0, other_package).expect_err("package refusal"),
-            Refusal::PackageMismatch
-        );
-
-        let mut other_binary = writer_identity;
-        other_binary.binary_digest[0] ^= 1;
-        assert_eq!(
-            StoreReader::open(&dir.0, other_binary).expect_err("binary refusal"),
-            Refusal::BinaryMismatch
-        );
-
-        let mut other_layout = writer_identity;
-        other_layout.layout_digest[0] ^= 1;
-        assert_eq!(
-            StoreReader::open(&dir.0, other_layout).expect_err("layout refusal"),
-            Refusal::LayoutMismatch
-        );
-    }
-
-    #[test]
-    fn a_forged_frame_length_is_refused_without_reading_past_the_file() {
-        let dir = TempDir::new();
-        let mut writer = StoreWriter::create(&dir.0, identity(11), 1 << 30).expect("writer");
-        writer.write(&record()).expect("write");
-        writer.finish().expect("finish");
-        let path = dir.0.join(FILE_NAME);
-        let mut bytes = std::fs::read(&path).expect("read store");
-        // Claim a second record in the header, then append eight length bytes
-        // and a zero digest: the length is far larger than the file remainder.
-        bytes[172..176].copy_from_slice(&2u32.to_le_bytes());
-        bytes.extend_from_slice(&(64u64 << 20).to_le_bytes());
-        bytes.extend_from_slice(&[0u8; DIGEST_BYTES]);
-        std::fs::write(&path, bytes).expect("write forged store");
-        let mut reader = StoreReader::open(&dir.0, identity(11))
-            .expect("open forged store")
-            .expect("store exists");
-        assert!(reader.next_record().expect("first").is_some());
-        assert_eq!(
-            reader.next_record().expect_err("forged length must refuse"),
-            Refusal::Corrupt
-        );
-    }
-
-    #[test]
-    fn the_store_bound_never_writes_past_its_limit() {
-        let dir = TempDir::new();
-        let sample = record();
-        let one = sample.encoded_len() + FRAME_OVERHEAD;
-        let mut writer = StoreWriter::create(&dir.0, identity(9), one * 2).expect("writer");
-        writer.write(&sample).expect("first record");
-        writer.write(&sample).expect("second record");
-        assert!(writer.write(&sample).is_err(), "third record must refuse");
-        drop(writer);
-
-        // Dropping an unfininished writer leaves no visible store.
-        assert!(StoreReader::open(&dir.0, identity(9))
-            .expect("open")
-            .is_none());
-
-        let mut writer = StoreWriter::create(&dir.0, identity(9), one * 2).expect("writer");
-        writer.write(&sample).expect("first record");
-        writer.write(&sample).expect("second record");
-        let report = writer.finish().expect("finish");
-        assert_eq!(report.records, 2);
-        assert!(report.bytes <= one * 2);
-
-        let mut reader = StoreReader::open(&dir.0, identity(9))
-            .expect("open")
-            .expect("store");
-        assert!(reader.next_record().expect("one").is_some());
-        assert!(reader.next_record().expect("two").is_some());
-        assert!(reader.next_record().expect("end").is_none());
-    }
-
-    #[test]
-    fn the_park_cutoff_is_the_watchdog_deadline_minus_the_margin() {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let cutoff = park_cutoff(Some(deadline)).expect("cutoff");
-        assert_eq!(deadline - cutoff, PARK_MARGIN);
-        assert_eq!(park_cutoff(None), None);
-
-        // The predicate is inclusive and is the one the writer and the park
-        // loop both use; a fixed clock pins it without a stop.
-        let base = std::time::Instant::now();
-        assert!(!at_or_past(None, base));
-        assert!(!at_or_past(
-            Some(base),
-            base - std::time::Duration::from_millis(1)
-        ));
-        assert!(at_or_past(Some(base), base));
-        assert!(at_or_past(
-            Some(base),
-            base + std::time::Duration::from_millis(1)
-        ));
-    }
-
-    #[test]
-    fn a_writer_past_its_cutoff_starts_no_record() {
-        let dir = TempDir::new();
-        let sample = record();
-        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let mut writer = StoreWriter::create(&dir.0, identity(17), 1 << 30)
-            .expect("writer")
-            .with_stop_at(Some(past));
-        let error = writer
-            .write(&sample)
-            .expect_err("a record past the cutoff must be refused");
-        assert!(
-            error.downcast_ref::<DeadlineReached>().is_some(),
-            "expected DeadlineReached, got {error:#}"
-        );
-        // The refused record wrote nothing, so there is nothing to publish.
-        let error = writer
-            .finish()
-            .expect_err("a park that wrote no record must refuse to publish");
-        assert!(error.downcast_ref::<NothingParked>().is_some());
-        assert!(StoreReader::open(&dir.0, identity(17))
-            .expect("open")
-            .is_none());
-    }
-
-    #[test]
-    fn a_record_that_reaches_the_cutoff_before_its_sync_is_truncated() {
-        let dir = TempDir::new();
-        let sample = record();
-        let mut writer = StoreWriter::create(&dir.0, identity(21), 1 << 30).expect("writer");
-        writer.write(&sample).expect("first record");
-        // The seam crosses the cutoff after the frame is encoded: the record
-        // must be discarded before `sync_data`, not flushed and published.
-        let mut writer = writer.expire_before_sync();
-        let error = writer
-            .write(&sample)
-            .expect_err("the cutoff must discard the second record");
-        assert!(
-            error.downcast_ref::<DeadlineReached>().is_some(),
-            "expected DeadlineReached, got {error:#}"
-        );
-        let report = writer.finish().expect("finish");
-        assert_eq!(report.records, 1);
-        assert_eq!(report.bytes, sample.encoded_len() + FRAME_OVERHEAD);
-
-        let mut reader = StoreReader::open(&dir.0, identity(21))
-            .expect("open")
-            .expect("store");
-        assert_eq!(
-            reader.next_record().expect("first").expect("record"),
-            sample
-        );
-        assert!(reader.next_record().expect("end").is_none());
-    }
-
-    #[test]
-    fn a_reused_temp_is_tightened_to_0600() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new();
-        let temp = dir.0.join(TEMP_NAME);
-        std::fs::write(&temp, b"stale").expect("stale temp");
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644))
-            .expect("chmod the stale temp");
-        let sample = record();
-        let mut writer = StoreWriter::create(&dir.0, identity(23), 1 << 30).expect("writer");
-        writer.write(&sample).expect("write");
-        writer.finish().expect("finish");
-        let mode = std::fs::metadata(dir.0.join(FILE_NAME))
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "a reused temp must be tightened before the rename"
-        );
-    }
-
-    #[test]
-    fn a_record_aborted_at_the_cutoff_is_truncated_and_not_published() {
-        let dir = TempDir::new();
-        let sample = record();
-        let mut writer = StoreWriter::create(&dir.0, identity(19), 1 << 30).expect("writer");
-        writer.write(&sample).expect("first record");
-        // The seam crosses the cutoff after the first encoded field, i.e.
-        // mid-frame: the writer must truncate that frame instead of leaving a
-        // partial record the reader would refuse as corrupt.
-        let mut writer = writer.abort_after_bytes(1);
-        let error = writer
-            .write(&sample)
-            .expect_err("the cutoff must abort the second record");
-        assert!(
-            error.downcast_ref::<DeadlineReached>().is_some(),
-            "expected DeadlineReached, got {error:#}"
-        );
-        let report = writer.finish().expect("finish");
-        assert_eq!(report.records, 1);
-        assert_eq!(report.bytes, sample.encoded_len() + FRAME_OVERHEAD);
-
-        let mut reader = StoreReader::open(&dir.0, identity(19))
-            .expect("open")
-            .expect("store");
-        assert_eq!(
-            reader.next_record().expect("first").expect("record"),
-            sample
-        );
-        assert!(reader.next_record().expect("end").is_none());
-
-        // The rename keeps the temp's mode: the record digest is a corruption
-        // check, not a security boundary.
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir.0.join(FILE_NAME))
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-
-    #[test]
-    fn an_all_skipped_park_leaves_the_previous_store() {
-        let dir = TempDir::new();
-        let sample = record();
-        let mut writer = StoreWriter::create(&dir.0, identity(13), 1 << 30).expect("writer");
-        writer.write(&sample).expect("one record");
-        assert_eq!(writer.finish().expect("finish").records, 1);
-
-        // A park that skipped every resident session writes nothing; finishing
-        // it must refuse rather than publish a header-only store.
-        let writer = StoreWriter::create(&dir.0, identity(13), 1 << 30).expect("writer");
-        let error = writer
-            .finish()
-            .expect_err("finish must refuse an empty park");
-        assert!(
-            error.downcast_ref::<NothingParked>().is_some(),
-            "expected NothingParked, got {error:#}"
-        );
-
-        // The previous store survives untouched.
-        let mut reader = StoreReader::open(&dir.0, identity(13))
-            .expect("open")
-            .expect("store");
-        let first = reader.next_record().expect("first").expect("record");
-        assert_eq!(first, sample);
-        assert!(reader.next_record().expect("end").is_none());
-
-        let temp_left = dir.0.join(TEMP_NAME).exists();
-        assert!(!temp_left, "a refused park must remove its temp file");
-
-        // A refusal in a directory with no previous store must not create one.
-        let fresh = TempDir::new();
-        let writer = StoreWriter::create(&fresh.0, identity(13), 1 << 30).expect("writer");
-        assert!(
-            writer.finish().is_err(),
-            "an empty park must refuse with no previous store too"
-        );
-        assert!(StoreReader::open(&fresh.0, identity(13))
-            .expect("open")
-            .is_none());
-    }
-
-    #[test]
-    fn the_default_bound_covers_the_ticket_deployment() {
-        // 36 x 164.5k: 1,286 whole 128-token pages of 113,920 B plus one row.
-        // (1,281 pages would be 163,968 tokens, not 164,500.)
-        let page_bytes = 113_920u64;
-        let row = STATE_ROW_BYTES;
-        let per_session = 1_286 * page_bytes + row;
-        let deployment = 36 * per_session;
-        assert_eq!(per_session, 149_544_960);
-        assert_eq!(deployment, 5_383_618_560);
-        // The ticket's 890 B/token arithmetic is the same payload without the
-        // page rounding and without the state rows. The difference is exactly
-        // those two terms, not an approximation.
-        let ticket = 36 * 164_500 * 890;
-        let rows = 36 * row;
-        let padding = 36 * (1_286 * 128 - 164_500) * 890;
-        assert_eq!(deployment - ticket, rows + padding);
-        // The store bound counts framed bytes: the payload plus token ids,
-        // plane widths/prefixes, the 65 B fixed part and the 24 B frame.
-        let tokens = 1_286 * 128 * 4;
-        let framed = 36 * (per_session + tokens + 64 + 64 + 65 + 8 + FRAME_OVERHEAD);
-        assert_eq!(framed, 5_407_330_212);
-        assert!(framed < DEFAULT_LIMIT_BYTES);
-    }
-
-    /// The ticket store's real shape: 8 planes totalling 113,920 B per
-    /// 128-token page, 1,286 pages (164,608 tokens), plus the 3,043,840 B row.
-    const REAL_WIDTHS: [u64; 8] = [14_240; 8];
-
-    /// A device-free `ParkIo` that generates and verifies bytes from
-    /// `(plane, page, offset)` and `(slot, offset)`, so the realistic store does
-    /// not need 5.38 GB of host RAM to hold the source.
-    struct PatternIo;
-
-    impl PatternIo {
-        fn byte(plane: usize, page: u32, offset: usize) -> u8 {
-            (plane as u32)
-                .wrapping_mul(31)
-                .wrapping_add(page.wrapping_mul(7))
-                .wrapping_add(offset as u32) as u8
-        }
-
-        fn row_byte(slot: i64, offset: usize) -> u8 {
-            (slot as u8).wrapping_add(offset as u8)
-        }
-    }
-
-    impl ParkIo for PatternIo {
-        fn read_plane_page(&self, plane: usize, page: u32, out: &mut [u8]) -> Result<()> {
-            for (offset, byte) in out.iter_mut().enumerate() {
-                *byte = Self::byte(plane, page, offset);
-            }
-            Ok(())
-        }
-
-        fn write_plane_page(&self, plane: usize, page: u32, src: &[u8]) -> Result<()> {
-            for (offset, byte) in src.iter().enumerate() {
-                anyhow::ensure!(
-                    *byte == Self::byte(plane, page, offset),
-                    "plane {plane} page {page} offset {offset} differs"
-                );
-            }
-            Ok(())
-        }
-
-        fn read_state_row(&self, slot: i64, out: &mut [u8]) -> Result<()> {
-            for (offset, byte) in out.iter_mut().enumerate() {
-                *byte = Self::row_byte(slot, offset);
-            }
-            Ok(())
-        }
-
-        fn write_state_row(&self, slot: i64, src: &[u8]) -> Result<()> {
-            for (offset, byte) in src.iter().enumerate() {
-                anyhow::ensure!(
-                    *byte == Self::row_byte(slot, offset),
-                    "state row {slot} offset {offset} differs"
-                );
-            }
-            Ok(())
-        }
-    }
-
-    /// The CPU size/timing harness for the ticket's 36-session store. It is
-    /// ignored by default because it writes 5.38 GB; run it to re-measure the
-    /// park/restore wall clock on the host in question. It does not need CUDA
-    /// and it is not a hit-rate claim.
-    #[test]
-    #[ignore = "writes the 5.41 GB ticket store; run manually"]
-    fn the_ticket_store_round_trips_at_a_realistic_size() {
-        const PAGES: u32 = 1_286;
-        let dir = TempDir::new();
-        let io = PatternIo;
-        let spec = SessionSpec {
-            tokens: (0..PAGES * PAGE_TOKENS).collect(),
-            page_tokens: PAGE_TOKENS,
-            render_style: 1,
-            thinking: false,
-            images: Vec::new(),
-            page_count: PAGES,
-            last_used: 7,
-            domain_digest: [0x44; 32],
-            page_ids: (0..PAGES).collect(),
-        };
-        let sample = capture(&io, &spec, &REAL_WIDTHS, 11).expect("capture");
-        // Payload (planes + row) is 149,544,960 B; the encoded record adds the
-        // 658,432 B token ids, the plane-width/prefix metadata and the 65 B
-        // fixed part.
-        assert_eq!(sample.encoded_len(), 150_203_593);
-        let park_started = std::time::Instant::now();
-        let mut writer =
-            StoreWriter::create(&dir.0, identity(23), DEFAULT_LIMIT_BYTES).expect("writer");
-        for _ in 0..36 {
-            writer.write(&sample).expect("write");
-        }
-        let report = writer.finish().expect("finish");
-        let park = park_started.elapsed();
-        assert_eq!(report.records, 36);
-        assert_eq!(report.bytes, 36 * (sample.encoded_len() + FRAME_OVERHEAD));
-
-        let restore_started = std::time::Instant::now();
-        let mut reader = StoreReader::open(&dir.0, identity(23))
-            .expect("open")
-            .expect("store");
-        let mut restored = 0usize;
-        while let Some(record) = reader.next_record().expect("record") {
-            write_to(&io, &record, &(0..PAGES).collect::<Vec<_>>(), 11).expect("restore");
-            restored += 1;
-        }
-        let restore = restore_started.elapsed();
-        assert_eq!(restored, 36);
-        println!(
-            "ticket store: park {:.2} s, restore {:.2} s, {} B",
-            park.as_secs_f64(),
-            restore.as_secs_f64(),
-            report.bytes
-        );
-    }
-
-    #[test]
-    fn a_records_encoded_len_is_its_real_length() {
-        let sample = record();
-        let encoded = sample.encode().expect("encode");
-        assert_eq!(sample.encoded_len(), encoded.len() as u64);
-        // Two pages per plane in this fixture: 256 tokens / 128 per page.
-        let pages = TOKENS as u64 / PAGE_TOKENS as u64;
-        let mut bare = sample.clone();
-        bare.images.clear();
-        let encoded = bare.encode().expect("encode bare");
-        assert_eq!(bare.encoded_len(), encoded.len() as u64);
-        let expected = 65
-            + 4 * TOKENS as u64
-            + 2 * 8
-            + (8 + WIDTHS[0] * pages)
-            + (8 + WIDTHS[1] * pages)
-            + 8
-            + STATE_ROW_BYTES;
-        assert_eq!(
-            bare.encoded_len(),
-            expected,
-            "the fixed part is 65 B: a 4-byte token count, not 8"
-        );
-    }
-
-    #[test]
-    fn a_stale_temp_is_replaced_and_never_published() {
-        let dir = TempDir::new();
-        // A watchdog `_exit` leaves the fixed temp behind; the next park
-        // truncates it and publishes only after the rename.
-        std::fs::write(dir.0.join(TEMP_NAME), b"orphaned park").expect("stale temp");
-        let mut writer = StoreWriter::create(&dir.0, identity(17), 1 << 30).expect("writer");
-        writer.write(&record()).expect("write");
-        let report = writer.finish().expect("finish");
-        assert_eq!(report.records, 1);
-        assert!(
-            !dir.0.join(TEMP_NAME).exists(),
-            "the rename must consume the temp"
-        );
-        let mut reader = StoreReader::open(&dir.0, identity(17))
-            .expect("open")
-            .expect("store");
-        assert!(reader.next_record().expect("record").is_some());
-    }
-
-    #[test]
-    fn a_symlink_at_the_temp_name_is_refused() {
-        let dir = TempDir::new();
-        let victim = dir.0.join("victim");
-        std::fs::write(&victim, b"do not touch").expect("victim");
-        std::os::unix::fs::symlink(&victim, dir.0.join(TEMP_NAME)).expect("symlink");
-        let error = StoreWriter::create(&dir.0, identity(19), 1 << 30)
-            .err()
-            .expect("a symlink at the temp name must refuse");
-        assert!(
-            format!("{error:#}").contains("warm-restart.tmp"),
-            "the refusal names the temp: {error:#}"
-        );
-        assert_eq!(
-            std::fs::read(&victim).expect("victim reads"),
-            b"do not touch",
-            "O_NOFOLLOW must not write through the link"
-        );
-        assert!(!dir.0.join(FILE_NAME).exists());
-    }
-
-    #[test]
-    fn a_second_live_park_cannot_share_the_directory() {
-        let dir = TempDir::new();
-        let first = StoreWriter::create(&dir.0, identity(21), 1 << 30).expect("first writer");
-        let error = StoreWriter::create(&dir.0, identity(21), 1 << 30)
-            .err()
-            .expect("a second live writer must refuse");
-        assert!(
-            format!("{error:#}").contains("another park holds"),
-            "the refusal names the lock: {error:#}"
-        );
-        drop(first);
-        // The same directory is usable once the first writer is gone.
-        let second = StoreWriter::create(&dir.0, identity(21), 1 << 30).expect("second writer");
-        drop(second);
-    }
-
-    #[test]
-    fn the_store_config_ignores_the_bound_without_a_directory() {
-        assert!(config(None, 0).expect("no directory").is_none());
-        assert!(config(None, 1234).expect("no directory").is_none());
-        assert!(
-            config(Some(PathBuf::from("/tmp/ember-warm")), 0).is_err(),
-            "an enabled store must refuse a zero bound"
-        );
-        let config = config(Some(PathBuf::from("/tmp/ember-warm")), 1234)
-            .expect("enabled store")
-            .expect("config");
-        assert_eq!(config.limit_bytes, 1234);
-    }
-
-    #[test]
-    fn the_store_refuses_a_different_mapped_row_stride() {
-        assert_eq!(
-            store_row_bytes(Some(STATE_ROW_BYTES)).expect("DSV41"),
-            STATE_ROW_BYTES
-        );
-        for wrong in [0, 122_023_177, STATE_ROW_BYTES + 1] {
-            assert!(
-                store_row_bytes(Some(wrong)).is_err(),
-                "row stride {wrong} must disable the store"
-            );
-        }
-        assert!(store_row_bytes(None).is_err(), "no state pool must refuse");
-    }
-}
+#[rustfmt::skip]
+mod tests;

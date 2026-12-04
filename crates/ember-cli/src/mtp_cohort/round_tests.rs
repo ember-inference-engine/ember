@@ -1,7 +1,4 @@
 //! Deterministic property tests for the bounded whole-wave round planner.
-//!
-//! These are unit tests of the pure planner (`super`), not of the serving
-//! boundary. Every timing is a fixture input; no test claims a device receipt.
 
 use super::*;
 
@@ -52,8 +49,11 @@ fn shape(
         batch,
         width,
         packed,
+        drafts: width.saturating_sub(1),
         device_prefix,
         measured_us,
+        samples: measured_us.map_or(0, |_| crate::mtp_serve::ROUND_COST_MIN_SAMPLES),
+        seeded_from: None,
     }
 }
 
@@ -68,6 +68,7 @@ fn input<'a, 'curve>(
     allow_dense_complement: bool,
 ) -> WaveInput<'a, 'curve> {
     WaveInput {
+        pricing: None,
         lanes,
         shapes,
         dense_us,
@@ -96,10 +97,6 @@ fn coverage(groups: &[Group]) -> u64 {
     groups.iter().fold(0u64, |mask, group| mask | group.mask)
 }
 
-/// Eight, sixteen and thirty-two live lanes all get one complete packed
-/// partition: no lane is left out, and the price is the sum of the groups' own
-/// measured walls. These are the widths nobody has designed the design's
-/// 8/16/32), and this pins the all-lane denominator.
 #[test]
 fn a_complete_sweep_prices_eight_sixteen_and_thirty_two_lanes() {
     for lanes in [8usize, 16, 32] {
@@ -245,18 +242,19 @@ fn a_short_packed_prefix_keeps_forced_lanes_out_of_the_dense_complement() {
     let wave_input = input(&wave, &shapes, &dense, true);
     let stats = Stats::of(&wave_input);
     let width_one = WidthOne::new(&wave_input, 4);
-    let mut scratch = Scratch::new(&wave_input);
-    let groups = build_groups(
-        &wave_input,
-        stats,
-        &width_one,
-        Candidate::Packed {
-            primary: 0,
-            count: 1,
-            extra_dense: 1,
-        },
-        &mut scratch,
-    )
+    let groups = with_scratch(&wave_input, |scratch| {
+        build_groups(
+            &wave_input,
+            stats,
+            &width_one,
+            Candidate::Packed {
+                primary: 0,
+                count: 1,
+                extra_dense: 1,
+            },
+            scratch,
+        )
+    })
     .expect("a short packed prefix still builds");
     assert_eq!(groups.len(), 3, "{groups:?}");
     assert_eq!(groups[0].kind, GroupKind::Dense);
@@ -626,7 +624,7 @@ fn invalid_or_oversized_shapes_are_refused_without_panicking() {
     let curves = repeated_curves(0.5, 8, 4);
     let wave = lanes(&curves, 8);
     let shapes = [
-        shape(4, 9, 32, true, Some(1_000)),
+        shape(4, super::MAX_SHAPE_WIDTH + 1, 512, true, Some(1_000)),
         shape(0, 8, 64, true, Some(1_000)),
         shape(4, 8, 2, true, Some(1_000)),
         shape(4, 0, 4, true, Some(1_000)),
@@ -721,19 +719,17 @@ fn alpha_ranks_the_packed_lanes_but_does_not_price_the_round() {
     let one_input = input_with_alpha(&wave, &shapes, &dense, true, 1.0);
     let three_input = input_with_alpha(&wave, &shapes, &dense, true, 3.0);
 
-    let mut one_scratch = Scratch::new(&one_input);
-    assert_eq!(packed_order(&shapes[0], &one_input, &mut one_scratch), 3);
-    assert_eq!(&one_scratch.order[..3], &[0, 1, 2]);
-    let mut three_scratch = Scratch::new(&three_input);
-    assert_eq!(
-        packed_order(&shapes[0], &three_input, &mut three_scratch),
-        3
-    );
-    assert_eq!(&three_scratch.order[..3], &[2, 0, 1]);
-    // The same selected pair prices the same plain tokens under both exponents.
-    let one_pair = fill_group(&shapes[0], &wave, &[0, 1], &mut one_scratch).expect("a flat pair");
-    let three_pair =
-        fill_group(&shapes[0], &wave, &[0, 1], &mut three_scratch).expect("a flat pair");
+    let one_pair = with_scratch(&one_input, |one_scratch| {
+        assert_eq!(packed_order(&shapes[0], &one_input, one_scratch), 3);
+        assert_eq!(&one_scratch.order[..3], &[0, 1, 2]);
+        fill_group(&shapes[0], &one_input, &[0, 1], one_scratch).expect("a flat pair")
+    });
+    let three_pair = with_scratch(&three_input, |three_scratch| {
+        assert_eq!(packed_order(&shapes[0], &three_input, three_scratch), 3);
+        assert_eq!(&three_scratch.order[..3], &[2, 0, 1]);
+        // The same selected pair prices the same plain tokens under both exponents.
+        fill_group(&shapes[0], &three_input, &[0, 1], three_scratch).expect("a flat pair")
+    });
     assert!(
         (one_pair - 2.0 * plain_flat).abs() < 1e-9,
         "one pair {one_pair} against {}",
@@ -790,9 +786,11 @@ fn the_prefix_family_is_bounded_and_not_globally_optimal() {
     assert!((plan.expected_tokens - (prefix + 1.0)).abs() < 1e-9);
     assert_eq!(plan.serial_us, Some(13_000));
 
-    let mut scratch = Scratch::new(&input(&wave, &shapes, &dense, true));
-    let non_prefix =
-        fill_group(&shapes[0], &wave, &[1, 2], &mut scratch).expect("B + C is a legal group");
+    let wave_input = input(&wave, &shapes, &dense, true);
+    let non_prefix = with_scratch(&wave_input, |scratch| {
+        fill_group(&shapes[0], &wave_input, &[1, 2], scratch)
+    })
+    .expect("B + C is a legal group");
     let non_prefix_tokens = expected(0.99, 2) + expected(0.8, 2);
     assert!((non_prefix - non_prefix_tokens).abs() < 1e-9);
     assert!(
@@ -854,15 +852,21 @@ fn a_bounded_sweep_keeps_a_complete_partition_at_every_width() {
                 batch,
                 width: 8,
                 packed,
+                drafts: 7,
                 device_prefix: next(&mut seed).is_multiple_of(2),
                 measured_us: Some(micros),
+                samples: crate::mtp_serve::ROUND_COST_MIN_SAMPLES,
+                seeded_from: None,
             });
             shapes.push(WaveShape {
                 batch,
                 width: 1,
                 packed: batch,
+                drafts: 0,
                 device_prefix: true,
                 measured_us: Some(2_000 + 300 * batch as u64),
+                samples: crate::mtp_serve::ROUND_COST_MIN_SAMPLES,
+                seeded_from: None,
             });
         }
         if scenario % 2 == 0 {
@@ -870,8 +874,11 @@ fn a_bounded_sweep_keeps_a_complete_partition_at_every_width() {
                 batch: 4,
                 width: 8,
                 packed: 32,
+                drafts: 7,
                 device_prefix: true,
                 measured_us: None,
+                samples: 0,
+                seeded_from: None,
             });
         }
         let dense: Vec<Option<u64>> = (0..=n)
@@ -1000,4 +1007,169 @@ fn a_bounded_sweep_keeps_a_complete_partition_at_every_width() {
         let again = plan_round(&input).expect("the same wave plans again");
         assert_eq!(format!("{plan:?}"), format!("{again:?}"));
     }
+}
+
+// The official C4 arm owns the exact four-row width-8 shape and the rung. These
+// tests exercise the pure chooser; they do not claim a device receipt or a
+// native P.
+
+#[test]
+fn c4_policy_takes_the_cold_eight_row_rung_over_measured_wider_rungs() {
+    let curves = repeated_curves(0.5, 7, 4);
+    let lanes = lanes(&curves, 8);
+    let shapes = [
+        shape(4, 8, 20, true, Some(14_000)),
+        shape(4, 8, 8, true, None),
+        shape(4, 8, 13, true, Some(12_300)),
+        shape(8, 8, 50, true, None),
+    ];
+    let plan = plan_c4_round(&input(&lanes, &shapes, &no_dense(4), true), 128)
+        .expect("the C4 policy plans four lawful lanes");
+    assert_eq!(plan.groups.len(), 1);
+    assert_eq!(plan.groups[0].kind, GroupKind::Packed);
+    assert_eq!(plan.groups[0].shape, Some(1), "the cold P8 rung");
+    assert_eq!(plan.groups[0].mask.count_ones(), 4);
+    assert!(!plan.dense);
+    // The P20 wall is faster in raw tokens and is still not the choice: the
+    // policy is structural, not a served-rate rank.
+    assert!(shapes[0].measured_us.is_some());
+}
+
+/// No captured P>=8: the policy takes the largest short rung, not the wider
+/// batch and not a padded four-row shape. The captured width must be the
+/// observed width-8 arm; an exact tie takes the earlier catalogue entry.
+#[test]
+fn c4_policy_prefers_the_smallest_reserving_rung_and_the_width_eight_capture() {
+    let curves = repeated_curves(0.5, 7, 4);
+    let lanes = lanes(&curves, 8);
+    let only_short = [
+        shape(4, 8, 5, true, None),
+        shape(4, 8, 7, true, None),
+        shape(8, 8, 24, true, None),
+    ];
+    let plan = plan_c4_round(&input(&lanes, &only_short, &no_dense(4), true), 128)
+        .expect("a short legal rung still plans");
+    assert_eq!(
+        plan.groups[0].shape,
+        Some(1),
+        "P7 is the largest short rung"
+    );
+
+    let reserving = [
+        shape(4, 8, 13, true, None),
+        shape(4, 8, 8, true, None),
+        shape(4, 8, 20, true, None),
+    ];
+    let plan = plan_c4_round(&input(&lanes, &reserving, &no_dense(4), true), 128)
+        .expect("the smallest reserving rung plans");
+    assert_eq!(plan.groups[0].shape, Some(1), "P8 is the smallest >= 8");
+
+    let narrow = [shape(4, 4, 8, true, None)];
+    assert!(
+        plan_c4_round(&input(&lanes, &narrow, &no_dense(4), true), 128).is_none(),
+        "a width-4 capture is not the observed width-8 arm"
+    );
+    let tied = [shape(4, 8, 8, true, None), shape(4, 8, 8, true, None)];
+    let plan = plan_c4_round(&input(&lanes, &tied, &no_dense(4), true), 128)
+        .expect("an equal-P tie plans");
+    assert_eq!(
+        plan.groups[0].shape,
+        Some(0),
+        "the earlier entry wins the tie"
+    );
+}
+
+/// Only an exact four-row, four-lane wave is the policy's. Three or five
+/// lanes, a padded wider batch, a mixed population, a budget below the
+/// smallest rung and an invalid ranking parameter all return `None` so the
+/// caller keeps its existing plan.
+#[test]
+fn c4_policy_refuses_every_wave_it_does_not_own() {
+    let curves = repeated_curves(0.5, 7, 4);
+    let shapes = [
+        shape(4, 8, 8, true, None),
+        shape(4, 8, 20, true, Some(14_000)),
+        shape(8, 8, 50, true, None),
+    ];
+    for count in [1usize, 3, 5] {
+        let many = repeated_curves(0.5, 7, count);
+        let wave_lanes = lanes(&many, 8);
+        assert!(
+            plan_c4_round(&input(&wave_lanes, &shapes, &no_dense(count), true), 128).is_none(),
+            "{count} lanes is not the C4 wave"
+        );
+    }
+    let lanes = lanes(&curves, 8);
+    let padded = [shape(8, 8, 50, true, None)];
+    assert!(
+        plan_c4_round(&input(&lanes, &padded, &no_dense(4), true), 128).is_none(),
+        "a padded eight-row batch is not the exact four-row capture"
+    );
+    let mut pinned = lanes.clone();
+    pinned[2].width_one = true;
+    assert!(
+        plan_c4_round(&input(&pinned, &shapes, &no_dense(4), true), 128).is_none(),
+        "a pinned lane keeps the historical plan"
+    );
+    let mut no_sidecar = lanes.clone();
+    no_sidecar[0].speculable = false;
+    assert!(
+        plan_c4_round(&input(&no_sidecar, &shapes, &no_dense(4), true), 128).is_none(),
+        "a lane without a sidecar keeps the historical plan"
+    );
+    let mut no_ceiling = lanes.clone();
+    no_ceiling[3].ceiling = 0;
+    assert!(
+        plan_c4_round(&input(&no_ceiling, &shapes, &no_dense(4), true), 128).is_none(),
+        "a lane with no legal transition is not lawful"
+    );
+    assert!(
+        plan_c4_round(&input(&lanes, &shapes, &no_dense(4), true), 7).is_none(),
+        "a row budget below the smallest captured rung has no plan"
+    );
+}
+
+/// P8 is an eight-row physical budget, not a per-lane promise. A
+/// host-allocated rung's four further rows are allocated by the forecast and
+/// sum to `P`; a device-prefix rung stages the legal ceiling and its captured
+/// program trims inside `P`, so the same graph is eligible without claiming a
+/// per-lane draft.
+#[test]
+fn c4_policy_keeps_the_host_allocation_and_signed_trim_separate() {
+    let curves = repeated_curves(0.5, 7, 4);
+    let lanes = lanes(&curves, 8);
+    let host = [shape(4, 8, 8, false, None)];
+    let plan = plan_c4_round(&input(&lanes, &host, &no_dense(4), true), 128)
+        .expect("the host-allocated P8 rung plans");
+    let lengths = &plan.groups[0].lengths;
+    assert_eq!(lengths.iter().sum::<usize>(), 8, "P8 is eight staged rows");
+    assert!(
+        lengths.iter().all(|&rows| rows >= 1),
+        "one pending row each"
+    );
+
+    let device = [shape(4, 8, 8, true, None)];
+    let plan = plan_c4_round(&input(&lanes, &device, &no_dense(4), true), 128)
+        .expect("the device-prefix P8 rung plans");
+    assert_eq!(
+        plan.groups[0].lengths,
+        [8, 8, 8, 8],
+        "a signed shape stages the legal ceiling; the device trims inside P"
+    );
+}
+
+/// The policy is not a dense comparison. Even an absurdly cheap dense cover
+/// does not displace the chosen full-wave packed rung: the arm exists to make
+/// the C4 shape deterministic, not to re-price every round.
+#[test]
+fn c4_policy_does_not_rank_the_dense_cover() {
+    let curves = repeated_curves(0.5, 7, 4);
+    let lanes = lanes(&curves, 8);
+    let shapes = [shape(4, 8, 8, true, None)];
+    let mut dense = [None; 5];
+    dense[4] = Some(1);
+    let plan = plan_c4_round(&input(&lanes, &shapes, &dense, true), 128)
+        .expect("the C4 plan is not a dense candidate");
+    assert_eq!(plan.groups[0].kind, GroupKind::Packed);
+    assert!(!plan.dense);
 }

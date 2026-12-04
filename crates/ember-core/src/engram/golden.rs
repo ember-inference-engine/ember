@@ -1,7 +1,4 @@
-//! Golden vectors for the reference n-gram hash (checked in).
-//!
-//! Generated from the pure-Python reference port of the checkpoint's
-//! `NgramHashState.forward`. Do not edit by hand.
+//! Reference vectors for the checkpoint n-gram hash.
 
 pub const TOKEN_MAP: [u32; 64] = [
     11, 48, 32, 16, 0, 37, 21, 5, 42, 26, 10, 47, 31, 15, 52, 36, 20, 4, 41, 25, 9, 46, 30, 14, 51,
@@ -23,8 +20,8 @@ pub const PRIMES_14: [u64; 24] = [
     347, 349, 353, 359, 367,
 ];
 
-/// Signed look-back multipliers (one per shift; layer 1 and layer 14
-/// differ, as the reference's per-layer RNG makes them).
+/// Arbitrary odd look-back multipliers for the synthetic test geometry (one
+/// per shift; layer 1 and layer 14 differ). A real package signs its own.
 pub const MULTIPLIERS_1: [u64; 4] = [
     844424930131969,
     320255973501901,

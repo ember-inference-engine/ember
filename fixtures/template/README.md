@@ -8,7 +8,6 @@ never invokes Python at request time.
 | file | sha256 |
 |---|---|
 | `python-float-goldens.tsv.gz` | `cdd0f4c9866865e4709f183ad4f742cc1d2581a9c6f97c254e44ec6758058226` |
-| `generate.py` | `44f434dce365a1ee730f3e459fcf2ca6bf55d0bbfafa5c92ffa5490bf048b0c1` |
 
 Each line is `tag<TAB>f64-bits<TAB>CPython-repr`:
 
@@ -26,7 +25,7 @@ observed/expected differences.
 Regenerate (development only, with CPython 3.x):
 
 ```sh
-python3 fixtures/float-goldens/generate.py
+python3 fixtures/template/generate.py
 ```
 
 The gzip header has a zero mtime, so the checked-in hash is reproducible from

@@ -12,8 +12,8 @@
 
 use crate::manifest::{Manifest, Section};
 use crate::{Error, Result};
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use aes_gcm::aead::AeadInPlace;
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce, Tag};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::Digest;
 
@@ -51,6 +51,25 @@ pub fn signature_message(manifest: &Manifest<'_>, section: &Section<'_>) -> Vec<
     m
 }
 
+pub(crate) fn parse_verifying_key(publisher_public_key: &[u8; 32]) -> Result<VerifyingKey> {
+    VerifyingKey::from_bytes(publisher_public_key)
+        .map_err(|e| Error::Crypto(format!("bad publisher key: {e}")))
+}
+
+fn verify_section_with_key(
+    manifest: &Manifest<'_>,
+    section: &Section<'_>,
+    vk: &std::result::Result<VerifyingKey, String>,
+) -> Result<()> {
+    let sig = section
+        .signature
+        .ok_or_else(|| Error::Crypto(format!("section {} carries no signature", section.id)))?;
+    let vk = vk.as_ref().map_err(|e| Error::Crypto(e.clone()))?;
+    let msg = signature_message(manifest, section);
+    vk.verify(&msg, &Signature::from_bytes(&sig))
+        .map_err(|e| Error::Crypto(format!("group {} signature invalid: {e}", section.id)))
+}
+
 pub fn verify_section(
     manifest: &Manifest<'_>,
     section: &Section<'_>,
@@ -59,21 +78,55 @@ pub fn verify_section(
     let sig = section
         .signature
         .ok_or_else(|| Error::Crypto(format!("section {} carries no signature", section.id)))?;
-    let vk = VerifyingKey::from_bytes(publisher_public_key)
-        .map_err(|e| Error::Crypto(format!("bad publisher key: {e}")))?;
+    let vk = parse_verifying_key(publisher_public_key)?;
     let msg = signature_message(manifest, section);
     vk.verify(&msg, &Signature::from_bytes(&sig))
         .map_err(|e| Error::Crypto(format!("group {} signature invalid: {e}", section.id)))
 }
 
+/// Minimum total signed payload bytes before `verify_all` / multi-group
+/// verifiers spawn scoped worker threads (below this, thread spawn outweighs
+/// Ed25519 verification time).
+pub(crate) const PARALLEL_VERIFY_MIN_BYTES: usize = 64 * 1024;
+
 /// Verify all four groups. Returns the ids that verified.
 pub fn verify_all(manifest: &Manifest<'_>, publisher_public_key: &[u8; 32]) -> Result<Vec<u64>> {
-    let mut ok = Vec::new();
-    for s in &manifest.sections {
-        verify_section(manifest, s, publisher_public_key)?;
-        ok.push(s.id);
+    let vk = VerifyingKey::from_bytes(publisher_public_key)
+        .map_err(|e| format!("bad publisher key: {e}"));
+    let total_bytes: usize = manifest.sections.iter().map(|s| s.payload.len()).sum();
+    if manifest.sections.len() <= 1 || total_bytes < PARALLEL_VERIFY_MIN_BYTES {
+        let mut ok = Vec::with_capacity(manifest.sections.len());
+        for s in &manifest.sections {
+            verify_section_with_key(manifest, s, &vk)?;
+            ok.push(s.id);
+        }
+        return Ok(ok);
     }
-    Ok(ok)
+    let results: Vec<Result<u64>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = manifest
+            .sections
+            .iter()
+            .skip(1)
+            .map(|s| {
+                let vk = &vk;
+                scope.spawn(move || verify_section_with_key(manifest, s, vk).map(|()| s.id))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(manifest.sections.len());
+        out.push(
+            verify_section_with_key(manifest, &manifest.sections[0], &vk)
+                .map(|()| manifest.sections[0].id),
+        );
+        for handle in handles {
+            out.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::Crypto("signature verifier panicked".into()))),
+            );
+        }
+        out
+    });
+    results.into_iter().collect()
 }
 
 /// `frame("flare-package-signature-v6") || frame(6u32) || frame(package_id)
@@ -124,6 +177,32 @@ pub fn signature_message_v5(
     m
 }
 
+/// Verify one payload-format-2 body using an already-parsed [`VerifyingKey`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_signature_v5_with_key(
+    package_id: &[u8; 32],
+    signer: &[u8; 32],
+    kind: u32,
+    first: u32,
+    second: u32,
+    body: &[u8],
+    signature: &[u8],
+    vk: &VerifyingKey,
+) -> Result<()> {
+    if signature.len() != 64 {
+        return Err(Error::Crypto(format!(
+            "payload-format-2 signature for kind {kind} ({first}/{second}) has the wrong \
+             length: {} B, expected 64",
+            signature.len()
+        )));
+    }
+    let mut sig = [0u8; 64];
+    sig.copy_from_slice(signature);
+    let msg = signature_message_v5(package_id, signer, kind, first, second, body);
+    vk.verify(&msg, &Signature::from_bytes(&sig))
+        .map_err(|e| Error::Crypto(format!("payload-format-2 signature invalid: {e}")))
+}
+
 /// Verify one payload-format-2 body against the publisher's Ed25519 key.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_signature_v5(
@@ -143,13 +222,27 @@ pub fn verify_signature_v5(
             signature.len()
         )));
     }
-    let mut sig = [0u8; 64];
-    sig.copy_from_slice(signature);
-    let vk = VerifyingKey::from_bytes(publisher_public_key)
-        .map_err(|e| Error::Crypto(format!("bad publisher key: {e}")))?;
-    let msg = signature_message_v5(package_id, signer, kind, first, second, body);
-    vk.verify(&msg, &Signature::from_bytes(&sig))
-        .map_err(|e| Error::Crypto(format!("payload-format-2 signature invalid: {e}")))
+    let vk = parse_verifying_key(publisher_public_key)?;
+    verify_signature_v5_with_key(
+        package_id, signer, kind, first, second, body, signature, &vk,
+    )
+}
+
+/// Verify one format-6 group using an already-parsed [`VerifyingKey`].
+pub(crate) fn verify_group_v6_with_key(
+    package_id: &[u8; 32],
+    signer: &[u8; 32],
+    group: &crate::format6::Group<'_>,
+    vk: &VerifyingKey,
+) -> Result<()> {
+    let msg = signature_message_v6(package_id, signer, group.kind, group.body);
+    vk.verify(&msg, &Signature::from_bytes(&group.signature))
+        .map_err(|e| {
+            Error::Crypto(format!(
+                "format-6 signature invalid (kind {}): {e}",
+                group.kind
+            ))
+        })
 }
 
 /// Verify one format-6 group against the publisher's Ed25519 key.
@@ -159,16 +252,8 @@ pub fn verify_group_v6(
     group: &crate::format6::Group<'_>,
     publisher_public_key: &[u8; 32],
 ) -> Result<()> {
-    let vk = VerifyingKey::from_bytes(publisher_public_key)
-        .map_err(|e| Error::Crypto(format!("bad publisher key: {e}")))?;
-    let msg = signature_message_v6(package_id, signer, group.kind, group.body);
-    vk.verify(&msg, &Signature::from_bytes(&group.signature))
-        .map_err(|e| {
-            Error::Crypto(format!(
-                "format-6 signature invalid (kind {}): {e}",
-                group.kind
-            ))
-        })
+    let vk = parse_verifying_key(publisher_public_key)?;
+    verify_group_v6_with_key(package_id, signer, group, &vk)
 }
 
 /// HKDF-SHA256(ikm = publisher public key, salt = package id, info = transcript).
@@ -192,21 +277,50 @@ pub fn derive_resource_key(
     key
 }
 
+const CHUNK_AAD_LEN: usize = (8 + CHUNK_DOMAIN.len()) + (8 + 32) + 3 * (8 + 8);
+
+fn chunk_aad_array(
+    package_id: &[u8; 32],
+    exec_id: u64,
+    plain_len: u64,
+    idx: u64,
+) -> [u8; CHUNK_AAD_LEN] {
+    let mut out = [0u8; CHUNK_AAD_LEN];
+    let mut pos = 0usize;
+    let mut write_frame = |bytes: &[u8]| {
+        out[pos..pos + 8].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        pos += 8;
+        out[pos..pos + bytes.len()].copy_from_slice(bytes);
+        pos += bytes.len();
+    };
+    write_frame(CHUNK_DOMAIN);
+    write_frame(package_id);
+    write_frame(&exec_id.to_le_bytes());
+    write_frame(&plain_len.to_le_bytes());
+    write_frame(&idx.to_le_bytes());
+    debug_assert_eq!(pos, CHUNK_AAD_LEN);
+    out
+}
+
 /// Chunk AAD. Note `plain_len` is the **whole resource** length, not the chunk's.
 pub fn chunk_aad(package_id: &[u8; 32], exec_id: u64, plain_len: u64, idx: u64) -> Vec<u8> {
-    let mut a = Vec::new();
-    frame(&mut a, CHUNK_DOMAIN);
-    frame(&mut a, package_id);
-    frame(&mut a, &exec_id.to_le_bytes());
-    frame(&mut a, &plain_len.to_le_bytes());
-    frame(&mut a, &idx.to_le_bytes());
-    a
+    chunk_aad_array(package_id, exec_id, plain_len, idx).to_vec()
 }
 
 fn chunk_nonce(idx: u64) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[8..].copy_from_slice(&(idx as u32).to_be_bytes());
     n
+}
+
+fn crypto_parallel_workers(nchunks: usize) -> usize {
+    if nchunks < 2 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(nchunks)
+        .min(16)
 }
 
 /// Decrypt one resource: `ct` is the stored bytes (`size`), plaintext length is
@@ -225,7 +339,9 @@ pub fn decrypt_resource(
     } else {
         plain_len.div_ceil(CHUNK)
     };
-    let mut out = Vec::with_capacity(plain_len as usize);
+    // Validate ciphertext bounds up front in chunk order so a truncated buffer
+    // fails closed with the exact first truncated chunk index before spawning
+    // any worker threads.
     for i in 0..nchunks {
         let ln = (plain_len - i * CHUNK).min(CHUNK);
         let start = (i * (CHUNK + TAG)) as usize;
@@ -236,20 +352,155 @@ pub fn decrypt_resource(
                 ct.len()
             )));
         }
-        let aad = chunk_aad(package_id, exec_id, plain_len, i);
+    }
+    let mut out = vec![0u8; plain_len as usize];
+    if nchunks == 0 {
+        return Ok(out);
+    }
+    let chunk_size = CHUNK as usize;
+    let ct_stride = (CHUNK + TAG) as usize;
+    let decrypt_chunk = |i: u64, dst: &mut [u8]| -> Result<()> {
+        let start = (i as usize) * ct_stride;
+        let ln = dst.len();
+        dst.copy_from_slice(&ct[start..start + ln]);
+        let tag = Tag::from_slice(&ct[start + ln..start + ln + TAG as usize]);
+        let aad = chunk_aad_array(package_id, exec_id, plain_len, i);
         let nonce = Nonce::from(chunk_nonce(i));
-        let pt = cipher
-            .decrypt(
-                &nonce,
-                aes_gcm::aead::Payload {
-                    msg: &ct[start..end],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| Error::Crypto(format!("InvalidTag on chunk {i} of resource {exec_id}")))?;
-        out.extend_from_slice(&pt);
+        cipher
+            .decrypt_in_place_detached(&nonce, &aad, dst, tag)
+            .map_err(|_| Error::Crypto(format!("InvalidTag on chunk {i} of resource {exec_id}")))
+    };
+
+    let workers = crypto_parallel_workers(nchunks as usize);
+    if workers <= 1 {
+        for (idx, dst) in out.chunks_mut(chunk_size).enumerate() {
+            decrypt_chunk(idx as u64, dst)?;
+        }
+        return Ok(out);
+    }
+
+    let chunks_per_worker = (nchunks as usize).div_ceil(workers);
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut rest = out.as_mut_slice();
+        let mut first_chunk = 0usize;
+        while !rest.is_empty() {
+            let take_chunks = chunks_per_worker.min((nchunks as usize) - first_chunk);
+            let split_bytes = (take_chunks * chunk_size).min(rest.len());
+            let (slice, tail) = rest.split_at_mut(split_bytes);
+            rest = tail;
+            let start_idx = first_chunk;
+            first_chunk += take_chunks;
+            let decrypt_ref = &decrypt_chunk;
+            handles.push(scope.spawn(move || -> Result<()> {
+                for (local, dst) in slice.chunks_mut(chunk_size).enumerate() {
+                    decrypt_ref((start_idx + local) as u64, dst)?;
+                }
+                Ok(())
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("crypto decrypt worker panicked"))
+            .collect()
+    });
+    for res in results {
+        res?;
     }
     Ok(out)
+}
+
+/// Exact ciphertext byte length produced by [`encrypt_resource`] /
+/// [`encrypt_resource_into`] for a `plain_len`-byte plaintext.
+#[inline]
+pub fn encrypted_resource_len(plain_len: usize) -> usize {
+    let nchunks = (plain_len as u64).div_ceil(CHUNK);
+    plain_len + nchunks as usize * TAG as usize
+}
+
+/// Encrypt one resource directly into caller-provided `out` (whose length must
+/// equal [`encrypted_resource_len(pt.len())`]). When `parallel` is false, chunks
+/// are encrypted serially on the calling thread (for callers that already fan
+/// out across resources).
+pub fn encrypt_resource_into(
+    pt: &[u8],
+    key: &[u8; 32],
+    package_id: &[u8; 32],
+    exec_id: u64,
+    out: &mut [u8],
+    parallel: bool,
+) -> Result<()> {
+    let want = encrypted_resource_len(pt.len());
+    if out.len() != want {
+        return Err(Error::Crypto(format!(
+            "encrypt_resource_into output len {} != expected {want}",
+            out.len()
+        )));
+    }
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|e| Error::Crypto(format!("bad key: {e}")))?;
+    let plain_len = pt.len() as u64;
+    let nchunks = plain_len.div_ceil(CHUNK);
+    if nchunks == 0 {
+        return Ok(());
+    }
+    let chunk_size = CHUNK as usize;
+    let ct_stride = (CHUNK + TAG) as usize;
+    let encrypt_chunk = |i: u64, dst: &mut [u8]| -> Result<()> {
+        let start = (i as usize) * chunk_size;
+        let ln = dst.len() - TAG as usize;
+        let (body, tag_dst) = dst.split_at_mut(ln);
+        body.copy_from_slice(&pt[start..start + ln]);
+        let aad = chunk_aad_array(package_id, exec_id, plain_len, i);
+        let nonce = Nonce::from(chunk_nonce(i));
+        let tag = cipher
+            .encrypt_in_place_detached(&nonce, &aad, body)
+            .map_err(|e| Error::Crypto(format!("encrypt failed: {e:?}")))?;
+        tag_dst.copy_from_slice(tag.as_slice());
+        Ok(())
+    };
+
+    let workers = if parallel {
+        crypto_parallel_workers(nchunks as usize)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for (idx, dst) in out.chunks_mut(ct_stride).enumerate() {
+            encrypt_chunk(idx as u64, dst)?;
+        }
+        return Ok(());
+    }
+
+    let chunks_per_worker = (nchunks as usize).div_ceil(workers);
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut rest = out;
+        let mut first_chunk = 0usize;
+        while !rest.is_empty() {
+            let take_chunks = chunks_per_worker.min((nchunks as usize) - first_chunk);
+            let split_bytes = (take_chunks * ct_stride).min(rest.len());
+            let (slice, tail) = rest.split_at_mut(split_bytes);
+            rest = tail;
+            let start_idx = first_chunk;
+            first_chunk += take_chunks;
+            let encrypt_ref = &encrypt_chunk;
+            handles.push(scope.spawn(move || -> Result<()> {
+                for (local, dst) in slice.chunks_mut(ct_stride).enumerate() {
+                    encrypt_ref((start_idx + local) as u64, dst)?;
+                }
+                Ok(())
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("crypto encrypt worker panicked"))
+            .collect()
+    });
+    for res in results {
+        res?;
+    }
+    Ok(())
 }
 
 /// Encrypt one resource (the inverse; used by the exporter).
@@ -259,27 +510,8 @@ pub fn encrypt_resource(
     package_id: &[u8; 32],
     exec_id: u64,
 ) -> Result<Vec<u8>> {
-    let cipher =
-        Aes256Gcm::new_from_slice(key).map_err(|e| Error::Crypto(format!("bad key: {e}")))?;
-    let plain_len = pt.len() as u64;
-    let nchunks = plain_len.div_ceil(CHUNK);
-    let mut out = Vec::with_capacity(pt.len() + nchunks as usize * TAG as usize);
-    for i in 0..nchunks {
-        let start = (i * CHUNK) as usize;
-        let end = ((i * CHUNK + CHUNK).min(plain_len)) as usize;
-        let aad = chunk_aad(package_id, exec_id, plain_len, i);
-        let nonce = Nonce::from(chunk_nonce(i));
-        let ct = cipher
-            .encrypt(
-                &nonce,
-                aes_gcm::aead::Payload {
-                    msg: &pt[start..end],
-                    aad: &aad,
-                },
-            )
-            .map_err(|e| Error::Crypto(format!("encrypt failed: {e:?}")))?;
-        out.extend_from_slice(&ct);
-    }
+    let mut out = vec![0u8; encrypted_resource_len(pt.len())];
+    encrypt_resource_into(pt, key, package_id, exec_id, &mut out, true)?;
     Ok(out)
 }
 
@@ -287,35 +519,15 @@ pub fn encrypt_resource(
 mod tests {
     use super::*;
 
-    fn publisher_key() -> [u8; 32] {
-        let v: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../fixtures/packages/publisher.json"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        let entry = v.as_array().map(|a| a[0].clone()).unwrap_or(v);
-        let key = entry["public_key"].as_array().unwrap();
-        let mut out = [0u8; 32];
-        for (i, x) in key.iter().enumerate() {
-            out[i] = x.as_u64().unwrap() as u8;
-        }
-        out
-    }
-
     #[test]
     fn hkdf_is_stable() {
         let key = derive_resource_key(
-            &publisher_key(),
+            &[3u8; 32],
             &[7u8; 32],
             "local-development",
             106_581_741_568,
         );
-        // Golden value recorded during the research session; guards against a
-        // silent change in framing or HKDF argument order.
-        assert_eq!(hex::encode(key).len(), 64);
+        assert_eq!(hex::encode(key), "17bc69d6f31739c966dc5507ed440e32ba69fa198ff78b6ec90dd6e3baf276cc");
     }
 
     #[test]
@@ -340,5 +552,118 @@ mod tests {
         // The per-chunk length would break chunk 1+: assert it does.
         let bad = decrypt_resource(&ct, &key, &pid, 42, CHUNK);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn parallel_multi_chunk_roundtrip_and_deterministic_error_chunk() {
+        let key = [0x37u8; 32];
+        let pid = [0x91u8; 32];
+        // Empty and exact-chunk edge cases.
+        let ct_empty = encrypt_resource(b"", &key, &pid, 1).unwrap();
+        assert!(ct_empty.is_empty());
+        assert!(decrypt_resource(&ct_empty, &key, &pid, 1, 0)
+            .unwrap()
+            .is_empty());
+
+        // 5 chunks (4 full 4 MiB chunks + 13-byte tail) exercises multi-worker parallel path.
+        let plain_len = (CHUNK * 4 + 13) as usize;
+        let pt: Vec<u8> = (0..plain_len)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 9)) & 0xff) as u8)
+            .collect();
+        let ct = encrypt_resource(&pt, &key, &pid, 99).unwrap();
+        assert_eq!(ct.len(), plain_len + 5 * TAG as usize);
+        let back = decrypt_resource(&ct, &key, &pid, 99, plain_len as u64).unwrap();
+        assert_eq!(back, pt);
+
+        // Corrupting chunk 3 must report chunk 3 deterministically.
+        let mut flipped = ct.clone();
+        flipped[(3 * (CHUNK + TAG) + 17) as usize] ^= 0x80;
+        let err = decrypt_resource(&flipped, &key, &pid, 99, plain_len as u64)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("chunk 3"), "unexpected error: {err}");
+
+        // Truncating inside chunk 2 must report chunk 2 before any parallel work.
+        let truncated = &ct[..(2 * (CHUNK + TAG) + 100) as usize];
+        let err = decrypt_resource(truncated, &key, &pid, 99, plain_len as u64)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("truncated at chunk 2"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn parallel_verify_all_preserves_deterministic_first_error_order() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+        let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        // 4 x 24 KiB = 96 KiB > PARALLEL_VERIFY_MIN_BYTES exercises parallel path.
+        let payloads: Vec<Vec<u8>> = (0..4usize)
+            .map(|i| vec![(i as u8).wrapping_mul(37).wrapping_add(1); 24 * 1024])
+            .collect();
+        let hash_a = [0x11u8; 32];
+        let hash_b = [0x22u8; 32];
+        let mut sections = Vec::with_capacity(4);
+        for (i, payload) in payloads.iter().enumerate() {
+            let tmp_manifest = Manifest {
+                raw: &[],
+                version: 4,
+                hash_a,
+                hash_b,
+                sections: Vec::new(),
+            };
+            let sec = Section {
+                id: (i + 1) as u64,
+                rank: None,
+                payload,
+                signature: None,
+            };
+            let sig = sk.sign(&signature_message(&tmp_manifest, &sec)).to_bytes();
+            sections.push(Section {
+                id: (i + 1) as u64,
+                rank: None,
+                payload,
+                signature: Some(sig),
+            });
+        }
+        let manifest = Manifest {
+            raw: &[],
+            version: 4,
+            hash_a,
+            hash_b,
+            sections: sections.clone(),
+        };
+        assert_eq!(verify_all(&manifest, &pk).unwrap(), vec![1, 2, 3, 4]);
+
+        // Corrupting both group 2 and group 4 must report group 2 first.
+        let mut two_bad = sections.clone();
+        two_bad[1].signature.as_mut().unwrap()[0] ^= 1;
+        two_bad[3].signature.as_mut().unwrap()[0] ^= 1;
+        let err = verify_all(
+            &Manifest {
+                sections: two_bad,
+                ..manifest
+            },
+            &pk,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("group 2 signature invalid"), "{err}");
+
+        // Missing signature on section 1 takes precedence over invalid key.
+        let mut unsigned_first = sections;
+        unsigned_first[0].signature = None;
+        let err = verify_all(
+            &Manifest {
+                sections: unsigned_first,
+                ..manifest
+            },
+            &[0xFF; 32],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("section 1 carries no signature"), "{err}");
     }
 }

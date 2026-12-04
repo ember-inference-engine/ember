@@ -39,6 +39,11 @@ pub(crate) struct TestControls {
     speculative_off: bool,
     /// `greedy: true`: this request stages the argmax sampler.
     greedy: bool,
+    /// The boot self-test window: this request is internal traffic, so it
+    /// takes the same cache bypass `session_cache: false` takes without the
+    /// client having to opt in (the public gate admits only internal traffic
+    /// while this is set).
+    self_test: bool,
 }
 
 impl TestControls {
@@ -82,7 +87,7 @@ impl TestControls {
 
     /// Whether this request must leave the resident prefix cache alone.
     pub(crate) fn bypasses_cache(self) -> bool {
-        self.session_cache_bypass
+        self.session_cache_bypass || self.self_test
     }
 
     /// Whether this request must run the dense ladder on an `--mtp` boot.
@@ -103,7 +108,18 @@ impl TestControls {
     /// request asking for either is deferred there (`admit_one_attempt`) and a
     /// multi-choice group refuses it by name instead of dropping the control.
     pub(crate) fn needs_single_path(self) -> bool {
-        self.session_cache_bypass || self.speculative_off
+        self.session_cache_bypass || self.speculative_off || self.self_test
+    }
+
+    /// Mark this request as the boot self-test's internal traffic.
+    pub(crate) fn self_test_window(mut self, active: bool) -> Self {
+        self.self_test = active;
+        self
+    }
+
+    /// Whether this request is the boot self-test's internal traffic.
+    pub(crate) fn is_self_test(self) -> bool {
+        self.self_test
     }
 
     /// Copy the request's `ember_test` object onto the canonical chat body a

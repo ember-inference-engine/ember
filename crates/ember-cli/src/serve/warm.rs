@@ -55,6 +55,7 @@ impl Serving {
     pub(crate) fn admit_parked(
         &mut self,
         record: crate::warm_restart::SessionRecord,
+        staging: Option<&std::cell::RefCell<crate::warm_restart::transfer::ParkTransferStaging>>,
     ) -> Result<Option<u64>> {
         if self.warm_restart.is_none() {
             return Ok(None);
@@ -64,25 +65,21 @@ impl Serving {
         // boot's restorable arm: a speculation-capable boot parks and
         // restores the speculative-staged row, a dense boot the dense one.
         let arm = StateArm::staged(self.mtp);
-        self.admit_session_record(record, arm, &[], None, 0)
+        self.admit_session_record(record, arm, &[], staging)
     }
 
-    /// The one restore body shared by the warm-restart park and the persistent
-    /// checkpoint tier: lease the record's pages, write its planes and row,
-    /// and publish one cache entry for it.
+    /// The one restore body used by the warm-restart park: lease the record's
+    /// pages, write its planes and row, and publish one cache entry for it.
     ///
-    /// `request_ids` is the admission's whole prompt when a request is being
-    /// served (the disk tier), so `alloc_slot_for` checks the row against the
-    /// request's own window; `None` is a boot restore, where the record's
-    /// tokens are the whole request. `arm` is the arm that staged the record's
-    /// row; the disk tier reads it from the file's key.
+    /// The record's tokens are the whole request, so `alloc_slot_for` checks
+    /// the row against its own window. `arm` is the arm that staged the
+    /// record's row.
     pub(crate) fn admit_session_record(
         &mut self,
         record: crate::warm_restart::SessionRecord,
         arm: StateArm,
         lives: &[Live],
-        request_ids: Option<&[u32]>,
-        budget: u32,
+        staging: Option<&std::cell::RefCell<crate::warm_restart::transfer::ParkTransferStaging>>,
     ) -> Result<Option<u64>> {
         if record.page_tokens != self.page_tokens as u32 {
             return Ok(None);
@@ -102,7 +99,7 @@ impl Serving {
         let Some(pool) = self.kv_pool.as_ref().cloned() else {
             return Ok(None);
         };
-        let Some(state_pool) = crate::decode_state::state_pool(&self.s.plan) else {
+        let Some(state_pool) = crate::warm_restart::state_pool(&self.s.plan) else {
             return Ok(None);
         };
         let lease = match pool.lease(pages) {
@@ -130,12 +127,7 @@ impl Serving {
         {
             return Ok(None);
         }
-        let Some(slot) = self.alloc_slot_for(
-            lives,
-            request_ids.unwrap_or(&record.tokens),
-            budget,
-            page_base,
-        ) else {
+        let Some(slot) = self.alloc_slot_for(lives, &record.tokens, 0, page_base) else {
             return Ok(None);
         };
         // `alloc_slot_for` reserves the row for a live request. A restored
@@ -144,21 +136,37 @@ impl Serving {
         // unavailable, and a full restore would otherwise make every later
         // admission answer 503 snapshot_capacity.
         let admitted = (|| -> Result<Option<u64>> {
+            // Overflow tier: `alloc_slot_for` may have granted the row a
+            // demotion just freed while its copy is still queued on
+            // `self.stream` (`demote_for_room`). When `staging` is `Some`,
+            // `write_to` enqueues `copy_htod_async` directly on `self.stream`
+            // (FIFO-ordered after the demotion copy, with one final fence at
+            // the end of `restore_warm_restart`). The unpinned null-stream
+            // fallback still fences `self.stream` before and stream `0` after.
+            if staging.is_none() && self.overflow.is_some() {
+                self.s.cuda.stream_sync(self.stream)?;
+            }
             {
                 let io = CudaParkIo {
                     cuda: self.s.cuda.as_ref(),
+                    readback: &self.s.readback,
                     planes: &self.kv_planes,
                     state_base: state_pool.base,
                     state_bytes: state_pool.bytes,
+                    overflow: self.overflow.as_ref(),
+                    staging,
                 };
                 crate::warm_restart::write_to(&io, &record, &ids, slot)?;
-                self.s.cuda.stream_sync(0)?;
+                if staging.is_none() {
+                    self.s.cuda.stream_sync(0)?;
+                }
             }
             let mut lease = lease;
             let mut released = Vec::new();
+            let mut victims = Vec::new();
             let evictions_before = self.prefix_hook.metrics().evictions;
             let now_ms = self.cache_now_ms();
-            let outcome = insert_prefix_releasing_at(
+            let outcome = insert_prefix_releasing_at_with_victims(
                 &mut self.cached,
                 self.page_tokens,
                 self.prefix_boot
@@ -175,6 +183,7 @@ impl Serving {
                 &mut self.prefix_seq,
                 &mut self.prefix_hook,
                 &mut released,
+                &mut victims,
             );
             let stored = matches!(outcome, StoreOutcome::Stored);
             if stored {
@@ -185,7 +194,9 @@ impl Serving {
                 let alias = self.snapshot_alias(slot);
                 claim_prefix_snapshot(&mut self.cached, slot, alias);
             }
-            self.clear_released_entries(released);
+            self.park_policy_victims(&mut victims);
+            self.clear_released_entries_caused(victims, "capacity");
+            self.clear_released_entries_caused(released, "warm");
             // A capacity victim is both a prefix eviction (the insert counted
             // it) and a session-cache eviction. The normal store path applies
             // the same delta on stored and refused outcomes, because victims
@@ -224,14 +235,14 @@ impl Serving {
             return;
         }
         if !self.prefix_cache || !self.session_cache {
-            serve_err!("[  NOTE  ] Warm restart. needs --session-cache on; booting cold");
+            serve_err!("[  NOTE  ] Warm restart. needs the resident session cache; booting cold");
             return;
         }
         if self.kv_pool.is_none() || self.kv_planes.is_empty() {
             serve_err!("[  NOTE  ] Warm restart. no pooled KV mapping; booting cold");
             return;
         }
-        if crate::decode_state::state_pool(&self.s.plan).is_none() {
+        if crate::warm_restart::state_pool(&self.s.plan).is_none() {
             serve_err!("[  NOTE  ] Warm restart. no mapped state pool; booting cold");
             return;
         }
@@ -248,21 +259,18 @@ impl Serving {
         };
         // Validate every frame before admitting the first one. A corrupt later
         // record must refuse the whole store, not leave an earlier record
-        // resident and servable.
-        let mut validated = 0usize;
-        loop {
-            match reader.next_record() {
-                Ok(Some(_)) => validated += 1,
-                Ok(None) => break,
-                Err(refusal) => {
-                    serve_err!(
-                        "[  NOTE  ] Warm restart. store refused ({}); booting cold",
-                        refusal.code()
-                    );
-                    return;
-                }
+        // resident and servable. Streams through one bounded scratch buffer so
+        // Pass 1 never allocates per-record plane payloads.
+        let validated = match reader.validate_all() {
+            Ok(count) => count,
+            Err(refusal) => {
+                serve_err!(
+                    "[  NOTE  ] Warm restart. store refused ({}); booting cold",
+                    refusal.code()
+                );
+                return;
             }
-        }
+        };
         if validated == 0 {
             serve_out!("[  NOTE  ] Warm restart. store is empty; booting cold");
             return;
@@ -274,42 +282,76 @@ impl Serving {
             );
             return;
         }
+        let park_staging = crate::warm_restart::transfer::ParkTransferStaging::new_for_stream(
+            &self.s.cuda,
+            self.stream,
+            crate::warm_restart::transfer::PARK_STAGING_BYTES,
+        )
+        .ok()
+        .map(std::cell::RefCell::new);
         let mut restored: Vec<(u64, u64)> = Vec::new();
         let mut skipped = 0usize;
-        loop {
-            match reader.next_record() {
-                Ok(Some(record)) => {
-                    // The parked clock is the only exact recency signal: the
-                    // file is the park's resident order, and `cached` is not a
-                    // recency order once an in-place extension has advanced an
-                    // entry's clock without moving it.
-                    let parked = record.last_used;
-                    match self.admit_parked(record) {
-                        // `admit_parked` names the entry it admitted; its
-                        // `seq` is the handle the renumber below uses.
-                        Ok(Some(seq)) => restored.push((parked, seq)),
-                        Ok(None) => skipped += 1,
-                        Err(error) => {
-                            skipped += 1;
-                            serve_err!(
-                                "[  warn  ] Warm restart. could not re-admit record: {error:#}"
-                            );
-                        }
-                    }
-                }
-                Ok(None) => break,
-                Err(refusal) => {
-                    // The validating pass read the same bytes; a failure here
-                    // is an I/O race, not a format refusal. Keep what is
-                    // already resident and stop reading.
-                    serve_err!(
-                        "[  NOTE  ] Warm restart. store became unreadable ({}); {} record(s) restored, the rest boot cold",
-                        refusal.code(),
-                        restored.len()
-                    );
-                    break;
+        if let Err(refusal) = reader.for_each_record_pipelined(|record| {
+            if park_staging
+                .as_ref()
+                .is_some_and(|cell| cell.borrow().is_faulted())
+            {
+                skipped += 1;
+                return;
+            }
+            // The parked clock is the only exact recency signal: the file is
+            // the park's resident order, and `cached` is not a recency order
+            // once an in-place extension has advanced an entry's clock without
+            // moving it.
+            let parked = record.last_used;
+            match self.admit_parked(record, park_staging.as_ref()) {
+                // `admit_parked` names the entry it admitted; its `seq` is the
+                // handle the renumber below uses.
+                Ok(Some(seq)) => restored.push((parked, seq)),
+                Ok(None) => skipped += 1,
+                Err(error) => {
+                    skipped += 1;
+                    serve_err!("[  warn  ] Warm restart. could not re-admit record: {error:#}");
                 }
             }
+        }) {
+            // The validating pass read the same bytes; a failure here is an
+            // I/O race, not a format refusal. Keep what is already resident
+            // and stop reading.
+            serve_err!(
+                "[  NOTE  ] Warm restart. store became unreadable ({}); {} record(s) restored, the rest boot cold",
+                refusal.code(),
+                restored.len()
+            );
+        }
+        if let Some(cell) = park_staging {
+            let mut staging = cell.into_inner();
+            if staging.is_faulted() {
+                serve_err!(
+                    "[  warn  ] Warm restart. restore DMA could not be drained; stopping restore"
+                );
+                staging.destroy_cuda(&self.s.cuda);
+                return;
+            }
+            let mut ops = self.s.cuda.as_ref();
+            if let Err(error) = staging.finish_writes_with(&mut ops) {
+                serve_err!(
+                    "[  warn  ] Warm restart. could not finalize restore transfers: {error:#}"
+                );
+                if staging.is_faulted() {
+                    staging.destroy_cuda(&self.s.cuda);
+                    return;
+                }
+                // The stream drained cleanly, so no DMA is live; discard the
+                // unconfirmed entries and boot cold cleanly.
+                let restored_seqs: std::collections::HashSet<u64> =
+                    restored.iter().map(|&(_, seq)| seq).collect();
+                self.cached
+                    .retain(|entry| !restored_seqs.contains(&entry.seq));
+                skipped += restored.len();
+                restored.clear();
+            }
+            staging.destroy_cuda(&self.s.cuda);
         }
         let admitted = restored.len();
         let survivors = apply_parked_recency(&mut self.cached, self.prefix_seq, restored);
@@ -345,7 +387,7 @@ impl Serving {
         // the record exactly because the driver may still retire it. Fencing
         // here is the unbounded device wait the stop path forbids — the
         // `stream_sync(self.stream)` below would be `cuStreamSynchronize` on
-        // that launch and ends only at the watchdog's `_exit(130)` — and the
+        // that launch and ends only at the stop deadline's `_exit(130)` — and the
         // rows it would capture are not a completed step anyway. Keep the
         // previous store; those sessions boot cold.
         if self.abandoned_launch {
@@ -355,7 +397,7 @@ impl Serving {
             );
             return;
         }
-        let Some(state_pool) = crate::decode_state::state_pool(&self.s.plan) else {
+        let Some(state_pool) = crate::warm_restart::state_pool(&self.s.plan) else {
             serve_err!("[  NOTE  ] Warm restart. no mapped state pool; nothing parked");
             return;
         };
@@ -373,7 +415,7 @@ impl Serving {
             return;
         }
         let widths = self.warm_restart_widths();
-        // The watchdog `_exit`s at `shutdown::BOUND`; the park stops starting
+        // The stop deadline `_exit`s at `shutdown::BOUND`; the park stops starting
         // I/O `PARK_MARGIN` before it. The writer enforces the same cutoff
         // inside a record: it aborts at the next chunk boundary and truncates
         // that record, and the store already tolerates a partial set (the
@@ -400,139 +442,148 @@ impl Serving {
                 return;
             }
         };
+        let park_staging = crate::warm_restart::transfer::ParkTransferStaging::new_for_stream(
+            &self.s.cuda,
+            self.stream,
+            crate::warm_restart::transfer::PARK_STAGING_BYTES,
+        )
+        .ok()
+        .map(std::cell::RefCell::new);
         let io = CudaParkIo {
             cuda: self.s.cuda.as_ref(),
+            readback: &self.s.readback,
             planes: &self.kv_planes,
             state_base: state_pool.base,
             state_bytes: state_pool.bytes,
+            overflow: self.overflow.as_ref(),
+            staging: park_staging.as_ref(),
         };
-        let mut parked = 0usize;
-        let mut skipped = 0usize;
-        for entry in &self.cached {
-            if crate::warm_restart::park_expired(cutoff) {
+        let page_tokens = self.page_tokens as u32;
+        let expected_arm = StateArm::staged(self.mtp);
+        let outcome =
+            crate::warm_restart::park_pipelined(&mut writer, cutoff, self.cached.iter(), |entry| {
+                if park_staging
+                    .as_ref()
+                    .is_some_and(|cell| cell.borrow().is_faulted())
+                {
+                    return None;
+                }
+                if entry.in_use
+                    || entry.poisoned
+                    || entry.shared_readers > 0
+                    || entry.row_reuse_inflight
+                {
+                    return None;
+                }
+                // The park is only worth its bytes for a checkpoint this boot
+                // could restore, and a speculation-capable boot restores only a
+                // row the speculative arm staged (`prefix_eligible`). A
+                // dense-staged entry would come back as a checkpoint the same
+                // boot must refuse, so it is left out rather than parked and
+                // then discarded (`admit_parked` stamps the arm this boot
+                // parks).
+                if entry.arm != expected_arm {
+                    return None;
+                }
+                let page_ids = if entry.pages.is_empty() {
+                    let mut ids = Vec::with_capacity(entry.stored_pages);
+                    for offset in 0..entry.stored_pages {
+                        let Some(page) = entry.page_base.checked_add(offset as i64) else {
+                            ids.clear();
+                            break;
+                        };
+                        match u32::try_from(page) {
+                            Ok(page) => ids.push(page),
+                            Err(_) => {
+                                ids.clear();
+                                break;
+                            }
+                        }
+                    }
+                    ids
+                } else {
+                    entry
+                        .pages
+                        .iter()
+                        .filter_map(|page| u32::try_from(*page).ok())
+                        .collect()
+                };
+                if page_ids.len() != entry.stored_pages {
+                    return None;
+                }
+                let images: Vec<crate::warm_restart::ImageRecord> = entry
+                    .key
+                    .prefix
+                    .images
+                    .iter()
+                    .map(|image| crate::warm_restart::ImageRecord {
+                        start: image.start as u64,
+                        len: image.len as u64,
+                        patches: image.image.patches,
+                        digest: image.image.digest,
+                    })
+                    .collect();
+                let spec = crate::warm_restart::SessionSpec {
+                    tokens: entry.key.prefix.tokens.clone(),
+                    page_tokens,
+                    render_style: entry.key.prefix.render.style,
+                    thinking: entry.key.prefix.render.thinking,
+                    images,
+                    page_count: u32::try_from(entry.page_count).unwrap_or(u32::MAX),
+                    last_used: entry.last_used,
+                    domain_digest: entry.key.domain_digest(),
+                    page_ids,
+                };
+                match crate::warm_restart::capture(&io, &spec, &widths, entry.slot) {
+                    Ok(record) => Some(record),
+                    Err(error) => {
+                        serve_err!(
+                            "[  warn  ] Warm restart. could not park slot {}: {error:#}",
+                            entry.slot
+                        );
+                        None
+                    }
+                }
+            });
+        if let Some(cell) = park_staging {
+            cell.into_inner().destroy_cuda(&self.s.cuda);
+        }
+        let parked = outcome.parked;
+        let skipped = outcome.skipped;
+        match outcome.stop {
+            crate::warm_restart::ParkStopReason::Completed => {}
+            crate::warm_restart::ParkStopReason::CutoffBeforeCapture => {
                 serve_out!(
                     "[  NOTE  ] Warm restart. SIGINT stop bound reached after {parked} \
                      session(s); the store holds what was written"
                 );
-                break;
             }
-            if entry.in_use
-                || entry.poisoned
-                || entry.shared_readers > 0
-                || entry.row_reuse_inflight
-            {
-                skipped += 1;
-                continue;
+            crate::warm_restart::ParkStopReason::StoreFull => {
+                serve_out!(
+                    "[  NOTE  ] Warm restart. store bound {} B reached after {parked} \
+                     session(s)",
+                    config.limit_bytes
+                );
             }
-            // The park is only worth its bytes for a checkpoint this boot could
-            // restore, and a speculation-capable boot restores only a row the
-            // speculative arm staged (`prefix_eligible`). A dense-staged entry
-            // would come back as a checkpoint the same boot must refuse, so it
-            // is left out rather than parked and then discarded
-            // .
-            if entry.arm != StateArm::staged(self.mtp) {
-                skipped += 1;
-                continue;
+            crate::warm_restart::ParkStopReason::RecordTooLarge => {
+                // The writer refused the frame before writing it. Keep the
+                // records already on disk rather than publishing a record
+                // the next boot would refuse as corrupt.
+                serve_out!(
+                    "[  NOTE  ] Warm restart. a session's record is past the 2 GiB \
+                     frame bound; stopping after {parked} session(s)"
+                );
             }
-            let page_ids = if entry.pages.is_empty() {
-                let mut ids = Vec::with_capacity(entry.stored_pages);
-                for offset in 0..entry.stored_pages {
-                    let Some(page) = entry.page_base.checked_add(offset as i64) else {
-                        ids.clear();
-                        break;
-                    };
-                    match u32::try_from(page) {
-                        Ok(page) => ids.push(page),
-                        Err(_) => {
-                            ids.clear();
-                            break;
-                        }
-                    }
-                }
-                ids
-            } else {
-                entry
-                    .pages
-                    .iter()
-                    .filter_map(|page| u32::try_from(*page).ok())
-                    .collect()
-            };
-            if page_ids.len() != entry.stored_pages {
-                skipped += 1;
-                continue;
+            crate::warm_restart::ParkStopReason::DeadlineReached => {
+                // The writer aborted the record in flight at the cutoff and
+                // truncated its bytes; the records before it are complete,
+                // so publish them and leave the rest of the sessions cold.
+                serve_out!(
+                    "[  NOTE  ] Warm restart. SIGINT stop bound reached while writing a \
+                     record; publishing the {parked} session(s) already written"
+                );
             }
-            let images: Vec<crate::warm_restart::ImageRecord> = entry
-                .key
-                .prefix
-                .images
-                .iter()
-                .map(|image| crate::warm_restart::ImageRecord {
-                    start: image.start as u64,
-                    len: image.len as u64,
-                    patches: image.image.patches,
-                    digest: image.image.digest,
-                })
-                .collect();
-            let spec = crate::warm_restart::SessionSpec {
-                tokens: entry.key.prefix.tokens.clone(),
-                page_tokens: self.page_tokens as u32,
-                render_style: entry.key.prefix.render.style,
-                thinking: entry.key.prefix.render.thinking,
-                images,
-                page_count: u32::try_from(entry.page_count).unwrap_or(u32::MAX),
-                last_used: entry.last_used,
-                domain_digest: entry.key.domain_digest(),
-                page_ids,
-            };
-            let record = match crate::warm_restart::capture(&io, &spec, &widths, entry.slot) {
-                Ok(record) => record,
-                Err(error) => {
-                    skipped += 1;
-                    serve_err!(
-                        "[  warn  ] Warm restart. could not park slot {}: {error:#}",
-                        entry.slot
-                    );
-                    continue;
-                }
-            };
-            if let Err(error) = writer.write(&record) {
-                if error
-                    .downcast_ref::<crate::warm_restart::StoreFull>()
-                    .is_some()
-                {
-                    serve_out!(
-                        "[  NOTE  ] Warm restart. store bound {} B reached after {parked} \
-                         session(s)",
-                        config.limit_bytes
-                    );
-                    break;
-                }
-                if error
-                    .downcast_ref::<crate::warm_restart::RecordTooLarge>()
-                    .is_some()
-                {
-                    // The writer refused the frame before writing it. Keep the
-                    // records already on disk rather than publishing a record
-                    // the next boot would refuse as corrupt.
-                    serve_out!(
-                        "[  NOTE  ] Warm restart. a session's record is past the 2 GiB \
-                         frame bound; stopping after {parked} session(s)"
-                    );
-                    break;
-                }
-                if error
-                    .downcast_ref::<crate::warm_restart::DeadlineReached>()
-                    .is_some()
-                {
-                    // The writer aborted the record in flight at the cutoff and
-                    // truncated its bytes; the records before it are complete,
-                    // so publish them and leave the rest of the sessions cold.
-                    serve_out!(
-                        "[  NOTE  ] Warm restart. SIGINT stop bound reached while writing a \
-                         record; publishing the {parked} session(s) already written"
-                    );
-                    break;
-                }
+            crate::warm_restart::ParkStopReason::WriteFailed(error) => {
                 serve_err!(
                     "[  warn  ] Warm restart. write failed: {error:#}; leaving the previous store"
                 );
@@ -541,7 +592,6 @@ impl Serving {
                 // previous valid one.
                 return;
             }
-            parked += 1;
         }
         match writer.finish() {
             Ok(report) => serve_out!(

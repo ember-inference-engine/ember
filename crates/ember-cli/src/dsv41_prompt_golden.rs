@@ -1,14 +1,5 @@
 //! Prompt conformance for DeepSeek V4.1 Flash against the official runtime.
 //!
-//! The fixture in `fixtures/deepseek/prompt-golden/` is the output of
-//! `NVIDIA/hyperflare-inference` at `18b16e17` (`helios/src/frontend/
-//! deepseek.rs` plus the server lowering), run on CPU with the checkpoint's
-//! V4.1 tokenizer. Every expected token id and every expected error text in
-//! `expected.json` was produced by that code; the harness that produced them
-//! is committed as `fixtures/deepseek/prompt-golden/`. Stable `972e28e4` is
-//! byte-identical for the frontend, role-normalisation, stop and request
-//! files, so the rows apply to both commits (only `model/contract.rs` differs,
-//! in contract validation).
 //!
 //! `client-controls.json` declares the one place where Ember deliberately
 //! follows the model vendor's Chat Completions contract instead of that
@@ -231,11 +222,8 @@ fn push_special(text: &mut String, ranges: &mut Vec<std::ops::Range<usize>>, spe
     ranges.push(start..text.len());
 }
 
-///  identity: the suffix-reuse cache must return the ids and replay
-/// boundary of a full `encode_prompt_split` for every golden render,
-/// including a realistic next turn and pseudo-random cuts through it.
 ///
-/// The next-turn row proves the shape the deployment actually sends: the previous
+/// The next-turn row proves the shape the fleet actually sends: the previous
 /// render is a byte prefix of the next turn's, so only the appended answer and
 /// user turn are encoded. The random rows prove the invariant beyond that
 /// shape: a cut is taken only at a prompt cut (a segment edge or a

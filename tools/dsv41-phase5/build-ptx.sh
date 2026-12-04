@@ -7,12 +7,8 @@
 #   tools/dsv41-phase5/build-ptx.sh
 #   OUT=/tmp/x.ptx tools/dsv41-phase5/build-ptx.sh
 #
-# `decode_batch.cu` includes the vendored phase-4 translation unit under
-# `tools/dsv41-kernels/`, which carries the phase-2 batch-1 GEMV, the phase-3
-# batched GEMV and the phase-4 act-quant kernel unchanged. That is the same
-# source tree the phase-4 `prefill_batch.ptx` was generated from; nvcc 13.4 and
-# -arch=sm_120 are the cell's toolchain and the device the kernels are measured
-# on.
+# decode_batch.cu includes act-quant and GEMV alongside attention split
+# and combine. Regenerate with nvcc 13.4 for sm_120.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")/../.." && pwd)

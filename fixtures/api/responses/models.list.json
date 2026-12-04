@@ -9,6 +9,7 @@
       "root": "org/checkpoint",
       "parent": null,
       "max_model_len": 131072,
+      "context_window": 131072,
       "permission": [
         {
           "id": "modelperm-1700000000-0",

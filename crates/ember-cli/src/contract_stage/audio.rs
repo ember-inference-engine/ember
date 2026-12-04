@@ -168,7 +168,12 @@ pub fn validate_audio_request(
         }
     }
     let mut prefills = 0usize;
-    for prefill in pkg.model.graphs.iter().filter(|g| g.kind == kind::PREFILL) {
+    for prefill in pkg
+        .model
+        .graphs
+        .iter()
+        .filter(|g| is_ladder_prefill(&pkg.model.graphs, g))
+    {
         prefills += 1;
         for (name, indexing) in [
             ("audio_token_indices", 4),
@@ -232,4 +237,3 @@ pub fn validate_audio_request(
     }
     Ok(())
 }
-

@@ -10,13 +10,14 @@
 use crate::logprobs_serve::{
     ensure_finite, published_entries, ChatLogprobRequest, LogprobHttpError,
 };
-use crate::session::{read_bytes, record_frame, record_layout};
+use crate::session::{read_bytes, record_frame};
 use crate::Session;
 use anyhow::Result;
 use ember_core::logprobs::{
-    decode_frame_bounded, flag_bytes, frame_slice, LogprobGeometry, TokenLogprob,
-    MAX_LOGPROB_TOKEN_IDS,
+    decode_frame_bounded, frame_slice, LogprobGeometry, TokenLogprob, MAX_LOGPROB_TOKEN_IDS,
 };
+use std::cell::RefCell;
+use std::sync::{Mutex, OnceLock};
 
 /// One submission row's request. `lane` identifies the owner in the caller's
 /// batch array; `slot` is the actual record/logprob row staged for this launch.
@@ -44,6 +45,7 @@ pub(crate) struct RequestedLane<'a> {
 /// The pure bytes staged before a sampling launch. All vectors cover the whole
 /// declared package geometry; unused rows are zero rather than inherited from a
 /// previous request.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LogprobStaging {
     pub flags: Vec<i32>,
@@ -51,22 +53,107 @@ pub(crate) struct LogprobStaging {
     pub ids: Option<Vec<i32>>,
 }
 
+/// Summary returned by [`validate_lanes`] with zero heap allocations.
+struct ValidatedLanes {
+    any_requested: bool,
+    any_selection_ids: bool,
+    /// When `geometry.lanes <= 64` and no two requesting entries share a slot,
+    /// bit `s` is set iff slot `s` has `request.is_some()`.
+    req_mask: u64,
+    /// When `geometry.lanes <= 64` and no two requesting entries share a slot,
+    /// bit `s` is set iff slot `s` has non-empty `logprob_token_ids`.
+    sel_mask: u64,
+    /// True when `geometry.lanes <= 64` and every requesting entry has a
+    /// distinct slot, allowing O(active_slots) shadow hit checks without
+    /// materializing scratch vectors.
+    fast_mask_valid: bool,
+}
+
+/// Validate all requested lane slots and explicit token-id selections in the
+/// exact error precedence order of [`staging_bytes`], returning
+/// [`ValidatedLanes`] with zero heap allocations.
+fn validate_lanes(
+    geometry: &LogprobGeometry,
+    lanes: &[RequestedLane<'_>],
+) -> Result<ValidatedLanes> {
+    let mut any_requested = false;
+    let mut fast_mask_valid = geometry.lanes <= 64;
+    let mut req_mask = 0u64;
+    for lane in lanes {
+        if lane.request.is_some() {
+            any_requested = true;
+            if lane.slot >= geometry.lanes {
+                return Err(ember_core::Error::Execution(format!(
+                    "logprob flag slot {} is outside a {}-lane table",
+                    lane.slot, geometry.lanes
+                ))
+                .into());
+            }
+            if fast_mask_valid {
+                let bit = 1u64 << lane.slot;
+                if (req_mask & bit) != 0 {
+                    fast_mask_valid = false;
+                } else {
+                    req_mask |= bit;
+                }
+            }
+        }
+    }
+    if !any_requested || !geometry.selection_ids {
+        return Ok(ValidatedLanes {
+            any_requested,
+            any_selection_ids: false,
+            req_mask,
+            sel_mask: 0,
+            fast_mask_valid,
+        });
+    }
+    let mut any_selection_ids = false;
+    let mut sel_mask = 0u64;
+    for lane in lanes {
+        let Some(request) = lane.request else {
+            continue;
+        };
+        if request.logprob_token_ids.len() > MAX_LOGPROB_TOKEN_IDS {
+            anyhow::bail!("logprob selection exceeds the package's declared width");
+        }
+        if !request.logprob_token_ids.is_empty() {
+            any_selection_ids = true;
+            if fast_mask_valid {
+                sel_mask |= 1u64 << lane.slot;
+            }
+            for &id in &request.logprob_token_ids {
+                let _ = i32::try_from(id)
+                    .map_err(|_| anyhow::anyhow!("logprob token id {id} does not fit int32"))?;
+            }
+        }
+    }
+    Ok(ValidatedLanes {
+        any_requested: true,
+        any_selection_ids,
+        req_mask,
+        sel_mask,
+        fast_mask_valid,
+    })
+}
+
 /// Build the complete `logprob_requested` vector and, for a widened selection
 /// export, the complete count/id tables. First-occurrence de-duplication already
 /// happened in `parse_chat_logprobs`; this function preserves that request order.
+#[cfg(test)]
 pub(crate) fn staging_bytes(
     geometry: &LogprobGeometry,
     lanes: &[RequestedLane<'_>],
 ) -> Result<LogprobStaging> {
-    let requesting: Vec<usize> = lanes
-        .iter()
-        .filter(|lane| lane.request.is_some())
-        .map(|lane| lane.slot)
-        .collect();
-    let flags = flag_bytes(geometry.lanes, &requesting)?
-        .chunks_exact(4)
-        .map(|word| i32::from_le_bytes(word.try_into().expect("four-byte flag")))
-        .collect::<Vec<_>>();
+    let valid = validate_lanes(geometry, lanes)?;
+    let mut flags = vec![0i32; geometry.lanes];
+    if valid.any_requested {
+        for lane in lanes {
+            if lane.request.is_some() {
+                flags[lane.slot] = 1;
+            }
+        }
+    }
     if !geometry.selection_ids {
         return Ok(LogprobStaging {
             flags,
@@ -76,25 +163,16 @@ pub(crate) fn staging_bytes(
     }
     let mut counts = vec![0i32; geometry.lanes];
     let mut ids = vec![0i32; geometry.lanes * MAX_LOGPROB_TOKEN_IDS];
-    for lane in lanes {
-        let Some(request) = lane.request else {
-            continue;
-        };
-        if lane.slot >= geometry.lanes {
-            anyhow::bail!(
-                "logprob selection slot {} is outside a {}-lane table",
-                lane.slot,
-                geometry.lanes
-            );
-        }
-        if request.logprob_token_ids.len() > MAX_LOGPROB_TOKEN_IDS {
-            anyhow::bail!("logprob selection exceeds the package's declared width");
-        }
-        counts[lane.slot] = request.logprob_token_ids.len() as i32;
-        let start = lane.slot * MAX_LOGPROB_TOKEN_IDS;
-        for (at, &id) in request.logprob_token_ids.iter().enumerate() {
-            ids[start + at] = i32::try_from(id)
-                .map_err(|_| anyhow::anyhow!("logprob token id {id} does not fit int32"))?;
+    if valid.any_selection_ids {
+        for lane in lanes {
+            let Some(request) = lane.request else {
+                continue;
+            };
+            counts[lane.slot] = request.logprob_token_ids.len() as i32;
+            let start = lane.slot * MAX_LOGPROB_TOKEN_IDS;
+            for (at, &id) in request.logprob_token_ids.iter().enumerate() {
+                ids[start + at] = id as i32;
+            }
         }
     }
     Ok(LogprobStaging {
@@ -104,10 +182,425 @@ pub(crate) fn staging_bytes(
     })
 }
 
+/// Maximum number of per-session logprob shadows retained process-wide. Covers
+/// multi-rank TP worlds plus concurrent tests without unbounded growth.
+const STAGE_SHADOW_MAX_ENTRIES: usize = 32;
+
+/// Identifies one session's host-written logprob control buffers on a specific
+/// [`ember_cuda::Cuda`] context instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StageShadowKey {
+    cuda_instance_id: u64,
+    flags_va: u64,
+    counts_va: Option<u64>,
+    ids_va: Option<u64>,
+    lanes: usize,
+    selection_ids: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogprobBuffer {
+    Flags,
+    Counts,
+    Ids,
+}
+
+impl LogprobBuffer {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Flags => "logprob_requested",
+            Self::Counts => "logprob_token_id_counts",
+            Self::Ids => "logprob_token_ids",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectionShadow {
+    AllZero,
+    Explicit {
+        /// Valid bitmask of non-zero count slots when `counts.len() <= 64` and
+        /// every slot was produced by distinct requesting lanes (`Some`).
+        sel_mask: Option<u64>,
+        counts: Vec<i32>,
+        ids: Vec<i32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShadowContent {
+    AllZero,
+    Active {
+        flags_mask: Option<u64>,
+        flags: Vec<i32>,
+        selection: SelectionShadow,
+    },
+}
+
+impl ShadowContent {
+    /// O(active_slots + active_token_ids) exact match check without touching
+    /// `STAGE_SCRATCH` (no 16 KiB zero-fill or memcmp on steady-state hits).
+    fn fast_matches(
+        &self,
+        geometry: &LogprobGeometry,
+        lanes: &[RequestedLane<'_>],
+        valid: &ValidatedLanes,
+    ) -> bool {
+        match self {
+            Self::AllZero => !valid.any_requested,
+            Self::Active {
+                flags_mask,
+                selection,
+                ..
+            } => {
+                if !valid.any_requested || !valid.fast_mask_valid {
+                    return false;
+                }
+                if *flags_mask != Some(valid.req_mask) {
+                    return false;
+                }
+                if !geometry.selection_ids {
+                    return true;
+                }
+                match selection {
+                    SelectionShadow::AllZero => !valid.any_selection_ids,
+                    SelectionShadow::Explicit {
+                        sel_mask,
+                        counts,
+                        ids,
+                    } => {
+                        if !valid.any_selection_ids || *sel_mask != Some(valid.sel_mask) {
+                            return false;
+                        }
+                        for lane in lanes {
+                            let Some(request) = lane.request else {
+                                continue;
+                            };
+                            if request.logprob_token_ids.is_empty() {
+                                continue;
+                            }
+                            if counts[lane.slot] != request.logprob_token_ids.len() as i32 {
+                                return false;
+                            }
+                            let start = lane.slot * MAX_LOGPROB_TOKEN_IDS;
+                            let row = &ids[start..start + request.logprob_token_ids.len()];
+                            if !row
+                                .iter()
+                                .zip(request.logprob_token_ids.iter())
+                                .all(|(&a, &b)| a == b as i32)
+                            {
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct StageShadowTable {
+    entries: Vec<(StageShadowKey, ShadowContent)>,
+}
+
+impl StageShadowTable {
+    fn get_and_touch(&mut self, key: StageShadowKey) -> Option<&ShadowContent> {
+        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        if pos != 0 {
+            let entry = self.entries.remove(pos);
+            self.entries.insert(0, entry);
+        }
+        Some(&self.entries[0].1)
+    }
+
+    fn remove(&mut self, key: StageShadowKey) -> Option<ShadowContent> {
+        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        Some(self.entries.remove(pos).1)
+    }
+
+    fn insert(&mut self, key: StageShadowKey, value: ShadowContent) {
+        self.remove(key);
+        if self.entries.len() >= STAGE_SHADOW_MAX_ENTRIES {
+            self.entries.pop();
+        }
+        self.entries.insert(0, (key, value));
+    }
+}
+
+static STAGE_SHADOW: OnceLock<Mutex<StageShadowTable>> = OnceLock::new();
+
+fn stage_shadow() -> &'static Mutex<StageShadowTable> {
+    STAGE_SHADOW.get_or_init(|| Mutex::new(StageShadowTable::default()))
+}
+
+#[derive(Default)]
+struct StageScratch {
+    zeros: Vec<i32>,
+    flags: Vec<i32>,
+    counts: Vec<i32>,
+    ids: Vec<i32>,
+}
+
+impl StageScratch {
+    fn zeros_slice(&mut self, len: usize) -> &[i32] {
+        if self.zeros.len() < len {
+            self.zeros.resize(len, 0);
+        }
+        &self.zeros[..len]
+    }
+}
+
+thread_local! {
+    static STAGE_SCRATCH: RefCell<StageScratch> = RefCell::new(StageScratch::default());
+}
+
+#[inline]
+fn state_write_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("EMBER_STATE_WRITE").is_some())
+}
+
+/// Core zero-allocation, device-shadow-elided logprob staging implementation.
+///
+/// The GPU logprob producer kernels only *read* `logprob_requested`,
+/// `logprob_token_id_counts`, and `logprob_token_ids` (never write them back),
+/// and the shadow entry is invalidated before any device write begins so any
+/// driver error forces a full refresh on the next launch. Setting `bypass`
+/// (e.g. `EMBER_STATE_WRITE`) clears any cached shadow and writes every buffer
+/// unconditionally.
+#[cfg(test)]
+fn stage_requests_shadowed(
+    key: StageShadowKey,
+    geometry: &LogprobGeometry,
+    lanes: &[RequestedLane<'_>],
+    bypass: bool,
+    write: impl FnMut(LogprobBuffer, &[i32]) -> Result<()>,
+) -> Result<()> {
+    let valid = validate_lanes(geometry, lanes)?;
+    stage_requests_shadowed_validated(key, geometry, lanes, &valid, bypass, write)
+}
+
+fn stage_requests_shadowed_validated(
+    key: StageShadowKey,
+    geometry: &LogprobGeometry,
+    lanes: &[RequestedLane<'_>],
+    valid: &ValidatedLanes,
+    bypass: bool,
+    mut write: impl FnMut(LogprobBuffer, &[i32]) -> Result<()>,
+) -> Result<()> {
+    let any_requested = valid.any_requested;
+    let any_selection_ids = valid.any_selection_ids;
+    let ids_len = if geometry.selection_ids {
+        geometry.lanes * MAX_LOGPROB_TOKEN_IDS
+    } else {
+        0
+    };
+
+    // Fast hit check for ALL steady-state modes (no logprobs, top_logprobs, AND
+    // explicit logprob_token_ids) without borrowing or clearing `STAGE_SCRATCH`.
+    if !bypass {
+        let mut table = stage_shadow()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prev) = table.get_and_touch(key) {
+            if prev.fast_matches(geometry, lanes, valid) {
+                return Ok(());
+            }
+        }
+        if !any_requested {
+            // Transitioning to AllZero (first launch or post-active clear).
+            // Remove before unlocking so a failing write leaves no stale state.
+            let prev = table.remove(key);
+            drop(table);
+            let sel_already_zero = matches!(
+                prev,
+                Some(ShadowContent::Active {
+                    selection: SelectionShadow::AllZero,
+                    ..
+                })
+            );
+            let write_sel = geometry.selection_ids && !sel_already_zero;
+            STAGE_SCRATCH.with(|cell| -> Result<()> {
+                let mut scratch = cell.borrow_mut();
+                write(LogprobBuffer::Flags, scratch.zeros_slice(geometry.lanes))?;
+                if write_sel {
+                    write(LogprobBuffer::Counts, scratch.zeros_slice(geometry.lanes))?;
+                    write(LogprobBuffer::Ids, scratch.zeros_slice(ids_len))?;
+                }
+                Ok(())
+            })?;
+            let mut table = stage_shadow()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            table.insert(key, ShadowContent::AllZero);
+            return Ok(());
+        }
+    }
+
+    STAGE_SCRATCH.with(|cell| -> Result<()> {
+        let mut scratch = cell.borrow_mut();
+        scratch.flags.clear();
+        scratch.flags.resize(geometry.lanes, 0);
+        if any_requested {
+            for lane in lanes {
+                if lane.request.is_some() {
+                    scratch.flags[lane.slot] = 1;
+                }
+            }
+        }
+        if geometry.selection_ids && any_selection_ids {
+            scratch.counts.clear();
+            scratch.counts.resize(geometry.lanes, 0);
+            scratch.ids.clear();
+            scratch.ids.resize(ids_len, 0);
+            for lane in lanes {
+                let Some(request) = lane.request else {
+                    continue;
+                };
+                scratch.counts[lane.slot] = request.logprob_token_ids.len() as i32;
+                let start = lane.slot * MAX_LOGPROB_TOKEN_IDS;
+                for (at, &id) in request.logprob_token_ids.iter().enumerate() {
+                    scratch.ids[start + at] = id as i32;
+                }
+            }
+        }
+
+        let (write_flags, write_counts, write_ids) = {
+            let mut table = stage_shadow()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if bypass {
+                table.remove(key);
+                (true, geometry.selection_ids, geometry.selection_ids)
+            } else {
+                let (wf, wc, wi) = match table.get_and_touch(key) {
+                    None => (true, geometry.selection_ids, geometry.selection_ids),
+                    Some(ShadowContent::AllZero) => (
+                        any_requested,
+                        geometry.selection_ids && any_selection_ids,
+                        geometry.selection_ids && any_selection_ids,
+                    ),
+                    Some(ShadowContent::Active {
+                        flags, selection, ..
+                    }) => {
+                        let wf = flags.as_slice() != scratch.flags.as_slice();
+                        let (wc, wi) = if !geometry.selection_ids {
+                            (false, false)
+                        } else if !any_selection_ids {
+                            match selection {
+                                SelectionShadow::AllZero => (false, false),
+                                SelectionShadow::Explicit { .. } => (true, true),
+                            }
+                        } else {
+                            match selection {
+                                SelectionShadow::AllZero => (true, true),
+                                SelectionShadow::Explicit { counts, ids, .. } => (
+                                    counts.as_slice() != scratch.counts.as_slice(),
+                                    ids.as_slice() != scratch.ids.as_slice(),
+                                ),
+                            }
+                        };
+                        (wf, wc, wi)
+                    }
+                };
+                if !wf && !wc && !wi {
+                    return Ok(());
+                }
+                // Invalidate before issuing any device write so partial errors
+                // force a full refresh on the next launch.
+                table.remove(key);
+                (wf, wc, wi)
+            }
+        };
+
+        if write_flags {
+            write(LogprobBuffer::Flags, &scratch.flags)?;
+        }
+        if write_counts {
+            if any_selection_ids {
+                write(LogprobBuffer::Counts, &scratch.counts)?;
+            } else {
+                write(LogprobBuffer::Counts, scratch.zeros_slice(geometry.lanes))?;
+            }
+        }
+        if write_ids {
+            if any_selection_ids {
+                write(LogprobBuffer::Ids, &scratch.ids)?;
+            } else {
+                write(LogprobBuffer::Ids, scratch.zeros_slice(ids_len))?;
+            }
+        }
+
+        if !bypass {
+            let confirmed = if !any_requested {
+                ShadowContent::AllZero
+            } else {
+                let selection = if !geometry.selection_ids || !any_selection_ids {
+                    SelectionShadow::AllZero
+                } else {
+                    SelectionShadow::Explicit {
+                        sel_mask: valid.fast_mask_valid.then_some(valid.sel_mask),
+                        counts: scratch.counts.clone(),
+                        ids: scratch.ids.clone(),
+                    }
+                };
+                ShadowContent::Active {
+                    flags_mask: valid.fast_mask_valid.then_some(valid.req_mask),
+                    flags: scratch.flags.clone(),
+                    selection,
+                }
+            };
+            let mut table = stage_shadow()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            table.insert(key, confirmed);
+        }
+        Ok(())
+    })
+}
+
+fn ranges_overlap_or_wrap(a: (u64, u64), b: (u64, u64)) -> bool {
+    let Some(a_end) = a.0.checked_add(a.1) else {
+        return true;
+    };
+    let Some(b_end) = b.0.checked_add(b.1) else {
+        return true;
+    };
+    a.0 < b_end && b.0 < a_end
+}
+
+fn buffers_overlap(
+    geometry: &LogprobGeometry,
+    flags_va: u64,
+    counts_va: Option<u64>,
+    ids_va: Option<u64>,
+) -> bool {
+    let flag_bytes = (geometry.lanes as u64).saturating_mul(4);
+    let flags_range = (flags_va, flag_bytes);
+    if flags_va.checked_add(flag_bytes).is_none() {
+        return true;
+    }
+    if let (Some(counts_va), Some(ids_va)) = (counts_va, ids_va) {
+        let counts_range = (counts_va, flag_bytes);
+        let ids_bytes = (geometry.lanes as u64)
+            .saturating_mul(MAX_LOGPROB_TOKEN_IDS as u64)
+            .saturating_mul(4);
+        let ids_range = (ids_va, ids_bytes);
+        return ranges_overlap_or_wrap(flags_range, counts_range)
+            || ranges_overlap_or_wrap(flags_range, ids_range)
+            || ranges_overlap_or_wrap(counts_range, ids_range);
+    }
+    false
+}
+
 /// Upload the logprob inputs immediately before every sampling launch. A
 /// package without the capability has no buffers to touch. A capable package
 /// gets zero flags for every non-requesting slot even when no active lane asked,
-/// which clears a previous request without changing ordinary sampling.
+/// which clears a previous request without changing ordinary sampling; unchanged
+/// device buffers are elided against a per-context shadow so steady-state decode
+/// launches avoid redundant heap allocations and synchronous HtoD barriers.
 pub(crate) fn stage_requests(
     session: &mut Session,
     geometry: Option<&LogprobGeometry>,
@@ -116,13 +609,30 @@ pub(crate) fn stage_requests(
     let Some(geometry) = geometry else {
         return Ok(());
     };
-    let staged = staging_bytes(geometry, lanes)?;
-    crate::session::write_buffer_i32s(session, "logprob_requested", &staged.flags)?;
-    if let (Some(counts), Some(ids)) = (staged.counts, staged.ids) {
-        crate::session::write_buffer_i32s(session, "logprob_token_id_counts", &counts)?;
-        crate::session::write_buffer_i32s(session, "logprob_token_ids", &ids)?;
-    }
-    Ok(())
+    // Preserve exact error precedence: validate lane slots and token-id bounds
+    // before resolving scheduler buffer VAs.
+    let valid = validate_lanes(geometry, lanes)?;
+    let flags_va = session.staging.scheduler_va("logprob_requested")?;
+    let (counts_va, ids_va) = if geometry.selection_ids {
+        (
+            Some(session.staging.scheduler_va("logprob_token_id_counts")?),
+            Some(session.staging.scheduler_va("logprob_token_ids")?),
+        )
+    } else {
+        (None, None)
+    };
+    let key = StageShadowKey {
+        cuda_instance_id: session.cuda.instance_id(),
+        flags_va,
+        counts_va,
+        ids_va,
+        lanes: geometry.lanes,
+        selection_ids: geometry.selection_ids,
+    };
+    let bypass = state_write_enabled() || buffers_overlap(geometry, flags_va, counts_va, ids_va);
+    stage_requests_shadowed_validated(key, geometry, lanes, &valid, bypass, |buffer, values| {
+        crate::session::write_buffer_i32s(session, buffer.name(), values)
+    })
 }
 
 /// Tokens one launch may publish, stopping before EOS and applying the
@@ -188,6 +698,16 @@ pub(crate) trait LogprobRead {
     ) -> Result<LogprobRow>;
     fn frame(&self) -> Result<usize>;
     fn table(&self, bytes: usize) -> Result<Vec<u8>>;
+    /// Read only the live `frame` slice (`geometry.frame_bytes()`) of
+    /// `completion_logprobs`. Defaults to reading the whole table and slicing
+    /// so mock readers keep their existing contract; live [`Session`] overrides
+    /// it to avoid copying inactive double-buffered frames over PCIe D2H.
+    fn frame_table(&self, geometry: &LogprobGeometry, frame: usize) -> Result<Vec<u8>> {
+        let table = self.table(geometry.table_bytes())?;
+        let slice = frame_slice(&table, geometry, frame)
+            .map_err(|error| LogprobHttpError::invalid_output(error.to_string()))?;
+        Ok(slice.to_vec())
+    }
 }
 
 impl LogprobRead for Session {
@@ -220,13 +740,44 @@ impl LogprobRead for Session {
     }
 
     fn frame(&self) -> Result<usize> {
-        let layout = record_layout(&self.plan)
+        let layout = self
+            .staging
+            .record_layout
             .ok_or_else(|| anyhow::anyhow!("completion_records has no declared frame geometry"))?;
         Ok(record_frame(self, &layout))
     }
 
     fn table(&self, bytes: usize) -> Result<Vec<u8>> {
         read_bytes(self, "completion_logprobs", bytes)
+    }
+
+    fn frame_table(&self, geometry: &LogprobGeometry, frame: usize) -> Result<Vec<u8>> {
+        if frame >= geometry.frames {
+            return Err(LogprobHttpError::invalid_output(
+                ember_core::Error::Execution(format!(
+                    "generation logprob frame {frame} is outside a {}-frame table",
+                    geometry.frames
+                ))
+                .to_string(),
+            )
+            .into());
+        }
+        let va = match self.staging.buffer_va("completion_logprobs") {
+            Some(va) => va,
+            None => {
+                let _ = read_bytes(self, "completion_logprobs", 0)?;
+                anyhow::bail!("completion_logprobs has no device backing");
+            }
+        };
+        let frame_bytes = geometry.frame_bytes();
+        let offset = (frame * frame_bytes) as u64;
+        let mut raw = vec![0u8; frame_bytes];
+        self.readback().read(
+            crate::session::readback::Site::SchedulerBytes,
+            &mut raw,
+            va + offset,
+        )?;
+        Ok(raw)
     }
 }
 
@@ -297,9 +848,7 @@ pub(crate) fn read_launch<R: LogprobRead>(
 
     // The frame index belongs to the records just read. Reading the table before
     // this point would make a double-buffered frame-1 result look like stale 0s.
-    let table = reader.table(geometry.table_bytes())?;
-    let frame_bytes = frame_slice(&table, geometry, frame)
-        .map_err(|error| LogprobHttpError::invalid_output(error.to_string()))?;
+    let frame_bytes = reader.frame_table(geometry, frame)?;
     let decode_lanes: Vec<ember_core::logprobs::LaneTokens<'_>> = publications
         .iter()
         .filter(|(_, _, _, tokens, _)| !tokens.is_empty())
@@ -314,7 +863,7 @@ pub(crate) fn read_launch<R: LogprobRead>(
     // The live decoder carries the signed model vocabulary. The continuation
     // bytes are checked here, not only in a unit fixture: a stale/wrong-frame
     // row naming an id the model cannot emit is an output fault, never a token.
-    let decoded = decode_frame_bounded(frame_bytes, &decode_lanes, geometry, Some(vocabulary))
+    let decoded = decode_frame_bounded(&frame_bytes, &decode_lanes, geometry, Some(vocabulary))
         .map_err(|error| LogprobHttpError::invalid_output(error.to_string()))?;
     let mut decoded = decoded.into_iter();
     let mut out = Vec::with_capacity(publications.len());
@@ -342,13 +891,8 @@ pub(crate) fn read_launch<R: LogprobRead>(
     Ok(out)
 }
 
-/// State for the token-to-SSE boundary. Tokens whose bytes do not yet produce
-/// visible text wait in `pending`; the entry is released with the first delta
-/// that publishes its bytes. Entries before the answer-content start (reasoning
-/// and markers) and groups that start at or after a stop string are never
-/// pended, matching the non-stream projection's span rule.
 #[derive(Debug, Default)]
-pub(crate) struct StreamLogprobs {
+struct StreamLogprobsState {
     claimed: usize,
     /// Visible (held-back) string length at `claimed`.
     visible: usize,
@@ -359,76 +903,7 @@ pub(crate) struct StreamLogprobs {
     closed: bool,
 }
 
-impl StreamLogprobs {
-    pub fn is_closed(&self) -> bool {
-        self.closed
-    }
-
-    /// Offer the cumulative output and its index-aligned decoded entries.
-    ///
-    /// `content_start` is the first answer-content byte in the visible string
-    /// (the reasoning split). `stop_char_at` is the first byte of the stop
-    /// string in the same visible string, if the client sent one that matched.
-    /// A token group is pended only when its published span intersects the
-    /// answer content and begins before the stop boundary; a token that starts
-    /// exactly at the stop is excluded, while one straddling it is kept.
-    pub fn offer(
-        &mut self,
-        tokenizer: &ember_core::Tokenizer,
-        out: &[u32],
-        entries: &[TokenLogprob],
-        content_start: usize,
-        stop_char_at: Option<usize>,
-    ) -> Result<()> {
-        self.offer_projected(
-            out,
-            entries,
-            content_start,
-            stop_char_at,
-            |id| tokenizer.is_special(id),
-            |at| {
-                let mut prefix = tokenizer.decode_visible(&out[..=at])?;
-                // The text delta always holds a trailing replacement character back
-                // until more bytes arrive; the finish flush releases the real final
-                // text and this pending group together.
-                if let Some(whole) = prefix.strip_suffix('\u{FFFD}') {
-                    prefix.truncate(whole.len());
-                }
-                Ok(prefix.len())
-            },
-        )
-    }
-
-    /// The streaming form of [`Self::offer`]: the caller's incremental decoder
-    /// already recorded the non-final visible length after each token, so a
-    /// publication does not decode a prefix per new token.
-    pub fn offer_ends(
-        &mut self,
-        tokenizer: &ember_core::Tokenizer,
-        out: &[u32],
-        entries: &[TokenLogprob],
-        content_start: usize,
-        stop_char_at: Option<usize>,
-        ends: &[usize],
-    ) -> Result<()> {
-        if ends.len() != out.len() {
-            return Err(LogprobHttpError::invalid_output(format!(
-                "incremental decode has {} token boundaries for {} tokens",
-                ends.len(),
-                out.len()
-            ))
-            .into());
-        }
-        self.offer_projected(
-            out,
-            entries,
-            content_start,
-            stop_char_at,
-            |id| tokenizer.is_special(id),
-            |at| Ok(ends[at]),
-        )
-    }
-
+impl StreamLogprobsState {
     fn offer_projected(
         &mut self,
         out: &[u32],
@@ -482,12 +957,109 @@ impl StreamLogprobs {
         }
         Ok(())
     }
+}
+
+/// State for the token-to-SSE boundary. Tokens whose bytes do not yet produce
+/// visible text wait in `pending`; the entry is released with the first delta
+/// that publishes its bytes. Entries before the answer-content start (reasoning
+/// and markers) and groups that start at or after a stop string are never
+/// pended, matching the non-stream projection's span rule.
+#[derive(Default)]
+pub(crate) struct StreamLogprobs {
+    state: StreamLogprobsState,
+    /// Incremental visible-text cursor for [`Self::offer`], keeping per-token
+    /// boundary tracking O(1) amortized instead of re-decoding the full prefix.
+    decoder: crate::serve::IncrementalVisibleText,
+}
+
+impl std::fmt::Debug for StreamLogprobs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamLogprobs")
+            .field("claimed", &self.state.claimed)
+            .field("visible", &self.state.visible)
+            .field("owed", &self.state.owed)
+            .field("open", &self.state.open)
+            .field("closed", &self.state.closed)
+            .finish()
+    }
+}
+
+impl StreamLogprobs {
+    pub fn is_closed(&self) -> bool {
+        self.state.closed
+    }
+
+    /// Offer the cumulative output and its index-aligned decoded entries.
+    ///
+    /// `content_start` is the first answer-content byte in the visible string
+    /// (the reasoning split). `stop_char_at` is the first byte of the stop
+    /// string in the same visible string, if the client sent one that matched.
+    /// A token group is pended only when its published span intersects the
+    /// answer content and begins before the stop boundary; a token that starts
+    /// exactly at the stop is excluded, while one straddling it is kept.
+    pub fn offer(
+        &mut self,
+        tokenizer: &ember_core::Tokenizer,
+        out: &[u32],
+        entries: &[TokenLogprob],
+        content_start: usize,
+        stop_char_at: Option<usize>,
+    ) -> Result<()> {
+        let decoder = &mut self.decoder;
+        if decoder.seen > out.len() || (self.state.claimed == 0 && decoder.seen != 0) {
+            *decoder = crate::serve::IncrementalVisibleText::default();
+        }
+        self.state.offer_projected(
+            out,
+            entries,
+            content_start,
+            stop_char_at,
+            |id| tokenizer.is_special(id),
+            |at| {
+                // `IncrementalVisibleText::ingest` advances only from
+                // `decoder.seen` to `at + 1` and holds a trailing replacement
+                // character back identically to `decode_visible` + strip_suffix.
+                decoder.ingest(tokenizer, &out[..=at], false)?;
+                Ok(decoder.ends()[at])
+            },
+        )
+    }
+
+    /// The streaming form of [`Self::offer`]: the caller's incremental decoder
+    /// already recorded the non-final visible length after each token, so a
+    /// publication does not decode a prefix per new token.
+    pub fn offer_ends(
+        &mut self,
+        tokenizer: &ember_core::Tokenizer,
+        out: &[u32],
+        entries: &[TokenLogprob],
+        content_start: usize,
+        stop_char_at: Option<usize>,
+        ends: &[usize],
+    ) -> Result<()> {
+        if ends.len() != out.len() {
+            return Err(LogprobHttpError::invalid_output(format!(
+                "incremental decode has {} token boundaries for {} tokens",
+                ends.len(),
+                out.len()
+            ))
+            .into());
+        }
+        self.state.offer_projected(
+            out,
+            entries,
+            content_start,
+            stop_char_at,
+            |id| tokenizer.is_special(id),
+            |at| Ok(ends[at]),
+        )
+    }
 
     /// Take the entries carried by one non-empty text delta. With no delta they
     /// stay pending for the next delta.
     pub fn take_for_delta(&mut self, has_delta: bool) -> Vec<TokenLogprob> {
         if has_delta {
-            std::mem::take(&mut self.owed)
+            std::mem::take(&mut self.state.owed)
         } else {
             Vec::new()
         }
@@ -496,27 +1068,28 @@ impl StreamLogprobs {
     /// Entries still owed when the stream finishes, including a final token
     /// whose bytes were held back until the answer ended.
     pub fn take_pending(&mut self) -> Vec<TokenLogprob> {
-        let mut entries = std::mem::take(&mut self.owed);
-        entries.append(&mut self.open);
+        let mut entries = std::mem::take(&mut self.state.owed);
+        entries.append(&mut self.state.open);
         entries
     }
 
     /// Reproject from the beginning with the final content/stop boundary. Used
     /// by the finish flush when a reasoning-gated stream sent no text yet.
     pub fn restart(&mut self) {
-        self.claimed = 0;
-        self.visible = 0;
-        self.owed.clear();
-        self.open.clear();
-        self.closed = false;
+        self.state.claimed = 0;
+        self.state.visible = 0;
+        self.state.owed.clear();
+        self.state.open.clear();
+        self.state.closed = false;
+        self.decoder = crate::serve::IncrementalVisibleText::default();
     }
 
     /// Drop entries accumulated before the reasoning boundary was known. Their
     /// text was deliberately not sent either, so the answer stream starts at
     /// the boundary and the two projections agree.
     pub fn discard_before_answer(&mut self) {
-        self.owed.clear();
-        self.open.clear();
+        self.state.owed.clear();
+        self.state.open.clear();
     }
 }
 
@@ -542,7 +1115,12 @@ pub(crate) fn content_entries(
     if content_start >= content_end {
         return Ok(Vec::new());
     }
-    let full = tokenizer.decode_visible(out)?;
+    // Single O(T) incremental decode yields both the finalized visible text
+    // (for boundary checks and the terminal token's length) and every
+    // non-final held-back prefix length `ends[at]`.
+    let mut visible = crate::serve::IncrementalVisibleText::default();
+    visible.ingest(tokenizer, out, true)?;
+    let full = visible.text();
     if content_end > full.len()
         || !full.is_char_boundary(content_start)
         || !full.is_char_boundary(content_end)
@@ -557,6 +1135,8 @@ pub(crate) fn content_entries(
     // token publishes no text on its own and must travel with the token that
     // completes the character, exactly as the SSE projection does. Special
     // tokens publish nothing and never acquire an entry.
+    let ends = visible.ends();
+    let last = out.len().saturating_sub(1);
     let mut selected = Vec::new();
     let mut pending: Vec<TokenLogprob> = Vec::new();
     let mut previous_len = 0usize;
@@ -564,15 +1144,9 @@ pub(crate) fn content_entries(
         if !tokenizer.is_special(out[at]) {
             pending.push(entries[at].clone());
         }
-        let mut prefix = tokenizer.decode_visible(&out[..=at])?;
         // During generation a trailing replacement character is held back. At
         // the final token it is real output and must retain its token entry.
-        if at + 1 < out.len() {
-            if let Some(whole) = prefix.strip_suffix('\u{FFFD}') {
-                prefix.truncate(whole.len());
-            }
-        }
-        let current_len = prefix.len();
+        let current_len = if at < last { ends[at] } else { full.len() };
         if current_len > previous_len {
             if current_len > content_start && previous_len < content_end {
                 selected.append(&mut pending);
@@ -591,13 +1165,6 @@ pub(crate) fn content_entries(
 
 /// An operator-specified raw-logit window dumped after every sampling launch.
 ///
-/// `EMBER_SERVE_LOGITS_DUMP=<va>:<len>` names the terminal reduction node's first
-/// argument, resolved from the package's decrypted graph (`ember map`) rather
-/// than hardcoded here. `EMBER_SERVE_LOGITS_DUMP_FILE=<path>` appends each
-/// `LDump[n]... data=<hex>` line to a file for the acceptance checker;
-/// without it the line goes to stdout. Every dump also prints the protocol's
-/// provenance object (path, sha256 of the bytes, byte size and dump index), so
-/// no numerical receipt can cite an unpinned window.
 pub(crate) struct LogitsDump {
     /// One or more `(address, length)` windows. The single-window env form is
     /// the production logits dump; a comma-separated list is the probe form
@@ -682,13 +1249,6 @@ impl DumpAddress {
 /// Copy every resolved window after `drain` has waited for the producers that
 /// can still write them.
 ///
-/// The order is the receipt's correctness property, not an implementation
-/// detail: the prefill Engram lookahead queues the next rung's HtoD on its own
-/// `CU_STREAM_NON_BLOCKING` transfer stream while the current graph runs, so a
-/// copy issued first can read rung k while a later window already holds rung
-/// k+1. `drain` runs before the first copy and a failure copies nothing, so a
-/// partial dump never mixes two rungs. A CPU build has no CUDA
-/// context, so the order is pinned with a recording copy instead.
 fn read_windows_after_drain<D, C, T>(
     windows: &[(u64, usize)],
     drain: D,
@@ -743,12 +1303,6 @@ impl LogitsDump {
     /// Read every window after the caller's `stream_sync` and the Engram
     /// transfer drain, and record the exact bytes.
     ///
-    /// The serving-stream sync is not enough for a window the prefill Engram
-    /// lookahead stages: its HtoD runs on a per-table `CU_STREAM_NON_BLOCKING`
-    /// transfer stream, so `copy_dtoh` on the legacy stream is unordered
-    /// against it. `engram` is that delivery; its transfer streams are drained
-    /// before the first copy. Returns the provenance so a caller
-    /// can attach it where useful.
     pub(crate) fn after_launch(
         &mut self,
         session: &Session,
@@ -769,7 +1323,11 @@ impl LogitsDump {
             },
             |va, bytes| {
                 let mut data = vec![0u8; bytes];
-                session.cuda.copy_dtoh(&mut data, va)?;
+                session.readback().read(
+                    crate::session::readback::Site::LogitsDump,
+                    &mut data,
+                    va,
+                )?;
                 if first.is_none() {
                     first = Some(data.clone());
                 }
@@ -1307,9 +1865,6 @@ mod tests {
         );
     }
 
-    /// Regression: an empty thinking body (`[</think>, answer]`,
-    /// no thought text) is still a reasoning stream, so the marker is not
-    /// answer content and the first answer entry starts after it.
     #[test]
     fn an_empty_reasoning_body_starts_the_answer_after_the_marker() {
         let tokenizer = tokenizer();
@@ -1633,12 +2188,6 @@ mod tests {
         assert!(DumpAddress::parse("@device-384:zz").is_err());
     }
 
-    /// The row-identity dump must drain the Engram transfer streams before it
-    /// copies the first window. The lookahead arms the next rung's HtoD on a
-    /// `CU_STREAM_NON_BLOCKING` stream while the current graph runs, so a copy
-    /// that runs first can capture two rungs. A CPU build has no
-    /// CUDA context, so the order the production helper imposes is pinned with
-    /// a recording copy.
     #[test]
     fn the_dump_drains_the_engram_transfers_before_the_first_copy() {
         let windows = [(0x1000_u64, 4_usize), (0x2000, 2)];
@@ -1699,5 +2248,531 @@ mod tests {
                 selection: false
             }
         );
+    }
+
+    #[test]
+    fn incremental_logprob_projections_match_prefix_decode_oracle() {
+        let tok = tokenizer();
+        // Mix normal ASCII, split UTF-8 (9, 10), special token (4), and a
+        // trailing incomplete UTF-8 lead byte (9) so both mid-stream holdback
+        // and final-token U+FFFD retention are exercised.
+        let sequences: &[&[u32]] = &[
+            &[1, 9, 10, 4, 2, 3, 9],
+            &[9, 9, 10, 1, 4, 9, 10, 2],
+            &[9],
+            &[4, 1, 2, 3],
+        ];
+        for &out in sequences {
+            let ents = entries(out);
+            let full = tok.decode_visible(out).unwrap();
+            let boundaries: Vec<usize> = (0..=full.len())
+                .filter(|&i| full.is_char_boundary(i))
+                .collect();
+            for &start in &boundaries {
+                for &end in &boundaries {
+                    if start >= end {
+                        assert!(content_entries(&tok, out, &ents, start, end)
+                            .unwrap()
+                            .is_empty());
+                        continue;
+                    }
+                    // Reference O(T^2) prefix-decode oracle.
+                    let mut oracle = Vec::new();
+                    let mut pending = Vec::new();
+                    let mut prev = 0usize;
+                    for at in 0..out.len() {
+                        if !tok.is_special(out[at]) {
+                            pending.push(ents[at].clone());
+                        }
+                        let mut prefix = tok.decode_visible(&out[..=at]).unwrap();
+                        if at + 1 < out.len() {
+                            if let Some(whole) = prefix.strip_suffix('\u{FFFD}') {
+                                prefix.truncate(whole.len());
+                            }
+                        }
+                        let cur = prefix.len();
+                        if cur > prev {
+                            if cur > start && prev < end {
+                                oracle.append(&mut pending);
+                            } else {
+                                pending.clear();
+                            }
+                        }
+                        prev = cur;
+                        if cur >= end {
+                            break;
+                        }
+                    }
+                    let fast = content_entries(&tok, out, &ents, start, end).unwrap();
+                    assert_eq!(fast, oracle, "out={out:?} span={start}..{end}");
+                }
+            }
+
+            // StreamLogprobs::offer stepping 1..=len, plus restart() reprojection.
+            let mut stream = StreamLogprobs::default();
+            let mut vis = crate::serve::IncrementalVisibleText::default();
+            let mut stream_by_ends = StreamLogprobs::default();
+            let mut streamed = Vec::new();
+            let mut streamed_ends = Vec::new();
+            for end in 1..=out.len() {
+                vis.ingest(&tok, &out[..end], false).unwrap();
+                stream
+                    .offer(&tok, &out[..end], &ents[..end], 0, None)
+                    .unwrap();
+                stream_by_ends
+                    .offer_ends(&tok, &out[..end], &ents[..end], 0, None, vis.ends())
+                    .unwrap();
+                streamed.extend(stream.take_for_delta(true));
+                streamed_ends.extend(stream_by_ends.take_for_delta(true));
+            }
+            streamed.extend(stream.take_pending());
+            streamed_ends.extend(stream_by_ends.take_pending());
+            assert_eq!(streamed, streamed_ends, "offer vs offer_ends on {out:?}");
+
+            stream.restart();
+            stream.offer(&tok, out, &ents, 0, None).unwrap();
+            let restarted = stream.take_pending();
+            assert_eq!(restarted, streamed, "restart parity on {out:?}");
+        }
+    }
+
+    #[test]
+    fn frame_table_single_frame_read_matches_full_table_read_and_frame_bounds() {
+        use std::cell::Cell;
+
+        struct FullTableReader {
+            rows: BTreeMap<usize, LogprobRow>,
+            table: Vec<u8>,
+            bytes_read: Cell<usize>,
+        }
+        impl LogprobRead for FullTableReader {
+            fn row(
+                &self,
+                slot: usize,
+                _frame: usize,
+                _generation: i64,
+                _sequence: Option<i64>,
+            ) -> Result<LogprobRow> {
+                Ok(self.rows.get(&slot).cloned().unwrap_or_default())
+            }
+            fn frame(&self) -> Result<usize> {
+                Ok(0)
+            }
+            fn table(&self, bytes: usize) -> Result<Vec<u8>> {
+                self.bytes_read.set(self.bytes_read.get() + bytes);
+                Ok(self.table[..bytes].to_vec())
+            }
+        }
+
+        struct SingleFrameReader {
+            rows: BTreeMap<usize, LogprobRow>,
+            table: Vec<u8>,
+            bytes_read: Cell<usize>,
+        }
+        impl LogprobRead for SingleFrameReader {
+            fn row(
+                &self,
+                slot: usize,
+                _frame: usize,
+                _generation: i64,
+                _sequence: Option<i64>,
+            ) -> Result<LogprobRow> {
+                Ok(self.rows.get(&slot).cloned().unwrap_or_default())
+            }
+            fn frame(&self) -> Result<usize> {
+                Ok(0)
+            }
+            fn table(&self, bytes: usize) -> Result<Vec<u8>> {
+                self.bytes_read.set(self.bytes_read.get() + bytes);
+                Ok(self.table[..bytes].to_vec())
+            }
+            fn frame_table(&self, geometry: &LogprobGeometry, frame: usize) -> Result<Vec<u8>> {
+                if frame >= geometry.frames {
+                    return Err(LogprobHttpError::invalid_output(
+                        ember_core::Error::Execution(format!(
+                            "generation logprob frame {frame} is outside a {}-frame table",
+                            geometry.frames
+                        ))
+                        .to_string(),
+                    )
+                    .into());
+                }
+                let len = geometry.frame_bytes();
+                let start = frame * len;
+                self.bytes_read.set(self.bytes_read.get() + len);
+                Ok(self.table[start..start + len].to_vec())
+            }
+        }
+
+        let geometry = geometry(false);
+        assert_eq!(geometry.frames, 2);
+        let mut table = table_with(0, 0, 42, &geometry);
+        let frame1 = table_with(1, 1, 55, &geometry);
+        let half = geometry.frame_bytes();
+        table[half..].copy_from_slice(&frame1[half..]);
+        let req = request(Vec::new());
+
+        for (frame, slot, token) in [(0usize, 0usize, 42u32), (1usize, 1usize, 55u32)] {
+            let rows = BTreeMap::from([(slot, row(&[token], 0))]);
+            let full = FullTableReader {
+                rows: rows.clone(),
+                table: table.clone(),
+                bytes_read: Cell::new(0),
+            };
+            let single = SingleFrameReader {
+                rows,
+                table: table.clone(),
+                bytes_read: Cell::new(0),
+            };
+            let lanes = [RequestedLane {
+                lane: 0,
+                slot,
+                generation: 1,
+                sequence: Some(1),
+                request: Some(&req),
+                max_tokens: Some(8),
+            }];
+            let want = read_launch(&full, &geometry, 1024, &[], Some(frame), &lanes).unwrap();
+            let got = read_launch(&single, &geometry, 1024, &[], Some(frame), &lanes).unwrap();
+            assert_eq!(got.len(), want.len(), "frame={frame} slot={slot}");
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g.lane, w.lane);
+                assert_eq!(g.recorded, w.recorded);
+                assert_eq!(g.tokens, w.tokens);
+                assert_eq!(g.stopped, w.stopped);
+                assert_eq!(g.entries, w.entries);
+            }
+            assert_eq!(full.bytes_read.get(), geometry.table_bytes());
+            assert_eq!(single.bytes_read.get(), geometry.frame_bytes());
+        }
+
+        // Out-of-bounds frame refusal text matches `frame_slice` verbatim.
+        let rows = BTreeMap::from([(0usize, row(&[42], 0))]);
+        let full = FullTableReader {
+            rows: rows.clone(),
+            table: table.clone(),
+            bytes_read: Cell::new(0),
+        };
+        let single = SingleFrameReader {
+            rows,
+            table,
+            bytes_read: Cell::new(0),
+        };
+        let lanes = [RequestedLane {
+            lane: 0,
+            slot: 0,
+            generation: 1,
+            sequence: Some(1),
+            request: Some(&req),
+            max_tokens: Some(8),
+        }];
+        let want_err = read_launch(&full, &geometry, 1024, &[], Some(2), &lanes)
+            .unwrap_err()
+            .to_string();
+        let got_err = read_launch(&single, &geometry, 1024, &[], Some(2), &lanes)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(got_err, want_err);
+    }
+
+    #[test]
+    fn shadow_elides_steady_state_and_tracks_all_transitions_exact() {
+        let geom = LogprobGeometry {
+            frames: 2,
+            lanes: 4,
+            positions: 8,
+            fields: 258,
+            top_k: 5,
+            selection_ids: true,
+        };
+        let key = StageShadowKey {
+            cuda_instance_id: 0xAA00_0001,
+            flags_va: 0x10_0000,
+            counts_va: Some(0x20_0000),
+            ids_va: Some(0x30_0000),
+            lanes: geom.lanes,
+            selection_ids: geom.selection_ids,
+        };
+        let mut dev_flags = vec![-1i32; geom.lanes];
+        let mut dev_counts = vec![-1i32; geom.lanes];
+        let mut dev_ids = vec![-1i32; geom.lanes * MAX_LOGPROB_TOKEN_IDS];
+
+        let apply_and_check = |lanes: &[RequestedLane<'_>],
+                               dev_flags: &mut [i32],
+                               dev_counts: &mut [i32],
+                               dev_ids: &mut [i32]|
+         -> Vec<LogprobBuffer> {
+            let mut written = Vec::new();
+            stage_requests_shadowed(key, &geom, lanes, false, |buf, vals| {
+                written.push(buf);
+                match buf {
+                    LogprobBuffer::Flags => dev_flags.copy_from_slice(vals),
+                    LogprobBuffer::Counts => dev_counts.copy_from_slice(vals),
+                    LogprobBuffer::Ids => dev_ids.copy_from_slice(vals),
+                }
+                Ok(())
+            })
+            .unwrap();
+            let oracle = staging_bytes(&geom, lanes).unwrap();
+            assert_eq!(dev_flags, oracle.flags.as_slice());
+            assert_eq!(dev_counts, oracle.counts.as_deref().unwrap());
+            assert_eq!(dev_ids, oracle.ids.as_deref().unwrap());
+            written
+        };
+
+        fn make_lane<'a>(slot: usize, req: Option<&'a ChatLogprobRequest>) -> RequestedLane<'a> {
+            RequestedLane {
+                lane: slot,
+                slot,
+                generation: 1,
+                sequence: Some(1),
+                request: req,
+                max_tokens: Some(64),
+            }
+        }
+        let top_only = request(Vec::new());
+        let sel_a = request(vec![11, 22, 33]);
+        let sel_b = request(vec![44, 55]);
+
+        // 1. First launch (no logprobs): writes all 3 zeroed buffers.
+        let none_lanes = [make_lane(0, None), make_lane(1, None)];
+        assert_eq!(
+            apply_and_check(&none_lanes, &mut dev_flags, &mut dev_counts, &mut dev_ids),
+            vec![
+                LogprobBuffer::Flags,
+                LogprobBuffer::Counts,
+                LogprobBuffer::Ids
+            ]
+        );
+        // 2. Repeated no-logprobs launches: 0 writes!
+        assert!(
+            apply_and_check(&none_lanes, &mut dev_flags, &mut dev_counts, &mut dev_ids).is_empty()
+        );
+
+        // 3. Transition AllZero -> top_logprobs (empty selection): only `Flags` writes!
+        let top_lanes = [make_lane(0, Some(&top_only)), make_lane(1, None)];
+        assert_eq!(
+            apply_and_check(&top_lanes, &mut dev_flags, &mut dev_counts, &mut dev_ids),
+            vec![LogprobBuffer::Flags]
+        );
+        // 4. Repeated top_logprobs: 0 writes!
+        assert!(
+            apply_and_check(&top_lanes, &mut dev_flags, &mut dev_counts, &mut dev_ids).is_empty()
+        );
+        // 5. Transition top_logprobs -> AllZero: only `Flags` writes (`counts`/`ids` still zero)!
+        assert_eq!(
+            apply_and_check(&none_lanes, &mut dev_flags, &mut dev_counts, &mut dev_ids),
+            vec![LogprobBuffer::Flags]
+        );
+
+        // 6. Transition AllZero -> explicit selection: all 3 write.
+        let sel_lanes = [make_lane(0, Some(&sel_a)), make_lane(2, Some(&sel_b))];
+        assert_eq!(
+            apply_and_check(&sel_lanes, &mut dev_flags, &mut dev_counts, &mut dev_ids),
+            vec![
+                LogprobBuffer::Flags,
+                LogprobBuffer::Counts,
+                LogprobBuffer::Ids
+            ]
+        );
+        // 7. Repeated identical explicit selection: 0 writes!
+        assert!(
+            apply_and_check(&sel_lanes, &mut dev_flags, &mut dev_counts, &mut dev_ids).is_empty()
+        );
+
+        // 8. Adding a top_only lane alongside unchanged explicit selection: ONLY `Flags` writes!
+        let mixed_lanes = [
+            make_lane(0, Some(&sel_a)),
+            make_lane(1, Some(&top_only)),
+            make_lane(2, Some(&sel_b)),
+        ];
+        assert_eq!(
+            apply_and_check(&mixed_lanes, &mut dev_flags, &mut dev_counts, &mut dev_ids),
+            vec![LogprobBuffer::Flags]
+        );
+
+        // 9. Returning to AllZero from explicit selection clears all 3 buffers.
+        assert_eq!(
+            apply_and_check(&none_lanes, &mut dev_flags, &mut dev_counts, &mut dev_ids),
+            vec![
+                LogprobBuffer::Flags,
+                LogprobBuffer::Counts,
+                LogprobBuffer::Ids
+            ]
+        );
+
+        // 10. Duplicate-slot fallback (>1 entry targeting the same slot) stays exact.
+        let dup_lanes = [make_lane(0, Some(&sel_a)), make_lane(0, Some(&top_only))];
+        assert_eq!(
+            apply_and_check(&dup_lanes, &mut dev_flags, &mut dev_counts, &mut dev_ids),
+            vec![
+                LogprobBuffer::Flags,
+                LogprobBuffer::Counts,
+                LogprobBuffer::Ids
+            ]
+        );
+        assert!(
+            apply_and_check(&dup_lanes, &mut dev_flags, &mut dev_counts, &mut dev_ids).is_empty()
+        );
+
+        // 11. Wide geometry (>64 lanes) bypasses 64-bit mask cleanly and still elides.
+        let wide_geom = LogprobGeometry {
+            frames: 2,
+            lanes: 72,
+            positions: 8,
+            fields: 4,
+            top_k: 5,
+            selection_ids: false,
+        };
+        let wide_key = StageShadowKey {
+            cuda_instance_id: 0xAA00_0002,
+            flags_va: 0x40_0000,
+            counts_va: None,
+            ids_va: None,
+            lanes: 72,
+            selection_ids: false,
+        };
+        let wide_lanes = [make_lane(70, Some(&top_only))];
+        let mut wide_dev = vec![-1i32; 72];
+        let mut wide_writes = 0usize;
+        stage_requests_shadowed(wide_key, &wide_geom, &wide_lanes, false, |_, vals| {
+            wide_writes += 1;
+            wide_dev.copy_from_slice(vals);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(wide_writes, 1);
+        assert_eq!(
+            wide_dev,
+            staging_bytes(&wide_geom, &wide_lanes).unwrap().flags
+        );
+        stage_requests_shadowed(wide_key, &wide_geom, &wide_lanes, false, |_, _| {
+            wide_writes += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(wide_writes, 1);
+    }
+
+    #[test]
+    fn shadow_isolates_cuda_instance_ids_invalidates_on_error_and_respects_bypass() {
+        let geom = LogprobGeometry {
+            frames: 2,
+            lanes: 4,
+            positions: 8,
+            fields: 258,
+            top_k: 5,
+            selection_ids: true,
+        };
+        let key_ctx1 = StageShadowKey {
+            cuda_instance_id: 0xBB00_0001,
+            flags_va: 0x10_0000,
+            counts_va: Some(0x20_0000),
+            ids_va: Some(0x30_0000),
+            lanes: geom.lanes,
+            selection_ids: geom.selection_ids,
+        };
+        let key_ctx2 = StageShadowKey {
+            cuda_instance_id: 0xBB00_0002,
+            ..key_ctx1
+        };
+        let none_lanes: [RequestedLane<'_>; 0] = [];
+        let req_sel = request(vec![7, 8]);
+        let sel_lanes = [RequestedLane {
+            lane: 0,
+            slot: 0,
+            generation: 1,
+            sequence: Some(1),
+            request: Some(&req_sel),
+            max_tokens: Some(16),
+        }];
+
+        // 1. Recreated context at the exact same VAs must NOT inherit ctx1's shadow.
+        let mut w1 = 0usize;
+        stage_requests_shadowed(key_ctx1, &geom, &none_lanes, false, |_, _| {
+            w1 += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(w1, 3);
+        let mut w2 = 0usize;
+        stage_requests_shadowed(key_ctx2, &geom, &none_lanes, false, |_, _| {
+            w2 += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(w2, 3, "new CUDA instance id must upload fresh zero buffers");
+
+        // 2. Partial write failure invalidates the shadow so the next call
+        //    refreshes all 3 buffers unconditionally.
+        let mut calls = 0usize;
+        let err = stage_requests_shadowed(key_ctx1, &geom, &sel_lanes, false, |_, _| {
+            calls += 1;
+            if calls == 2 {
+                anyhow::bail!("injected HtoD failure on counts");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("injected HtoD failure"));
+        let mut retry_writes = Vec::new();
+        stage_requests_shadowed(key_ctx1, &geom, &none_lanes, false, |buf, _| {
+            retry_writes.push(buf);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            retry_writes,
+            vec![
+                LogprobBuffer::Flags,
+                LogprobBuffer::Counts,
+                LogprobBuffer::Ids
+            ]
+        );
+
+        // 3. `bypass = true` (`EMBER_STATE_WRITE`) clears any cached shadow and
+        //    writes all buffers unconditionally.
+        let mut bypass_writes = Vec::new();
+        stage_requests_shadowed(key_ctx1, &geom, &none_lanes, true, |buf, _| {
+            bypass_writes.push(buf);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            bypass_writes,
+            vec![
+                LogprobBuffer::Flags,
+                LogprobBuffer::Counts,
+                LogprobBuffer::Ids
+            ]
+        );
+        // Next non-bypass call must also refresh since bypass cleared the entry.
+        let mut post_bypass = 0usize;
+        stage_requests_shadowed(key_ctx1, &geom, &none_lanes, false, |_, _| {
+            post_bypass += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(post_bypass, 3);
+
+        // 4. Overlapping VA guard detects aliased or wrapping ranges.
+        assert!(!buffers_overlap(
+            &geom,
+            0x10_0000,
+            Some(0x20_0000),
+            Some(0x30_0000)
+        ));
+        assert!(buffers_overlap(
+            &geom,
+            0x10_0000,
+            Some(0x10_0008),
+            Some(0x30_0000)
+        ));
+        assert!(buffers_overlap(
+            &geom,
+            u64::MAX - 4,
+            Some(0x20_0000),
+            Some(0x30_0000)
+        ));
     }
 }

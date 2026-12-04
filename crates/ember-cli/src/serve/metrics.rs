@@ -1,5 +1,43 @@
 //! `ModelDefaults`, the `/metrics` histograms and their Prometheus/JSON renderers; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
+use std::fmt::Write as _;
+
+/// Replay the sampling instants without replacing the metrics calculations.
+/// Scope it to the rank thread: other ranks and other tests keep their clocks.
+#[cfg(test)]
+pub(crate) mod sample_clock {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static NEXT: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn install(first: Instant, step: Duration) -> impl Drop {
+        struct Restore {
+            previous: Option<(Instant, Duration)>,
+            // A thread-local clock must be restored on the thread that set it.
+            _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NEXT.set(self.previous);
+            }
+        }
+        Restore {
+            previous: NEXT.replace(Some((first, step))),
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn stamp(real: Instant) -> Instant {
+        let Some((next, step)) = NEXT.get() else {
+            return real;
+        };
+        NEXT.set(Some((next + step, step)));
+        next
+    }
+}
 
 /// The generation parameters the model's own packaging ships.
 ///
@@ -126,12 +164,6 @@ pub(crate) fn read_model_defaults(package: &Path) -> Result<ModelDefaults> {
 /// Bucket bounds for `ember_time_to_first_token_seconds`: admission to the
 /// first published token. A cold prefill on the 27B packages lands in the
 /// seconds, a warm C32 cohort in the tens of milliseconds.
-///
-/// This is the **lane's** TTFT. The client-visible first-token wait also
-/// includes the time the request queued before admission, which is
-/// `ember_request_queue_wait_seconds`; the C8 join-serialization shape
-///  is a 45 ms lane TTFT under a 0.05/3.3/6.6/... s client wait, so the
-/// two series are read together.
 pub(crate) const TTFT_BUCKETS: [f64; 12] = [
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
@@ -145,8 +177,17 @@ pub(crate) const ITL_BUCKETS: [f64; 11] = [
 
 /// Bucket bounds for `ember_decode_lanes`: the widths a replay actually runs.
 /// A wave's cover splits into at most one group per declared width, so these
-/// are the cohort sizes the reports compare, not a log scale.
+/// are the cohort sizes the reports compare, not a log scale. Observed by a
+/// dense decode step and by every speculative round, so the series is the
+/// lanes-per-round distribution on either arm.
 pub(crate) const DECODE_LANE_BUCKETS: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+/// Bucket bounds for `ember_round_tokens`: tokens one decode round committed.
+/// A width-one round commits the guaranteed target token; a packed round on
+/// the captured P capacity commits up to `max_verification_tokens`. Zero is a
+/// round that launched and committed nothing (idle mask or a device
+/// suppression) and gets its own bucket so a failed round is visible.
+pub(crate) const ROUND_TOKEN_BUCKETS: [f64; 11] =
+    [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 32.0];
 /// Bucket bounds for `ember_step_prefill_turns`. A steady continuous boundary
 /// prices the launches its stall budget buys: none, one per joiner, or a
 /// joiner's next rung and up to `PREFILL_AHEAD_RUNGS` after it; a drained wave
@@ -163,12 +204,6 @@ pub(crate) const STEP_STALL_BUCKETS_US: [f64; 9] = [
 /// A wave boot queues from one batching window (sub-millisecond) to a whole
 /// preceding wave (seconds); the 9.7 s `/metrics` scrape that started this
 /// record queued for 20 s, so the tail deliberately runs past a wave.
-///
-/// The 2.5/10/30 bounds exist for the C8 join-serialization shape
-/// eight lanes admitted one request apart wait 0.05, 3.3, 6.6,...,
-/// 23.4 s. Without them five of those eight collapse into one 5, 20] bucket
-/// and the last lands only in `+Inf`, so the 3.36 s spacing that explains the
-/// burst is unreadable from a scrape.
 pub(crate) const QUEUE_WAIT_BUCKETS: [f64; 13] = [
     0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0,
 ];
@@ -188,6 +223,68 @@ pub(crate) const REQUEST_TOKENS_PER_SECOND_BUCKETS: [f64; 11] = [
 /// a whole 164k window.
 pub(crate) const REQUEST_CACHED_TOKEN_BUCKETS: [f64; 10] = [
     0.0, 64.0, 256.0, 1_024.0, 4_096.0, 8_192.0, 16_384.0, 32_768.0, 65_536.0, 131_072.0,
+];
+/// Bucket bounds for `ember_request_duration_seconds`: arrival to the last
+/// published token (`queue + TTFT + decode`). A warm one-token turn is
+/// milliseconds; a cold 33k prefill plus a long decode is minutes.
+pub(crate) const REQUEST_DURATION_BUCKETS: [f64; 14] = [
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
+/// Bucket bounds for `ember_request_prompt_tokens`: one request's admitted
+/// prompt, capped at the package's 1M-token window.
+pub(crate) const REQUEST_PROMPT_TOKEN_BUCKETS: [f64; 17] = [
+    16.0,
+    32.0,
+    64.0,
+    128.0,
+    256.0,
+    512.0,
+    1_024.0,
+    2_048.0,
+    4_096.0,
+    8_192.0,
+    16_384.0,
+    32_768.0,
+    65_536.0,
+    131_072.0,
+    262_144.0,
+    524_288.0,
+    1_048_576.0,
+];
+/// Bucket bounds for `ember_request_completion_tokens`: one request's
+/// published output. The 1M cap keeps a pathological `ignore_eos` turn
+/// readable in the same scale as the prompt.
+pub(crate) const REQUEST_COMPLETION_TOKEN_BUCKETS: [f64; 17] = [
+    16.0,
+    32.0,
+    64.0,
+    128.0,
+    256.0,
+    512.0,
+    1_024.0,
+    2_048.0,
+    4_096.0,
+    8_192.0,
+    16_384.0,
+    32_768.0,
+    65_536.0,
+    131_072.0,
+    262_144.0,
+    524_288.0,
+    1_048_576.0,
+];
+/// Bucket bounds for `ember_request_cached_share`: the fraction of the prompt
+/// restored from the session cache. Zero is a miss; 1.0 is a full hit.
+pub(crate) const REQUEST_CACHED_SHARE_BUCKETS: [f64; 9] =
+    [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0];
+/// Bucket bounds for `ember_request_max_tokens`: the output budget the client
+/// requested. The small end is deliberately non-logarithmic: the fleet asks
+/// whether any request asked for 10-16 tokens, and `le="16"` minus `le="9"`
+/// is exactly that band. A request with no `max_tokens` is not observed, so
+/// the histogram counts exactly the turns that named a budget.
+pub(crate) const REQUEST_MAX_TOKENS_BUCKETS: [f64; 16] = [
+    1.0, 2.0, 4.0, 8.0, 9.0, 10.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1_024.0, 4_096.0,
+    16_384.0, 65_536.0,
 ];
 
 /// Bucket bounds for `ember_step_device_seconds`: one sampled dense decode
@@ -259,6 +356,57 @@ impl<const N: usize> Histogram<N> {
     }
 }
 
+/// One accepted token's share of the request counters: the four
+/// `ember_token_*` series in `/metrics`. The key it is stored under is the
+/// token's public name, so a scrape can name a host without learning its
+/// credential.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TokenUsage {
+    pub(crate) requests: u64,
+    pub(crate) prompt_tokens: u64,
+    pub(crate) completion_tokens: u64,
+    pub(crate) cached_tokens: u64,
+}
+
+/// Lazily boxed in-memory digest so `Metrics::default()` (invoked by
+/// `std::mem::take(&mut self.metrics)` on every dense decode step) stays
+/// small (~2.5 KiB) instead of zeroing the ~29 KiB 60-minute histogram ring
+/// and calling `Instant::now()` per step.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct LazyDigest(Option<Box<crate::serve::digest::Digest>>);
+
+impl LazyDigest {
+    #[inline]
+    fn get_or_init_mut(&mut self) -> &mut crate::serve::digest::Digest {
+        self.0
+            .get_or_insert_with(|| Box::new(crate::serve::digest::Digest::default()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn freeze_clock(&mut self) {
+        self.get_or_init_mut().fixed_now = Some(std::time::Instant::now());
+    }
+
+    pub(crate) fn set_boot(&mut self, boot: crate::serve::DigestBoot) {
+        self.get_or_init_mut().set_boot(boot);
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        record: &crate::serve_log::RequestRecord<'_>,
+        now: std::time::Instant,
+    ) {
+        self.get_or_init_mut().observe(record, now);
+    }
+
+    pub(crate) fn render_json(&self, now: std::time::Instant) -> serde_json::Value {
+        match self.0.as_deref() {
+            Some(digest) => digest.render_json(now),
+            None => crate::serve::digest::Digest::default().render_json(now),
+        }
+    }
+}
+
 /// Counters and last-request timings, exposed at /metrics in Prometheus text form.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Metrics {
@@ -269,6 +417,12 @@ pub(crate) struct Metrics {
     /// borrowing the rest of `Serving`. It must read zero when the server is
     /// idle; a non-zero value after the last reply is a leaked request.
     pub(crate) active_requests: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The opt-in per-request JSONL log (`--request-log`). `None` on the
+    /// default boot, where [`finish_request`] only writes the counters and the
+    /// `[ request ]` line.
+    pub(crate) request_log: Option<std::sync::Arc<crate::request_capture::RequestLog>>,
+    /// Local generation journal. Only the serving leader writes client records.
+    pub(crate) journal: Option<std::sync::Arc<super::journal::Journal>>,
     /// Streamed replies whose client disconnected before the tail. Decoding is
     /// stopped and the request's leases are released; the completion is bounded
     /// by the tokens already produced.
@@ -315,30 +469,49 @@ pub(crate) struct Metrics {
     /// Restore hits whose completion row was refused (a `StateTransferFault` or
     /// a status-3 device refusal). Each one costs the full prefill it was
     /// admitted to avoid, so a false refusal must be visible: this counter moves
-    /// once per refused restore, and the refusal also logs a `[ warn ]`
+    /// once per refused restore, and the refusal also logs a `[  warn  ]`
     /// Prefix line.
     pub(crate) prefix_refused_restores: u64,
     /// Snapshot checkpoints a refused state-transfer row suppressed. On a
     /// world every rank drops the boundary so no rank stores the entry; each
     /// rank counts the checkpoint it did not publish, and the refusal logs a
-    /// `[ warn ]` Prefix line naming this total.
+    /// `[  warn  ]` Prefix line naming this total.
     pub(crate) prefix_refused_snapshots: u64,
+    /// Text MTP prefill ladders staged: fresh, restored or full hit. A ladder
+    /// a refused restore re-stages counts again.
+    pub(crate) mtp_prefill_ladders: u64,
+    /// Of those, the ladders whose store snapshot is not the prompt end, so a
+    /// separate prefill rung after the snapshot samples the first token (the
+    /// split's closing rung). Exact-continue turns with render evidence
+    /// snapshot at the prompt end and take none.
+    pub(crate) mtp_prefill_closing_rungs: u64,
+    /// reply-continuation decode-end rows stored.
+    pub(crate) reply_rows_stored: u64,
+    /// Reply tokens those rows hold past their exact prompt end (G − 1 each).
+    pub(crate) reply_tokens_stored: u64,
+    /// Finished speculative lanes that took no reply row: an ineligible end,
+    /// a busy pipeline, no free row, or a refused store. Each logs a
+    /// `[  warn  ] Reply.` line naming the reason.
+    pub(crate) reply_rows_skipped: u64,
+    /// Of those, by the reason the lane names
+    /// (`ember_reply_rows_skipped_by_reason_total{reason}`).
+    pub(crate) reply_skips_by_reason: std::collections::BTreeMap<&'static str, u64>,
+    /// Reply snapshots whose completion row was refused on a single rank.
+    pub(crate) reply_rows_refused: u64,
+    /// Continued reply leaves that took over their exact parent's row at the
+    /// continuing turn's admission (`take_over_continued_reply`).
+    pub(crate) reply_rows_taken_over: u64,
+    /// Continued reply leaves folded into the continuing turn's exact end at
+    /// its finish instead (the parent could not be merged).
+    pub(crate) reply_rows_folded: u64,
+    /// Scheduler-thread time spent keeping finished lanes' reply rows
+    /// (eligibility, row, snapshot launch and wait, store), microseconds.
+    pub(crate) reply_snapshot_us: u64,
     /// Entries removed because a longer copy of the same lineage replaced them.
     pub(crate) session_replaced: u64,
     /// Whole-session capacity evictions (a ring reclamation is an
     /// invalidation, matching the prefix counters).
     pub(crate) session_evictions: u64,
-    /// Persistent checkpoint files handed to the write-behind worker. The
-    /// worker's own written/failed/evicted counts live in the store; this is
-    /// the serving side's enqueue count.
-    pub(crate) checkpoint_writes: u64,
-    /// Checkpoints dropped because the bounded write queue was full (or the
-    /// worker was gone). The lane is never stalled for a checkpoint.
-    pub(crate) checkpoint_write_drops: u64,
-    /// Restores that admitted a persisted checkpoint into the cache on a
-    /// memory miss; `checkpoint_restore_bytes` is their encoded payload total.
-    pub(crate) checkpoint_restores: u64,
-    pub(crate) checkpoint_restore_bytes: u64,
     /// Requests a rank could have restored but the world ran as a full prefill
     /// because the ranks did not agree on the span ("one rank misses -> all
     /// miss"). The silent performance cliff of the session cache; the
@@ -354,8 +527,8 @@ pub(crate) struct Metrics {
     /// and a full prefill when none did: the checkpoint from this turn is not
     /// advertised even when its snapshot row executed. A suppressed store used
     /// to be silent, so every gate in `Serving::prefix_store` moves this map
-    /// once when `--session-cache` is on; it stays empty (and costs nothing)
-    /// when the switch is off.
+    /// once when the session cache is on; it stays empty (and costs nothing)
+    /// when the cache is off.
     pub(crate) session_store_suppressed: std::collections::BTreeMap<&'static str, u64>,
     /// Decode lanes the world ended because the KV pool could not fund their
     /// next page (`ember.finish_detail: "kv_pool_pages_exhausted"`). Separate
@@ -365,6 +538,20 @@ pub(crate) struct Metrics {
     pub(crate) kv_pool_growth_ended: u64,
     pub(crate) image_requests: u64,
     pub(crate) errors: u64,
+    /// Requests the bearer check refused with a 401 (`ember_unauthorized_total`):
+    /// a token no configured key matches, a missing token, or a wrong header
+    /// shape. Never moves on an open boot. Per-rank like the rest of this
+    /// struct, so a 4-rank world's published rank-0 document counts only the
+    /// requests rank 0 refused.
+    pub(crate) unauthorized: u64,
+    /// Per-token usage attribution for the `ember_token_*` series, keyed by
+    /// the token's public **name** (`--token-hashes`' first column or
+    /// `default` for the plain key): names, never digests, reach `/metrics`.
+    /// One row per accepted token, created by the first answer it
+    /// authenticated. Per-rank for the same reason as `unauthorized`;
+    /// [`record_answer`] is the only mover, so a step's moved-out
+    /// [`Metrics`] never touches it and [`merge_step_metrics`] needs no rule.
+    pub(crate) token_usage: std::collections::BTreeMap<std::sync::Arc<str>, TokenUsage>,
     /// Completed world decode-gate degradations (`ember_gate_degraded_total`):
     /// a TP boundary whose ranks intended different actual graphs over
     /// identical dense inputs, so the world unanimously ran the dense fallback
@@ -374,10 +561,17 @@ pub(crate) struct Metrics {
     /// the fallback completes. A step runs with `Serving.metrics` moved out, so
     /// [`merge_step_metrics`] folds it back.
     pub(crate) gate_degraded_total: u64,
-    /// Admissions whose row epoch did not advance the physical slot's previous
-    /// epoch. The issuer is per-slot and monotonic, so this is structurally
-    /// zero; a non-zero value names an ownership defect like and is
-    /// the host witness for a prefill that cannot publish.
+    /// [`Self::gate_degraded_total`] split by the vote's
+    /// [`crate::rank_group::DegradeReason`], indexed in
+    /// [`crate::rank_group::DegradeReason::ALL`] order
+    /// (`ember_gate_degraded_by_reason_total{reason=…}`). Same mover, same
+    /// rank-0-only rule, so the four series sum to the total.
+    pub(crate) gate_degraded_by_reason: [u64; 4],
+    /// Row-release age histograms by kind ([`RowReleaseAges`]): where the
+    /// chain rows cache pressure released sat between their store and their
+    /// release, in ring allocations and finished turns. Not published; the
+    /// ladder report reads a window's account as a difference of snapshots.
+    pub(crate) row_release_ages: std::collections::BTreeMap<&'static str, RowReleaseAges>,
     pub(crate) admission_generation_regressions: u64,
     pub(crate) prefill_seconds: f64,
     pub(crate) decode_seconds: f64,
@@ -392,10 +586,37 @@ pub(crate) struct Metrics {
     /// tokens records one interval for the round's publication, exactly as
     /// `LaneTiming` counts it.
     pub(crate) inter_token_seconds: Histogram<11>,
-    /// Lanes in one successful dense decode step (G0 `ember_decode_lanes`).
-    /// The step trace reports the same width, so a replay can cross-check the
-    /// metric against `[ step ]` without a second clock.
+    /// Lanes in one decode round (G0 `ember_decode_lanes`): a dense step or a
+    /// speculative round. The step trace reports the same width, so a replay
+    /// can cross-check the metric against `[ step ]`/`[ round ]` without a
+    /// second clock.
     pub(crate) decode_lanes: Histogram<6>,
+    /// Tokens one decode round committed (`ember_round_tokens`). Dense commits
+    /// one per lane; a speculative round commits the verified prefix plus the
+    /// target token, so the histogram is the width controller's own output
+    /// distribution rather than a per-request average.
+    pub(crate) round_tokens: Histogram<11>,
+    /// Completed decode rounds whose span was measured, and the sum of those
+    /// spans, the pair behind `ember_decode_rounds_per_second`. A round whose
+    /// caller did not measure a span (the default prefetch drain) still
+    /// observes `ember_decode_lanes`/`ember_round_tokens` but stays out of both
+    /// terms, so the gauge divides only the spans it summed. Cumulative since
+    /// boot, like the request counters, so a scrape that sees one sample still
+    /// reads a rate over the round spans rather than a single round.
+    pub(crate) decode_rounds: u64,
+    pub(crate) decode_round_seconds: f64,
+    /// Successful world decode rounds by live lane class (`0` one lane, `1`
+    /// more than one), the denominator of the queued/serial split
+    /// (`ember_decode_rounds_total`).
+    pub(crate) round_lane_total: [u64; 2],
+    /// Of `round_lane_total`, the rounds whose frame was prepared during the
+    /// previous round's device window (`ember_decode_rounds_queued_total`).
+    pub(crate) round_queued: [u64; 2],
+    /// The rest, by why the round staged its own frame
+    /// (`ember_decode_rounds_serial_by_reason_total`). A serial round always
+    /// has one reason, so the class sums are
+    /// `round_lane_total - round_queued`.
+    pub(crate) round_serial_by_reason: [[u64; QueueRefusal::COUNT]; 2],
     /// Prefill launches in one step (G0 `ember_step_prefill_turns`): a wave's
     /// start ladder or one continuous boundary's plan-owned turns.
     pub(crate) step_prefill_turns: Histogram<6>,
@@ -412,7 +633,7 @@ pub(crate) struct Metrics {
     /// by graph name (`ember_lazy_instantiations_total`). Every boot seeds the
     /// catalogue before the dispatch loop serves, so a healthy boot leaves
     /// this empty; a name here is a first-use build on a client's critical
-    /// path and the `[ warn ] Graph.` line that moved it.
+    /// path and the `[  warn  ] Graph.` line that moved it.
     pub(crate) lazy_instantiations: std::collections::BTreeMap<String, u64>,
     /// Seconds from arrival to admission, one observation per finished
     /// request. This is the queueing the client paid before its lane existed;
@@ -433,6 +654,21 @@ pub(crate) struct Metrics {
     /// observation per request. The cumulative twin is
     /// `ember_cached_tokens_total`.
     pub(crate) request_cached_tokens: Histogram<10>,
+    /// Seconds from arrival to the last published token, one observation per
+    /// finished request: the client's whole wait.
+    pub(crate) request_duration_seconds: Histogram<14>,
+    /// Prompt tokens one request admitted, cached or prefilled.
+    pub(crate) request_prompt_tokens: Histogram<17>,
+    /// Tokens one request published.
+    pub(crate) request_completion_tokens: Histogram<17>,
+    /// Restored share of the prompt: `cached / prompt`, one observation per
+    /// request with a non-empty prompt.
+    pub(crate) request_cached_share: Histogram<9>,
+    /// The output budget the client requested, one observation per request
+    /// that named one. A boot default is not substituted.
+    pub(crate) request_max_tokens: Histogram<16>,
+    /// The bounded in-memory digest behind `GET /v1/ember/digest`.
+    pub(crate) digest: LazyDigest,
     /// Lanes in the most recent dense decode step, as of the published
     /// snapshot (gauge). The snapshot is published at a wave end, so this is the
     /// last width the boot ran at, not a live counter; `ember_decode_lanes` is
@@ -450,6 +686,233 @@ pub(crate) struct Metrics {
     /// Gate wait over the sampled step's interval (idle + gate + graph), as of
     /// the last sampled step. A snapshot gauge, like `decode_step_lanes`.
     pub(crate) step_collective_wait_share: f64,
+    /// This rank's Engram mailbox gather counters, written by its workers.
+    /// `None` on a boot without full Engram delivery: no series is rendered,
+    /// because a zero would claim gathers that ran without a fault.
+    pub(crate) engram_gather: Option<std::sync::Arc<crate::engram_delivery::EngramGatherCounters>>,
+}
+
+impl Metrics {
+    /// Clone only the fields `/metrics` renders, skipping unrendered heavy
+    /// structures such as the ~29 KiB [`LazyDigest`], `row_release_ages`, and
+    /// the optional request log.
+    fn clone_for_snapshot(&self) -> Self {
+        Self {
+            requests: self.requests,
+            active_requests: std::sync::Arc::clone(&self.active_requests),
+            request_log: None,
+            journal: None,
+            offline_completions: self.offline_completions,
+            malformed_reads: std::sync::Arc::clone(&self.malformed_reads),
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            cached_tokens: self.cached_tokens,
+            session_admission_hits: self.session_admission_hits,
+            session_admission_misses: self.session_admission_misses,
+            session_hit_tokens: self.session_hit_tokens,
+            session_miss_tokens: self.session_miss_tokens,
+            session_suffix_tokens: self.session_suffix_tokens,
+            session_index_builds: self.session_index_builds,
+            session_extensions: self.session_extensions,
+            session_extension_tokens: self.session_extension_tokens,
+            session_extension_pages: self.session_extension_pages,
+            session_extension_refusals: self.session_extension_refusals,
+            session_row_reuses: self.session_row_reuses,
+            session_row_reuse_invalidations: self.session_row_reuse_invalidations,
+            session_shared_reads: self.session_shared_reads,
+            prefix_refused_restores: self.prefix_refused_restores,
+            prefix_refused_snapshots: self.prefix_refused_snapshots,
+            mtp_prefill_ladders: self.mtp_prefill_ladders,
+            mtp_prefill_closing_rungs: self.mtp_prefill_closing_rungs,
+            reply_rows_stored: self.reply_rows_stored,
+            reply_tokens_stored: self.reply_tokens_stored,
+            reply_rows_skipped: self.reply_rows_skipped,
+            reply_skips_by_reason: self.reply_skips_by_reason.clone(),
+            reply_rows_refused: self.reply_rows_refused,
+            reply_rows_taken_over: self.reply_rows_taken_over,
+            reply_rows_folded: self.reply_rows_folded,
+            reply_snapshot_us: self.reply_snapshot_us,
+            session_replaced: self.session_replaced,
+            session_evictions: self.session_evictions,
+            session_world_misses: self.session_world_misses,
+            session_store_suppressed: self.session_store_suppressed.clone(),
+            kv_pool_growth_ended: self.kv_pool_growth_ended,
+            image_requests: self.image_requests,
+            errors: self.errors,
+            unauthorized: self.unauthorized,
+            token_usage: self.token_usage.clone(),
+            gate_degraded_total: self.gate_degraded_total,
+            gate_degraded_by_reason: self.gate_degraded_by_reason,
+            row_release_ages: std::collections::BTreeMap::new(),
+            admission_generation_regressions: self.admission_generation_regressions,
+            prefill_seconds: self.prefill_seconds,
+            decode_seconds: self.decode_seconds,
+            time_to_first_token_seconds: self.time_to_first_token_seconds.clone(),
+            inter_token_seconds: self.inter_token_seconds.clone(),
+            decode_lanes: self.decode_lanes.clone(),
+            round_tokens: self.round_tokens.clone(),
+            decode_rounds: self.decode_rounds,
+            decode_round_seconds: self.decode_round_seconds,
+            round_lane_total: self.round_lane_total,
+            round_queued: self.round_queued,
+            round_serial_by_reason: self.round_serial_by_reason,
+            step_prefill_turns: self.step_prefill_turns.clone(),
+            step_stall_us: self.step_stall_us.clone(),
+            admission_classes: self.admission_classes.clone(),
+            lazy_instantiations: self.lazy_instantiations.clone(),
+            request_queue_wait_seconds: self.request_queue_wait_seconds.clone(),
+            request_prefill_seconds: self.request_prefill_seconds.clone(),
+            request_prefill_tokens_per_second: self.request_prefill_tokens_per_second.clone(),
+            request_decode_tokens_per_second: self.request_decode_tokens_per_second.clone(),
+            request_cached_tokens: self.request_cached_tokens.clone(),
+            request_duration_seconds: self.request_duration_seconds.clone(),
+            request_prompt_tokens: self.request_prompt_tokens.clone(),
+            request_completion_tokens: self.request_completion_tokens.clone(),
+            request_cached_share: self.request_cached_share.clone(),
+            request_max_tokens: self.request_max_tokens.clone(),
+            digest: LazyDigest::default(),
+            decode_step_lanes: self.decode_step_lanes,
+            step_device_seconds: self.step_device_seconds.clone(),
+            step_idle_seconds: self.step_idle_seconds.clone(),
+            step_collective_wait_seconds: self.step_collective_wait_seconds.clone(),
+            step_collective_wait_share: self.step_collective_wait_share,
+            engram_gather: None,
+        }
+    }
+}
+
+/// Point-in-time snapshot of [`crate::engram_delivery::EngramGatherCounters`]
+/// so a deferred `/metrics` render reads the exact values present when the
+/// dispatch thread published the snapshot.
+#[derive(Debug, Clone)]
+pub(crate) struct EngramGatherSnapshot {
+    histogram: Histogram<{ crate::engram_delivery::ENGRAM_GATHER_BUCKETS.len() }>,
+    max_seconds: f64,
+    rows: u64,
+    major_faults: u64,
+}
+
+impl EngramGatherSnapshot {
+    fn from_counters(gather: &crate::engram_delivery::EngramGatherCounters) -> Self {
+        Self {
+            histogram: gather.histogram(),
+            max_seconds: gather.max_seconds(),
+            rows: gather.rows(),
+            major_faults: gather.major_faults(),
+        }
+    }
+}
+
+/// Every atomic / shared counter sampled at snapshot publication time so
+/// lazy Prometheus and JSON rendering agree byte-for-byte with an eager render.
+#[derive(Debug, Clone)]
+struct MetricsLiveReadings {
+    malformed_reads: u64,
+    active_requests: u64,
+    queue_rejections: u64,
+    pending_jobs: usize,
+    admission_waves: u64,
+    admission_wave_lanes: u64,
+    admission_waited_us_total: u64,
+    admission_waited_us_max: u64,
+    journal_counters: Option<[(&'static str, &'static str, u64); 3]>,
+    engram_gather: Option<EngramGatherSnapshot>,
+}
+
+impl MetricsLiveReadings {
+    fn capture(m: &Metrics) -> Self {
+        Self {
+            malformed_reads: m.malformed_reads.load(std::sync::atomic::Ordering::Relaxed),
+            active_requests: m.active_requests.load(std::sync::atomic::Ordering::Relaxed),
+            queue_rejections: QUEUE_REJECTIONS.load(std::sync::atomic::Ordering::Relaxed),
+            pending_jobs: PENDING_JOBS.load(std::sync::atomic::Ordering::SeqCst),
+            admission_waves: ADMISSION_WAVES.load(std::sync::atomic::Ordering::Relaxed),
+            admission_wave_lanes: ADMISSION_WAVE_LANES.load(std::sync::atomic::Ordering::Relaxed),
+            admission_waited_us_total: ADMISSION_WAITED_US_TOTAL
+                .load(std::sync::atomic::Ordering::Relaxed),
+            admission_waited_us_max: ADMISSION_WAITED_US_MAX
+                .load(std::sync::atomic::Ordering::Relaxed),
+            journal_counters: m.journal.as_deref().map(super::journal::Journal::counters),
+            engram_gather: m
+                .engram_gather
+                .as_deref()
+                .map(EngramGatherSnapshot::from_counters),
+        }
+    }
+}
+
+/// Pure-value input captured by the dispatch thread at wave end so `/metrics`
+/// text and JSON formatting run lazily on the front thread only when scraped.
+#[derive(Debug, Clone)]
+pub(crate) struct MetricsSnapshotInput {
+    metrics: Metrics,
+    readings: MetricsLiveReadings,
+    pool_stats: Option<ember_core::page_pool::PagePoolStats>,
+    prefix: Option<PrefixMetricsView>,
+    hygiene: HygieneCounters,
+    front: front::FrontMetrics,
+    summary: Option<PlannerSummary>,
+    perf: Option<DevicePerfSummary>,
+}
+
+impl MetricsSnapshotInput {
+    pub(crate) fn capture(
+        m: &Metrics,
+        pool_stats: Option<ember_core::page_pool::PagePoolStats>,
+        prefix: Option<PrefixMetricsView>,
+        hygiene: HygieneCounters,
+        summary: Option<PlannerSummary>,
+        perf: Option<DevicePerfSummary>,
+    ) -> Self {
+        Self {
+            metrics: m.clone_for_snapshot(),
+            readings: MetricsLiveReadings::capture(m),
+            pool_stats,
+            prefix,
+            hygiene,
+            front: front::metrics(),
+            summary,
+            perf,
+        }
+    }
+
+    pub(crate) fn render_prometheus(&self) -> String {
+        let mut body = render_metrics_body_with_readings(
+            &self.metrics,
+            &self.readings,
+            self.pool_stats,
+            self.prefix.as_ref(),
+            self.hygiene,
+            self.front,
+            EngramResidentCounters::default(),
+        );
+        if let Some(summary) = self.summary.as_ref() {
+            summary.render_prometheus(&mut body);
+        }
+        if let Some(perf) = self.perf.as_ref() {
+            perf.render_prometheus(&mut body);
+        }
+        body
+    }
+
+    pub(crate) fn render_json_string(&self) -> String {
+        let mut body = render_metrics_json_with_readings(
+            &self.metrics,
+            &self.readings,
+            self.pool_stats,
+            self.prefix.as_ref(),
+            self.hygiene,
+            self.front,
+            EngramResidentCounters::default(),
+        );
+        if let Some(summary) = self.summary.as_ref() {
+            summary.render_json(&mut body);
+        }
+        if let Some(perf) = self.perf.as_ref() {
+            perf.render_json(&mut body);
+        }
+        body.to_string()
+    }
 }
 
 /// Record one finished request's per-request histograms.
@@ -478,6 +941,30 @@ pub(crate) fn record_request(metrics: &mut Metrics, record: &crate::serve_log::R
             .request_decode_tokens_per_second
             .observe(rate, &REQUEST_TOKENS_PER_SECOND_BUCKETS);
     }
+    let total_us = record
+        .queue_us
+        .saturating_add(record.ttft_us)
+        .saturating_add(record.decode_us);
+    metrics
+        .request_duration_seconds
+        .observe(total_us as f64 / 1_000_000.0, &REQUEST_DURATION_BUCKETS);
+    metrics
+        .request_prompt_tokens
+        .observe(record.prompt as f64, &REQUEST_PROMPT_TOKEN_BUCKETS);
+    metrics
+        .request_completion_tokens
+        .observe(record.out as f64, &REQUEST_COMPLETION_TOKEN_BUCKETS);
+    if record.prompt > 0 {
+        metrics.request_cached_share.observe(
+            record.cached as f64 / record.prompt as f64,
+            &REQUEST_CACHED_SHARE_BUCKETS,
+        );
+    }
+    if let Some(budget) = record.extras.shape.max_tokens {
+        metrics
+            .request_max_tokens
+            .observe(budget as f64, &REQUEST_MAX_TOKENS_BUCKETS);
+    }
 }
 
 /// Build the one record every finished request publishes.
@@ -498,9 +985,19 @@ pub(crate) fn request_record<'a>(
     started: std::time::Instant,
     per_request: &RequestTiming,
     finish: &'a str,
+    extras: crate::serve_log::RequestExtras<'a>,
+    internal: bool,
 ) -> crate::serve_log::RequestRecord<'a> {
     let first_token = timing.first;
     let last_token = timing.last;
+    // A reasoning-free answer's first token is its first content; only a
+    // reasoning preamble makes the two clocks disagree. An unmeasured first
+    // content stays 0 rather than borrowing an unrelated clock.
+    let first_content = timing.first_content.or(if extras.reasoning == 0 {
+        first_token
+    } else {
+        None
+    });
     let prompt = prompt as u64;
     let cached = cached as u64;
     crate::serve_log::RequestRecord {
@@ -510,12 +1007,19 @@ pub(crate) fn request_record<'a>(
         cached,
         prefill: prompt.saturating_sub(cached),
         prefill_us: per_request.prefill_us,
+        prefill_measured: per_request.prefill_measured,
+        join_runnable: per_request.join_runnable,
         queue_us: per_request.enqueued_at.map_or(0, |queued| {
             u64::try_from(started.saturating_duration_since(queued).as_micros()).unwrap_or(u64::MAX)
         }),
         ttft_us: first_token.map_or(0, |first| {
             u64::try_from(first.saturating_duration_since(started).as_micros()).unwrap_or(u64::MAX)
         }),
+        ttft_measured: first_token.is_some(),
+        first_content_us: first_content.map_or(0, |first| {
+            u64::try_from(first.saturating_duration_since(started).as_micros()).unwrap_or(u64::MAX)
+        }),
+        first_content_measured: first_content.is_some(),
         out: out as u64,
         decode_us: match (first_token, last_token) {
             (Some(first), Some(last)) => {
@@ -525,15 +1029,51 @@ pub(crate) fn request_record<'a>(
         },
         width_min: per_request.width_min,
         width_max: per_request.width_max,
+        gate_degrades: per_request.gate_degrades,
+        gate_degrade_reason: per_request.gate_degrade_reason,
         finish,
+        extras,
+        internal,
     }
 }
 
 /// Publish one finished request: its `[ request ]` line and its histograms,
 /// from one record so a scrape and the log cannot disagree.
 pub(crate) fn finish_request(metrics: &mut Metrics, record: &crate::serve_log::RequestRecord<'_>) {
+    // The two last-request gauges are written here, from the same record the
+    // `[ request ]` line and the per-request histograms come from, so every
+    // path that answers a request (single, wave, speculative) publishes them.
+    // Before this they were assigned only inside the single-lane runners and
+    // read zero on the packed path the builder serves.
+    metrics.prefill_seconds = record.prefill_us as f64 / 1_000_000.0;
+    metrics.decode_seconds = record.decode_us as f64 / 1_000_000.0;
     record_request(metrics, record);
+    metrics.digest.observe(record, std::time::Instant::now());
     crate::serve_log::request_done(record);
+    if let Some(journal) = &metrics.journal {
+        journal.record_summary(record);
+    }
+    if let Some(log) = &metrics.request_log {
+        log.append_record(record);
+    }
+}
+
+/// The in-memory digest document behind `GET /v1/ember/digest`.
+pub(crate) fn digest_json(metrics: &Metrics) -> serde_json::Value {
+    metrics.digest.render_json(std::time::Instant::now())
+}
+
+/// The generation requests active on this rank right now, for the log's lane
+/// columns. Read at admission (before this lane's guard) and at publication
+/// (including this lane), so the two numbers answer "what was it competing
+/// with" and "what was still running".
+pub(crate) fn active_lanes(metrics: &Metrics) -> u16 {
+    u16::try_from(
+        metrics
+            .active_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )
+    .unwrap_or(u16::MAX)
 }
 
 /// The finish reason a completed reply reports, for the `[ request ]` line.
@@ -583,6 +1123,65 @@ pub(crate) fn record_step_sample(metrics: &mut Metrics, sample: &crate::step_tim
     }
 }
 
+/// Record one decode round's width and output, whichever arm ran it.
+///
+/// The dense step and the speculative round call this with the same meaning:
+/// `lanes` is the launch's own row set, `tokens` what the round committed and
+/// `round_us` the span the round is priced over. One helper keeps the two arms
+/// from drifting apart; before it existed the speculative path never observed
+/// `ember_decode_lanes`, so the series read zero on the default boot.
+///
+/// `round_us == 0` means the caller did not measure the round's span (the
+/// default prefetch drain). The width and token histograms still observe that
+/// round, but it stays out of the rate's numerator and denominator: the gauge
+/// divides only rounds whose spans it summed, so an untimed drain cannot
+/// inflate it.
+pub(crate) fn record_decode_round(
+    metrics: &mut Metrics,
+    lanes: usize,
+    tokens: usize,
+    round_us: u64,
+) {
+    metrics
+        .decode_lanes
+        .observe(lanes as f64, &DECODE_LANE_BUCKETS);
+    metrics.decode_step_lanes = lanes as u64;
+    metrics
+        .round_tokens
+        .observe(tokens as f64, &ROUND_TOKEN_BUCKETS);
+    if round_us > 0 {
+        metrics.decode_rounds = metrics.decode_rounds.saturating_add(1);
+        metrics.decode_round_seconds += round_us as f64 / 1_000_000.0;
+    }
+}
+
+/// Measured rounds per second over their own spans: measured rounds divided by
+/// the time those rounds took, not by wall time since boot (idle is not a
+/// round). A round the caller did not time is in neither term.
+/// Zero before the first measured round so a scrape never divides by zero.
+/// One successful world round's queued/serial split (`RoundSplit`), counted
+/// once per round on the leader. The reason index is the `QueueRefusal`
+/// discriminant, the same space the renderer walks.
+pub(crate) fn record_round_split(metrics: &mut Metrics, split: RoundSplit) {
+    let class = usize::from(split.more_lanes);
+    metrics.round_lane_total[class] = metrics.round_lane_total[class].saturating_add(1);
+    if split.queued {
+        metrics.round_queued[class] = metrics.round_queued[class].saturating_add(1);
+    } else {
+        let reason = split.reason.unwrap_or(QueueRefusal::GroupedSerial);
+        let count = &mut metrics.round_serial_by_reason[class][reason.index()];
+        *count = count.saturating_add(1);
+    }
+}
+
+pub(crate) fn decode_rounds_per_second(metrics: &Metrics) -> f64 {
+    if metrics.decode_round_seconds > 0.0 {
+        metrics.decode_rounds as f64 / metrics.decode_round_seconds
+    } else {
+        0.0
+    }
+}
+
 /// Count one completed world-unanimous decode-gate degrade
 /// (`ember_gate_degraded_total`).
 ///
@@ -593,17 +1192,14 @@ pub(crate) fn record_step_sample(metrics: &mut Metrics, sample: &crate::step_tim
 /// once per agreement: the series is a world count, not a sum over ranks. The
 /// step's metrics may be moved out of `Serving` when the gate decides, so
 /// [`merge_step_metrics`] folds the increment back before `/metrics` renders.
-pub(crate) fn record_gate_degrade(metrics: &mut Metrics) {
+pub(crate) fn record_gate_degrade(metrics: &mut Metrics, reason: crate::rank_group::DegradeReason) {
     metrics.gate_degraded_total = metrics.gate_degraded_total.saturating_add(1);
+    let by_reason = &mut metrics.gate_degraded_by_reason[reason as usize];
+    *by_reason = by_reason.saturating_add(1);
 }
 
 /// Merge the fields a step writes while `Serving.metrics` is moved out.
-///
-/// The continuous driver takes `self.metrics` before the decode closure, so a
-/// step's observations land on the temporary instance. Every per-step field
-/// must be folded back here or `/metrics` reads zero on the production path
-/// the step timeline adds three histograms and one
-/// gauge to that set, and the world decode gate's degrade counter is another.
+#[cfg(test)]
 pub(crate) fn merge_step_metrics(metrics: &mut Metrics, stepped: &Metrics) {
     metrics.offline_completions = metrics
         .offline_completions
@@ -611,7 +1207,35 @@ pub(crate) fn merge_step_metrics(metrics: &mut Metrics, stepped: &Metrics) {
     metrics.gate_degraded_total = metrics
         .gate_degraded_total
         .saturating_add(stepped.gate_degraded_total);
+    for (count, stepped) in metrics
+        .gate_degraded_by_reason
+        .iter_mut()
+        .zip(stepped.gate_degraded_by_reason)
+    {
+        *count = count.saturating_add(stepped);
+    }
+    for class in 0..2 {
+        metrics.round_lane_total[class] =
+            metrics.round_lane_total[class].saturating_add(stepped.round_lane_total[class]);
+        metrics.round_queued[class] =
+            metrics.round_queued[class].saturating_add(stepped.round_queued[class]);
+        for (count, stepped) in metrics.round_serial_by_reason[class]
+            .iter_mut()
+            .zip(stepped.round_serial_by_reason[class])
+        {
+            *count = count.saturating_add(stepped);
+        }
+    }
+    // A request that finished inside the step wrote the two last-request
+    // gauges on the temporary; keep them unless the step finished none.
+    if stepped.requests > 0 || stepped.prefill_seconds > 0.0 || stepped.decode_seconds > 0.0 {
+        metrics.prefill_seconds = stepped.prefill_seconds;
+        metrics.decode_seconds = stepped.decode_seconds;
+    }
     metrics.decode_lanes.absorb(&stepped.decode_lanes);
+    metrics.round_tokens.absorb(&stepped.round_tokens);
+    metrics.decode_rounds = metrics.decode_rounds.saturating_add(stepped.decode_rounds);
+    metrics.decode_round_seconds += stepped.decode_round_seconds;
     metrics.decode_step_lanes = stepped.decode_step_lanes;
     metrics
         .step_device_seconds
@@ -683,6 +1307,39 @@ pub(crate) struct PrefixMetricsView {
     /// single session grow and the LRU's victim. Sorted by slot for a stable
     /// document.
     pub(crate) sessions: Vec<(i64, u64)>,
+    /// The automatic Ember overflow tier's gauge facts; `None`
+    /// on a boot without the tier, whose document stays byte-identical.
+    pub(crate) overflow: Option<OverflowMetrics>,
+}
+
+/// The `/metrics` facts of the automatic Ember overflow tier.
+/// `resident_*` count the virtual rows cache entries hold, by kind; `rows` is
+/// the capacity after any free-memory clamp and `declared` the boot's
+/// request, so a clamp is `declared - rows`. `no_scratch_stores` counts reply
+/// stores that found no transfer row; `demotions` the exact checkpoints the
+/// full hot tier moved out instead of evicting; `restores_*` the restores
+/// staged from the tier, by kind; `evicted_exact` the demoted checkpoints the
+/// full tier gave up for a newer demotion (a reply leaf goes first);
+/// `scratch_admissions` the fresh admissions that ran on a scratch row
+/// because every hot-tier row was reserved or pinned. `host_rows` is the part
+/// of `rows` in pinned host memory, `resident_host` the held ones, and
+/// `host_demotions`/`host_restores` the copies into and out of them.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OverflowMetrics {
+    pub(crate) resident_exact: i64,
+    pub(crate) resident_reply: i64,
+    pub(crate) resident_host: i64,
+    pub(crate) rows: i64,
+    pub(crate) host_rows: i64,
+    pub(crate) declared: i64,
+    pub(crate) no_scratch_stores: u64,
+    pub(crate) demotions: u64,
+    pub(crate) host_demotions: u64,
+    pub(crate) restores_exact: u64,
+    pub(crate) restores_reply: u64,
+    pub(crate) host_restores: u64,
+    pub(crate) evicted_exact: u64,
+    pub(crate) scratch_admissions: u64,
 }
 
 /// The hygiene counters `/metrics` reports. `active` keeps the legacy (off)
@@ -712,19 +1369,6 @@ pub(crate) fn metrics_body_with_pool(m: &Metrics, pool: Option<&PagePool>) -> St
     metrics_body_full(m, pool, None)
 }
 
-/// The legacy (cache-off) document with one injected front snapshot. Comparing
-/// two documents that each call `front::metrics()` can observe different
-/// process-global counters (the admission queue depth moves under parallel
-/// tests); the identity test must hold both sides to the same snapshot.
-#[cfg(test)]
-pub(crate) fn metrics_body_with_pool_and_front(
-    m: &Metrics,
-    pool: Option<&PagePool>,
-    front: front::FrontMetrics,
-) -> String {
-    metrics_body_full_with_front(m, pool, None, front)
-}
-
 /// The full Prometheus document. A `prefix` view appends the PX4 series; with
 /// `None` the output is byte-identical to the legacy (and cache-off) document.
 #[cfg(test)]
@@ -747,6 +1391,43 @@ pub(crate) fn metrics_body_serving(
     resident: EngramResidentCounters,
 ) -> String {
     metrics_body_full_with_front_and_hygiene(m, pool, prefix, hygiene, front::metrics(), resident)
+}
+
+/// The live document plus the always-on planner summary. The summary lives on
+/// the leader's `Serving` (not on `Metrics`), so the two production answer
+/// paths append it here rather than teaching every test renderer about it.
+pub(crate) fn metrics_body_serving_with_summary(
+    m: &Metrics,
+    pool: Option<&PagePool>,
+    prefix: Option<&PrefixMetricsView>,
+    hygiene: HygieneCounters,
+    resident: EngramResidentCounters,
+    summary: Option<&PlannerSummary>,
+) -> String {
+    let mut body = metrics_body_serving(m, pool, prefix, hygiene, resident);
+    if let Some(summary) = summary {
+        summary.render_prometheus(&mut body);
+    }
+    body
+}
+
+/// The live document plus the always-on planner and device-time summaries.
+/// Both live on the leader's `Serving` because a continuous step moves
+/// `Metrics` out; appending them here keeps every test renderer unchanged.
+pub(crate) fn metrics_body_serving_with_summaries(
+    m: &Metrics,
+    pool: Option<&PagePool>,
+    prefix: Option<&PrefixMetricsView>,
+    hygiene: HygieneCounters,
+    resident: EngramResidentCounters,
+    summary: Option<&PlannerSummary>,
+    perf: Option<&DevicePerfSummary>,
+) -> String {
+    let mut body = metrics_body_serving_with_summary(m, pool, prefix, hygiene, resident, summary);
+    if let Some(perf) = perf {
+        perf.render_prometheus(&mut body);
+    }
+    body
 }
 
 /// The same document with an injected front view, so tests can render the
@@ -777,8 +1458,31 @@ pub(crate) fn metrics_body_full_with_front_and_hygiene(
     front: front::FrontMetrics,
     resident: EngramResidentCounters,
 ) -> String {
+    let readings = MetricsLiveReadings::capture(m);
+    render_metrics_body_with_readings(
+        m,
+        &readings,
+        pool.map(PagePool::stats),
+        prefix,
+        hygiene,
+        front,
+        resident,
+    )
+}
+
+fn render_metrics_body_with_readings(
+    m: &Metrics,
+    readings: &MetricsLiveReadings,
+    pool_stats: Option<ember_core::page_pool::PagePoolStats>,
+    prefix: Option<&PrefixMetricsView>,
+    hygiene: HygieneCounters,
+    front: front::FrontMetrics,
+    resident: EngramResidentCounters,
+) -> String {
     let connections_active_metric = front::connections_active_metric(front);
-    let mut body = format!(
+    let mut body = String::with_capacity(24 * 1024);
+    let _ = write!(
+        body,
         "# HELP ember_requests_total Requests whose answer reached the client (a batch lane ended by its own typed terminal counts; a batch abort or a post-header joiner prepare failure without a world fact does not).\n\
          # TYPE ember_requests_total counter\n\
          ember_requests_total {}\n\
@@ -844,28 +1548,38 @@ pub(crate) fn metrics_body_full_with_front_and_hygiene(
         m.completion_tokens,
         m.cached_tokens,
         m.image_requests,
-        m.errors + m.malformed_reads.load(std::sync::atomic::Ordering::Relaxed),
-        m.active_requests.load(std::sync::atomic::Ordering::Relaxed),
+        m.errors + readings.malformed_reads,
+        readings.active_requests,
         m.offline_completions,
         m.gate_degraded_total,
         m.admission_generation_regressions,
         m.prefill_seconds,
         m.decode_seconds,
-        QUEUE_REJECTIONS.load(std::sync::atomic::Ordering::Relaxed),
+        readings.queue_rejections,
         connections_active_metric,
         front.connections_active,
         front.connection_rejections,
         front.connection_rejections_dropped,
         front.http_timeouts,
-        PENDING_JOBS.load(std::sync::atomic::Ordering::SeqCst),
-        ADMISSION_WAVES.load(std::sync::atomic::Ordering::Relaxed),
-        ADMISSION_WAVE_LANES.load(std::sync::atomic::Ordering::Relaxed),
-        ADMISSION_WAITED_US_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
-        ADMISSION_WAITED_US_MAX.load(std::sync::atomic::Ordering::Relaxed)
+        readings.pending_jobs,
+        readings.admission_waves,
+        readings.admission_wave_lanes,
+        readings.admission_waited_us_total,
+        readings.admission_waited_us_max
     );
     push_latency_histograms(&mut body, m);
+    if let Some(counters) = readings.journal_counters {
+        for (name, kind, value) in counters {
+            let _ = writeln!(body, "# TYPE {name} {kind}\n{name} {value}");
+        }
+    }
+    push_gate_degrade_reasons(&mut body, &m.gate_degraded_by_reason);
+    push_token_metrics(&mut body, m);
     push_lazy_instantiation_metrics(&mut body, &m.lazy_instantiations);
-    let Some(pool) = pool else {
+    if let Some(gather) = readings.engram_gather.as_ref() {
+        push_engram_gather_snapshot(&mut body, gather);
+    }
+    let Some(p) = pool_stats else {
         // Default (legacy) boot: no fixed-KV series. The admission epoch
         // series above is unconditional, so this document is not
         // byte-identical to a build from before that series existed; the
@@ -878,8 +1592,8 @@ pub(crate) fn metrics_body_full_with_front_and_hygiene(
         push_engram_resident_metrics(&mut body, resident);
         return body;
     };
-    let p = pool.stats();
-    body.push_str(&format!(
+    let _ = write!(
+        body,
         "# HELP ember_kv_pool_capacity_pages Fixed KV page capacity.\n\
          # TYPE ember_kv_pool_capacity_pages gauge\n\
          ember_kv_pool_capacity_pages {}\n\
@@ -920,7 +1634,7 @@ pub(crate) fn metrics_body_full_with_front_and_hygiene(
         p.pages_leased,
         p.refusals,
         m.kv_pool_growth_ended,
-    ));
+    );
     if let Some(prefix) = prefix {
         push_prefix_metrics(&mut body, prefix, m);
     }
@@ -946,9 +1660,10 @@ pub(crate) fn push_lazy_instantiation_metrics(
         return;
     }
     for (graph, count) in lazy {
-        body.push_str(&format!(
-            "ember_lazy_instantiations_total{{graph=\"{graph}\"}} {count}\n"
-        ));
+        let _ = writeln!(
+            body,
+            "ember_lazy_instantiations_total{{graph=\"{graph}\"}} {count}"
+        );
     }
 }
 
@@ -974,9 +1689,18 @@ pub(crate) fn push_latency_histograms(body: &mut String, m: &Metrics) {
     push_histogram(
         body,
         "ember_decode_lanes",
-        "Lanes in one successful dense decode step.",
+        "Lanes in one decode round (a dense step or a speculative round).",
         &m.decode_lanes,
         &DECODE_LANE_BUCKETS,
+    );
+    push_histogram(
+        body,
+        "ember_round_tokens",
+        "Tokens one decode round committed (a dense round counts one per launched lane, \
+         including a lane whose publication was settled stale; a speculative round its \
+         verified prefix and target token).",
+        &m.round_tokens,
+        &ROUND_TOKEN_BUCKETS,
     );
     push_histogram(
         body,
@@ -1029,8 +1753,43 @@ pub(crate) fn push_latency_histograms(body: &mut String, m: &Metrics) {
     );
     push_histogram(
         body,
+        "ember_request_duration_seconds",
+        "Seconds from arrival to the last published token (queue + TTFT + decode).",
+        &m.request_duration_seconds,
+        &REQUEST_DURATION_BUCKETS,
+    );
+    push_histogram(
+        body,
+        "ember_request_prompt_tokens",
+        "Prompt tokens one request admitted, cached or prefilled.",
+        &m.request_prompt_tokens,
+        &REQUEST_PROMPT_TOKEN_BUCKETS,
+    );
+    push_histogram(
+        body,
+        "ember_request_completion_tokens",
+        "Tokens one request published.",
+        &m.request_completion_tokens,
+        &REQUEST_COMPLETION_TOKEN_BUCKETS,
+    );
+    push_histogram(
+        body,
+        "ember_request_cached_share",
+        "Restored share of one request's prompt (cached / prompt).",
+        &m.request_cached_share,
+        &REQUEST_CACHED_SHARE_BUCKETS,
+    );
+    push_histogram(
+        body,
+        "ember_request_max_tokens",
+        "Output budget one request asked for (absent when it named none).",
+        &m.request_max_tokens,
+        &REQUEST_MAX_TOKENS_BUCKETS,
+    );
+    push_histogram(
+        body,
         "ember_step_device_seconds",
-        "Seconds of graph execution in one sampled dense decode step \
+        "Seconds of graph execution in one sampled decode step or speculative round \
          (EMBER_STEP_TIMELINE), launch-gate wait excluded.",
         &m.step_device_seconds,
         &STEP_DEVICE_BUCKETS,
@@ -1052,21 +1811,88 @@ pub(crate) fn push_latency_histograms(body: &mut String, m: &Metrics) {
         &m.step_collective_wait_seconds,
         &STEP_COLLECTIVE_WAIT_BUCKETS,
     );
-    body.push_str(&format!(
-        "# HELP ember_decode_step_lanes Lanes in the most recent dense decode step, as of the \
+    let _ = write!(
+        body,
+        "# HELP ember_decode_step_lanes Lanes in the most recent decode round, as of the \
          published snapshot.\n\
          # TYPE ember_decode_step_lanes gauge\n\
          ember_decode_step_lanes {}\n",
         m.decode_step_lanes
-    ));
-    body.push_str(&format!(
+    );
+    let _ = write!(
+        body,
+        "# HELP ember_decode_rounds_per_second Measured decode rounds per second, cumulative \
+         since boot: measured rounds divided by the summed measured round spans (an untimed \
+         round is in neither term; idle is not a round; not an instantaneous rate).\n\
+         # TYPE ember_decode_rounds_per_second gauge\n\
+         ember_decode_rounds_per_second {:.6}\n",
+        decode_rounds_per_second(m)
+    );
+    body.push_str(
+        "# HELP ember_decode_rounds_total Successful world decode rounds by the live lane \
+         count at the round's start: `1` or `more`. A failed round is in neither.\n\
+         # TYPE ember_decode_rounds_total counter\n",
+    );
+    for (lanes, count) in ["1", "more"].iter().zip(m.round_lane_total) {
+        let _ = writeln!(
+            body,
+            "ember_decode_rounds_total{{lanes=\"{lanes}\"}} {count}"
+        );
+    }
+    body.push_str(
+        "# HELP ember_decode_rounds_queued_total Of ember_decode_rounds_total, the rounds \
+         whose frame was prepared during the previous round's device window (a device-queued \
+         round or one taken from a staged successor), so the round itself paid no staging \
+         host time.\n\
+         # TYPE ember_decode_rounds_queued_total counter\n",
+    );
+    for (lanes, count) in ["1", "more"].iter().zip(m.round_queued) {
+        let _ = writeln!(
+            body,
+            "ember_decode_rounds_queued_total{{lanes=\"{lanes}\"}} {count}"
+        );
+    }
+    body.push_str(
+        "# HELP ember_decode_rounds_serial_total Of ember_decode_rounds_total, the rounds \
+         that staged their own frame at their boundary. The class sums are total minus \
+         queued.\n\
+         # TYPE ember_decode_rounds_serial_total counter\n",
+    );
+    for (class, lanes) in ["1", "more"].iter().enumerate() {
+        let count: u64 = m.round_serial_by_reason[class].iter().sum();
+        let _ = writeln!(
+            body,
+            "ember_decode_rounds_serial_total{{lanes=\"{lanes}\"}} {count}"
+        );
+    }
+    body.push_str(
+        "# HELP ember_decode_rounds_serial_by_reason_total Of \
+         ember_decode_rounds_serial_total, by why the round staged its own frame. The reason \
+         tokens are the one-lane queue refusal codes; `first` is a turn's first round and \
+         `dense_lane` a non-speculative step.\n\
+         # TYPE ember_decode_rounds_serial_by_reason_total counter\n",
+    );
+    for (class, lanes) in ["1", "more"].iter().enumerate() {
+        for (reason, count) in QueueRefusal::ALL
+            .iter()
+            .zip(m.round_serial_by_reason[class])
+        {
+            let _ = writeln!(
+                body,
+                "ember_decode_rounds_serial_by_reason_total{{lanes=\"{lanes}\",reason=\"{}\"}} {count}",
+                reason.token()
+            );
+        }
+    }
+    let _ = write!(
+        body,
         "# HELP ember_step_collective_wait_share Share of the last complete sampled step's \
          interval spent waiting at the world launch gate (near zero when no gate is \
          installed).\n\
          # TYPE ember_step_collective_wait_share gauge\n\
          ember_step_collective_wait_share {}\n",
         m.step_collective_wait_share
-    ));
+    );
     push_admission_class_metrics(body, &m.admission_classes);
 }
 
@@ -1083,9 +1909,10 @@ pub(crate) fn push_admission_class_metrics(
     );
     for class in ["initial", "join", "single"] {
         let count = classes.get(class).copied().unwrap_or(0);
-        body.push_str(&format!(
-            "ember_admission_class_total{{class=\"{class}\"}} {count}\n"
-        ));
+        let _ = writeln!(
+            body,
+            "ember_admission_class_total{{class=\"{class}\"}} {count}"
+        );
     }
 }
 
@@ -1096,14 +1923,15 @@ pub(crate) fn push_histogram<const N: usize>(
     histogram: &Histogram<N>,
     bounds: &[f64; N],
 ) {
-    body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
+    let _ = write!(body, "# HELP {name} {help}\n# TYPE {name} histogram\n");
     for (count, bound) in histogram.buckets.iter().zip(bounds) {
-        body.push_str(&format!("{name}_bucket{{le=\"{bound}\"}} {count}\n"));
+        let _ = writeln!(body, "{name}_bucket{{le=\"{bound}\"}} {count}");
     }
-    body.push_str(&format!(
+    let _ = write!(
+        body,
         "{name}_bucket{{le=\"+Inf\"}} {}\n{name}_sum {}\n{name}_count {}\n",
         histogram.count, histogram.sum, histogram.count
-    ));
+    );
 }
 
 /// Append the hygiene counters. These are `Serving`'s counters, not the pool's,
@@ -1114,7 +1942,8 @@ pub(crate) fn push_hygiene_metrics(body: &mut String, h: HygieneCounters) {
     if !h.active {
         return;
     }
-    body.push_str(&format!(
+    let _ = write!(
+        body,
         "# HELP ember_kv_pages_cleared_total KV pages cleared before a later owner's first use.\n\
          # TYPE ember_kv_pages_cleared_total counter\n\
          ember_kv_pages_cleared_total {}\n\
@@ -1125,7 +1954,41 @@ pub(crate) fn push_hygiene_metrics(body: &mut String, h: HygieneCounters) {
          # TYPE ember_kv_reserved_pages gauge\n\
          ember_kv_reserved_pages {}\n",
         h.pages_cleared_on_reuse, h.alias_pages_cleared, h.reserved_pages
-    ));
+    );
+}
+
+/// Append this rank's Engram gather series. Absent without full delivery.
+#[allow(dead_code)]
+pub(crate) fn push_engram_gather_metrics(body: &mut String, m: &Metrics) {
+    let Some(gather) = m.engram_gather.as_deref() else {
+        return;
+    };
+    push_engram_gather_snapshot(body, &EngramGatherSnapshot::from_counters(gather));
+}
+
+fn push_engram_gather_snapshot(body: &mut String, gather: &EngramGatherSnapshot) {
+    push_histogram(
+        body,
+        "ember_engram_gather_seconds",
+        "Seconds one Engram mailbox worker spent gathering a job's rows from the plane.",
+        &gather.histogram,
+        &crate::engram_delivery::ENGRAM_GATHER_BUCKETS,
+    );
+    let _ = write!(
+        body,
+        "# HELP ember_engram_gather_seconds_max Slowest Engram row gather since boot.\n\
+         # TYPE ember_engram_gather_seconds_max gauge\n\
+         ember_engram_gather_seconds_max {}\n\
+         # HELP ember_engram_gather_rows_total Rows the Engram mailbox workers gathered.\n\
+         # TYPE ember_engram_gather_rows_total counter\n\
+         ember_engram_gather_rows_total {}\n\
+         # HELP ember_engram_gather_major_faults_total Major page faults the Engram mailbox workers took inside a gather (an evicted plane page read from disk).\n\
+         # TYPE ember_engram_gather_major_faults_total counter\n\
+         ember_engram_gather_major_faults_total {}\n",
+        gather.max_seconds,
+        gather.rows,
+        gather.major_faults
+    );
 }
 
 /// Append the Engram residency series. A boot that installed no plan renders
@@ -1137,12 +2000,10 @@ pub(crate) fn push_engram_resident_metrics(body: &mut String, resident: EngramRe
     crate::engram_resident::append_text(body, resident);
 }
 
-/// Append the PX4 prefix series. Names are the canonical ones; the
-/// labelled `ember_prefix_refusals_total{reason=...}` is how a typed media
-/// bypass or refusal is visible without inventing a counter.
 pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &Metrics) {
     let counters = &p.counters;
-    body.push_str(&format!(
+    let _ = write!(
+        body,
         "# HELP ember_prefix_hits_total Confirmed prefix restores.\n\
          # TYPE ember_prefix_hits_total counter\n\
          ember_prefix_hits_total {}\n\
@@ -1170,6 +2031,12 @@ pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &
          # HELP ember_prefix_refused_snapshots_total Snapshot checkpoints a refused state-transfer row suppressed (one per rank that drops the boundary).\n\
          # TYPE ember_prefix_refused_snapshots_total counter\n\
          ember_prefix_refused_snapshots_total {}\n\
+         # HELP ember_mtp_prefill_ladders_total Text MTP prefill ladders staged (fresh, restored or full hit).\n\
+         # TYPE ember_mtp_prefill_ladders_total counter\n\
+         ember_mtp_prefill_ladders_total {}\n\
+         # HELP ember_mtp_prefill_closing_rungs_total Staged text MTP prefill ladders that prefill again after their store snapshot (the split's closing rung).\n\
+         # TYPE ember_mtp_prefill_closing_rungs_total counter\n\
+         ember_mtp_prefill_closing_rungs_total {}\n\
          # HELP ember_prefix_bypass_total Administrative cache bypasses.\n\
          # TYPE ember_prefix_bypass_total counter\n\
          ember_prefix_bypass_total {}\n\
@@ -1209,6 +2076,8 @@ pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &
         counters.hook_faults,
         m.prefix_refused_restores,
         m.prefix_refused_snapshots,
+        m.mtp_prefill_ladders,
+        m.mtp_prefill_closing_rungs,
         counters.bypasses,
         counters.reused_tokens,
         counters.reused_pages,
@@ -1219,23 +2088,144 @@ pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &
         p.tickets_tracked,
         p.snapshot_rows_reserved,
         p.cache_bytes
-    ));
+    );
+    let _ = write!(
+        body,
+        "# HELP ember_reply_rows_stored_total Decode-end reply rows stored by the automatic reply-continuation path.\n\
+         # TYPE ember_reply_rows_stored_total counter\n\
+         ember_reply_rows_stored_total {}\n\
+         # HELP ember_reply_tokens_stored_total Reply tokens held by stored decode-end rows.\n\
+         # TYPE ember_reply_tokens_stored_total counter\n\
+         ember_reply_tokens_stored_total {}\n\
+         # HELP ember_reply_rows_skipped_total Finished speculative lanes that stored no reply row.\n\
+         # TYPE ember_reply_rows_skipped_total counter\n\
+         ember_reply_rows_skipped_total {}\n\
+         # HELP ember_reply_rows_refused_total Reply snapshots whose completion row was refused.\n\
+         # TYPE ember_reply_rows_refused_total counter\n\
+         ember_reply_rows_refused_total {}\n\
+         # HELP ember_reply_rows_skipped_by_reason_total Finished speculative lanes that stored no reply row, by the reason the `Reply.` warn line names (reasons seen since boot).\n\
+         # TYPE ember_reply_rows_skipped_by_reason_total counter\n\
+         # HELP ember_reply_rows_continued_total Continued reply leaves made the conversation's exact boundary: takeover of the parent's row at admission, or fold at finish.\n\
+         # TYPE ember_reply_rows_continued_total counter\n\
+         ember_reply_rows_continued_total{{how=\"takeover\"}} {}\n\
+         ember_reply_rows_continued_total{{how=\"fold\"}} {}\n\
+         # HELP ember_reply_snapshot_seconds_total Scheduler-thread time keeping finished lanes' reply rows.\n\
+         # TYPE ember_reply_snapshot_seconds_total counter\n\
+         ember_reply_snapshot_seconds_total {:.6}\n\
+         # HELP ember_reply_rows_evicted_total Reply leaves removed, by the path that took them (other: released by a path that names none).\n\
+         # TYPE ember_reply_rows_evicted_total counter\n",
+        m.reply_rows_stored,
+        m.reply_tokens_stored,
+        m.reply_rows_skipped,
+        m.reply_rows_refused,
+        m.reply_rows_taken_over,
+        m.reply_rows_folded,
+        m.reply_snapshot_us as f64 / 1e6,
+    );
+    for (reason, count) in &m.reply_skips_by_reason {
+        let _ = writeln!(
+            body,
+            "ember_reply_rows_skipped_by_reason_total{{reason=\"{reason}\"}} {count}"
+        );
+    }
+    for (reason, count) in reply_evictions(counters) {
+        let _ = writeln!(
+            body,
+            "ember_reply_rows_evicted_total{{reason=\"{reason}\"}} {count}"
+        );
+    }
+    for kind in ROW_EVICTION_KINDS {
+        let _ = write!(
+            body,
+            "# HELP ember_prefix_rows_evicted_total Chain rows released under cache pressure, by kind (reply_leaf: a reply-continuation decode-end leaf; exact_boundary: another turn boundary; shared_head: a chain head). A merge counts the interior it released.\n\
+             # TYPE ember_prefix_rows_evicted_total counter\n\
+             ember_prefix_rows_evicted_total{{kind=\"{kind}\"}} {}\n",
+            counters.row_evictions.get(kind).copied().unwrap_or(0)
+        );
+        let _ = write!(
+            body,
+            "# HELP ember_prefix_rows_evicted_unused_total Of ember_prefix_rows_evicted_total, rows no restore ever admitted from since their store.\n\
+             # TYPE ember_prefix_rows_evicted_unused_total counter\n\
+             ember_prefix_rows_evicted_unused_total{{kind=\"{kind}\"}} {}\n",
+            counters.row_evictions_unused.get(kind).copied().unwrap_or(0)
+        );
+    }
+    if let Some(tier) = p.overflow {
+        let _ = write!(
+            body,
+            "# HELP ember_snapshot_overflow_rows Virtual rows resident in the Ember overflow tier, by kind.\n\
+             # TYPE ember_snapshot_overflow_rows gauge\n\
+             ember_snapshot_overflow_rows{{kind=\"exact\"}} {}\n\
+             ember_snapshot_overflow_rows{{kind=\"reply\"}} {}\n\
+             # HELP ember_snapshot_overflow_rows_capacity The Ember overflow tier's rows after any free-memory clamp, device and pinned host rows together.\n\
+             # TYPE ember_snapshot_overflow_rows_capacity gauge\n\
+             ember_snapshot_overflow_rows_capacity {}\n\
+             # HELP ember_snapshot_overflow_declared_rows The automatic overflow tier's requested device rows; declared minus the device capacity is the clamp.\n\
+             # TYPE ember_snapshot_overflow_declared_rows gauge\n\
+             ember_snapshot_overflow_declared_rows {}\n\
+             # HELP ember_snapshot_overflow_host_rows_capacity Of the overflow tier's rows, those in pinned host memory.\n\
+             # TYPE ember_snapshot_overflow_host_rows_capacity gauge\n\
+             ember_snapshot_overflow_host_rows_capacity {}\n\
+             # HELP ember_snapshot_overflow_host_rows Virtual rows resident in the overflow tier's pinned host rows, both kinds.\n\
+             # TYPE ember_snapshot_overflow_host_rows gauge\n\
+             ember_snapshot_overflow_host_rows {}\n\
+             # HELP ember_snapshot_overflow_no_scratch_total Reply stores that found no transfer row for their snapshot.\n\
+             # TYPE ember_snapshot_overflow_no_scratch_total counter\n\
+             ember_snapshot_overflow_no_scratch_total{{direction=\"store\"}} {}\n\
+             # HELP ember_snapshot_overflow_demotions_total Exact checkpoints the full hot tier moved into the overflow tier instead of evicting.\n\
+             # TYPE ember_snapshot_overflow_demotions_total counter\n\
+             ember_snapshot_overflow_demotions_total {}\n\
+             # HELP ember_snapshot_overflow_host_demotions_total Of the demotions, those copied into a pinned host row.\n\
+             # TYPE ember_snapshot_overflow_host_demotions_total counter\n\
+             ember_snapshot_overflow_host_demotions_total {}\n\
+             # HELP ember_snapshot_overflow_restores_total Restores staged from an overflow row, by kind.\n\
+             # TYPE ember_snapshot_overflow_restores_total counter\n\
+             ember_snapshot_overflow_restores_total{{kind=\"exact\"}} {}\n\
+             ember_snapshot_overflow_restores_total{{kind=\"reply\"}} {}\n\
+             # HELP ember_snapshot_overflow_host_restores_total Of the restores, those copied back from a pinned host row.\n\
+             # TYPE ember_snapshot_overflow_host_restores_total counter\n\
+             ember_snapshot_overflow_host_restores_total {}\n\
+             # HELP ember_snapshot_overflow_evicted_total Demoted exact checkpoints the full overflow tier gave up for a newer demotion.\n\
+             # TYPE ember_snapshot_overflow_evicted_total counter\n\
+             ember_snapshot_overflow_evicted_total{{kind=\"exact\"}} {}\n\
+             # HELP ember_snapshot_overflow_scratch_admissions_total Fresh admissions that found every hot-tier row reserved or pinned and ran on a scratch row (no checkpoint) instead of a 503.\n\
+             # TYPE ember_snapshot_overflow_scratch_admissions_total counter\n\
+             ember_snapshot_overflow_scratch_admissions_total {}\n",
+            tier.resident_exact,
+            tier.resident_reply,
+            tier.rows,
+            tier.declared,
+            tier.host_rows,
+            tier.resident_host,
+            tier.no_scratch_stores,
+            tier.demotions,
+            tier.host_demotions,
+            tier.restores_exact,
+            tier.restores_reply,
+            tier.host_restores,
+            tier.evicted_exact,
+            tier.scratch_admissions,
+        );
+    }
     if let Some(capacity) = p.pages_capacity {
-        body.push_str(&format!(
+        let _ = write!(
+            body,
             "# HELP ember_prefix_pages_capacity Whole KV pages this boot mapped.\n\
              # TYPE ember_prefix_pages_capacity gauge\n\
              ember_prefix_pages_capacity {capacity}\n"
-        ));
+        );
     }
     if let Some(capacity) = p.cache_bytes_capacity {
-        body.push_str(&format!(
+        let _ = write!(
+            body,
             "# HELP ember_prefix_cache_bytes_capacity Mapped cache-plane bytes.\n\
              # TYPE ember_prefix_cache_bytes_capacity gauge\n\
              ember_prefix_cache_bytes_capacity {capacity}\n"
-        ));
+        );
     }
     if p.session_cache {
-        body.push_str(&format!(
+        let _ = write!(
+            body,
             "# HELP ember_session_cache_admission_hits_total Requests admitted with a block-index prefix hit.\n\
              # TYPE ember_session_cache_admission_hits_total counter\n\
              ember_session_cache_admission_hits_total {}\n\
@@ -1277,19 +2267,7 @@ pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &
              ember_session_cache_true_hits_total {}\n\
              # HELP ember_session_cache_resident_tokens Resident token span across all entries.\n\
              # TYPE ember_session_cache_resident_tokens gauge\n\
-             ember_session_cache_resident_tokens {}\n\
-             # HELP ember_checkpoint_writes_total Checkpoint files queued for the disk tier.\n\
-             # TYPE ember_checkpoint_writes_total counter\n\
-             ember_checkpoint_writes_total {}\n\
-             # HELP ember_checkpoint_write_drops_total Checkpoints dropped because the write queue was full.\n\
-             # TYPE ember_checkpoint_write_drops_total counter\n\
-             ember_checkpoint_write_drops_total {}\n\
-             # HELP ember_checkpoint_restores_total Memory misses restored from a checkpoint file.\n\
-             # TYPE ember_checkpoint_restores_total counter\n\
-             ember_checkpoint_restores_total {}\n\
-             # HELP ember_checkpoint_restore_bytes_total Encoded bytes restored from checkpoint files.\n\
-             # TYPE ember_checkpoint_restore_bytes_total counter\n\
-             ember_checkpoint_restore_bytes_total {}\n",
+             ember_session_cache_resident_tokens {}\n",
             m.session_admission_hits,
             m.session_admission_misses,
             m.session_hit_tokens,
@@ -1308,17 +2286,14 @@ pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &
             m.session_world_misses,
             m.session_admission_hits.saturating_sub(m.session_world_misses),
             p.resident_tokens,
-            m.checkpoint_writes,
-            m.checkpoint_write_drops,
-            m.checkpoint_restores,
-            m.checkpoint_restore_bytes,
-        ));
+        );
         if !p.sessions.is_empty() {
             body.push_str("# TYPE ember_session_cache_session_tokens gauge\n");
             for (slot, tokens) in &p.sessions {
-                body.push_str(&format!(
-                    "ember_session_cache_session_tokens{{slot=\"{slot}\"}} {tokens}\n"
-                ));
+                let _ = writeln!(
+                    body,
+                    "ember_session_cache_session_tokens{{slot=\"{slot}\"}} {tokens}"
+                );
             }
         }
         push_session_store_suppressed_metrics(body, &m.session_store_suppressed);
@@ -1330,15 +2305,120 @@ pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &
         body.push_str("ember_prefix_refusals_total 0\n");
     } else {
         for (reason, count) in &counters.refusals {
-            body.push_str(&format!(
-                "ember_prefix_refusals_total{{reason=\"{reason}\"}} {count}\n"
-            ));
+            let _ = writeln!(
+                body,
+                "ember_prefix_refusals_total{{reason=\"{reason}\"}} {count}"
+            );
         }
     }
 }
 
+/// The labels `ember_reply_rows_evicted_total` names, in its series order.
+/// `superseded`, `reply_row`, `capacity`, `budget` and `idle` are also in
+/// `ember_prefix_evictions_total`; `ring`, `lease` and `invalidated` are also
+/// in `ember_prefix_invalidations_total`.
+const REPLY_EVICTION_REASONS: [&str; 8] = [
+    "superseded",
+    "reply_row",
+    "ring",
+    "lease",
+    "capacity",
+    "budget",
+    "idle",
+    "invalidated",
+];
+
+/// Every reply-eviction series, zeros included, so a card can subtract two
+/// scrapes label by label. `other` is every released reply leaf no named path
+/// counted (`ember_reply_rows_evicted_total` sums to the leaves released).
+fn reply_evictions(
+    counters: &crate::prefix_hook::PrefixMetrics,
+) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+    let named: u64 = counters.reply_evictions.values().sum();
+    REPLY_EVICTION_REASONS
+        .into_iter()
+        .map(|reason| {
+            let count = counters.reply_evictions.get(reason).copied().unwrap_or(0);
+            (reason, count)
+        })
+        .chain(std::iter::once((
+            "other",
+            counters.reply_released.saturating_sub(named),
+        )))
+}
+
+/// The kinds `ember_prefix_rows_evicted_total{kind}` names, in its series
+/// order (the `CachedPrefix::row_kind` labels).
+pub(crate) const ROW_EVICTION_KINDS: [&str; 3] = ["reply_leaf", "exact_boundary", "shared_head"];
+
+/// Age buckets for the row-release histograms ([`RowReleaseAges`]): ages
+/// `0`, `1`, `2-3`, `4-7`, `8-15`, `16-31`, `32+` (the last bucket is open).
+pub(crate) const ROW_AGE_BUCKETS: usize = 7;
+
+/// The inclusive lower edges of [`RowReleaseAges`]' buckets 1..`.
+const ROW_AGE_EDGES: [u64; ROW_AGE_BUCKETS - 1] = [1, 2, 4, 8, 16, 32];
+
+/// The histogram bucket an age of `age` ring allocations or finished turns
+/// falls in.
+pub(crate) fn row_age_bucket(age: u64) -> usize {
+    ROW_AGE_EDGES.iter().filter(|&&edge| age >= edge).count()
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct RowReleaseAges {
+    pub unused_alloc: [u64; ROW_AGE_BUCKETS],
+    pub used_alloc: [u64; ROW_AGE_BUCKETS],
+    pub unused_turns: [u64; ROW_AGE_BUCKETS],
+    pub used_turns: [u64; ROW_AGE_BUCKETS],
+}
+
+impl RowReleaseAges {
+    /// Record one released row of `kind`: `ever_hit` picks the half, the
+    /// ages pick the buckets. Unstamped rows (fixtures, a store older than
+    /// the clocks) record nothing.
+    pub(crate) fn record(
+        ages: &mut std::collections::BTreeMap<&'static str, RowReleaseAges>,
+        kind: &'static str,
+        ever_hit: bool,
+        age: Option<(u64, u64)>,
+    ) {
+        let Some((alloc, turns)) = age else {
+            return;
+        };
+        let entry = ages.entry(kind).or_default();
+        let (alloc_bucket, turns_bucket) = (row_age_bucket(alloc), row_age_bucket(turns));
+        match ever_hit {
+            false => {
+                entry.unused_alloc[alloc_bucket] += 1;
+                entry.unused_turns[turns_bucket] += 1;
+            }
+            true => {
+                entry.used_alloc[alloc_bucket] += 1;
+                entry.used_turns[turns_bucket] += 1;
+            }
+        }
+    }
+}
+
+/// Append the decode-gate degrade counter by reason. Every reason is emitted,
+/// zero included: the reasons are a closed set, and a card check reads the
+/// series before and after a run without a missing-series case.
+fn push_gate_degrade_reasons(body: &mut String, by_reason: &[u64; 4]) {
+    body.push_str(
+        "# HELP ember_gate_degraded_by_reason_total Completed decode-gate degradations by why the ranks' intended work differed (counted once, by rank 0).\n\
+         # TYPE ember_gate_degraded_by_reason_total counter\n",
+    );
+    for (reason, count) in crate::rank_group::DegradeReason::ALL.iter().zip(by_reason) {
+        let _ = writeln!(
+            body,
+            "ember_gate_degraded_by_reason_total{{reason=\"{}\"}} {count}",
+            reason.token()
+        );
+    }
+}
+
 /// Append the session-store suppression counter, one series per reason that
-/// actually occurred. The map is empty when `--session-cache` is off, and the
+/// actually occurred. The map is empty when the session cache is off, and the
 /// caller does not emit the series at all then; an empty map on a session boot
 /// emits the flat zero so a scrape always names the metric.
 pub(crate) fn push_session_store_suppressed_metrics(
@@ -1354,9 +2434,10 @@ pub(crate) fn push_session_store_suppressed_metrics(
         return;
     }
     for (reason, count) in suppressed {
-        body.push_str(&format!(
-            "ember_session_store_suppressed_total{{reason=\"{reason}\"}} {count}\n"
-        ));
+        let _ = writeln!(
+            body,
+            "ember_session_store_suppressed_total{{reason=\"{reason}\"}} {count}"
+        );
     }
 }
 
@@ -1444,6 +2525,39 @@ pub(crate) fn metrics_json_serving(
     metrics_json_full_with_front_and_hygiene(m, pool, prefix, hygiene, front::metrics(), resident)
 }
 
+/// The JSON form of [`metrics_body_serving_with_summary`].
+pub(crate) fn metrics_json_serving_with_summary(
+    m: &Metrics,
+    pool: Option<&PagePool>,
+    prefix: Option<&PrefixMetricsView>,
+    hygiene: HygieneCounters,
+    resident: EngramResidentCounters,
+    summary: Option<&PlannerSummary>,
+) -> serde_json::Value {
+    let mut body = metrics_json_serving(m, pool, prefix, hygiene, resident);
+    if let Some(summary) = summary {
+        summary.render_json(&mut body);
+    }
+    body
+}
+
+/// The JSON form of [`metrics_body_serving_with_summaries`].
+pub(crate) fn metrics_json_serving_with_summaries(
+    m: &Metrics,
+    pool: Option<&PagePool>,
+    prefix: Option<&PrefixMetricsView>,
+    hygiene: HygieneCounters,
+    resident: EngramResidentCounters,
+    summary: Option<&PlannerSummary>,
+    perf: Option<&DevicePerfSummary>,
+) -> serde_json::Value {
+    let mut body = metrics_json_serving_with_summary(m, pool, prefix, hygiene, resident, summary);
+    if let Some(perf) = perf {
+        perf.render_json(&mut body);
+    }
+    body
+}
+
 /// The JSON document with an injected front view (see
 /// [`metrics_body_full_with_front`]).
 #[cfg(test)]
@@ -1471,192 +2585,653 @@ pub(crate) fn metrics_json_full_with_front_and_hygiene(
     front: front::FrontMetrics,
     resident: EngramResidentCounters,
 ) -> serde_json::Value {
-    let errors = m.errors + m.malformed_reads.load(std::sync::atomic::Ordering::Relaxed);
+    let readings = MetricsLiveReadings::capture(m);
+    render_metrics_json_with_readings(
+        m,
+        &readings,
+        pool.map(PagePool::stats),
+        prefix,
+        hygiene,
+        front,
+        resident,
+    )
+}
+
+fn render_metrics_json_with_readings(
+    m: &Metrics,
+    readings: &MetricsLiveReadings,
+    pool_stats: Option<ember_core::page_pool::PagePoolStats>,
+    prefix: Option<&PrefixMetricsView>,
+    hygiene: HygieneCounters,
+    front: front::FrontMetrics,
+    resident: EngramResidentCounters,
+) -> serde_json::Value {
+    let errors = m.errors + readings.malformed_reads;
     let connections_active_metric = front::connections_active_metric(front);
-    let mut body = serde_json::json!({
-        "ember_requests_total": m.requests,
-        "ember_prompt_tokens_total": m.prompt_tokens,
-        "ember_completion_tokens_total": m.completion_tokens,
-        "ember_cached_tokens_total": m.cached_tokens,
-        "ember_image_requests_total": m.image_requests,
-        "ember_errors_total": errors,
-        "ember_active_requests":
-            m.active_requests.load(std::sync::atomic::Ordering::Relaxed),
-        "ember_offline_completions_total": m.offline_completions,
-        "ember_admission_generation_regressions_total": m.admission_generation_regressions,
-        "ember_prefill_seconds": m.prefill_seconds,
-        "ember_decode_seconds": m.decode_seconds,
-        "ember_time_to_first_token_seconds_count": m.time_to_first_token_seconds.count,
-        "ember_time_to_first_token_seconds_sum": m.time_to_first_token_seconds.sum,
-        "ember_inter_token_seconds_count": m.inter_token_seconds.count,
-        "ember_inter_token_seconds_sum": m.inter_token_seconds.sum,
-        "ember_decode_lanes_count": m.decode_lanes.count,
-        "ember_decode_lanes_sum": m.decode_lanes.sum,
-        "ember_step_prefill_turns_count": m.step_prefill_turns.count,
-        "ember_step_prefill_turns_sum": m.step_prefill_turns.sum,
-        "ember_step_stall_us_count": m.step_stall_us.count,
-        "ember_step_stall_us_sum": m.step_stall_us.sum,
-        "ember_request_queue_wait_seconds_count": m.request_queue_wait_seconds.count,
-        "ember_request_queue_wait_seconds_sum": m.request_queue_wait_seconds.sum,
-        "ember_request_prefill_seconds_count": m.request_prefill_seconds.count,
-        "ember_request_prefill_seconds_sum": m.request_prefill_seconds.sum,
-        "ember_request_prefill_tokens_per_second_count":
-            m.request_prefill_tokens_per_second.count,
-        "ember_request_prefill_tokens_per_second_sum":
-            m.request_prefill_tokens_per_second.sum,
-        "ember_request_decode_tokens_per_second_count":
-            m.request_decode_tokens_per_second.count,
-        "ember_request_decode_tokens_per_second_sum":
-            m.request_decode_tokens_per_second.sum,
-        "ember_request_cached_tokens_count": m.request_cached_tokens.count,
-        "ember_request_cached_tokens_sum": m.request_cached_tokens.sum,
-        "ember_decode_step_lanes": m.decode_step_lanes,
-        "ember_queue_rejections_total":
-            QUEUE_REJECTIONS.load(std::sync::atomic::Ordering::Relaxed),
-        "ember_connection_rejections_total": front.connection_rejections,
-        "ember_connection_rejections_dropped_total":
-            front.connection_rejections_dropped,
-        "ember_http_timeouts_total": front.http_timeouts,
-        "ember_admission_queue_depth":
-            PENDING_JOBS.load(std::sync::atomic::Ordering::SeqCst),
-        "ember_admission_waves_total":
-            ADMISSION_WAVES.load(std::sync::atomic::Ordering::Relaxed),
-        "ember_admission_wave_lanes_total":
-            ADMISSION_WAVE_LANES.load(std::sync::atomic::Ordering::Relaxed),
-        "ember_admission_waited_microseconds_total":
-            ADMISSION_WAITED_US_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
-        "ember_admission_waited_microseconds_max":
-            ADMISSION_WAITED_US_MAX.load(std::sync::atomic::Ordering::Relaxed),
-    });
-    body["ember_gate_degraded_total"] = serde_json::json!(m.gate_degraded_total);
-    // The sampled step timeline's keys are assigned after the literal: seven
-    // more keys inside the single `json!` expansion cross the macro recursion
-    // limit, and the document is a map either way.
-    body["ember_step_device_seconds_count"] = serde_json::json!(m.step_device_seconds.count);
-    body["ember_step_device_seconds_sum"] = serde_json::json!(m.step_device_seconds.sum);
-    body["ember_step_idle_seconds_count"] = serde_json::json!(m.step_idle_seconds.count);
-    body["ember_step_idle_seconds_sum"] = serde_json::json!(m.step_idle_seconds.sum);
-    body["ember_step_collective_wait_seconds_count"] =
-        serde_json::json!(m.step_collective_wait_seconds.count);
-    body["ember_step_collective_wait_seconds_sum"] =
-        serde_json::json!(m.step_collective_wait_seconds.sum);
-    body["ember_step_collective_wait_share"] = serde_json::json!(m.step_collective_wait_share);
-    body[connections_active_metric] = serde_json::json!(front.connections_active);
+    let mut map = serde_json::Map::with_capacity(192);
+    let mut put = |key: &str, value: serde_json::Value| {
+        map.insert(key.to_owned(), value);
+    };
+    put("ember_requests_total", m.requests.into());
+    put("ember_prompt_tokens_total", m.prompt_tokens.into());
+    put("ember_completion_tokens_total", m.completion_tokens.into());
+    put("ember_cached_tokens_total", m.cached_tokens.into());
+    put("ember_image_requests_total", m.image_requests.into());
+    put("ember_errors_total", errors.into());
+    put("ember_active_requests", readings.active_requests.into());
+    put(
+        "ember_offline_completions_total",
+        m.offline_completions.into(),
+    );
+    put(
+        "ember_admission_generation_regressions_total",
+        m.admission_generation_regressions.into(),
+    );
+    put("ember_prefill_seconds", m.prefill_seconds.into());
+    put("ember_decode_seconds", m.decode_seconds.into());
+    put(
+        "ember_time_to_first_token_seconds_count",
+        m.time_to_first_token_seconds.count.into(),
+    );
+    put(
+        "ember_time_to_first_token_seconds_sum",
+        m.time_to_first_token_seconds.sum.into(),
+    );
+    put(
+        "ember_inter_token_seconds_count",
+        m.inter_token_seconds.count.into(),
+    );
+    put(
+        "ember_inter_token_seconds_sum",
+        m.inter_token_seconds.sum.into(),
+    );
+    put("ember_decode_lanes_count", m.decode_lanes.count.into());
+    put("ember_decode_lanes_sum", m.decode_lanes.sum.into());
+    put(
+        "ember_step_prefill_turns_count",
+        m.step_prefill_turns.count.into(),
+    );
+    put(
+        "ember_step_prefill_turns_sum",
+        m.step_prefill_turns.sum.into(),
+    );
+    put("ember_step_stall_us_count", m.step_stall_us.count.into());
+    put("ember_step_stall_us_sum", m.step_stall_us.sum.into());
+    put(
+        "ember_request_queue_wait_seconds_count",
+        m.request_queue_wait_seconds.count.into(),
+    );
+    put(
+        "ember_request_queue_wait_seconds_sum",
+        m.request_queue_wait_seconds.sum.into(),
+    );
+    put(
+        "ember_request_prefill_seconds_count",
+        m.request_prefill_seconds.count.into(),
+    );
+    put(
+        "ember_request_prefill_seconds_sum",
+        m.request_prefill_seconds.sum.into(),
+    );
+    put(
+        "ember_request_prefill_tokens_per_second_count",
+        m.request_prefill_tokens_per_second.count.into(),
+    );
+    put(
+        "ember_request_prefill_tokens_per_second_sum",
+        m.request_prefill_tokens_per_second.sum.into(),
+    );
+    put(
+        "ember_request_decode_tokens_per_second_count",
+        m.request_decode_tokens_per_second.count.into(),
+    );
+    put(
+        "ember_request_decode_tokens_per_second_sum",
+        m.request_decode_tokens_per_second.sum.into(),
+    );
+    put(
+        "ember_request_cached_tokens_count",
+        m.request_cached_tokens.count.into(),
+    );
+    put(
+        "ember_request_cached_tokens_sum",
+        m.request_cached_tokens.sum.into(),
+    );
+    put("ember_decode_step_lanes", m.decode_step_lanes.into());
+    put(
+        "ember_queue_rejections_total",
+        readings.queue_rejections.into(),
+    );
+    put(
+        "ember_connection_rejections_total",
+        front.connection_rejections.into(),
+    );
+    put(
+        "ember_connection_rejections_dropped_total",
+        front.connection_rejections_dropped.into(),
+    );
+    put("ember_http_timeouts_total", front.http_timeouts.into());
+    put("ember_admission_queue_depth", readings.pending_jobs.into());
+    put(
+        "ember_admission_waves_total",
+        readings.admission_waves.into(),
+    );
+    put(
+        "ember_admission_wave_lanes_total",
+        readings.admission_wave_lanes.into(),
+    );
+    put(
+        "ember_admission_waited_microseconds_total",
+        readings.admission_waited_us_total.into(),
+    );
+    put(
+        "ember_admission_waited_microseconds_max",
+        readings.admission_waited_us_max.into(),
+    );
+    put(
+        "ember_request_duration_seconds_count",
+        m.request_duration_seconds.count.into(),
+    );
+    put(
+        "ember_request_duration_seconds_sum",
+        m.request_duration_seconds.sum.into(),
+    );
+    put(
+        "ember_request_prompt_tokens_count",
+        m.request_prompt_tokens.count.into(),
+    );
+    put(
+        "ember_request_prompt_tokens_sum",
+        m.request_prompt_tokens.sum.into(),
+    );
+    put(
+        "ember_request_completion_tokens_count",
+        m.request_completion_tokens.count.into(),
+    );
+    put(
+        "ember_request_completion_tokens_sum",
+        m.request_completion_tokens.sum.into(),
+    );
+    put(
+        "ember_request_cached_share_count",
+        m.request_cached_share.count.into(),
+    );
+    put(
+        "ember_request_cached_share_sum",
+        m.request_cached_share.sum.into(),
+    );
+    put(
+        "ember_request_max_tokens_count",
+        m.request_max_tokens.count.into(),
+    );
+    put(
+        "ember_request_max_tokens_sum",
+        m.request_max_tokens.sum.into(),
+    );
+    put("ember_unauthorized_total", m.unauthorized.into());
+    if let Some(counters) = readings.journal_counters {
+        for (name, _, value) in counters {
+            put(name, value.into());
+        }
+    }
+    if m.token_usage.is_empty() {
+        for series in [
+            "ember_token_requests_total",
+            "ember_token_prompt_tokens_total",
+            "ember_token_completion_tokens_total",
+            "ember_token_cached_tokens_total",
+        ] {
+            put(series, 0u64.into());
+        }
+    } else {
+        for (name, usage) in &m.token_usage {
+            map.insert(
+                format!("ember_token_requests_total{{token=\"{name}\"}}"),
+                usage.requests.into(),
+            );
+            map.insert(
+                format!("ember_token_prompt_tokens_total{{token=\"{name}\"}}"),
+                usage.prompt_tokens.into(),
+            );
+            map.insert(
+                format!("ember_token_completion_tokens_total{{token=\"{name}\"}}"),
+                usage.completion_tokens.into(),
+            );
+            map.insert(
+                format!("ember_token_cached_tokens_total{{token=\"{name}\"}}"),
+                usage.cached_tokens.into(),
+            );
+        }
+    }
+    map.insert(
+        "ember_gate_degraded_total".to_owned(),
+        m.gate_degraded_total.into(),
+    );
+    map.insert(
+        "ember_round_tokens_count".to_owned(),
+        m.round_tokens.count.into(),
+    );
+    map.insert(
+        "ember_round_tokens_sum".to_owned(),
+        m.round_tokens.sum.into(),
+    );
+    map.insert(
+        "ember_decode_rounds_per_second".to_owned(),
+        decode_rounds_per_second(m).into(),
+    );
+    for (class, lanes) in ["1", "more"].iter().enumerate() {
+        map.insert(
+            format!("ember_decode_rounds_total{{lanes=\"{lanes}\"}}"),
+            m.round_lane_total[class].into(),
+        );
+        map.insert(
+            format!("ember_decode_rounds_queued_total{{lanes=\"{lanes}\"}}"),
+            m.round_queued[class].into(),
+        );
+        let serial: u64 = m.round_serial_by_reason[class].iter().sum();
+        map.insert(
+            format!("ember_decode_rounds_serial_total{{lanes=\"{lanes}\"}}"),
+            serial.into(),
+        );
+        for (reason, count) in QueueRefusal::ALL
+            .iter()
+            .zip(m.round_serial_by_reason[class])
+        {
+            map.insert(
+                format!(
+                    "ember_decode_rounds_serial_by_reason_total{{lanes=\"{lanes}\",reason=\"{}\"}}",
+                    reason.token()
+                ),
+                count.into(),
+            );
+        }
+    }
+    for (reason, count) in crate::rank_group::DegradeReason::ALL
+        .iter()
+        .zip(m.gate_degraded_by_reason)
+    {
+        map.insert(
+            format!(
+                "ember_gate_degraded_by_reason_total{{reason=\"{}\"}}",
+                reason.token()
+            ),
+            count.into(),
+        );
+    }
+    map.insert(
+        "ember_step_device_seconds_count".to_owned(),
+        m.step_device_seconds.count.into(),
+    );
+    map.insert(
+        "ember_step_device_seconds_sum".to_owned(),
+        m.step_device_seconds.sum.into(),
+    );
+    map.insert(
+        "ember_step_idle_seconds_count".to_owned(),
+        m.step_idle_seconds.count.into(),
+    );
+    map.insert(
+        "ember_step_idle_seconds_sum".to_owned(),
+        m.step_idle_seconds.sum.into(),
+    );
+    map.insert(
+        "ember_step_collective_wait_seconds_count".to_owned(),
+        m.step_collective_wait_seconds.count.into(),
+    );
+    map.insert(
+        "ember_step_collective_wait_seconds_sum".to_owned(),
+        m.step_collective_wait_seconds.sum.into(),
+    );
+    map.insert(
+        "ember_step_collective_wait_share".to_owned(),
+        m.step_collective_wait_share.into(),
+    );
+    map.insert(
+        connections_active_metric.to_owned(),
+        front.connections_active.into(),
+    );
     for class in ["initial", "join", "single"] {
-        body[format!("ember_admission_class_total{{class=\"{class}\"}}")] =
-            serde_json::json!(m.admission_classes.get(class).copied().unwrap_or(0));
+        map.insert(
+            format!("ember_admission_class_total{{class=\"{class}\"}}"),
+            m.admission_classes.get(class).copied().unwrap_or(0).into(),
+        );
     }
     if m.lazy_instantiations.is_empty() {
-        body["ember_lazy_instantiations_total"] = serde_json::json!(0);
+        map.insert("ember_lazy_instantiations_total".to_owned(), 0u64.into());
     } else {
         for (graph, count) in &m.lazy_instantiations {
-            body[format!("ember_lazy_instantiations_total{{graph=\"{graph}\"}}")] =
-                serde_json::json!(count);
+            map.insert(
+                format!("ember_lazy_instantiations_total{{graph=\"{graph}\"}}"),
+                (*count).into(),
+            );
         }
     }
-    if let Some(pool) = pool {
-        let p = pool.stats();
-        body["ember_kv_pool_capacity_pages"] = serde_json::json!(p.capacity);
-        body["ember_kv_pool_used_pages"] = serde_json::json!(p.in_use);
-        body["ember_kv_pool_free_pages"] = serde_json::json!(p.free);
-        body["ember_kv_pool_watermark_pages"] = serde_json::json!(p.watermark);
-        body["ember_kv_pool_request_pages_last"] = serde_json::json!(p.last_lease_pages);
-        body["ember_kv_pool_request_pages_max"] = serde_json::json!(p.max_lease_pages);
-        body["ember_kv_pool_requests_total"] = serde_json::json!(p.leases);
-        body["ember_kv_pool_pages_leased_total"] = serde_json::json!(p.pages_leased);
-        body["ember_kv_pool_exhausted_total"] = serde_json::json!(p.refusals);
-        body["ember_kv_pool_growth_ended_total"] = serde_json::json!(m.kv_pool_growth_ended);
+    if let Some(gather) = readings.engram_gather.as_ref() {
+        let histogram = &gather.histogram;
+        map.insert(
+            "ember_engram_gather_seconds_count".to_owned(),
+            histogram.count.into(),
+        );
+        map.insert(
+            "ember_engram_gather_seconds_sum".to_owned(),
+            histogram.sum.into(),
+        );
+        map.insert(
+            "ember_engram_gather_seconds_max".to_owned(),
+            gather.max_seconds.into(),
+        );
+        map.insert(
+            "ember_engram_gather_rows_total".to_owned(),
+            gather.rows.into(),
+        );
+        map.insert(
+            "ember_engram_gather_major_faults_total".to_owned(),
+            gather.major_faults.into(),
+        );
+    }
+    if let Some(p) = pool_stats {
+        map.insert("ember_kv_pool_capacity_pages".to_owned(), p.capacity.into());
+        map.insert("ember_kv_pool_used_pages".to_owned(), p.in_use.into());
+        map.insert("ember_kv_pool_free_pages".to_owned(), p.free.into());
+        map.insert(
+            "ember_kv_pool_watermark_pages".to_owned(),
+            p.watermark.into(),
+        );
+        map.insert(
+            "ember_kv_pool_request_pages_last".to_owned(),
+            p.last_lease_pages.into(),
+        );
+        map.insert(
+            "ember_kv_pool_request_pages_max".to_owned(),
+            p.max_lease_pages.into(),
+        );
+        map.insert("ember_kv_pool_requests_total".to_owned(), p.leases.into());
+        map.insert(
+            "ember_kv_pool_pages_leased_total".to_owned(),
+            p.pages_leased.into(),
+        );
+        map.insert(
+            "ember_kv_pool_exhausted_total".to_owned(),
+            p.refusals.into(),
+        );
+        map.insert(
+            "ember_kv_pool_growth_ended_total".to_owned(),
+            m.kv_pool_growth_ended.into(),
+        );
     }
     if hygiene.active {
-        body["ember_kv_pages_cleared_total"] = serde_json::json!(hygiene.pages_cleared_on_reuse);
-        body["ember_kv_alias_pages_cleared_total"] = serde_json::json!(hygiene.alias_pages_cleared);
-        body["ember_kv_reserved_pages"] = serde_json::json!(hygiene.reserved_pages);
+        map.insert(
+            "ember_kv_pages_cleared_total".to_owned(),
+            hygiene.pages_cleared_on_reuse.into(),
+        );
+        map.insert(
+            "ember_kv_alias_pages_cleared_total".to_owned(),
+            hygiene.alias_pages_cleared.into(),
+        );
+        map.insert(
+            "ember_kv_reserved_pages".to_owned(),
+            hygiene.reserved_pages.into(),
+        );
     }
+    let mut body = serde_json::Value::Object(map);
     crate::engram_resident::insert_json(&mut body, resident);
     if let Some(prefix) = prefix {
+        let map = body
+            .as_object_mut()
+            .expect("metrics JSON body is always an object");
         let counters = &prefix.counters;
-        body["ember_prefix_hits_total"] = serde_json::json!(counters.hits);
-        body["ember_prefix_misses_total"] = serde_json::json!(counters.misses);
-        body["ember_prefix_stores_total"] = serde_json::json!(counters.stores);
-        body["ember_prefix_evictions_total"] = serde_json::json!(counters.evictions);
-        body["ember_prefix_invalidations_total"] = serde_json::json!(counters.invalidations);
-        body["ember_prefix_releases_total"] = serde_json::json!(counters.releases);
-        body["ember_prefix_hook_faults_total"] = serde_json::json!(counters.hook_faults);
-        body["ember_prefix_refused_restores_total"] = serde_json::json!(m.prefix_refused_restores);
-        body["ember_prefix_refused_snapshots_total"] =
-            serde_json::json!(m.prefix_refused_snapshots);
-        body["ember_prefix_bypass_total"] = serde_json::json!(counters.bypasses);
-        body["ember_prefix_reused_tokens_total"] = serde_json::json!(counters.reused_tokens);
-        body["ember_prefix_reused_pages_total"] = serde_json::json!(counters.reused_pages);
-        body["ember_prefix_live_entries"] = serde_json::json!(prefix.entries);
-        body["ember_prefix_pages_live"] = serde_json::json!(prefix.pages_live);
-        body["ember_prefix_pinned_pages"] = serde_json::json!(prefix.pinned_pages);
-        body["ember_prefix_tickets_live"] = serde_json::json!(prefix.tickets_live);
-        body["ember_prefix_tickets_tracked"] = serde_json::json!(prefix.tickets_tracked);
-        body["ember_snapshot_rows_reserved"] = serde_json::json!(prefix.snapshot_rows_reserved);
-        body["ember_prefix_cache_bytes"] = serde_json::json!(prefix.cache_bytes);
+        map.insert("ember_prefix_hits_total".to_owned(), counters.hits.into());
+        map.insert(
+            "ember_prefix_misses_total".to_owned(),
+            counters.misses.into(),
+        );
+        map.insert(
+            "ember_prefix_stores_total".to_owned(),
+            counters.stores.into(),
+        );
+        map.insert(
+            "ember_prefix_evictions_total".to_owned(),
+            counters.evictions.into(),
+        );
+        map.insert(
+            "ember_prefix_invalidations_total".to_owned(),
+            counters.invalidations.into(),
+        );
+        map.insert(
+            "ember_prefix_releases_total".to_owned(),
+            counters.releases.into(),
+        );
+        map.insert(
+            "ember_prefix_hook_faults_total".to_owned(),
+            counters.hook_faults.into(),
+        );
+        map.insert(
+            "ember_prefix_refused_restores_total".to_owned(),
+            m.prefix_refused_restores.into(),
+        );
+        map.insert(
+            "ember_prefix_refused_snapshots_total".to_owned(),
+            m.prefix_refused_snapshots.into(),
+        );
+        map.insert(
+            "ember_mtp_prefill_ladders_total".to_owned(),
+            m.mtp_prefill_ladders.into(),
+        );
+        map.insert(
+            "ember_mtp_prefill_closing_rungs_total".to_owned(),
+            m.mtp_prefill_closing_rungs.into(),
+        );
+        map.insert(
+            "ember_reply_rows_stored_total".to_owned(),
+            m.reply_rows_stored.into(),
+        );
+        map.insert(
+            "ember_reply_tokens_stored_total".to_owned(),
+            m.reply_tokens_stored.into(),
+        );
+        map.insert(
+            "ember_reply_rows_skipped_total".to_owned(),
+            m.reply_rows_skipped.into(),
+        );
+        for (reason, count) in &m.reply_skips_by_reason {
+            map.insert(
+                format!("ember_reply_rows_skipped_by_reason_total{{reason=\"{reason}\"}}"),
+                (*count).into(),
+            );
+        }
+        map.insert(
+            "ember_reply_rows_refused_total".to_owned(),
+            m.reply_rows_refused.into(),
+        );
+        map.insert(
+            "ember_reply_rows_continued_total{how=\"takeover\"}".to_owned(),
+            m.reply_rows_taken_over.into(),
+        );
+        map.insert(
+            "ember_reply_rows_continued_total{how=\"fold\"}".to_owned(),
+            m.reply_rows_folded.into(),
+        );
+        map.insert(
+            "ember_reply_snapshot_seconds_total".to_owned(),
+            (m.reply_snapshot_us as f64 / 1e6).into(),
+        );
+        for (reason, count) in reply_evictions(counters) {
+            map.insert(
+                format!("ember_reply_rows_evicted_total{{reason=\"{reason}\"}}"),
+                count.into(),
+            );
+        }
+        for kind in ROW_EVICTION_KINDS {
+            map.insert(
+                format!("ember_prefix_rows_evicted_total{{kind=\"{kind}\"}}"),
+                counters
+                    .row_evictions
+                    .get(kind)
+                    .copied()
+                    .unwrap_or(0)
+                    .into(),
+            );
+            map.insert(
+                format!("ember_prefix_rows_evicted_unused_total{{kind=\"{kind}\"}}"),
+                counters
+                    .row_evictions_unused
+                    .get(kind)
+                    .copied()
+                    .unwrap_or(0)
+                    .into(),
+            );
+        }
+        map.insert(
+            "ember_prefix_bypass_total".to_owned(),
+            counters.bypasses.into(),
+        );
+        map.insert(
+            "ember_prefix_reused_tokens_total".to_owned(),
+            counters.reused_tokens.into(),
+        );
+        map.insert(
+            "ember_prefix_reused_pages_total".to_owned(),
+            counters.reused_pages.into(),
+        );
+        map.insert(
+            "ember_prefix_live_entries".to_owned(),
+            prefix.entries.into(),
+        );
+        map.insert(
+            "ember_prefix_pages_live".to_owned(),
+            prefix.pages_live.into(),
+        );
+        map.insert(
+            "ember_prefix_pinned_pages".to_owned(),
+            prefix.pinned_pages.into(),
+        );
+        map.insert(
+            "ember_prefix_tickets_live".to_owned(),
+            prefix.tickets_live.into(),
+        );
+        map.insert(
+            "ember_prefix_tickets_tracked".to_owned(),
+            prefix.tickets_tracked.into(),
+        );
+        map.insert(
+            "ember_snapshot_rows_reserved".to_owned(),
+            prefix.snapshot_rows_reserved.into(),
+        );
+        map.insert(
+            "ember_prefix_cache_bytes".to_owned(),
+            prefix.cache_bytes.into(),
+        );
         if let Some(capacity) = prefix.pages_capacity {
-            body["ember_prefix_pages_capacity"] = serde_json::json!(capacity);
+            map.insert("ember_prefix_pages_capacity".to_owned(), capacity.into());
         }
         if let Some(capacity) = prefix.cache_bytes_capacity {
-            body["ember_prefix_cache_bytes_capacity"] = serde_json::json!(capacity);
+            map.insert(
+                "ember_prefix_cache_bytes_capacity".to_owned(),
+                capacity.into(),
+            );
         }
         if counters.refusals.is_empty() {
-            body["ember_prefix_refusals_total"] = serde_json::json!(0);
+            map.insert("ember_prefix_refusals_total".to_owned(), 0u64.into());
         } else {
             for (reason, count) in &counters.refusals {
-                body[format!("ember_prefix_refusals_total{{reason=\"{reason}\"}}")] =
-                    serde_json::json!(count);
+                map.insert(
+                    format!("ember_prefix_refusals_total{{reason=\"{reason}\"}}"),
+                    (*count).into(),
+                );
             }
         }
         if prefix.session_cache {
-            body["ember_session_cache_admission_hits_total"] =
-                serde_json::json!(m.session_admission_hits);
-            body["ember_session_cache_admission_misses_total"] =
-                serde_json::json!(m.session_admission_misses);
-            body["ember_session_cache_hit_tokens_total"] = serde_json::json!(m.session_hit_tokens);
-            body["ember_session_cache_miss_tokens_total"] =
-                serde_json::json!(m.session_miss_tokens);
-            body["ember_session_cache_suffix_tokens_total"] =
-                serde_json::json!(m.session_suffix_tokens);
-            body["ember_session_cache_index_builds_total"] =
-                serde_json::json!(m.session_index_builds);
-            body["ember_session_cache_extensions_total"] = serde_json::json!(m.session_extensions);
-            body["ember_session_cache_extension_tokens_total"] =
-                serde_json::json!(m.session_extension_tokens);
-            body["ember_session_cache_extension_pages_total"] =
-                serde_json::json!(m.session_extension_pages);
-            body["ember_session_cache_extension_refusals_total"] =
-                serde_json::json!(m.session_extension_refusals);
-            body["ember_session_cache_row_reuses_total"] = serde_json::json!(m.session_row_reuses);
-            body["ember_session_cache_row_reuse_invalidations_total"] =
-                serde_json::json!(m.session_row_reuse_invalidations);
-            body["ember_session_cache_shared_reads_total"] =
-                serde_json::json!(m.session_shared_reads);
-            body["ember_session_cache_replaced_total"] = serde_json::json!(m.session_replaced);
-            body["ember_session_cache_evictions_total"] = serde_json::json!(m.session_evictions);
-            body["ember_session_cache_world_misses_total"] =
-                serde_json::json!(m.session_world_misses);
-            body["ember_session_cache_true_hits_total"] = serde_json::json!(m
-                .session_admission_hits
-                .saturating_sub(m.session_world_misses));
-            body["ember_session_cache_resident_tokens"] = serde_json::json!(prefix.resident_tokens);
-            body["ember_checkpoint_writes_total"] = serde_json::json!(m.checkpoint_writes);
-            body["ember_checkpoint_write_drops_total"] =
-                serde_json::json!(m.checkpoint_write_drops);
-            body["ember_checkpoint_restores_total"] = serde_json::json!(m.checkpoint_restores);
-            body["ember_checkpoint_restore_bytes_total"] =
-                serde_json::json!(m.checkpoint_restore_bytes);
+            map.insert(
+                "ember_session_cache_admission_hits_total".to_owned(),
+                m.session_admission_hits.into(),
+            );
+            map.insert(
+                "ember_session_cache_admission_misses_total".to_owned(),
+                m.session_admission_misses.into(),
+            );
+            map.insert(
+                "ember_session_cache_hit_tokens_total".to_owned(),
+                m.session_hit_tokens.into(),
+            );
+            map.insert(
+                "ember_session_cache_miss_tokens_total".to_owned(),
+                m.session_miss_tokens.into(),
+            );
+            map.insert(
+                "ember_session_cache_suffix_tokens_total".to_owned(),
+                m.session_suffix_tokens.into(),
+            );
+            map.insert(
+                "ember_session_cache_index_builds_total".to_owned(),
+                m.session_index_builds.into(),
+            );
+            map.insert(
+                "ember_session_cache_extensions_total".to_owned(),
+                m.session_extensions.into(),
+            );
+            map.insert(
+                "ember_session_cache_extension_tokens_total".to_owned(),
+                m.session_extension_tokens.into(),
+            );
+            map.insert(
+                "ember_session_cache_extension_pages_total".to_owned(),
+                m.session_extension_pages.into(),
+            );
+            map.insert(
+                "ember_session_cache_extension_refusals_total".to_owned(),
+                m.session_extension_refusals.into(),
+            );
+            map.insert(
+                "ember_session_cache_row_reuses_total".to_owned(),
+                m.session_row_reuses.into(),
+            );
+            map.insert(
+                "ember_session_cache_row_reuse_invalidations_total".to_owned(),
+                m.session_row_reuse_invalidations.into(),
+            );
+            map.insert(
+                "ember_session_cache_shared_reads_total".to_owned(),
+                m.session_shared_reads.into(),
+            );
+            map.insert(
+                "ember_session_cache_replaced_total".to_owned(),
+                m.session_replaced.into(),
+            );
+            map.insert(
+                "ember_session_cache_evictions_total".to_owned(),
+                m.session_evictions.into(),
+            );
+            map.insert(
+                "ember_session_cache_world_misses_total".to_owned(),
+                m.session_world_misses.into(),
+            );
+            map.insert(
+                "ember_session_cache_true_hits_total".to_owned(),
+                m.session_admission_hits
+                    .saturating_sub(m.session_world_misses)
+                    .into(),
+            );
+            map.insert(
+                "ember_session_cache_resident_tokens".to_owned(),
+                prefix.resident_tokens.into(),
+            );
             for (slot, tokens) in &prefix.sessions {
-                body[format!("ember_session_cache_session_tokens{{slot=\"{slot}\"}}")] =
-                    serde_json::json!(tokens);
+                map.insert(
+                    format!("ember_session_cache_session_tokens{{slot=\"{slot}\"}}"),
+                    (*tokens).into(),
+                );
             }
             if m.session_store_suppressed.is_empty() {
-                body["ember_session_store_suppressed_total"] = serde_json::json!(0);
+                map.insert(
+                    "ember_session_store_suppressed_total".to_owned(),
+                    0u64.into(),
+                );
             } else {
                 for (reason, count) in &m.session_store_suppressed {
-                    body[format!("ember_session_store_suppressed_total{{reason=\"{reason}\"}}")] =
-                        serde_json::json!(count);
+                    map.insert(
+                        format!("ember_session_store_suppressed_total{{reason=\"{reason}\"}}"),
+                        (*count).into(),
+                    );
                 }
             }
         }
@@ -1669,16 +3244,94 @@ pub(crate) fn metrics_json_full_with_front_and_hygiene(
 /// and not here. A committed 200 with a typed terminal error inside it is an
 /// answer (the client paid for the turn and read its deltas), so a lane the
 /// finalizer ends that way counts here too, with `finish error` on its record.
+///
+/// `token` is the name of the credential that authenticated the request
+/// (`NetConn::token`, set at the auth seam); when present the same numbers
+/// also move that token's `ember_token_*` row, so a scrape can attribute
+/// usage per host. `None` (open boot, open route) attributes nothing.
 pub(crate) fn record_answer(
     metrics: &mut Metrics,
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_tokens: usize,
     image_requests: usize,
+    token: Option<&std::sync::Arc<str>>,
 ) {
     metrics.requests += 1;
     metrics.prompt_tokens += prompt_tokens as u64;
     metrics.completion_tokens += completion_tokens as u64;
     metrics.cached_tokens += cached_tokens as u64;
     metrics.image_requests += image_requests as u64;
+    if let Some(name) = token {
+        let usage = metrics
+            .token_usage
+            .entry(std::sync::Arc::clone(name))
+            .or_default();
+        usage.requests += 1;
+        usage.prompt_tokens += prompt_tokens as u64;
+        usage.completion_tokens += completion_tokens as u64;
+        usage.cached_tokens += cached_tokens as u64;
+    }
+}
+
+/// Count one 401 from the bearer check (`ember_unauthorized_total`): the
+/// request presented no token, a token no configured key matches, or a wrong
+/// header shape. The refused request has no name to attribute, so this is a
+/// flat counter beside the per-token rows.
+pub(crate) fn record_unauthorized(metrics: &mut Metrics) {
+    metrics.unauthorized += 1;
+}
+
+/// Append the per-token usage series and the unauthorized counter.
+///
+/// One row per accepted token, labelled with its public name; digests never
+/// appear, and the `[A-Za-z0-9_.-]` name grammar needs no label escaping. A
+/// boot with no authenticated answer yet still names all four series with
+/// flat zeros — the same "a scrape can assert the name is present" rule as
+/// `ember_lazy_instantiations_total`.
+pub(crate) fn push_token_metrics(body: &mut String, m: &Metrics) {
+    const SERIES: [(&str, &str, fn(&TokenUsage) -> u64); 4] = [
+        (
+            "Requests whose answer reached the client, by the name of the token \
+             that authenticated them.",
+            "ember_token_requests_total",
+            |usage| usage.requests,
+        ),
+        (
+            "Prompt tokens of the requests each token authenticated.",
+            "ember_token_prompt_tokens_total",
+            |usage| usage.prompt_tokens,
+        ),
+        (
+            "Completion tokens of the requests each token authenticated.",
+            "ember_token_completion_tokens_total",
+            |usage| usage.completion_tokens,
+        ),
+        (
+            "Cached prefix tokens of the requests each token authenticated.",
+            "ember_token_cached_tokens_total",
+            |usage| usage.cached_tokens,
+        ),
+    ];
+    for (help, name, pick) in SERIES {
+        let _ = write!(
+            body,
+            "# HELP {name} {help}\n\
+             # TYPE {name} counter\n"
+        );
+        if m.token_usage.is_empty() {
+            let _ = writeln!(body, "{name} 0");
+        } else {
+            for (token, usage) in &m.token_usage {
+                let _ = writeln!(body, "{name}{{token=\"{token}\"}} {}", pick(usage));
+            }
+        }
+    }
+    let _ = write!(
+        body,
+        "# HELP ember_unauthorized_total Requests the bearer check refused with a 401.\n\
+         # TYPE ember_unauthorized_total counter\n\
+         ember_unauthorized_total {}\n",
+        m.unauthorized
+    );
 }

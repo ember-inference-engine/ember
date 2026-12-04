@@ -20,21 +20,22 @@
 //! is materialized lazily per read range; the direct read path
 //! ([`Payload2::read_direct_into`]) skips it entirely for stored slices.
 //!
+//! The image lives in `$TMPDIR/ember-payload2-<pid>-<n>`. It is removed by its
+//! [`SyntheticPayload`] guard, by the process-exit cleanup
+//! ([`cleanup_temp_payloads`], also called from the CLI's `main` guard) and by
+//! the server's SIGTERM handler; [`sweep_stale_temp_payloads`] removes the
+//! directories of the same uid that no live owner holds. The live-owner proof
+//! is an exclusive `flock` on `payload.bin`, not the pid in the name: a boot
+//! may reuse a dead boot's pid. An mmap of the
+//! package cannot replace it: `Directory` offsets interleave per-allocation
+//! raw slices with zstd-decompressed resources and frontend assets, so a
+//! package mapping would push payload-slice translation and decompression into
+//! every loader read instead of one lazily written image.
+//!
 //! Admission has two policies ([`AdmissionOptions`]):
-//!
-//! * [`AdmissionMode::Fast`] (the serving default) verifies every Ed25519 body,
-//!   the ordered rank set and the signed schema, and checks that every stored
-//!   span's descriptor, location, tensor and file length exist. It reads no
-//!   weight byte. The byte-level pass then runs in the background (or is
-//!   skipped when a matching persistent receipt proves a previous boot did it);
-//!   a mismatch poisons the world with [`Error::Admission`].
-//! * [`AdmissionMode::Paranoid`] is [`Payload2::authenticate`]: the complete
-//!   streaming pass — every stored byte, executable chunk chain, asset,
-//!   derivation and content-id digest — before admission.
-//!
 //! What is parsed but not executed is refused rather than guessed: see
 //! [`Payload2::preflight`], which ports Flare's fail-closed tuned-binding
-//! validation and refuses packages whose startup tuning graphs are referenced.
+//! validation (the referenced startup tuning graphs are launched by `serve`).
 
 use crate::container::{self, Layout};
 use crate::crypto::sha256;
@@ -50,9 +51,13 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[rustfmt::skip]
@@ -62,9 +67,15 @@ mod content;
 #[rustfmt::skip]
 mod family;
 #[rustfmt::skip]
+mod facts;
+#[rustfmt::skip]
+mod image;
+#[rustfmt::skip]
 mod io;
 #[rustfmt::skip]
 mod package;
+#[rustfmt::skip]
+mod pacing;
 #[rustfmt::skip]
 mod parse;
 #[rustfmt::skip]
@@ -72,16 +83,30 @@ mod rank;
 #[rustfmt::skip]
 mod read;
 #[rustfmt::skip]
+mod schema;
+mod signed_bodies;
+#[rustfmt::skip]
 mod sources;
 #[rustfmt::skip]
 mod validate;
+#[rustfmt::skip]
+mod validation;
 
+use self::image::{temp_payload, NEXT_TEMP};
 use self::parse::*;
 use self::rank::*;
 use self::sources::*;
 use self::validate::*;
 
-pub(crate) use self::parse::{engram_encoding_geometry, parse_engram};
+pub use self::image::build_container;
+pub use self::image::cleanup_temp_payloads;
+pub use self::image::cleanup_temp_payloads_signal_safe;
+pub use self::image::sweep_stale_temp_payloads;
+pub use self::image::wire;
+pub(crate) use self::pacing::VerifyPacing;
+pub(crate) use self::parse::parse_engram;
+pub(crate) use self::schema::engram_encoding_geometry;
+pub use self::validate::{is_served_graph_name, unserved_graphs, UnservedGraph};
 
 /// Payload carrier version this build reads.
 pub const FORMAT_VERSION: u32 = 2;
@@ -95,10 +120,6 @@ pub const ONE_LANE_CALIBRATED_GRAPH: &str = "packed-speculative1x8-drafts7-token
 /// How a payload-2 boot treats the signed bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdmissionMode {
-    /// Verify every signature and the signed structure now; re-derive the
-    /// content identity and every stored byte hash in the background (or skip
-    /// that pass when a matching receipt proves a previous boot did it).
-    /// This is the default serving boot. Boot does not read weight bytes.
     #[default]
     Fast,
     /// Today's full streaming authentication: signature, schema, every stored
@@ -110,25 +131,11 @@ pub enum AdmissionMode {
 /// Where a fast admission's byte-level proof comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceiptStatus {
-    /// No receipt cache is configured.
     Disabled,
-    /// No usable receipt for this package: a background verification runs.
     Cold,
-    /// Every expected span receipt matched this package and its files. No
-    /// background verification is started.
     Warm,
-    /// A warm receipt written by an install-time seal, after a full streaming
-    /// pass on the installing host. The first serving boot skips the cold
-    /// background pass exactly as it would for `Warm`.
     Sealed,
-    /// No receipt matched when a synchronous read-only admission started; the
-    /// complete streaming pass ran and wrote a warm receipt for the next
-    /// reader. Unlike `Warm`, this admission paid the bytes. `invalidated`
-    /// carries the reason a stale receipt was rejected first, so the caller
-    /// still reports it.
     Written { invalidated: Option<String> },
-    /// A receipt existed but did not match; it was dropped and the cache is
-    /// cold for this package.
     Invalid(String),
 }
 
@@ -142,8 +149,6 @@ impl ReceiptStatus {
 #[derive(Debug, Clone)]
 pub struct AdmissionOptions {
     pub mode: AdmissionMode,
-    /// Persistent receipt cache path. `None` disables the cache; fast admission
-    /// still defers verification.
     pub receipts: Option<PathBuf>,
     /// When true, a cold byte pass runs in the background after admission
     /// returns (the serving boot). When false, a cold byte pass runs
@@ -155,224 +160,6 @@ pub struct AdmissionOptions {
 impl Default for AdmissionOptions {
     fn default() -> Self {
         Self::fast()
-    }
-}
-
-impl AdmissionOptions {
-    /// Fast admission with no persistent receipt cache.
-    pub fn fast() -> Self {
-        Self {
-            mode: AdmissionMode::Fast,
-            receipts: None,
-            defer: true,
-        }
-    }
-
-    /// Fast admission backed by a receipt cache at `path`.
-    pub fn fast_with_receipts(path: impl Into<PathBuf>) -> Self {
-        Self {
-            mode: AdmissionMode::Fast,
-            receipts: Some(path.into()),
-            defer: true,
-        }
-    }
-
-    /// Admission for a one-shot read-only command: a matching receipt proves the
-    /// stored bytes, a v2.1 declaration uses its signed slice table and
-    /// witnesses, and anything else runs the complete streaming pass now,
-    /// because the process has no lifetime to defer it into.
-    pub fn readonly(receipts: Option<PathBuf>) -> Self {
-        Self {
-            mode: AdmissionMode::Fast,
-            receipts,
-            defer: false,
-        }
-    }
-
-    /// Today's full streaming authentication, once, before admission.
-    pub fn paranoid() -> Self {
-        Self {
-            mode: AdmissionMode::Paranoid,
-            receipts: None,
-            defer: false,
-        }
-    }
-
-    /// The default serving policy: fast admission with the standard receipt
-    /// cache, or paranoid when explicitly requested.
-    pub fn for_serve(paranoid: bool, receipts: Option<PathBuf>) -> Self {
-        if paranoid {
-            Self::paranoid()
-        } else {
-            Self {
-                mode: AdmissionMode::Fast,
-                receipts,
-                defer: true,
-            }
-        }
-    }
-}
-
-/// Environment knob for the deferred pass's read rate.
-pub const VERIFY_MIB_PER_SEC_ENV: &str = "EMBER_VERIFY_MIB_S";
-/// The deferred pass reads at this rate by default. It is deliberately far
-/// below a boot disk's streaming rate: the pass must not compete with the
-/// weight upload or a first-request Engram read.
-const DEFAULT_VERIFY_MIB_PER_SEC: u64 = 64;
-
-/// Foreground/background I/O coordination for one package.
-///
-/// Foreground reads (`read_direct_into`, the lazy image, an Engram row stage)
-/// take a shared lease. The deferred byte pass takes the exclusive lease for
-/// one chunk at a time, so a background read and a boot/request read never
-/// overlap; it drops that lease before the rate-limit sleep, so the limiter
-/// cannot become a foreground stall. The pass additionally runs at
-/// `SCHED_IDLE` and `IOPRIO_CLASS_IDLE` on Linux, so the kernel's scheduler and
-/// block layer prefer boot and request I/O.
-#[derive(Debug)]
-pub(crate) struct VerifyPacing {
-    io: std::sync::RwLock<()>,
-    /// Long-lived foreground work (a boot upload or an in-flight request).
-    /// While this is nonzero the deferred pass takes no I/O lease at all: a
-    /// request must never wait behind the whole-package byte pass.
-    foreground: AtomicUsize,
-    bytes_per_sec: u64,
-    next: Mutex<Instant>,
-}
-
-impl VerifyPacing {
-    #[cfg(test)]
-    pub(crate) fn with_rate(bytes_per_sec: u64) -> Self {
-        Self {
-            io: std::sync::RwLock::new(()),
-            foreground: AtomicUsize::new(0),
-            bytes_per_sec,
-            next: Mutex::new(Instant::now()),
-        }
-    }
-
-    pub(crate) fn new() -> Self {
-        let mib = std::env::var(VERIFY_MIB_PER_SEC_ENV)
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(DEFAULT_VERIFY_MIB_PER_SEC);
-        // 0 means "no rate limit"; still SCHED_IDLE/ioprio idle.
-        Self {
-            io: std::sync::RwLock::new(()),
-            foreground: AtomicUsize::new(0),
-            bytes_per_sec: mib.saturating_mul(1 << 20),
-            next: Mutex::new(Instant::now()),
-        }
-    }
-
-    /// Hold the deferred pass off for the lifetime of a boot or a request.
-    ///
-    /// This is coarser than [`Self::enter`]: a boot upload or a whole HTTP
-    /// request can hold it, and the background pass then waits instead of
-    /// competing for the disk. A 1 MiB background chunk at 64 MiB/s would
-    /// otherwise still delay a first-token Engram read behind the verifier's
-    /// whole-package pass.
-    pub(crate) fn hold(self: &Arc<Self>) -> ForegroundHold {
-        self.foreground.fetch_add(1, Ordering::AcqRel);
-        ForegroundHold {
-            pacing: Arc::clone(self),
-        }
-    }
-
-    fn foreground_live(&self) -> bool {
-        self.foreground.load(Ordering::Acquire) > 0
-    }
-
-    /// Mark one foreground read in progress until the returned guard drops.
-    ///
-    /// A blocking `read()` here is not safe: the deferred pass retries
-    /// `try_write` every few milliseconds, and a write-preferring lock lets
-    /// those retries starve a request's read forever (the observed
-    /// first-request stall). A foreground read therefore takes the shared
-    /// lease only if it is free and otherwise proceeds without it. Overlapping
-    /// one verifier chunk with a request read costs priority, never
-    /// correctness: both are reads.
-    pub(crate) fn enter(&self) -> ForegroundRead<'_> {
-        let io = match self.io.try_read() {
-            Ok(io) => Some(io),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        };
-        ForegroundRead { _io: io }
-    }
-
-    /// Wait for every foreground lease to drain, then hold the exclusive I/O
-    /// lease for one background chunk. The caller drops it before pacing.
-    fn background_lease(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
-        loop {
-            if self.foreground_live() {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            match self.io.try_write() {
-                Ok(guard) => {
-                    // A request may have started between the check and the
-                    // lock. Give it the lease back rather than hold a chunk.
-                    if self.foreground_live() {
-                        drop(guard);
-                        std::thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                    return guard;
-                }
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            }
-        }
-    }
-
-    /// Sleep until the deferred pass may read the next `bytes`.
-    fn pace(&self, bytes: u64) {
-        if self.bytes_per_sec == 0 || bytes == 0 {
-            return;
-        }
-        let mut next = self
-            .next
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-        if *next < now {
-            *next = now;
-        }
-        *next += Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec as f64);
-        let wait = next.saturating_duration_since(now);
-        drop(next);
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
-        }
-    }
-
-    /// Lower the calling thread to idle CPU and block-I/O priority. Best
-    /// effort: a container without permission keeps the rate limiter and the
-    /// foreground gate.
-    pub(crate) fn idle_priority() {
-        #[cfg(all(unix, target_os = "linux"))]
-        // SAFETY: `sched_setscheduler` reads one `sched_param` from the valid
-        // local `param`; `SCHED_IDLE` requires the zero priority it carries.
-        // `SYS_ioprio_set` takes three integer arguments and dereferences no
-        // pointer, and the raw syscall number/argument types match the kernel
-        // ABI this crate builds for (`target_os = "linux"`). Both failures are
-        // ignored by design: this is a best-effort hint.
-        unsafe {
-            let param = libc::sched_param { sched_priority: 0 };
-            let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
-            const IOPRIO_WHO_PROCESS: libc::c_long = 1;
-            const IOPRIO_CLASS_IDLE: libc::c_long = 3;
-            const IOPRIO_PRIO_VALUE: libc::c_long = IOPRIO_CLASS_IDLE << 13;
-            let _ = libc::syscall(
-                libc::SYS_ioprio_set,
-                IOPRIO_WHO_PROCESS,
-                0,
-                IOPRIO_PRIO_VALUE,
-            );
-        }
     }
 }
 
@@ -403,8 +190,6 @@ pub enum VerificationStatus {
     Deferred,
     /// The full streaming pass completed this boot.
     Verified,
-    /// A matching receipt proved the stored bytes on a previous boot; no hash
-    /// was run this boot.
     Cached,
     /// The signed v2.1 per-slice digest table composed to the declared
     /// content id and every 4 KiB witness matched. The middle of a large
@@ -429,24 +214,13 @@ pub struct AdmissionReport {
     pub receipts: ReceiptStatus,
     /// A background verification was started by this call.
     pub deferred: bool,
-    /// The proof this admission's policy asked for is already in hand:
-    /// paranoid/full, a warm receipt, or a v2.1 signed-table admission.
     pub verified: bool,
-    /// Stored bytes this admission call requested: the complete streaming
-    /// pass, or the v2.1 table and witness reads. Zero when a matching receipt
-    /// proved the bytes, when the pass was deferred, or when the package was
-    /// already admitted.
     pub bytes_hashed: u64,
 }
 
 const RECEIPT_VERSION: u32 = 1;
-/// Environment override for the persistent receipt cache path.
 pub const RECEIPT_CACHE_ENV: &str = "EMBER_RECEIPT_CACHE";
 
-/// The default receipt cache: `$EMBER_RECEIPT_CACHE`, else
-/// `$XDG_CACHE_HOME/ember/payload2-receipts.json`, else
-/// `$HOME/.cache/ember/payload2-receipts.json`. `None` when no cache location
-/// can be derived (the package still boots fast, with a background pass).
 pub fn default_receipt_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(RECEIPT_CACHE_ENV) {
         if !path.is_empty() {
@@ -474,11 +248,8 @@ struct PackageReceipt {
     content_version: Option<u64>,
     world: usize,
     spans: BTreeMap<String, SpanReceipt>,
-    /// Unix seconds when the byte-level pass that wrote this receipt finished.
     #[serde(default)]
     verified_at: u64,
-    /// True when the receipt came from an explicit install-time seal
-    /// (`ember seal`) after a full pass, not from a deferred background pass.
     #[serde(default)]
     sealed: bool,
 }
@@ -546,9 +317,6 @@ struct SpanRef {
     stamp: FileStamp,
 }
 
-/// Which key a receipt entry belongs to. `package_id` is the signed package
-/// identity; the signer fingerprint is included so a re-signed package with
-/// the same id cannot inherit another publisher's proof.
 fn receipt_package_key(package_id: &[u8; 32], signer: &[u8; 32]) -> String {
     format!("{}:{}", hex::encode(package_id), hex::encode(signer))
 }
@@ -560,9 +328,6 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Read a receipt book. A missing file, an unknown schema version and a
-/// corrupt document all mean "no receipt": the next boot is cold, never a
-/// refusal and never a crash.
 fn read_receipt_book(path: &Path) -> ReceiptBook {
     let Ok(bytes) = std::fs::read(path) else {
         return ReceiptBook::default();
@@ -576,9 +341,6 @@ fn read_receipt_book(path: &Path) -> ReceiptBook {
     book
 }
 
-/// Atomically replace the receipt book. The file is written in the same
-/// directory and renamed, mode 0600 on Unix: receipts are a verification
-/// proof, so they are private to the serving user.
 fn write_receipt_book(path: &Path, book: &ReceiptBook) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -795,6 +557,68 @@ pub struct Payload2EngramTable {
     pub scales_offset: u64,
     pub weights_bytes: u64,
     pub scales_bytes: u64,
+    /// How the signed hash offsets address rows. Omitted from serialized
+    /// plans for the span-local layout, so a shared or legacy partitioned
+    /// table prints exactly what it printed before head partitions existed.
+    #[serde(skip_serializing_if = "EngramRowLayout::is_span_local")]
+    pub row_layout: EngramRowLayout,
+    /// Rank-local compact staging: the hash-column width this rank's graph
+    /// declares when the package stages `canonical / world` columns instead
+    /// of all of them. `None` is the canonical (full) layout and is omitted
+    /// from serialized plans, so a 24-head plan prints exactly what it
+    /// printed before compact staging existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_heads: Option<usize>,
+}
+
+/// How a table's signed hash offsets address its stored rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngramRowLayout {
+    /// `offset + x` indexes the selected span directly. Every shared table
+    /// is this shape, and so is a partitioned table whose heads all fit the
+    /// smallest partition (the TP2 handoff fixture): each rank hashes every
+    /// head into its own rows.
+    #[default]
+    SpanLocal,
+    /// Offsets are rows of the whole partitioned table and every head's
+    /// `[offset, offset + prime)` lies inside exactly one rank's partition
+    /// (recipes `EmbeddingHeadPartition`, the four-rank gb202 TP4 export). The
+    /// selected rank reads `offset - first_row + x` for the heads inside its
+    /// span; every other head is DEAD (zero-filled) on this rank, which is
+    /// what the device request remap publishes for a head it does not own.
+    HeadPartitioned,
+}
+
+impl EngramRowLayout {
+    /// Classify a signed table. Head-partitioned exactly when some head
+    /// does not fit the smallest partition: a span-local table needs every
+    /// head inside every rank's rows, and a head-partitioned one places at
+    /// least one head past partition 0 (validation requires every partition
+    /// to own a head), so the two shapes never overlap. This only names the
+    /// layout; [`Payload2::validate_engram`] proves its geometry.
+    pub(crate) fn classify(
+        shard_rows: impl Iterator<Item = u64>,
+        primes: &[u64],
+        offsets: &[u64],
+    ) -> Self {
+        let Some(min_rows) = shard_rows.min() else {
+            return EngramRowLayout::SpanLocal;
+        };
+        let fits = primes
+            .iter()
+            .zip(offsets)
+            .all(|(&prime, &offset)| offset.checked_add(prime).is_some_and(|end| end <= min_rows));
+        if fits {
+            EngramRowLayout::SpanLocal
+        } else {
+            EngramRowLayout::HeadPartitioned
+        }
+    }
+
+    pub(crate) fn is_span_local(&self) -> bool {
+        *self == EngramRowLayout::SpanLocal
+    }
 }
 
 /// One Engram plane's physical storage: an absolute offset inside one package
@@ -1049,9 +873,29 @@ impl Payload2EngramTable {
         (weight, scales.max(1))
     }
 
-    /// Number of lookup heads the signed hash declares.
+    /// Number of lookup heads the signed hash declares (canonical, 24 for the
+    /// DSV41 tables).
     pub fn heads(&self) -> usize {
         self.primes.len()
+    }
+
+    /// Lookup columns this rank stages: the compact width when the plan
+    /// declares one, else the canonical head count.
+    pub fn staged_heads(&self) -> usize {
+        self.staged_heads.unwrap_or_else(|| self.heads())
+    }
+
+    /// Canonical hash columns whose `[offset, offset + prime)` lies inside
+    /// this table's selected shard span, in ascending canonical order. Empty
+    /// for the full layout. This is the ownership derivation both the plan
+    /// and the catalog use; it needs no head-index table in the package.
+    pub fn owned_columns(&self) -> Vec<u32> {
+        engram_owned_columns(
+            &self.primes,
+            &self.offsets,
+            self.selected_first_row,
+            self.selected_rows,
+        )
     }
 
     /// Diagnostic label for the signed `EngramTable.Encoding`. An unknown
@@ -1064,6 +908,27 @@ impl Payload2EngramTable {
             other => format!("UNSUPPORTED_ENCODING({other})"),
         }
     }
+}
+
+/// Canonical hash columns whose `[offset, offset + prime)` starts inside the
+/// span `[first_row, first_row + rows)`, ascending. A validated
+/// head-partitioned table places every head's whole prime range inside
+/// exactly one such span (`validate_head_partitions`), so the start test is
+/// the ownership test; the strided `range(rank, 24, world)` order the recipe
+/// uses falls out of iterating the canonical columns in order.
+pub(crate) fn engram_owned_columns(
+    primes: &[u64],
+    offsets: &[u64],
+    first_row: u64,
+    rows: u64,
+) -> Vec<u32> {
+    offsets
+        .iter()
+        .zip(primes)
+        .enumerate()
+        .filter(|(_, (&offset, _prime))| offset >= first_row && offset - first_row < rows)
+        .map(|(column, _)| u32::try_from(column).expect("an Engram table has at most 24 columns"))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1095,6 +960,7 @@ pub(crate) struct EngramTableWire {
     pub(crate) request_buffer: String,
     pub(crate) global_scale: f32,
     pub(crate) shards: Vec<EngramShardWire>,
+    pub(crate) prefetch_buffer: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1159,7 +1025,7 @@ enum DerivationOp {
 
 /// One synthetic-file range and the authenticated source that fills it.
 /// Which signed descriptor scope authorizes a materialization step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum StepScope {
     /// Package-scoped bytes (frontend assets).
     Package,
@@ -1553,6 +1419,10 @@ pub struct SemanticGraph {
     /// deployment's Engram catalog.
     pub embedding_tables: Vec<u32>,
     pub tuned_bindings: Vec<TunedBinding>,
+    /// `GraphContract.terminal_prefill_min_tokens` (field 10), 0 when absent.
+    /// Upstream declares it only in prepared contract 4; admission refuses a
+    /// nonzero value (`validate_execution_shape`).
+    pub terminal_prefill_min_tokens: u64,
 }
 
 // -------------------------------------------------------------- stored reads
@@ -1726,9 +1596,11 @@ pub struct Payload2 {
     /// `Execution.completion_token_capacity` (field 7): the completion record
     /// width ABI 6 sizes its table from (8 when the package omits the field).
     pub completion_token_capacity: u64,
-    /// `DeploymentBody.engram` when the package carries offloaded n-gram
-    /// tables. `None` means the package declares none; a graph that names an
-    /// embedding table then fails by name rather than reading zeros.
+    /// `DeploymentBody.engram` as rank 0 stages it, when the package carries
+    /// offloaded n-gram tables. `None` means the package declares none; a
+    /// graph that names an embedding table then fails by name rather than
+    /// reading zeros. Another rank's staging is its
+    /// [`Payload2RankView::engram`].
     pub engram: Option<Payload2Engram>,
     /// The signed catalog bytes this package planned [`Payload2::engram`]
     /// from. Kept for authentication: the planned view carries synthetic
@@ -1773,6 +1645,10 @@ pub struct Payload2 {
     /// The primary this package was opened from, used to re-open sources while
     /// authenticating the synthetic image.
     primary: PathBuf,
+    /// Pre-parsed container header layout of [`Self::primary`], shared across
+    /// every [`Sources`] handle set so opening a reader does not re-read and
+    /// re-parse the safetensors JSON header.
+    primary_layout: Arc<Layout>,
     /// The selected rank's parsed body (rank 0 of deployment 0).
     selected_rank: Rank,
     /// The package + selected deployment + selected rank payload catalog. A
@@ -1788,16 +1664,24 @@ pub struct Payload2 {
     /// Unsigned physical placement set (`flare.locations`), validated before
     /// any descriptor is resolved through it.
     locations: Vec<Location>,
+    /// Index from 32-byte payload id to its position in [`Self::locations`],
+    /// shared with every [`Sources`] handle set this package opens.
+    location_index: Arc<HashMap<Vec<u8>, usize>>,
     /// Exact synthetic-file layout, planned without reading payload bytes.
     steps: Vec<MaterializeStep>,
     asset_plans: Vec<AssetPlan>,
     /// Set only after every signature, descriptor, chunk, asset, derivation and
     /// relocation check has run and the synthetic image is complete.
     authenticated: AtomicBool,
-    /// Set only after the full streaming pass completed (or a matching receipt
-    /// proved an earlier pass). Fast admission sets `authenticated` from
-    /// signatures and structure while this stays false until the proof lands.
     fully_verified: AtomicBool,
+    /// Lock-free mirror of `matches!(verification, VerificationStatus::Poisoned { .. })`,
+    /// updated under [`Self::verification`] so per-request and per-read poison
+    /// checks avoid taking the mutex on the healthy path.
+    poisoned: AtomicBool,
+    /// Lock-free mirror of `matches!(verification, VerificationStatus::Cached)`.
+    /// Updated under `self.verification` in `set_verification` so concurrent
+    /// resource readers avoid locking `self.verification` on every span.
+    receipt_cached: AtomicBool,
     /// Stored bytes requested by the last complete streaming pass that reached
     /// the content check. Zero until such a pass runs.
     full_pass_bytes: AtomicU64,
@@ -1811,7 +1695,6 @@ pub struct Payload2 {
     /// condition variable a boot or test waits on.
     verification: Mutex<VerificationStatus>,
     verification_ready: Condvar,
-    /// Receipt outcome of the last admission.
     receipt_status: Mutex<ReceiptStatus>,
     /// The background verification thread, when one was started.
     deferred: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -1819,6 +1702,11 @@ pub struct Payload2 {
     /// the files its range touches; a change poisons the world, which is the
     /// on-fault half of deferred verification.
     admission_stamps: Mutex<BTreeMap<String, FileStamp>>,
+    /// `(rank, publisher_public_key)` pairs that have already passed rank
+    /// signature verification and [`Payload2::preflight_for_rank`] on this
+    /// authenticated package. Guarded by [`Payload2::require_authenticated`] on
+    /// every lookup so a later background poison invalidates immediately.
+    verified_ranks: Mutex<HashSet<(u32, [u8; 32])>>,
     /// The signed content identity declaration (`PackageBody.publisher.f13`),
     /// parsed at open and validated by [`Payload2::authenticate`].
     content: Option<crate::ContentIdentity>,
@@ -1846,6 +1734,14 @@ pub struct Payload2 {
 pub struct SyntheticPayload {
     dir: PathBuf,
     file: PathBuf,
+    /// The process-exit registry slot, when one was free at creation.
+    slot: Option<usize>,
+    /// An open `payload.bin` descriptor holding an exclusive `flock` for this
+    /// image's lifetime. The stale sweep treats a held lock as the live-owner
+    /// proof, so a pid reused by a later boot cannot make a dead directory look
+    /// live.
+    #[cfg(unix)]
+    _lock: Option<File>,
 }
 
 /// Incremental state of the lazily materialized synthetic image: one
@@ -1886,7 +1782,7 @@ impl std::ops::DerefMut for SourcesLease<'_> {
 
 impl Drop for SourcesLease<'_> {
     fn drop(&mut self) {
-        let Some(sources) = self.sources.take() else {
+        let Some(mut sources) = self.sources.take() else {
             return;
         };
         // Only a set that stayed on the primary file is pooled. A set that
@@ -1897,6 +1793,7 @@ impl Drop for SourcesLease<'_> {
         if sources.files.len() > 1 {
             return;
         }
+        sources.trim_idle_buffers();
         let mut pool = self
             .owner
             .direct_sources
@@ -1908,9 +1805,6 @@ impl Drop for SourcesLease<'_> {
     }
 }
 
-/// A boot rank's own reader set. Every rank of a same-process world opens one,
-/// so four rank threads read concurrently instead of queueing on one shared
-/// mutex. It also carries the byte counters the `Load.` receipt reports.
 pub struct PayloadReader {
     owner: Arc<Payload2>,
     sources: Sources,
@@ -1955,16 +1849,20 @@ impl PayloadReader {
         self.owner.require_authenticated()?;
         let (resource, scope) = self.owner.planned_resource(offset, nbytes)?;
         self.owner
-            .check_file_stamp(&self.owner.resource_file(resource)?)?;
+            .check_file_stamp(self.owner.resource_file(resource)?)?;
         let descriptors = self.owner.descriptors_for_scope(scope)?;
         let before;
         let plain;
+        let verify_whole = !self.owner.trusts_receipt_whole_payload();
         {
             let _foreground = self.owner.pacing.enter();
             before = self.sources.io_stats();
-            plain =
-                self.sources
-                    .decompress_resource(resource, descriptors, &self.owner.locations)?;
+            plain = self.sources.decompress_resource_checked(
+                resource,
+                descriptors,
+                &self.owner.locations,
+                verify_whole,
+            )?;
         }
         self.note(before);
         Ok(plain)
@@ -2020,109 +1918,6 @@ impl PayloadReader {
         let now = self.sources.io_stats();
         self.requested_bytes += now.requested - before.requested;
     }
-}
-
-impl Drop for SyntheticPayload {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-impl SyntheticPayload {
-    pub fn path(&self) -> &Path {
-        &self.file
-    }
-}
-
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-fn temp_payload() -> Result<(SyntheticPayload, File)> {
-    let mut last = None;
-    for _ in 0..32 {
-        let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("ember-payload2-{}-{}", std::process::id(), n));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => {
-                let file = dir.join("payload.bin");
-                let f = File::create(&file)?;
-                return Ok((SyntheticPayload { dir, file }, f));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(Error::Container(format!(
-        "could not create a temp directory for the payload image: {}",
-        last.map(|e| e.to_string()).unwrap_or_default()
-    )))
-}
-
-// ------------------------------------------------------------------ fixture API
-
-/// Encode one payload-format-2 primary for tests and export tools.
-///
-/// This is deliberately small: it takes the already-serialized envelope,
-/// location set and payload tensors and lays them out as a safetensors file.
-#[doc(hidden)]
-pub fn build_container(
-    manifest: &[u8],
-    locations: &[u8],
-    derivations: Option<&[u8]>,
-    payloads: &[(String, Vec<u8>)],
-) -> Vec<u8> {
-    let mut header = serde_json::Map::new();
-    let mut metadata = serde_json::Map::new();
-    metadata.insert(
-        "format".into(),
-        serde_json::Value::String("flare-payload".into()),
-    );
-    header.insert("__metadata__".into(), serde_json::Value::Object(metadata));
-    let mut data = Vec::new();
-    let add = |name: &str,
-               bytes: &[u8],
-               header: &mut serde_json::Map<String, serde_json::Value>,
-               data: &mut Vec<u8>| {
-        let start = data.len() as u64;
-        data.extend_from_slice(bytes);
-        let end = data.len() as u64;
-        header.insert(
-            name.to_owned(),
-            serde_json::json!({
-                "dtype": "U8",
-                "shape": [bytes.len()],
-                "data_offsets": [start, end],
-            }),
-        );
-    };
-    add(MANIFEST, manifest, &mut header, &mut data);
-    add(LOCATIONS, locations, &mut header, &mut data);
-    if let Some(derivations) = derivations {
-        add(DERIVATIONS, derivations, &mut header, &mut data);
-    }
-    for (name, bytes) in payloads {
-        add(name, bytes, &mut header, &mut data);
-    }
-    let header = serde_json::to_vec(&header).expect("header");
-    let mut out = Vec::new();
-    out.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&data);
-    out
-}
-
-/// The protobuf writers the tests (and any future exporter) share.
-#[doc(hidden)]
-pub mod wire {
-    pub use crate::pb::{put_bytes, put_msg, put_str, put_u64, put_varint};
-}
-
-// Keep the helper imports used by the fixture builder honest.
-#[allow(dead_code)]
-fn _wire_helpers() {
-    let mut out = Vec::new();
-    put_u64(&mut out, 1, 2);
-    put_bytes(&mut out, 2, b"x");
-    put_str(&mut out, 3, "y");
 }
 
 #[rustfmt::skip]

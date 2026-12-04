@@ -1,15 +1,10 @@
 //! The media ladder for a request on a package that carries a piped prefill
 //! rung.
-//!
-//! A piped rung's captured graph runs two 4,096-row lane groups in one launch.
-//! The 4,096 media cap is conservative policy agreed, not
-//! a correctness limit: the exporter's vision arm is lane-scoped, so a wider
-//! media launch would still read its own rows. Media requests therefore take
-//! the serial ladder, and every package's media ladder is capped at 4,096 even
-//! when its chunk is 8,192. Text ladders are unchanged.
 
 use super::PackageContracts;
-use super::{capacity_of, default_ladder, kind, prefill_chunk, with_prefill_chunk_cap};
+use super::{
+    capacity_of, default_ladder, is_ladder_prefill, prefill_chunk, with_prefill_chunk_cap,
+};
 
 /// The widest prefill rung an image or audio request may use.
 pub(crate) const MEDIA_PREFILL_CHUNK: usize = 4096;
@@ -29,7 +24,7 @@ pub(crate) fn media_ladder(
         .model
         .graphs
         .iter()
-        .filter(|graph| graph.kind == kind::PREFILL)
+        .filter(|graph| is_ladder_prefill(&pkg.model.graphs, graph))
         .filter(|graph| !crate::prefill_policy::is_piped_prefill(&graph.name))
         .filter_map(|graph| capacity_of(&graph.name))
         .any(|capacity| capacity > 0 && capacity <= MEDIA_PREFILL_CHUNK);
@@ -51,6 +46,7 @@ mod tests {
         default_ladder, default_ladder_publisher, default_ladder_session,
         default_ladder_with_images, kind, with_prefill_chunk_cap,
     };
+    use crate::serve::PrefixExact;
 
     /// A package with DSV41's serial rungs, the exporter's piped 8,192 rung,
     /// and the vision graph the image path needs by name.
@@ -257,7 +253,7 @@ mod tests {
     fn a_session_checkpoint_inside_a_piped_step_is_only_at_its_end() {
         let pkg = piped_package();
         let (names, windows) = with_prefill_chunk_cap(Some(8192), || {
-            default_ladder_session(&pkg, 16_384, 1, 0, 4_096, 8_192)
+            default_ladder_session(&pkg, 16_384, 1, 0, 4_096, 8_192, PrefixExact::Off)
         })
         .expect("the 8,192 session ladder builds");
         assert_eq!(
@@ -273,7 +269,7 @@ mod tests {
         assert_eq!(windows[1], Some((0, 8_192)));
 
         let (names, windows) = with_prefill_chunk_cap(Some(8192), || {
-            default_ladder_session(&pkg, 16_384, 1, 0, 4_096, 4_096)
+            default_ladder_session(&pkg, 16_384, 1, 0, 4_096, 4_096, PrefixExact::Off)
         })
         .expect("the 4,096 session ladder builds");
         assert_eq!(

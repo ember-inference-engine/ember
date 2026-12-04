@@ -1,5 +1,6 @@
 //! The dense/joiner/speculative launch ladders and `plan_ladder`; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
+mod catalogue;
 
 /// The catalogue's seed priority. The first short request names the state
 /// family; a cold long prompt names `prefill4096`; everything else seats behind
@@ -56,8 +57,6 @@ pub(crate) struct CatalogueSeed {
     pub(crate) lane_attn: bool,
     /// The launch patches the cohort GEMV (`#gemv`).
     pub(crate) patch_gemv: bool,
-    /// The launch shifts the decode state base (`#sbase`).
-    pub(crate) shift_state_base: bool,
     /// The exact `built` key this launch reads.
     pub(crate) key: String,
     /// Tier two: seeded after `/health` answers, before the first job is served.
@@ -109,12 +108,134 @@ impl CatalogueSeed {
 /// The first decimal width in a graph name (`init32` -> 32,
 /// `prefill4096-no-mtp` -> 4096).
 fn name_width(name: &str) -> Option<u32> {
-    let digits: String = name
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().ok()
+    let bytes = name.as_bytes();
+    let start = bytes.iter().position(u8::is_ascii_digit)?;
+    let mut value = 0u32;
+    for &b in &bytes[start..] {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(value)
+}
+
+/// Fixed-capacity stack UTF-8 formatter for hot graph-cache key lookups,
+/// avoiding both `core::fmt` overhead and heap `String` allocation on every
+/// decode/prefill launch hit.
+struct StackKeyBuf {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl StackKeyBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 128],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) -> bool {
+        let bytes = s.as_bytes();
+        let next = self.len + bytes.len();
+        if next > self.buf.len() {
+            return false;
+        }
+        self.buf[self.len..next].copy_from_slice(bytes);
+        self.len = next;
+        true
+    }
+
+    #[inline]
+    fn push_u64(&mut self, mut n: u64) -> bool {
+        let mut digits = [0u8; 20];
+        let mut pos = digits.len();
+        loop {
+            pos -= 1;
+            digits[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let slice = &digits[pos..];
+        let next = self.len + slice.len();
+        if next > self.buf.len() {
+            return false;
+        }
+        self.buf[self.len..next].copy_from_slice(slice);
+        self.len = next;
+        true
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // Every `push_str` copies valid UTF-8 and `push_u64` writes ASCII digits.
+        std::str::from_utf8(&self.buf[..self.len]).expect("StackKeyBuf holds valid UTF-8")
+    }
+}
+
+/// Pass the formatted graph cache key as a `&str` to `f`, using `name` directly
+/// when undecorated and a 128-byte stack buffer for decorated keys, falling
+/// back to a heap `String` only when the formatted key exceeds 128 bytes.
+fn with_formatted_graph_key<R>(
+    name: &str,
+    lane_attn: bool,
+    decode: Option<crate::decode_attn::Request>,
+    owned_decode: Option<&[crate::decode_batch::Row]>,
+    patch_gemv: bool,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    match (lane_attn, decode, owned_decode) {
+        (false, None, None) if !patch_gemv => f(name),
+        (_, _, Some(rows)) => {
+            let mut buf = StackKeyBuf::new();
+            if buf.push_str(name) && buf.push_str("#step") && buf.push_u64(rows.len() as u64) {
+                f(buf.as_str())
+            } else {
+                let owned = format!("{name}#step{}", rows.len());
+                f(&owned)
+            }
+        }
+        (true, _, None) => {
+            let suffix = if patch_gemv { "#lane#gemv" } else { "#lane" };
+            let mut buf = StackKeyBuf::new();
+            if buf.push_str(name) && buf.push_str(suffix) {
+                f(buf.as_str())
+            } else {
+                let owned = format!("{name}{suffix}");
+                f(&owned)
+            }
+        }
+        (false, Some(request), None) => {
+            let mut buf = StackKeyBuf::new();
+            let packed = if request.packed_rows() { "-1" } else { "-0" };
+            if buf.push_str(name)
+                && buf.push_str("#m22p")
+                && buf.push_u64(crate::decode_attn::position_bucket(request.final_pos()))
+                && buf.push_str("-n")
+                && buf.push_u64(u64::from(request.live_rows()))
+                && buf.push_str(packed)
+            {
+                f(buf.as_str())
+            } else {
+                let owned = crate::decode_ladder::cache_key(name, Some(request));
+                f(&owned)
+            }
+        }
+        (false, None, None) => {
+            let mut buf = StackKeyBuf::new();
+            if buf.push_str(name) && buf.push_str("#gemv") {
+                f(buf.as_str())
+            } else {
+                let owned = format!("{name}#gemv");
+                f(&owned)
+            }
+        }
+    }
 }
 
 /// The priority a catalogue graph takes. The package declares the state
@@ -139,7 +260,7 @@ fn seed_priority(name: &str, kind: u64, spec_start: bool) -> SeedPriority {
             .any(|prefix| name.starts_with(prefix))
     {
         SeedPriority::State
-    } else if name.starts_with("prefill") || kind == kind::PREFILL {
+    } else if crate::prefill_policy::prefill_rung_tail(name).is_some() || kind::is_prefill(kind) {
         SeedPriority::Prefill
     } else {
         SeedPriority::Rest
@@ -186,8 +307,7 @@ fn first_turn_inits(graphs: &[ember_core::GraphContract]) -> std::collections::B
 
 /// Bytes one instantiated graph is expected to hold.
 ///
-/// The anchor is the boot ladders' measured resident deltas on the reference
-/// package (`receipts-609/ab-arms-B-mtp-server.log.gz`): six decode graphs
+/// Measurements on a DeepSeek package give a conservative bound: six decode graphs
 /// (1,464–1,627 nodes) hold 28 MiB, four joiner prefill rungs (2,837–3,503
 /// nodes) hold 46 MiB, and eight speculative graphs (1,748–1,828 nodes) hold
 /// 40 MiB — 2.9–3.5 KiB per node. 4 KiB is the ceiling of those ratios, so the
@@ -227,15 +347,6 @@ impl SeedLedger {
     pub(crate) fn rebase(&mut self, free: u64) {
         self.free = free;
     }
-}
-
-/// The catalogue seed's A/B opt-out. Unset (the default) seeds every graph the
-/// catalogue declares that a request can name; set keeps the lazy builder for
-/// all of them, which is the pre-change behaviour. An opt-out boot reports
-/// `graphs_ready:false` with reason `opt-out`, because the graphs a request can
-/// name are still lazy.
-pub(crate) fn catalogue_seed_enabled() -> bool {
-    std::env::var_os("EMBER_NO_GRAPH_SEED").is_none()
 }
 
 impl Serving {
@@ -292,11 +403,22 @@ impl Serving {
         decode: Option<crate::decode_attn::Request>,
         owned_decode: Option<&[crate::decode_batch::Row]>,
     ) -> Result<u64> {
-        let (key, patch_gemv, shift_state_base) =
-            self.graph_key(name, lane_attn, decode, owned_decode);
-        if let Some(exec) = self.built.get(&key) {
-            return Ok(*exec);
+        let patch_gemv = self.patch_gemv_for(name);
+        if let Some(exec) =
+            with_formatted_graph_key(name, lane_attn, decode, owned_decode, patch_gemv, |key| {
+                self.built.get(key).copied()
+            })
+        {
+            return Ok(exec);
         }
+        let key = with_formatted_graph_key(
+            name,
+            lane_attn,
+            decode,
+            owned_decode,
+            patch_gemv,
+            str::to_owned,
+        );
         // The boot seeds every graph a request can name before the loop
         // serves, so a miss here is the violation this counter exists for. The
         // count moves before the build so a failed instantiation is still
@@ -304,12 +426,7 @@ impl Serving {
         if self.request_ready {
             self.note_lazy_instantiation(name, &key);
         }
-        let exec = if shift_state_base
-            || owned_decode.is_some()
-            || lane_attn
-            || decode.is_some()
-            || patch_gemv
-        {
+        let exec = if owned_decode.is_some() || lane_attn || decode.is_some() || patch_gemv {
             crate::build_graph_named(
                 &mut self.s,
                 name,
@@ -318,7 +435,6 @@ impl Serving {
                 decode,
                 patch_gemv,
                 owned_decode,
-                shift_state_base,
             )?
         } else {
             build_graphs(&mut self.s, &[name], self.namespace)?
@@ -331,7 +447,13 @@ impl Serving {
         Ok(exec)
     }
 
-    /// The `built` key a launch reads, plus the two build decorations the caller
+    fn patch_gemv_for(&self, name: &str) -> bool {
+        self.prefill_batch == PrefillBatch::Require
+            && !self.prefill_batches.is_empty()
+            && self.contracts.is_prefill(name)
+    }
+
+    /// The `built` key a launch reads, plus the GEMV build decoration the caller
     /// must pass to [`crate::build_graph_named`].
     ///
     /// One function for the request lookup and the boot catalogue seed: a seed
@@ -348,26 +470,17 @@ impl Serving {
         lane_attn: bool,
         decode: Option<crate::decode_attn::Request>,
         owned_decode: Option<&[crate::decode_batch::Row]>,
-    ) -> (String, bool, bool) {
-        let patch_gemv = self.prefill_batch == PrefillBatch::Require
-            && self.contracts.is_prefill(name)
-            && !self.prefill_batches.is_empty();
-        let shift_state_base = self.decode_state_base.shift()
-            && !self.mtp
-            && crate::decode_state::shiftable(name).is_some();
-        let mut key = match (lane_attn, decode, owned_decode) {
-            (_, _, Some(rows)) => format!("{name}#step{}", rows.len()),
-            (true, _, None) => format!("{name}#lane{}", if patch_gemv { "#gemv" } else { "" }),
-            (false, Some(request), None) => crate::decode_ladder::cache_key(name, Some(request)),
-            (false, None, None) if patch_gemv => format!("{name}#gemv"),
-            (false, None, None) => crate::decode_ladder::cache_key(name, None),
-        };
-        // A shifted state base is a different argument set, so it cannot share
-        // an executable with the signed base.
-        if shift_state_base {
-            key.push_str("#sbase");
-        }
-        (key, patch_gemv, shift_state_base)
+    ) -> (String, bool) {
+        let patch_gemv = self.patch_gemv_for(name);
+        let key = with_formatted_graph_key(
+            name,
+            lane_attn,
+            decode,
+            owned_decode,
+            patch_gemv,
+            str::to_owned,
+        );
+        (key, patch_gemv)
     }
 
     /// Count and name a graph the request path instantiated after the boot
@@ -411,13 +524,6 @@ impl Serving {
             );
             return;
         }
-        if self.decode_state_base.shift() {
-            serve_out!(
-                "[    OK    ] Decode ladder.  --decode-state-base shift builds each decodeN \
-                 on first use; the package ladder is not pre-instantiated"
-            );
-            return;
-        }
         if self.decode_step.ember() {
             serve_out!(
                 "[    OK    ] Decode ladder.  --decode-step ember builds each owned \
@@ -454,13 +560,25 @@ impl Serving {
         // executable would make part of the range run a plan it did not build.
         let mut planned: Vec<(
             crate::decode_ladder::Rung,
-            ember_core::Graph,
+            std::sync::Arc<ember_core::Graph>,
             usize,
             Vec<u64>,
         )> = Vec::with_capacity(rungs.len());
-        for rung in rungs {
-            match crate::load_graph_for_launch(&mut self.s, &rung.name, self.namespace) {
-                Ok(graph) => {
+        let rung_names: Vec<&str> = rungs.iter().map(|r| r.name.as_str()).collect();
+        let loaded_rungs = crate::session::graph_batch::load_graphs_for_launch_batch(
+            &mut self.s,
+            &rung_names,
+            self.namespace,
+        );
+        for (rung, graph_res) in rungs.into_iter().zip(loaded_rungs) {
+            match graph_res {
+                Ok(loaded_graph) => {
+                    crate::session::graph_batch::record_session_audit(
+                        &mut self.s,
+                        &rung.name,
+                        loaded_graph.audit.as_ref(),
+                    );
+                    let graph = loaded_graph.graph;
                     let (build_index, seed_buckets) = if positioned {
                         let plans =
                             crate::session::decode_plan_geometries(&mut self.s, &graph, &buckets);
@@ -562,7 +680,6 @@ impl Serving {
                 request,
                 false,
                 None,
-                false,
             ) {
                 Ok(exec) => exec,
                 Err(error) => {
@@ -667,18 +784,6 @@ impl Serving {
     /// Instantiate the package's restore graph at boot, before the listener
     /// accepts a request.
     ///
-    /// A contract boot's `built` map starts empty (only the explicit `--graphs`
-    /// list is instantiated up front, `build_graphs` at boot) and the decode
-    /// widths are pre-instantiated above, but the restore graph is reached only
-    /// by a resume: its [`Self::ensure_built`] ran inside the first cached turn
-    /// of every boot, and that turn paid the whole graph build there. Measured
-    /// on a boot's first restored join: 166.7 ms of graph build
-    /// inside a 432.5 ms first restore, and the
-    /// cached-turn protocol with no warm-up lands that turn in the measured
-    /// column. The decode
-    /// ladder's seeding removed the same class for decode (262,266 µs on a
-    /// 32-lane wave,; this is the restore's twin of it.
-    ///
     /// The gates mirror the store side ([`storable_span`]): restores exist only
     /// under `--prefix-cache` (which `--session-cache` implies), on a boot whose
     /// package declares a restore graph, and on the contract boot whose resume
@@ -689,12 +794,6 @@ impl Serving {
     /// [`crate::session::PLANE_FREE_MARGIN`] gate — is not a boot failure: the
     /// graph stays lazy, exactly as before this existed.
     pub(crate) fn preinstantiate_restore_graph(&mut self) {
-        if std::env::var_os("EMBER_NO_RESTORE_LADDER").is_some() {
-            serve_out!(
-                "[    OK    ] Restore graph.  EMBER_NO_RESTORE_LADDER builds it on first use"
-            );
-            return;
-        }
         let Some(name) = self.restore_prebuild_target() else {
             serve_out!("[    OK    ] Restore graph.  no prefix restore on this boot; keeping lazy");
             return;
@@ -816,24 +915,8 @@ impl Serving {
     }
 
     /// The `built` key the resume ladder's restore launch reads.
-    ///
-    /// The restore launch reaches [`Self::ensure_built`] with no lane attention
-    /// (`lane_prefill_selected` names only `prefill*` graphs), no decode plan
-    /// and no owned rows, and `patch_gemv` cannot fire (`is_prefill` is false
-    /// for a RESTORE graph), so the key is the plain name plus the shifted
-    /// state base marker when this boot decorates one. A package that named its
-    /// restore graph `prefill*` would make the request path read a lane key
-    /// instead and simply miss this seed (the launch then builds lazily, the
-    /// pre- behaviour; the agreement test pins the realistic name.
     pub(crate) fn restore_launch_key(&self, name: &str) -> String {
-        let mut key = crate::decode_ladder::cache_key(name, None);
-        if self.decode_state_base.shift()
-            && !self.mtp
-            && crate::decode_state::shiftable(name).is_some()
-        {
-            key.push_str("#sbase");
-        }
-        key
+        crate::decode_ladder::cache_key(name, None)
     }
 
     /// The prefill rungs a join-boundary ladder can name, and whether this
@@ -872,41 +955,19 @@ impl Serving {
     /// shapes against the production lookup, the same guard the restore seed
     /// uses.
     pub(crate) fn joiner_prefill_launch_key(&self, name: &str) -> String {
-        let lane = lane_prefill_selected(self.lane_attn_available, self.prefill_attn, true, name);
+        let lane = lane_prefill_selected(self.lane_attn_available, true, name);
         let patch_gemv = self.prefill_batch == PrefillBatch::Require
             && self.contracts.is_prefill(name)
             && !self.prefill_batches.is_empty();
-        let mut key = match (lane, patch_gemv) {
+        match (lane, patch_gemv) {
             (true, _) => format!("{name}#lane{}", if patch_gemv { "#gemv" } else { "" }),
             (false, true) => format!("{name}#gemv"),
             (false, false) => crate::decode_ladder::cache_key(name, None),
-        };
-        if self.decode_state_base.shift()
-            && !self.mtp
-            && crate::decode_state::shiftable(name).is_some()
-        {
-            key.push_str("#sbase");
         }
-        key
     }
 
     /// Instantiate the prefill rungs a join boundary's capped ladder names,
     /// at boot.
-    ///
-    /// The restore-prebuild A/B on the cached-turn shape
-    ///  removed the restore graph's own build (132 ms → 2 µs) but
-    /// left the boot's first cached turn paying 192.7 / 205.8 / 213.5 ms of
-    /// what its per-launch line reports as `stage_us − build_us` on the
-    /// `restore1` launch (A / B / C; 186.6 / 205.4 / 187.7 once the
-    /// measured 6.1 / 0.4 / 25.8 ms of `exec_us` is removed) — arm-independent
-    /// (A, B and the `EMBER_NO_RESTORE_LADDER` control all paid it), one-time
-    /// (turn 3's whole restore launch is 0.7–1.2 ms), and *not* per-restore
-    /// staging: a restore stages scalars, one page-table row and one
-    /// completion-row read
-    /// a RESTORE graph is not an Engram consumer the
-    /// consumer set is prefill/decode/speculative/mixed/scored-prefill), and
-    /// the copies go through the raw synchronous `cuMemcpyHtoD` with no pinned
-    /// arena to first-touch.
     ///
     /// The term is the **next rung's first `ensure_built`**: `prefill_launch`
     /// runs the successor's build in its tail, between its own launch and the
@@ -926,23 +987,15 @@ impl Serving {
     /// listener, under the exact key the capped launch reads. The gates mirror
     /// the other boot ladders: continuous admission only, the
     /// [`crate::session::PLANE_FREE_MARGIN`] fit before and after every build,
-    /// rollback to the lazy path on any refusal or build error, and
-    /// `EMBER_NO_JOINER_LADDER` as the A/B control. A rung already in `built`
+    /// and rollback to the lazy path on any refusal or build error. A rung already in `built`
     /// (a cold ladder that ran the same narrow bucket, or another boot
     /// ladder's seed) is reused, not rebuilt.
     ///
     /// There is no time bound on this pass: only the memory margin gates it. A
     /// package whose at-or-under-1,024 rung is slow would stall the boot before
-    /// the listener (no `/health` behind it); `EMBER_NO_JOINER_LADDER` is the
-    /// exit, and [`crate::contract_stage::MAX_SEEDED_PREFILL_CHUNK`] is what
-    /// keeps the default path short.
+    /// the listener (no `/health` behind it); the chunk cap bounds rung sizes,
+    /// not build time.
     pub(crate) fn preinstantiate_joiner_prefill_ladder(&mut self) {
-        if std::env::var_os("EMBER_NO_JOINER_LADDER").is_some() {
-            serve_out!(
-                "[    OK    ] Joiner ladder.  EMBER_NO_JOINER_LADDER builds each rung on first use"
-            );
-            return;
-        }
         if !self.admission_mode.is_continuous() {
             serve_out!(
                 "[    OK    ] Joiner ladder.  wave admission keeps the boot chunk everywhere; \
@@ -973,100 +1026,109 @@ impl Serving {
         let mut execs: Vec<u64> = Vec::new();
         let mut per_graph = crate::decode_ladder::FIRST_GRAPH_FLOOR;
         let started = std::time::Instant::now();
-        for (index, (_capacity, name)) in rungs.iter().enumerate() {
-            let key = self.joiner_prefill_launch_key(name);
-            if self.built.contains_key(&key) {
-                continue;
-            }
-            let remaining = rungs.len() - index;
-            let free = match self.s.cuda.mem_info() {
-                Ok((free, _total)) => free,
-                Err(error) => {
+        let pending: Vec<(usize, String)> = rungs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_capacity, name))| {
+                let key = self.joiner_prefill_launch_key(name);
+                (!self.built.contains_key(&key)).then(|| (index, name.clone()))
+            })
+            .collect();
+        let mut aborted = false;
+        self.walk_prefetched_graphs(
+            &pending,
+            |(_, name)| name.as_str(),
+            |this, &(index, ref name), loaded_res| {
+                let key = this.joiner_prefill_launch_key(name);
+                let remaining = rungs.len() - index;
+                let free = match this.s.cuda.mem_info() {
+                    Ok((free, _total)) => free,
+                    Err(error) => {
+                        serve_err!(
+                            "[  warn  ] Joiner ladder.  free-memory probe failed at {name} \
+                             ({error}); rolling back {} pre-instantiated rung(s)",
+                            execs.len()
+                        );
+                        this.rollback_joiner_ladder(&inserted, &execs);
+                        aborted = true;
+                        return false;
+                    }
+                };
+                if let Err(refusal) =
+                    crate::decode_ladder::fits(free, margin, per_graph, index + 1, remaining)
+                {
                     serve_err!(
-                        "[  warn  ] Joiner ladder.  free-memory probe failed at {name} ({error}); \
-                         rolling back {} pre-instantiated rung(s)",
+                        "[  warn  ] Joiner ladder.  {}; rolling back {} pre-instantiated rung(s)",
+                        refusal.reason(margin),
                         execs.len()
                     );
-                    self.rollback_joiner_ladder(&inserted, &execs);
-                    return;
+                    this.rollback_joiner_ladder(&inserted, &execs);
+                    aborted = true;
+                    return false;
                 }
-            };
-            if let Err(refusal) =
-                crate::decode_ladder::fits(free, margin, per_graph, index + 1, remaining)
-            {
-                serve_err!(
-                    "[  warn  ] Joiner ladder.  {}; rolling back {} pre-instantiated rung(s)",
-                    refusal.reason(margin),
-                    execs.len()
-                );
-                self.rollback_joiner_ladder(&inserted, &execs);
-                return;
-            }
-            let lane =
-                lane_prefill_selected(self.lane_attn_available, self.prefill_attn, true, name);
-            let patch_gemv = self.prefill_batch == PrefillBatch::Require
-                && self.contracts.is_prefill(name)
-                && !self.prefill_batches.is_empty();
-            let shift_state_base = self.decode_state_base.shift()
-                && !self.mtp
-                && crate::decode_state::shiftable(name).is_some();
-            let built = if lane || patch_gemv || shift_state_base {
-                crate::build_graph_named(
-                    &mut self.s,
-                    name,
-                    self.namespace,
-                    lane,
-                    None,
-                    patch_gemv,
-                    None,
-                    shift_state_base,
-                )
-            } else {
-                build_graphs(&mut self.s, &[name.as_str()], self.namespace).and_then(|built| {
-                    built
-                        .get(name)
-                        .copied()
-                        .ok_or_else(|| anyhow::anyhow!("graph {name} was not instantiated"))
-                })
-            };
-            let exec = match built {
-                Ok(exec) => exec,
-                Err(error) => {
+                let lane = lane_prefill_selected(this.lane_attn_available, true, name);
+                let patch_gemv = this.prefill_batch == PrefillBatch::Require
+                    && this.contracts.is_prefill(name)
+                    && !this.prefill_batches.is_empty();
+                let built = loaded_res.and_then(|loaded| {
+                    crate::build_loaded_graph_named(
+                        &mut this.s,
+                        &loaded.graph,
+                        name,
+                        lane,
+                        None,
+                        patch_gemv,
+                        None,
+                    )
+                });
+                let exec = match built {
+                    Ok(exec) => exec,
+                    Err(error) => {
+                        serve_err!(
+                            "[  warn  ] Joiner ladder.  {name} could not be instantiated \
+                             ({error:#}); rolling back {} pre-instantiated rung(s)",
+                            execs.len()
+                        );
+                        this.rollback_joiner_ladder(&inserted, &execs);
+                        aborted = true;
+                        return false;
+                    }
+                };
+                execs.push(exec);
+                inserted.push(key.clone());
+                this.built.insert(key, exec);
+                let free_after = match this.s.cuda.mem_info() {
+                    Ok((free, _total)) => free,
+                    Err(error) => {
+                        serve_err!(
+                            "[  warn  ] Joiner ladder.  free-memory probe failed after {name} \
+                             ({error}); rolling back {} pre-instantiated rung(s)",
+                            execs.len()
+                        );
+                        this.rollback_joiner_ladder(&inserted, &execs);
+                        aborted = true;
+                        return false;
+                    }
+                };
+                if let Err(refusal) =
+                    crate::decode_ladder::fits_after(free_after, margin, index + 1)
+                {
                     serve_err!(
-                        "[  warn  ] Joiner ladder.  {name} could not be instantiated ({error:#}); \
-                         rolling back {} pre-instantiated rung(s)",
+                        "[  warn  ] Joiner ladder.  {}; rolling back {} pre-instantiated rung(s)",
+                        refusal.reason(margin),
                         execs.len()
                     );
-                    self.rollback_joiner_ladder(&inserted, &execs);
-                    return;
+                    this.rollback_joiner_ladder(&inserted, &execs);
+                    aborted = true;
+                    return false;
                 }
-            };
-            execs.push(exec);
-            inserted.push(key.clone());
-            self.built.insert(key, exec);
-            let free_after = match self.s.cuda.mem_info() {
-                Ok((free, _total)) => free,
-                Err(error) => {
-                    serve_err!(
-                        "[  warn  ] Joiner ladder.  free-memory probe failed after {name} \
-                         ({error}); rolling back {} pre-instantiated rung(s)",
-                        execs.len()
-                    );
-                    self.rollback_joiner_ladder(&inserted, &execs);
-                    return;
-                }
-            };
-            if let Err(refusal) = crate::decode_ladder::fits_after(free_after, margin, index + 1) {
-                serve_err!(
-                    "[  warn  ] Joiner ladder.  {}; rolling back {} pre-instantiated rung(s)",
-                    refusal.reason(margin),
-                    execs.len()
-                );
-                self.rollback_joiner_ladder(&inserted, &execs);
-                return;
-            }
-            let spent = free_before.saturating_sub(free_after);
-            per_graph = crate::decode_ladder::per_graph(spent, execs.len());
+                let spent = free_before.saturating_sub(free_after);
+                per_graph = crate::decode_ladder::per_graph(spent, execs.len());
+                true
+            },
+        );
+        if aborted {
+            return;
         }
         if execs.is_empty() {
             serve_out!(
@@ -1138,11 +1200,11 @@ impl Serving {
     /// The packed-speculative graphs a one-lane serving round can launch on
     /// this boot, in catalog order.
     ///
-    /// A serving speculative cohort is never wider than one lane
-    /// ([`crate::mtp_serve::spec_wave_groups`]: the arm policy sends two or
-    /// more lanes to the dense graphs), so the request path's candidate set is
-    /// the one-lane family of [`crate::mtp_serve::SpeculativeCatalog`]: the
-    /// planner walks the catalog in `(batch, width)` order and the first batch
+    /// This boot ladder seeds the **one-lane** family of
+    /// [`crate::mtp_serve::SpeculativeCatalog`]; a multi-lane cohort under the
+    /// cohort mask is priced at its decode boundary, not here. The one-lane
+    /// candidate set is the narrowest batch: the planner walks the catalog in
+    /// `(batch, width)` order and the first batch
     /// that yields a candidate ends the walk — every wider batch is a padded
     /// capture a one-lane wave must not run — under the resolved policy's
     /// width ceiling (`draft_tokens + 1`, capped at `mtp_serve`'s
@@ -1166,11 +1228,14 @@ impl Serving {
         let policy = self.mtp_policy;
         // `plan_inner`'s one-lane width ceiling: width one at a zero draft
         // limit, else `draft_tokens + 1` capped at `mtp_serve`'s
-        // `MAX_SPECULATIVE_WIDTH` (8).
+        // `MAX_SPECULATIVE_WIDTH` (128).
         let max_width = if policy.draft_tokens == 0 {
             1
         } else {
-            policy.draft_tokens.saturating_add(1).min(8)
+            policy
+                .draft_tokens
+                .saturating_add(1)
+                .min(crate::mtp_serve::MAX_SPECULATIVE_WIDTH)
         };
         let under_budget = |named: &crate::mtp_serve::NamedSpecGraph| {
             policy.max_verification_tokens == 0
@@ -1179,16 +1244,43 @@ impl Serving {
         let graphs = catalog.graphs();
         let mut narrowest: Option<usize> = None;
         let mut family: Vec<String> = Vec::new();
-        for named in graphs {
-            if named.graph.width > max_width || !under_budget(named) {
-                continue;
+        if self.mtp_split_enabled && catalog.has_split() {
+            // Seed the narrowest split batch's proposal graph and every legal
+            // verify rung under the boot policy so one-lane split rounds pay
+            // zero lazy graph builds on the first agent turn.
+            let mut split_batch: Option<usize> = None;
+            for prop in catalog.split_proposals() {
+                if prop.graph.width > max_width {
+                    continue;
+                }
+                let batch = *split_batch.get_or_insert(prop.graph.batch);
+                if prop.graph.batch != batch {
+                    break;
+                }
+                let verifiers =
+                    catalog.split_verifiers_for(prop, 1, policy.max_verification_tokens);
+                if verifiers.is_empty() {
+                    continue;
+                }
+                family.push(prop.name.clone());
+                for verify in verifiers {
+                    if !family.contains(&verify.name) {
+                        family.push(verify.name.clone());
+                    }
+                }
             }
-            // The catalog is `(batch, width)`-sorted, so the first graph that
-            // passes the filters names the only batch a one-lane wave can run;
-            // every later batch is padded and the planner breaks there.
-            let batch = *narrowest.get_or_insert(named.graph.batch);
-            if named.graph.batch == batch {
-                family.push(named.name.clone());
+        } else {
+            for named in graphs {
+                if named.graph.width > max_width || !under_budget(named) {
+                    continue;
+                }
+                // The catalog is `(batch, width)`-sorted, so the first graph that
+                // passes the filters names the only batch a one-lane wave can run;
+                // every later batch is padded and the planner breaks there.
+                let batch = *narrowest.get_or_insert(named.graph.batch);
+                if named.graph.batch == batch {
+                    family.push(named.name.clone());
+                }
             }
         }
         // A pinned lane's width-one continuation ignores the width ceiling, so
@@ -1210,54 +1302,25 @@ impl Serving {
     /// Both spec launch sites (`run_mtp` and `stage_spec_wave`) reach
     /// [`Self::ensure_built`] with no lane attention, no decode plan and no
     /// owned rows, and `patch_gemv` cannot fire (`is_prefill` is false for a
-    /// SPECULATIVE graph), so the key is the plain name plus the shifted state
-    /// base marker when this boot decorates one — which an `--mtp` boot never
-    /// does (`!self.mtp` in the marker's own condition), making the marker
-    /// defence in depth exactly as in [`Self::restore_launch_key`]. An
-    /// agreement test pins the shape against the production lookup.
+    /// SPECULATIVE graph), so the key is the plain name. An agreement test pins
+    /// the shape against the production lookup.
     pub(crate) fn speculative_launch_key(&self, name: &str) -> String {
-        let mut key = crate::decode_ladder::cache_key(name, None);
-        if self.decode_state_base.shift()
-            && !self.mtp
-            && crate::decode_state::shiftable(name).is_some()
-        {
-            key.push_str("#sbase");
-        }
-        key
+        crate::decode_ladder::cache_key(name, None)
     }
 
     /// Instantiate the packed-speculative graphs a one-lane round can launch,
     /// at boot.
-    ///
-    /// The ladders above seed the dense decode widths, the restore graph and
-    /// the joiner-capped prefill rungs; no cold turn ever names a speculative
-    /// graph, so on an `--mtp` boot the first speculative request pays every
-    /// captured width's one-time build inside its own round. Measured on the
-    ///  C1 shape: the first speculative request
-    /// sits 0.419 s (LADDER) to 0.891 s (scoreboard) above its own
-    /// steady-round model, and the one-lane cost walk's probe rounds — it
-    /// tries every captured shape once before a measured median exists
-    /// (`RoundCosts` sorts unmeasured shapes first) — cost 185–201 ms each of
-    /// capture/instantiation
-    /// . Under `--mtp` that is the
+    ///. Under `--mtp` that is the
     /// first agent turn after boot.
     ///
     /// This seeds that one-lane family ([`Self::speculative_ladder`]) under
     /// the exact bare-name key both spec launch sites read. The gates mirror
     /// the other boot ladders: the [`crate::session::PLANE_FREE_MARGIN`] fit
     /// before and after every build, rollback to the lazy path on any refusal
-    /// or build error, reuse of a graph already in `built`, and
-    /// `EMBER_NO_SPEC_LADDER` as the A/B control. The build observes no round
-    /// cost, so the arm policy still probes each shape honestly; only the
-    /// builder is gone from the round.
+    /// or build error, and reuse of a graph already in `built`. The build
+    /// observes no round cost, so the arm policy still probes each shape
+    /// honestly; only the builder is gone from the round.
     pub(crate) fn preinstantiate_speculative_ladder(&mut self) {
-        if std::env::var_os("EMBER_NO_SPEC_LADDER").is_some() {
-            serve_out!(
-                "[    OK    ] Speculative ladder.  EMBER_NO_SPEC_LADDER builds each \
-                 speculative graph on first use"
-            );
-            return;
-        }
         let graphs = self.speculative_ladder();
         if graphs.is_empty() {
             serve_out!(
@@ -1281,85 +1344,116 @@ impl Serving {
         let mut execs: Vec<u64> = Vec::new();
         let mut per_graph = crate::decode_ladder::FIRST_GRAPH_FLOOR;
         let started = std::time::Instant::now();
-        for (index, name) in graphs.iter().enumerate() {
-            let key = self.speculative_launch_key(name);
-            if self.built.contains_key(&key) {
-                continue;
-            }
-            let remaining = graphs.len() - index;
-            let free = match self.s.cuda.mem_info() {
-                Ok((free, _total)) => free,
-                Err(error) => {
+        self.spec_queue.seed_templates.clear();
+        let retain_templates = !self.deterministic;
+        let pending: Vec<(usize, String)> = graphs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| {
+                let key = self.speculative_launch_key(name);
+                (!self.built.contains_key(&key)).then(|| (index, name.clone()))
+            })
+            .collect();
+        let mut aborted = false;
+        self.walk_prefetched_graphs(
+            &pending,
+            |(_, name)| name.as_str(),
+            |this, &(index, ref name), loaded_res| {
+                let key = this.speculative_launch_key(name);
+                let remaining = graphs.len() - index;
+                let free = match this.s.cuda.mem_info() {
+                    Ok((free, _total)) => free,
+                    Err(error) => {
+                        serve_err!(
+                            "[  warn  ] Speculative ladder.  free-memory probe failed at {name} \
+                             ({error}); rolling back {} pre-instantiated graph(s)",
+                            execs.len()
+                        );
+                        this.rollback_speculative_ladder(&inserted, &execs);
+                        aborted = true;
+                        return false;
+                    }
+                };
+                if let Err(refusal) =
+                    crate::decode_ladder::fits(free, margin, per_graph, index + 1, remaining)
+                {
                     serve_err!(
-                        "[  warn  ] Speculative ladder.  free-memory probe failed at {name} \
-                         ({error}); rolling back {} pre-instantiated graph(s)",
+                        "[  warn  ] Speculative ladder.  {}; rolling back {} pre-instantiated \
+                         graph(s)",
+                        refusal.reason(margin),
                         execs.len()
                     );
-                    self.rollback_speculative_ladder(&inserted, &execs);
-                    return;
+                    this.rollback_speculative_ladder(&inserted, &execs);
+                    aborted = true;
+                    return false;
                 }
-            };
-            if let Err(refusal) =
-                crate::decode_ladder::fits(free, margin, per_graph, index + 1, remaining)
-            {
-                serve_err!(
-                    "[  warn  ] Speculative ladder.  {}; rolling back {} pre-instantiated \
-                     graph(s)",
-                    refusal.reason(margin),
-                    execs.len()
-                );
-                self.rollback_speculative_ladder(&inserted, &execs);
-                return;
-            }
-            // A speculative graph launches with no lane, decode or gemv
-            // decoration on any boot (the key above is the bare name), so the
-            // plain builder is the one the request path falls through to.
-            let built =
-                build_graphs(&mut self.s, &[name.as_str()], self.namespace).and_then(|built| {
-                    built
-                        .get(name)
-                        .copied()
-                        .ok_or_else(|| anyhow::anyhow!("graph {name} was not instantiated"))
+                // A speculative graph launches with no lane, decode or gemv
+                // decoration on any boot (the key above is the bare name), so
+                // the plain builder is the one the request path falls through to.
+                // Retaining its `CUgraph` template lets `preinstantiate_speculative_twins`
+                // instantiate the twin directly without re-reading or re-building.
+                let built = loaded_res.and_then(|loaded| {
+                    crate::build_loaded_graph_with_template(
+                        &mut this.s,
+                        &loaded.graph,
+                        name,
+                        retain_templates,
+                    )
                 });
-            let exec = match built {
-                Ok(exec) => exec,
-                Err(error) => {
+                let (exec, template) = match built {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        serve_err!(
+                            "[  warn  ] Speculative ladder.  {name} could not be instantiated \
+                             ({error:#}); rolling back {} pre-instantiated graph(s)",
+                            execs.len()
+                        );
+                        this.rollback_speculative_ladder(&inserted, &execs);
+                        aborted = true;
+                        return false;
+                    }
+                };
+                if let Some(template) = template {
+                    this.spec_queue
+                        .seed_templates
+                        .insert(&this.s.cuda, name.clone(), template);
+                }
+                execs.push(exec);
+                inserted.push(key.clone());
+                this.built.insert(key, exec);
+                let free_after = match this.s.cuda.mem_info() {
+                    Ok((free, _total)) => free,
+                    Err(error) => {
+                        serve_err!(
+                            "[  warn  ] Speculative ladder.  free-memory probe failed after \
+                             {name} ({error}); rolling back {} pre-instantiated graph(s)",
+                            execs.len()
+                        );
+                        this.rollback_speculative_ladder(&inserted, &execs);
+                        aborted = true;
+                        return false;
+                    }
+                };
+                if let Err(refusal) =
+                    crate::decode_ladder::fits_after(free_after, margin, index + 1)
+                {
                     serve_err!(
-                        "[  warn  ] Speculative ladder.  {name} could not be instantiated \
-                         ({error:#}); rolling back {} pre-instantiated graph(s)",
+                        "[  warn  ] Speculative ladder.  {}; rolling back {} pre-instantiated \
+                         graph(s)",
+                        refusal.reason(margin),
                         execs.len()
                     );
-                    self.rollback_speculative_ladder(&inserted, &execs);
-                    return;
+                    this.rollback_speculative_ladder(&inserted, &execs);
+                    aborted = true;
+                    return false;
                 }
-            };
-            execs.push(exec);
-            inserted.push(key.clone());
-            self.built.insert(key, exec);
-            let free_after = match self.s.cuda.mem_info() {
-                Ok((free, _total)) => free,
-                Err(error) => {
-                    serve_err!(
-                        "[  warn  ] Speculative ladder.  free-memory probe failed after \
-                         {name} ({error}); rolling back {} pre-instantiated graph(s)",
-                        execs.len()
-                    );
-                    self.rollback_speculative_ladder(&inserted, &execs);
-                    return;
-                }
-            };
-            if let Err(refusal) = crate::decode_ladder::fits_after(free_after, margin, index + 1) {
-                serve_err!(
-                    "[  warn  ] Speculative ladder.  {}; rolling back {} pre-instantiated \
-                     graph(s)",
-                    refusal.reason(margin),
-                    execs.len()
-                );
-                self.rollback_speculative_ladder(&inserted, &execs);
-                return;
-            }
-            let spent = free_before.saturating_sub(free_after);
-            per_graph = crate::decode_ladder::per_graph(spent, execs.len());
+                let spent = free_before.saturating_sub(free_after);
+                per_graph = crate::decode_ladder::per_graph(spent, execs.len());
+                true
+            },
+        );
+        if aborted {
+            return;
         }
         if execs.is_empty() {
             serve_out!(
@@ -1409,6 +1503,7 @@ impl Serving {
     /// Undo a partial speculative ladder: drop every key it seeded and release
     /// every executable it instantiated, exactly the decode ladder's rollback.
     pub(crate) fn rollback_speculative_ladder(&mut self, inserted: &[String], execs: &[u64]) {
+        self.spec_queue.seed_templates.clear();
         for key in inserted {
             self.built.remove(key);
         }
@@ -1422,491 +1517,241 @@ impl Serving {
         }
     }
 
-    /// One executable the boot needs for a graph the catalogue declares and a
-    /// request can name, under the exact `built` key its launch reads.
+    /// Stream `items` in exact order through bounded-window parallel graph
+    /// loading (`SEED_PREFETCH_WINDOW`). On Payload-2 packages,
+    /// window `k + 1` is decompressed, parsed, and rank-lowered in
+    /// the background while `visit` instantiates window `k` on CUDA; otherwise
+    /// each window is batch-loaded in parallel with a single metadata parse.
     ///
-    /// Pure: [`Self::catalogue_seed_plan`] computes this set without a device,
-    /// so a CPU test can compare it against the names the request ladders
-    /// produce. `deferred` marks tier two: the graphs seeded after `/health`
-    /// answers. Tier one is the state rungs a first turn names and the 4k
-    /// rung; the other state widths, `resume*`, the other prefill rungs,
-    /// vision/audio and every speculative shape are deferred (`graphs_ready`
-    /// stays false until tier two is done).
-    pub(crate) fn catalogue_seed_plan(&self) -> Vec<CatalogueSeed> {
-        use crate::contract_stage::kind;
-        let mut seeds: Vec<CatalogueSeed> = Vec::new();
-        let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let mut add = |seed: CatalogueSeed| {
-            if keys.insert(seed.key.clone()) {
-                seeds.push(seed);
-            }
+    /// Returning `false` from `visit` cancels any in-flight background prefetch
+    /// immediately and stops iteration.
+    fn walk_prefetched_graphs<T>(
+        &mut self,
+        items: &[T],
+        name_of: impl Fn(&T) -> &str,
+        mut visit: impl FnMut(&mut Self, &T, Result<crate::session::graph_batch::LoadedGraph>) -> bool,
+    ) {
+        use crate::session::graph_batch::{
+            emit_rank_audit, plan_seed_windows, prefetch_payload2_window, prefetch_worker_budget,
+            LoadedGraph, PrefetchedGraph, SEED_PREFETCH_WINDOW,
         };
-        // The first tier is the state rungs a first turn can name and the 4k
-        // rung a long prompt's opening chunk names; it runs before the listener
-        // accepts, so `/health` 200 means those are resident and its counts are
-        // honest about the rest. Every other request-nameable graph - the other
-        // state widths, `resume*`, the other prefill rungs (both lane shapes),
-        // vision/audio and every speculative shape - is tier two and seeds
-        // after `/health`, on the dispatch thread and before its first job.
-        //
-        // Only the named state rungs stay in tier one: a package declares a
-        // twin per batch width, and seeding all of them cost more than the
-        // `/health` budget. [`first_turn_inits`] and [`smallest_twin_name`] are
-        // the same choices the request ladders make.
-        //
-        // A speculative graph is only launched on an `--mtp` boot. The tier-two
-        // pass still seeds every one the catalog holds, at the exact keys a
-        // wave or a lone probe reads.
-        //
-        // An image request stages its prefill with the lane kernel off
-        // (`run_contract` passes `images.is_empty()` to the selector), so a
-        // prefill rung has a second reachable key on a package that declares a
-        // vision tower. A package without one refuses the image before any
-        // launch, so the second shape is not seeded there.
-        let graphs = &self.contracts.model.graphs;
-        let inits = first_turn_inits(graphs);
-        let snapshot = smallest_twin_name(graphs, kind::SNAPSHOT);
-        let restore = smallest_twin_name(graphs, kind::RESTORE);
-        let serves_images = graphs.iter().any(|graph| graph.kind == kind::VISION);
-        // The speculative catalog is `(batch, width)`-sorted; keep that order
-        // inside each speculative band (the one-lane family first) so a
-        // narrow wave's rungs cannot sit behind a wider capture's by name.
-        let catalog_rank: std::collections::BTreeMap<String, u32> = self
-            .mtp_catalog
-            .as_ref()
-            .map(|catalog| {
-                catalog
-                    .graphs()
-                    .iter()
-                    .enumerate()
-                    .map(|(index, named)| (named.name.clone(), index as u32))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let spec_start: std::collections::BTreeSet<String> = if self.mtp_catalog.is_some() {
-            self.speculative_ladder().into_iter().collect()
-        } else {
-            Default::default()
-        };
-        for graph in graphs {
-            match graph.kind {
-                // The decode widths are seeded by `preinstantiate_decode_ladder`
-                // under the position-bucket keys a decode launch reads; a bare
-                // `decodeN` key is never looked up.
-                kind::DECODE => continue,
-                kind::SPECULATIVE => {
-                    // A dense boot (or a package the MTP preflight refused) has
-                    // no catalog and never launches one of these.
-                    if self.mtp_catalog.is_none() {
-                        continue;
-                    }
-                    let priority =
-                        seed_priority(&graph.name, graph.kind, spec_start.contains(&graph.name));
-                    add(self.catalogue_seed(&graph.name, false, true, priority));
-                }
-                _ if graph.name.starts_with("prefill") => {
-                    let lane = lane_prefill_selected(
-                        self.lane_attn_available,
-                        self.prefill_attn,
-                        true,
-                        &graph.name,
-                    );
-                    // The 4k rung, not every prefill rung: the rest are what
-                    // moved the pre-`/health` seed past the boot budget.
-                    let deferred = name_width(&graph.name) != Some(4096);
-                    add(self.catalogue_seed(&graph.name, lane, deferred, SeedPriority::Prefill));
-                    if serves_images {
-                        add(self.catalogue_seed(
-                            &graph.name,
-                            false,
-                            deferred,
-                            SeedPriority::Prefill,
-                        ));
-                    }
-                }
-                _ => {
-                    let first_turn = match graph.kind {
-                        kind::INIT => inits.contains(&graph.name),
-                        kind::SNAPSHOT => snapshot.as_deref() == Some(graph.name.as_str()),
-                        kind::RESTORE => restore.as_deref() == Some(graph.name.as_str()),
-                        _ => false,
-                    };
-                    let priority = seed_priority(&graph.name, graph.kind, false);
-                    add(self.catalogue_seed(&graph.name, false, !first_turn, priority));
-                }
-            }
-        }
-        for seed in &mut seeds {
-            seed.catalog_rank = catalog_rank.get(&seed.name).copied();
-        }
-        // A stable sort keeps the lane shape before the image shape of the same
-        // prefill rung; the priority is what the budget walk needs.
-        seeds.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
-        seeds
-    }
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// One catalogue seed for `name` under the launch shape the boot takes.
-    fn catalogue_seed(
-        &self,
-        name: &str,
-        lane_attn: bool,
-        deferred: bool,
-        priority: SeedPriority,
-    ) -> CatalogueSeed {
-        let (key, patch_gemv, shift_state_base) = self.graph_key(name, lane_attn, None, None);
-        CatalogueSeed {
-            name: name.to_string(),
-            lane_attn,
-            key,
-            patch_gemv,
-            shift_state_base,
-            deferred,
-            priority,
-            prefill_width: if priority == SeedPriority::Prefill {
-                name_width(name)
-            } else {
-                None
-            },
-            catalog_rank: None,
-        }
-    }
-
-    /// Seed the first tier of the catalogue: the state rungs a first short turn
-    /// names and the 4k rung a long prompt's opening chunk names. Runs before
-    /// the listener accepts, so `/health` 200 means those are resident. The
-    /// plan is in budget order ([`CatalogueSeed::order_key`]), so a margin that
-    /// fits only part of it still keeps the state rungs and `prefill4096`.
-    /// Everything else is [`Self::preinstantiate_catalogue_deferred`].
-    pub(crate) fn preinstantiate_catalogue(&mut self) {
-        self.seed_catalogue(false, catalogue_seed_enabled());
-    }
-
-    /// Seed the second tier after `/health` answers: the other state widths,
-    /// `resume*`, every other prefill rung (both lane shapes), vision/audio
-    /// and every speculative shape. The pass walks
-    /// [`CatalogueSeed::order_key`], so the one-lane speculative family the
-    /// controller opens with, `resume*` and the remaining state widths are
-    /// resident before the shapes a first request is less likely to name; the
-    /// vision tower and audio buckets are last. The dispatch loop runs this
-    /// before its first job, so a request that arrives during the pass queues
-    /// instead of building a graph; `graphs_ready` is recomputed from the
-    /// catalogue's lazy count when the pass ends. A graph the memory margin
-    /// left out still builds on the request path exactly as on main.
-    pub(crate) fn preinstantiate_catalogue_deferred(&mut self) {
-        self.seed_catalogue(true, catalogue_seed_enabled());
-    }
-
-    pub(super) fn seed_catalogue(&mut self, deferred: bool, enabled: bool) {
-        let plan = self.catalogue_seed_plan();
-        if !enabled {
-            if !deferred {
-                self.finish_catalogue_tier(
-                    &plan,
-                    false,
-                    0,
-                    None,
-                    None,
-                    Some(SeedRefusal::OptOut),
-                    std::time::Instant::now(),
-                );
-            }
+        if items.is_empty() {
             return;
         }
-        let pending: Vec<CatalogueSeed> = plan
-            .iter()
-            .filter(|seed| seed.deferred == deferred && !self.built.contains_key(&seed.key))
-            .cloned()
-            .collect();
-        if pending.is_empty() {
-            self.finish_catalogue_tier(
-                &plan,
-                deferred,
-                0,
-                None,
-                None,
-                None,
-                std::time::Instant::now(),
-            );
-            return;
-        }
-        let free_before = match self.s.cuda.mem_info() {
-            Ok((free, _total)) => free,
+        let windows = plan_seed_windows(items, &name_of, SEED_PREFETCH_WINDOW);
+        let man_raw = std::sync::Arc::clone(&self.s.man_raw);
+        let meta = match self.s.pkg.metadata_of(&man_raw) {
+            Ok(meta) => meta,
             Err(error) => {
-                serve_err!(
-                    "[  warn  ] Graph seed.  CUDA free-memory probe failed ({error}); keeping \
-                     {} graph(s) lazy",
-                    pending.len()
-                );
-                self.finish_catalogue_tier(
-                    &plan,
-                    deferred,
-                    0,
-                    None,
-                    None,
-                    Some(SeedRefusal::Probe),
-                    std::time::Instant::now(),
-                );
+                let msg = error.to_string();
+                for item in items {
+                    if !visit(self, item, Err(anyhow::anyhow!("{msg}"))) {
+                        break;
+                    }
+                }
                 return;
             }
         };
-        let margin = crate::session::PLANE_FREE_MARGIN;
-        let mut ledger = SeedLedger::new(free_before, margin);
-        let mut seeded = 0usize;
-        let mut short = 0usize;
-        let mut local: Option<SeedRefusal> = None;
-        let mut measured = [false; 7];
-        let mut uploaded = 0usize;
-        let mut upload_us = 0u64;
-        let started = std::time::Instant::now();
-        for seed in &pending {
-            // SIGINT is a requested stop, not a failure. Stop at this rung
-            // boundary the way the Engram pass stops at a chunk boundary: the
-            // tier still records what it built and leaves the rest lazy, so a
-            // pass that finished every rung reports ready and a partial one
-            // does not.
-            if crate::serve::shutdown::requested() {
-                break;
-            }
-            // Price the graph from the one number the package gives without
-            // instantiating it: its kernel-node count. The graph is loaded once
-            // and the same handle is built below.
-            let graph = match crate::load_graph_for_launch(&mut self.s, &seed.name, self.namespace)
-            {
-                Ok(graph) => graph,
-                Err(error) => {
-                    serve_err!(
-                        "[  warn  ] Graph seed.  {} could not be loaded ({error:#}); \
-                         keeping it lazy",
-                        seed.name
-                    );
-                    local = Some(
-                        local
-                            .unwrap_or(SeedRefusal::Deferred)
-                            .worse(SeedRefusal::Build),
-                    );
-                    continue;
-                }
-            };
-            let (nodes, _edges, _binds, _meta) = graph.counts();
-            let estimate = catalogue_graph_bytes(nodes);
-            if !ledger.fits(estimate) {
-                // A later, smaller graph may still fit: never refuse the whole
-                // run because one rung is too wide.
-                short += 1;
-                local = Some(
-                    local
-                        .unwrap_or(SeedRefusal::Deferred)
-                        .worse(SeedRefusal::Memory),
-                );
-                continue;
-            }
-            let free_at_entry = ledger.free;
-            let exec = match self.build_catalogue_seed(seed, &graph) {
-                Ok(exec) => exec,
-                Err(error) => {
-                    serve_err!(
-                        "[  warn  ] Graph seed.  {} could not be instantiated ({error:#}); \
-                         keeping it lazy",
-                        seed.name
-                    );
-                    local = Some(
-                        local
-                            .unwrap_or(SeedRefusal::Deferred)
-                            .worse(SeedRefusal::Build),
-                    );
-                    continue;
-                }
-            };
-            // A graph executable is uploaded to the device by its first
-            // `cuGraphLaunch`, not by instantiation. On the piped 164k package
-            // that upload is the first request's first prefill window; pay it
-            // here, in the seed pass before the first dispatch job: the 4k rung
-            // before `/health`, every other prefill rung in the tier-two pass
-            // after it. The upload runs before the free-memory probe so the
-            // ledger sees the executable's device bytes; a refusal falls back
-            // to the old lazy upload instead of failing the boot.
-            let mut uploaded_now = false;
-            let mut upload_this_us = 0u64;
-            if uploads_at_boot(seed.priority) {
-                let upload_started = std::time::Instant::now();
-                match self.s.cuda.graph_upload(exec, self.stream) {
-                    Ok(()) => uploaded_now = true,
-                    Err(error) => serve_err!(
-                        "[  warn  ] Graph upload.  {} could not be uploaded ({error:#}); its \
-                         first launch pays the lazy upload",
-                        seed.name
-                    ),
-                }
-                upload_this_us =
-                    u64::try_from(upload_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            }
-            self.built.insert(seed.key.clone(), exec);
-            seeded += 1;
-            let free_after = match self.s.cuda.mem_info() {
-                Ok((free, _total)) => free,
-                Err(error) => {
-                    serve_err!(
-                        "[  warn  ] Graph seed.  free-memory probe failed after {} ({error}); \
-                         keeping the rest lazy",
-                        seed.name
-                    );
-                    local = Some(
-                        local
-                            .unwrap_or(SeedRefusal::Deferred)
-                            .worse(SeedRefusal::Probe),
-                    );
-                    // The graph stays built; count its upload before stopping.
-                    if uploaded_now {
-                        self.graph_uploads += 1;
-                        uploaded += 1;
-                        upload_us = upload_us.saturating_add(upload_this_us);
+
+        if let Some(p2) = self.s.pkg.payload2_shared() {
+            let pk = self.s.pk;
+            let mut rank_ctx = self.s.rank_ctx.take();
+            let rank_u32 = match rank_ctx.as_ref() {
+                Some(ctx) => match u32::try_from(ctx.rank) {
+                    Ok(r) if self.s.pkg.prepare_rank_read(&meta, &pk, ctx.rank).is_ok() => Some(r),
+                    _ => {
+                        self.s.rank_ctx = rank_ctx;
+                        self.walk_batched_graphs(&meta, items, &windows, &mut visit);
+                        return;
                     }
-                    break;
-                }
+                },
+                None => None,
             };
-            if let Err(refusal) = crate::decode_ladder::fits_after(free_after, margin, seeded) {
-                serve_err!(
-                    "[  warn  ] Graph seed.  {}; rolling back {}",
-                    refusal.reason(margin),
-                    seed.name
-                );
-                self.built.remove(&seed.key);
-                if let Err(error) = self.s.cuda.graph_exec_destroy(exec) {
-                    serve_err!("[  warn  ] Graph seed.  graph_exec_destroy failed: {error}");
+            let mut own_audits = rank_ctx
+                .as_mut()
+                .map(|ctx| std::mem::take(&mut ctx.own_audits))
+                .unwrap_or_default();
+            let lower_plan = match rank_ctx.as_ref() {
+                Some(ctx) => {
+                    let lower_ctx = ember_core::rank::LowerContext::new(
+                        ctx.rank,
+                        &ctx.directory,
+                        &ctx.rank_zero,
+                        &ctx.schedule,
+                        &ctx.tensors,
+                    );
+                    match ember_core::rank::LowerPlan::new(&lower_ctx) {
+                        Ok(plan) => Some(plan),
+                        Err(_) => {
+                            if let Some(mut ctx) = rank_ctx {
+                                ctx.own_audits = own_audits;
+                                self.s.rank_ctx = Some(ctx);
+                            }
+                            self.walk_batched_graphs(&meta, items, &windows, &mut visit);
+                            return;
+                        }
+                    }
                 }
-                seeded -= 1;
-                short += 1;
-                local = Some(
-                    local
-                        .unwrap_or(SeedRefusal::Deferred)
-                        .worse(SeedRefusal::Memory),
-                );
-                break;
+                None => None,
+            };
+            let workers = prefetch_worker_budget();
+            let cancel = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let spawn_next = |win_idx: usize| -> Option<
+                    std::thread::ScopedJoinHandle<'_, Vec<PrefetchedGraph>>,
+                > {
+                    let win = windows.get(win_idx)?;
+                    if cancel.load(Ordering::Acquire) || crate::serve::shutdown::requested() {
+                        return None;
+                    }
+                    let names = &win.unique_names;
+                    let p2_ref = p2.as_ref();
+                    let cancel_ref = &cancel;
+                    let plan_ref = lower_plan.as_ref();
+                    std::thread::Builder::new()
+                        .name("ember-ladder-prefetch".into())
+                        .spawn_scoped(scope, move || {
+                            prefetch_payload2_window(
+                                p2_ref, rank_u32, plan_ref, names, cancel_ref, workers,
+                            )
+                        })
+                        .ok()
+                };
+                let mut in_flight = spawn_next(0);
+                let mut stop = false;
+                for (win_idx, win) in windows.iter().enumerate() {
+                    let current = match in_flight.take() {
+                        Some(handle) => handle.join().unwrap_or_else(|_| {
+                            (0..win.unique_names.len())
+                                .map(|_| {
+                                    PrefetchedGraph::Err(anyhow::anyhow!(
+                                        "graph prefetch worker panicked"
+                                    ))
+                                })
+                                .collect()
+                        }),
+                        None => prefetch_payload2_window(
+                            p2.as_ref(),
+                            rank_u32,
+                            lower_plan.as_ref(),
+                            &win.unique_names,
+                            &cancel,
+                            workers,
+                        ),
+                    };
+                    if current.len() != win.unique_names.len() {
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    in_flight = spawn_next(win_idx + 1);
+                    for (local_idx, item) in items[win.start..win.end].iter().enumerate() {
+                        let u = win.seed_to_unique[local_idx];
+                        let name = name_of(item);
+                        let res: Result<LoadedGraph> = match &current[u] {
+                            PrefetchedGraph::Ready(loaded) => {
+                                emit_rank_audit(&mut own_audits, name, loaded.audit.as_ref());
+                                Ok(LoadedGraph {
+                                    graph: std::sync::Arc::clone(&loaded.graph),
+                                    audit: loaded.audit.clone(),
+                                })
+                            }
+                            PrefetchedGraph::NeedsFallback => {
+                                let loaded = match (rank_u32, lower_plan.as_ref()) {
+                                    (Some(r), Some(plan)) => self
+                                        .s
+                                        .pkg
+                                        .graph_for_rank(
+                                            &meta,
+                                            &pk,
+                                            self.namespace,
+                                            r as usize,
+                                            name,
+                                        )
+                                        .map_err(anyhow::Error::from)
+                                        .and_then(|rg| plan.lower(&rg).map_err(anyhow::Error::from))
+                                        .map(|lg| LoadedGraph {
+                                            graph: std::sync::Arc::new(lg.graph),
+                                            audit: Some(lg.own_audit),
+                                        }),
+                                    _ => self
+                                        .s
+                                        .pkg
+                                        .graph(&meta, &pk, self.namespace, name)
+                                        .map(|g| LoadedGraph {
+                                            graph: std::sync::Arc::new(g),
+                                            audit: None,
+                                        })
+                                        .map_err(anyhow::Error::from),
+                                };
+                                if let Ok(ref ok) = loaded {
+                                    emit_rank_audit(&mut own_audits, name, ok.audit.as_ref());
+                                }
+                                loaded
+                            }
+                            PrefetchedGraph::Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                        };
+                        if !visit(self, item, res) {
+                            cancel.store(true, Ordering::Release);
+                            stop = true;
+                            break;
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+                }
+                cancel.store(true, Ordering::Release);
+                if let Some(handle) = in_flight.take() {
+                    let _ = handle.join();
+                }
+            });
+            drop(lower_plan);
+            if let Some(mut ctx) = rank_ctx {
+                ctx.own_audits = own_audits;
+                self.s.rank_ctx = Some(ctx);
             }
-            // The graph is resident, so count its upload now. A graph rolled
-            // back above is destroyed, and its first launch builds and uploads
-            // inside the request.
-            if uploaded_now {
-                self.graph_uploads += 1;
-                uploaded += 1;
-                upload_us = upload_us.saturating_add(upload_this_us);
-            }
-            // One measured anchor per family is the receipt the GPU ticket
-            // reads back; the loop does not print 130 resident deltas.
-            if !measured[seed.priority as usize] {
-                measured[seed.priority as usize] = true;
-                serve_out!(
-                    "[    OK    ] Graph seed.  {} family: {} ({} nodes) is {:.2} MiB resident \
-                     (free {:.1} -> {:.1} MiB)",
-                    seed.priority.label(),
-                    seed.name,
-                    nodes,
-                    free_at_entry.saturating_sub(free_after) as f64 / (1024.0 * 1024.0),
-                    free_at_entry as f64 / (1024.0 * 1024.0),
-                    free_after as f64 / (1024.0 * 1024.0),
-                );
-            }
-            ledger.rebase(free_after);
+            return;
         }
-        if uploaded > 0 {
-            serve_out!(
-                "[    OK    ] Graph upload.  {uploaded} prefill graph(s) uploaded to the device in \
-                 {:.2}s ({} this boot); the first prefill launch is a device hit",
-                upload_us as f64 / 1_000_000.0,
-                self.graph_uploads,
-            );
-        }
-        if short > 0 {
-            serve_err!(
-                "[  warn  ] Graph seed.  {} graph(s) did not fit above the {:.1} GiB allocator \
-                 margin; keeping them lazy",
-                short,
-                margin as f64 / (1024.0 * 1024.0 * 1024.0),
-            );
-        }
-        let free_after = self.s.cuda.mem_info().map_or(free_before, |(free, _)| free);
-        self.finish_catalogue_tier(
-            &plan,
-            deferred,
-            seeded,
-            Some(free_before),
-            Some(free_after),
-            local,
-            started,
-        );
+        self.walk_batched_graphs(&meta, items, &windows, &mut visit);
     }
 
-    /// Record a tier's outcome and print the one summary line.
-    ///
-    /// `graphs_ready` is derived from the catalogue's lazy count, not stored:
-    /// the report and `/health` cannot claim ready while a plan entry is absent
-    /// from `built`. `local` is this tier's first refusal; the reason carried
-    /// forward from an earlier tier wins when it is the more serious one.
-    fn finish_catalogue_tier(
+    fn walk_batched_graphs<T>(
         &mut self,
-        plan: &[CatalogueSeed],
-        deferred: bool,
-        seeded: usize,
-        free_before: Option<u64>,
-        free_after: Option<u64>,
-        local: Option<SeedRefusal>,
-        started: std::time::Instant,
+        meta: &ember_core::Metadata<'_>,
+        items: &[T],
+        windows: &[crate::session::graph_batch::SeedWindow],
+        visit: &mut impl FnMut(&mut Self, &T, Result<crate::session::graph_batch::LoadedGraph>) -> bool,
     ) {
-        const MIB: f64 = 1024.0 * 1024.0;
-        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-        let total = plan.len() as u64;
-        let built = plan
-            .iter()
-            .filter(|seed| self.built.contains_key(&seed.key))
-            .count() as u64;
-        let lazy = total - built;
-        let reason = if lazy == 0 {
-            SeedRefusal::Deferred
-        } else {
-            self.graphs_ready
-                .reason()
-                .worse(local.unwrap_or(SeedRefusal::Deferred))
+        use crate::session::graph_batch::{
+            load_graphs_for_launch_batch_with_meta, record_session_audit, LoadedGraph,
         };
-        self.graphs_ready.set(built, lazy, reason);
-        let memory = match (free_before, free_after) {
-            (Some(before), Some(after)) => format!(
-                "; {:.1} MiB resident (free {:.2} -> {:.2} GiB)",
-                before.saturating_sub(after) as f64 / MIB,
-                before as f64 / GIB,
-                after as f64 / GIB,
-            ),
-            _ => String::new(),
-        };
-        let report = self.graphs_ready.report();
-        serve_out!(
-            "{}",
-            crate::serve::catalogue_seed_line(
-                if deferred { "tier 2" } else { "tier 1" },
-                seeded,
-                report,
-                &memory,
-                started.elapsed().as_secs_f32(),
-            )
-        );
-    }
-
-    /// Instantiate one catalogue seed under the shape its key names, from the
-    /// handle the pricing pass loaded.
-    fn build_catalogue_seed(
-        &mut self,
-        seed: &CatalogueSeed,
-        graph: &ember_core::Graph,
-    ) -> Result<u64> {
-        crate::build_loaded_graph_named(
-            &mut self.s,
-            graph,
-            &seed.name,
-            seed.lane_attn,
-            None,
-            seed.patch_gemv,
-            None,
-            seed.shift_state_base,
-        )
+        for win in windows {
+            let name_refs: Vec<&str> = win.unique_names.iter().map(String::as_str).collect();
+            let loaded = load_graphs_for_launch_batch_with_meta(
+                &mut self.s,
+                meta,
+                &name_refs,
+                self.namespace,
+            );
+            for (local_idx, item) in items[win.start..win.end].iter().enumerate() {
+                let u = win.seed_to_unique[local_idx];
+                let res = match &loaded[u] {
+                    Ok(ok) => {
+                        record_session_audit(&mut self.s, &win.unique_names[u], ok.audit.as_ref());
+                        Ok(LoadedGraph {
+                            graph: std::sync::Arc::clone(&ok.graph),
+                            audit: ok.audit.clone(),
+                        })
+                    }
+                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                };
+                if !visit(self, item, res) {
+                    return;
+                }
+            }
+        }
     }
 
     /// Every image needs a vision graph. Checked before a streaming response
@@ -1947,6 +1792,10 @@ impl Serving {
         // a gated launch every rank decides for itself.
         allow_checkpoint: bool,
         session_boundary: usize,
+        // The request's `--exact-continue` render evidence
+        // (`ChatInput::exact_end_ok`). With it, the session ladder takes its
+        // one checkpoint at the prompt's exact end instead of the split.
+        exact_end_ok: bool,
         // The request-level `ember_test.session_cache: false` bypass. It makes
         // this one request's ladder the one a boot with both caches off plans:
         // the session and legacy-split branches are skipped, while
@@ -1971,6 +1820,16 @@ impl Serving {
         if !images.is_empty() && resume.prefix_len > 0 {
             anyhow::bail!(
                 "image requests cannot resume a text prefix; the media path must start fresh"
+            );
+        }
+        // A full hit (`--exact-resume`): admission granted an entry whose span
+        // is the whole prompt, so there is nothing to prefill. Restore it and
+        // sample the first token with the resume graph, on either arm.
+        if resume.prefix_len > 0 && resume.prefix_len == ids_len {
+            return crate::contract_stage::default_ladder_full_hit(
+                &self.contracts,
+                budget,
+                decode_launches,
             );
         }
         // A batch lane never runs the planned decode launches, so plan the
@@ -2026,6 +1885,7 @@ impl Serving {
                 resume.prefix_len,
                 self.page_tokens,
                 session_boundary,
+                self.prefix_exact(exact_end_ok),
             )?;
             windows = w;
             names
@@ -2100,5 +1960,98 @@ impl Serving {
             return Ok((kept_names, if aligned { kept_windows } else { windows }));
         }
         Ok((names, windows))
+    }
+}
+
+#[cfg(test)]
+mod ladder_fastpath_tests {
+    use super::*;
+
+    fn reference_graph_key(
+        name: &str,
+        lane_attn: bool,
+        decode: Option<crate::decode_attn::Request>,
+        owned_decode: Option<&[crate::decode_batch::Row]>,
+        patch_gemv: bool,
+    ) -> String {
+        match (lane_attn, decode, owned_decode) {
+            (_, _, Some(rows)) => format!("{name}#step{}", rows.len()),
+            (true, _, None) => format!("{name}#lane{}", if patch_gemv { "#gemv" } else { "" }),
+            (false, Some(request), None) => crate::decode_ladder::cache_key(name, Some(request)),
+            (false, None, None) if patch_gemv => format!("{name}#gemv"),
+            (false, None, None) => crate::decode_ladder::cache_key(name, None),
+        }
+    }
+
+    #[test]
+    fn with_formatted_graph_key_matches_reference_across_all_modes_and_overflow() {
+        let long_name = "g".repeat(140);
+        let owned = vec![
+            crate::decode_batch::Row {
+                slot: 0,
+                position: 10,
+            };
+            8
+        ];
+        let dense_req = crate::decode_attn::Request::new(131_033, 8);
+        let packed_req = crate::decode_attn::Request::packed_for_test(4_096, 1);
+        for name in [
+            "decode8",
+            "prefill4096",
+            "packed-speculative8x8",
+            &long_name,
+        ] {
+            for lane_attn in [false, true] {
+                for patch_gemv in [false, true] {
+                    for decode in [None, Some(dense_req), Some(packed_req)] {
+                        for owned_decode in [None, Some(owned.as_slice())] {
+                            let expected = reference_graph_key(
+                                name,
+                                lane_attn,
+                                decode,
+                                owned_decode,
+                                patch_gemv,
+                            );
+                            let got = with_formatted_graph_key(
+                                name,
+                                lane_attn,
+                                decode,
+                                owned_decode,
+                                patch_gemv,
+                                str::to_owned,
+                            );
+                            assert_eq!(got, expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn name_width_fast_scan_matches_reference_and_edges() {
+        fn ref_name_width(name: &str) -> Option<u32> {
+            let digits: String = name
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse().ok()
+        }
+        for name in [
+            "",
+            "abc",
+            "init0",
+            "init007",
+            "init32",
+            "prefill4096-no-mtp",
+            "packed-speculative8x8",
+            "decode4294967295",
+            "decode4294967296",
+            "x999999999999999999999",
+            "λ42tail",
+        ] {
+            assert_eq!(name_width(name), ref_name_width(name), "name={name:?}");
+        }
     }
 }

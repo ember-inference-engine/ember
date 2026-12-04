@@ -1,4 +1,4 @@
-//! M21 non-regression: the committed ABI4 and ABI5 seeds must still verify,
+//! The committed ABI4 and ABI5 seeds must still verify,
 //! preflight, plan and build an upload schedule after the hostile-input work.
 //!
 //! The seeds are synthetic but structurally real: the ABI5 package is a signed

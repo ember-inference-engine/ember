@@ -11,14 +11,16 @@
 //! per-request state, admission enable and per-lane staging arms are the
 //! following slices.
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use llguidance::api::{StopReason, TopLevelGrammar};
 use llguidance::{token_bytes_from_tokenizer_json, ParserFactory, TokenParser};
-use toktrie::{
-    ApproximateTokEnv, InferenceCapabilities, TokEnv, TokRxInfo, TokTrie, INVALID_TOKEN,
-};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
+use sha2::{Digest, Sha256};
+use toktrie::{ApproximateTokEnv, TokEnv, TokRxInfo, TokTrie, INVALID_TOKEN};
 
 /// What one step of a constrained request allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,8 +35,77 @@ pub enum GrammarStep {
     Complete,
 }
 
-/// One package's grammar environment: its tokenizer turned into a mask factory.
-pub struct GrammarEngine {
+const MAX_CACHED_SCHEMAS: usize = 64;
+
+#[derive(Clone)]
+enum CachedInitialStep {
+    Tokens(Arc<[u32]>),
+    Complete,
+}
+
+struct CachedSchemaEntry {
+    /// FNV-1a 64-bit pre-filter over `key_bytes`.
+    key_hash: u64,
+    /// Exact compact JSON serialization of the schema, preserving `preserve_order`
+    /// object key sequence and numeric spelling so distinct grammars never alias.
+    key_bytes: Box<[u8]>,
+    /// Compiled and started `TokenParser` ready to `deep_clone()` per request.
+    /// When `initial_step` is `Tokens`, this parser has already run the initial
+    /// `compute_mask()` (still at 0 consumed tokens, unstopped) so cloned
+    /// requests inherit its warmed lexer DFA states.
+    template: TokenParser,
+    /// Precomputed result of the very first `step()`, when it succeeded without
+    /// a non-exhaustion error.
+    initial_step: Option<CachedInitialStep>,
+}
+
+#[derive(Default)]
+struct SchemaParserCache {
+    /// Entries ordered least-recently-used at index 0, most-recently-used at the back.
+    entries: Vec<Arc<CachedSchemaEntry>>,
+}
+
+impl SchemaParserCache {
+    fn get(&mut self, key_hash: u64, key_bytes: &[u8]) -> Option<Arc<CachedSchemaEntry>> {
+        let pos = self
+            .entries
+            .iter()
+            .rposition(|e| e.key_hash == key_hash && e.key_bytes.as_ref() == key_bytes)?;
+        let last = self.entries.len() - 1;
+        let entry = Arc::clone(&self.entries[pos]);
+        if pos != last {
+            let moved = self.entries.remove(pos);
+            self.entries.push(moved);
+        }
+        Some(entry)
+    }
+
+    fn insert(&mut self, entry: Arc<CachedSchemaEntry>) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .rposition(|e| e.key_hash == entry.key_hash && e.key_bytes == entry.key_bytes)
+        {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= MAX_CACHED_SCHEMAS {
+            self.entries.remove(0);
+        }
+        self.entries.push(entry);
+    }
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+/// Shared immutable state for one package's grammar environment.
+struct GrammarEngineInner {
     factory: ParserFactory,
     vocab_size: usize,
     /// Words in the packed int32 mask row the package's graphs read
@@ -49,6 +120,140 @@ pub struct GrammarEngine {
     /// vocabulary). They are never truncated into range; a request that needs
     /// them would end by grammar completion instead.
     skipped_stop_ids: Vec<u32>,
+    /// Bounded LRU cache of compiled JSON Schema parser templates and their
+    /// initial mask rows, keyed by exact `preserve_order` serialized schema bytes.
+    schema_cache: Mutex<SchemaParserCache>,
+}
+
+/// One package's grammar environment: its tokenizer turned into a mask factory.
+#[derive(Clone)]
+pub struct GrammarEngine(Arc<GrammarEngineInner>);
+
+const MAX_CACHED_ENGINES: usize = 8;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum EngineCacheKey {
+    Single {
+        tokenizer_sha256: [u8; 32],
+        eos: u32,
+        declared_words: usize,
+    },
+    Package {
+        tokenizer_sha256: [u8; 32],
+        stop_ids: Vec<u32>,
+        declared_words: usize,
+    },
+}
+
+type BuildWaiter = Arc<(Mutex<Option<Option<Arc<GrammarEngineInner>>>>, Condvar)>;
+
+enum CacheSlot {
+    Building(BuildWaiter),
+    Ready(Arc<GrammarEngineInner>),
+}
+
+#[derive(Default)]
+struct EngineCache {
+    entries: HashMap<EngineCacheKey, CacheSlot>,
+    order: VecDeque<EngineCacheKey>,
+}
+
+fn engine_cache() -> &'static Mutex<EngineCache> {
+    static CACHE: OnceLock<Mutex<EngineCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(EngineCache::default()))
+}
+
+struct InFlightGuard {
+    key: EngineCacheKey,
+    waiter: BuildWaiter,
+    completed: bool,
+}
+
+impl InFlightGuard {
+    fn finish_ok(mut self, inner: Arc<GrammarEngineInner>) {
+        self.completed = true;
+        {
+            let mut cache = engine_cache()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            cache
+                .entries
+                .insert(self.key.clone(), CacheSlot::Ready(Arc::clone(&inner)));
+            cache.order.push_back(self.key.clone());
+            while cache.order.len() > MAX_CACHED_ENGINES {
+                if let Some(evict) = cache.order.pop_front() {
+                    if matches!(cache.entries.get(&evict), Some(CacheSlot::Ready(_))) {
+                        cache.entries.remove(&evict);
+                    }
+                }
+            }
+        }
+        let (lock, cvar) = &*self.waiter;
+        let mut done = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        *done = Some(Some(inner));
+        cvar.notify_all();
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        {
+            let mut cache = engine_cache()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if matches!(cache.entries.get(&self.key), Some(CacheSlot::Building(_))) {
+                cache.entries.remove(&self.key);
+            }
+        }
+        let (lock, cvar) = &*self.waiter;
+        let mut done = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        *done = Some(None);
+        cvar.notify_all();
+    }
+}
+
+fn get_or_build_engine(
+    key: EngineCacheKey,
+    build: impl FnOnce() -> Result<GrammarEngineInner>,
+) -> Result<GrammarEngine> {
+    let waiter = {
+        let mut cache = engine_cache()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match cache.entries.get(&key) {
+            Some(CacheSlot::Ready(inner)) => return Ok(GrammarEngine(Arc::clone(inner))),
+            Some(CacheSlot::Building(waiter)) => Some(Arc::clone(waiter)),
+            None => {
+                let waiter: BuildWaiter = Arc::new((Mutex::new(None), Condvar::new()));
+                cache
+                    .entries
+                    .insert(key.clone(), CacheSlot::Building(Arc::clone(&waiter)));
+                drop(cache);
+                let guard = InFlightGuard {
+                    key,
+                    waiter,
+                    completed: false,
+                };
+                let inner = Arc::new(build()?);
+                guard.finish_ok(Arc::clone(&inner));
+                return Ok(GrammarEngine(inner));
+            }
+        }
+    };
+    if let Some(waiter) = waiter {
+        let (lock, cvar) = &*waiter;
+        let mut done = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        while done.is_none() {
+            done = cvar.wait(done).unwrap_or_else(|poison| poison.into_inner());
+        }
+        if let Some(Some(inner)) = done.as_ref() {
+            return Ok(GrammarEngine(Arc::clone(inner)));
+        }
+    }
+    Ok(GrammarEngine(Arc::new(build()?)))
 }
 
 impl GrammarEngine {
@@ -63,8 +268,15 @@ impl GrammarEngine {
     /// `ensure!(id < vocab_size, "EOS token ID {id} is out of range")`). Prefer
     /// [`GrammarEngine::from_package`] when the stop ids come from a package.
     pub fn from_tokenizer_json(bytes: &[u8], eos: u32, declared_words: usize) -> Result<Self> {
-        let token_bytes = token_bytes(bytes)?;
-        Self::from_token_bytes(token_bytes, &[eos], Vec::new(), declared_words)
+        let key = EngineCacheKey::Single {
+            tokenizer_sha256: Sha256::digest(bytes).into(),
+            eos,
+            declared_words,
+        };
+        get_or_build_engine(key, || {
+            let token_bytes = token_bytes(bytes)?;
+            Self::build_inner(token_bytes, &[eos], Vec::new(), declared_words)
+        })
     }
 
     /// Build the engine from a package's own `tokenizer.json` bytes and its
@@ -78,49 +290,56 @@ impl GrammarEngine {
     /// no representable id is refused, because a grammar request on that package
     /// could not terminate through the sampler's stop path.
     pub fn from_package(bytes: &[u8], stop_ids: &[u32], declared_words: usize) -> Result<Self> {
-        let token_bytes = token_bytes(bytes)?;
-        let vocab = token_bytes.len();
-        let mut eos_ids = Vec::new();
-        let mut skipped = Vec::new();
-        for &id in stop_ids {
-            if (id as usize) < vocab {
-                eos_ids.push(id);
-            } else {
-                skipped.push(id);
+        let key = EngineCacheKey::Package {
+            tokenizer_sha256: Sha256::digest(bytes).into(),
+            stop_ids: stop_ids.to_vec(),
+            declared_words,
+        };
+        get_or_build_engine(key, || {
+            let token_bytes = token_bytes(bytes)?;
+            let vocab = token_bytes.len();
+            let mut eos_ids = Vec::new();
+            let mut skipped = Vec::new();
+            for &id in stop_ids {
+                if (id as usize) < vocab {
+                    eos_ids.push(id);
+                } else {
+                    skipped.push(id);
+                }
             }
-        }
-        if eos_ids.is_empty() {
-            bail!(
-                "the package declares stop ids {stop_ids:?}, but none of them is inside \
-                 the grammar engine's tokenizer vocabulary of {vocab} ids: a grammar \
-                 request cannot be terminated through a stop token this tokenizer does \
-                 not contain"
-            );
-        }
-        if !skipped.is_empty() && std::env::var_os("EMBER_TRACE_GRAMMAR").is_some() {
-            // A stop id in the tokenizer gap cannot end a grammar. The engine
-            // exposes the set on `skipped_stop_ids()`; this diagnostic is opt-in
-            // (`EMBER_TRACE_GRAMMAR`) so library construction stays quiet. The
-            // serve boot can log the vector unconditionally once it owns the
-            // engine.
-            crate::log::line(
-                crate::log::Stream::Err,
-                format_args!(
-                    "grammar: package declares stop id(s) {skipped:?} outside the tokenizer \
-                     vocabulary of {vocab} ids; they cannot terminate a grammar and are \
-                     skipped (wired eos: {eos_ids:?})"
-                ),
-            );
-        }
-        Self::from_token_bytes(token_bytes, &eos_ids, skipped, declared_words)
+            if eos_ids.is_empty() {
+                bail!(
+                    "the package declares stop ids {stop_ids:?}, but none of them is inside \
+                     the grammar engine's tokenizer vocabulary of {vocab} ids: a grammar \
+                     request cannot be terminated through a stop token this tokenizer does \
+                     not contain"
+                );
+            }
+            Self::build_inner(token_bytes, &eos_ids, skipped, declared_words)
+        })
     }
 
+    #[cfg(test)]
     fn from_token_bytes(
         token_bytes: Vec<Vec<u8>>,
         eos_ids: &[u32],
         skipped_stop_ids: Vec<u32>,
         declared_words: usize,
     ) -> Result<Self> {
+        Ok(Self(Arc::new(Self::build_inner(
+            token_bytes,
+            eos_ids,
+            skipped_stop_ids,
+            declared_words,
+        )?)))
+    }
+
+    fn build_inner(
+        token_bytes: Vec<Vec<u8>>,
+        eos_ids: &[u32],
+        skipped_stop_ids: Vec<u32>,
+        declared_words: usize,
+    ) -> Result<GrammarEngineInner> {
         let vocab_size = token_bytes.len();
         for &eos in eos_ids {
             if eos as usize >= vocab_size {
@@ -144,8 +363,8 @@ impl GrammarEngine {
             trie = trie.with_eos_tokens(eos_ids);
         }
         let env: TokEnv = Arc::new(ApproximateTokEnv::new(trie));
-        let factory = ParserFactory::new(&env, InferenceCapabilities::default(), &[])
-            .context("building the grammar parser factory")?;
+        let factory =
+            ParserFactory::new_simple(&env).context("building the grammar parser factory")?;
         // The package's declared row is the authority, not the tokenizer file:
         // the model can carry ids the tokenizer.json does not list (a 248,320-bit
         // declared row against a 248,070-id tokenizer vocabulary on the store
@@ -164,48 +383,117 @@ impl GrammarEngine {
                 declared_words
             );
         }
-        Ok(Self {
+        Ok(GrammarEngineInner {
             factory,
             vocab_size,
             mask_words: declared_words,
             eos_ids: eos_ids.to_vec(),
             skipped_stop_ids,
+            schema_cache: Mutex::new(SchemaParserCache::default()),
         })
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.vocab_size
+        self.0.vocab_size
     }
 
     /// The int32 width of one mask row: exactly what the package's
     /// `sampling_grammar_mask` plan row declares, so a mismatch is caught here
     /// rather than by the runtime's "invalid shape or dtype" refusal.
     pub fn mask_words(&self) -> usize {
-        self.mask_words
+        self.0.mask_words
     }
 
     /// The declared stop ids handed to llguidance as eos, in declaration order.
     pub fn eos_ids(&self) -> &[u32] {
-        &self.eos_ids
+        &self.0.eos_ids
     }
 
     /// Declared stop ids the tokenizer vocabulary cannot represent. Empty on all
     /// ten latest store packages.
     pub fn skipped_stop_ids(&self) -> &[u32] {
-        &self.skipped_stop_ids
+        &self.0.skipped_stop_ids
     }
 
     /// Start a constrained request from a JSON Schema. The first mask's packed
     /// row follows; advance with [`GrammarRequest::consume`].
     pub fn request(&self, schema: serde_json::Value) -> Result<GrammarRequest> {
+        let cache_key = serde_json::to_vec(&schema)
+            .ok()
+            .filter(|bytes| bytes.len() <= crate::grammar_schema::MAX_SCHEMA_BYTES);
+        if let Some(key_bytes) = cache_key {
+            let key_hash = fnv1a_64(&key_bytes);
+            let cached = {
+                let mut cache = self
+                    .0
+                    .schema_cache
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                cache.get(key_hash, &key_bytes)
+            };
+            if let Some(entry) = cached {
+                return Ok(GrammarRequest {
+                    parser: entry.template.deep_clone(),
+                    pad_words: self.0.mask_words,
+                    complete: false,
+                    cached_initial_step: entry.initial_step.clone(),
+                });
+            }
+
+            let mut parser = self
+                .0
+                .factory
+                .create_parser(TopLevelGrammar::from_json_schema(schema))?;
+            parser.start_without_prompt();
+            let fresh = parser.deep_clone();
+            let (template, initial_step) = match parser.check_stop() {
+                Ok(true) => (fresh, Some(CachedInitialStep::Complete)),
+                Ok(false) => match parser.compute_mask() {
+                    Ok(vob) => {
+                        let row = Arc::<[u32]>::from(pack_vob(vob, self.0.mask_words));
+                        (parser, Some(CachedInitialStep::Tokens(row)))
+                    }
+                    Err(_) if parser.stop_reason() == StopReason::NoExtensionBias => {
+                        (fresh, Some(CachedInitialStep::Complete))
+                    }
+                    Err(_) => (fresh, None),
+                },
+                Err(_) => (fresh, None),
+            };
+            let req_parser = template.deep_clone();
+            let req_initial = initial_step.clone();
+            let entry = Arc::new(CachedSchemaEntry {
+                key_hash,
+                key_bytes: key_bytes.into_boxed_slice(),
+                template,
+                initial_step,
+            });
+            {
+                let mut cache = self
+                    .0
+                    .schema_cache
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                cache.insert(entry);
+            }
+            return Ok(GrammarRequest {
+                parser: req_parser,
+                pad_words: self.0.mask_words,
+                complete: false,
+                cached_initial_step: req_initial,
+            });
+        }
+
         let mut parser = self
+            .0
             .factory
             .create_parser(TopLevelGrammar::from_json_schema(schema))?;
         parser.start_without_prompt();
         Ok(GrammarRequest {
             parser,
-            pad_words: self.mask_words,
+            pad_words: self.0.mask_words,
             complete: false,
+            cached_initial_step: None,
         })
     }
 }
@@ -217,6 +505,10 @@ pub struct GrammarRequest {
     pad_words: usize,
     /// The grammar already ended (a sampled stop id, or no extension left).
     complete: bool,
+    /// Precomputed initial [`GrammarRequest::step`] result from the engine's
+    /// compiled schema cache. Valid only before any token is consumed or the
+    /// parser enters a stopped state.
+    cached_initial_step: Option<CachedInitialStep>,
 }
 
 impl GrammarRequest {
@@ -231,6 +523,17 @@ impl GrammarRequest {
         if self.complete {
             return Ok(GrammarStep::Complete);
         }
+        if let Some(initial) = self.cached_initial_step.take() {
+            if self.parser.num_tokens() == 0 && !self.parser.stopped() {
+                return match initial {
+                    CachedInitialStep::Tokens(row) => Ok(GrammarStep::Tokens(row.to_vec())),
+                    CachedInitialStep::Complete => {
+                        self.complete = true;
+                        Ok(GrammarStep::Complete)
+                    }
+                };
+            }
+        }
         // The parser only enters its stopped state here: consuming a stop id
         // marks it pending, and `check_stop` turns "accepting and cannot
         // advance" into `NoExtension`/`EndOfSentence`. Both are completion.
@@ -239,13 +542,7 @@ impl GrammarRequest {
             return Ok(GrammarStep::Complete);
         }
         match self.parser.compute_mask() {
-            Ok(vob) => {
-                let mut row = pack_vob(&vob);
-                // Ids the engine does not know (between its vocabulary and the
-                // declared row) stay masked off: zero words, never all-ones.
-                row.resize(self.pad_words, 0);
-                Ok(GrammarStep::Tokens(row))
-            }
+            Ok(vob) => Ok(GrammarStep::Tokens(pack_vob(vob, self.pad_words))),
             Err(_) if self.parser.stop_reason() == StopReason::NoExtensionBias => {
                 self.complete = true;
                 Ok(GrammarStep::Complete)
@@ -273,6 +570,7 @@ impl GrammarRequest {
         if self.complete {
             bail!("the grammar is complete: no token may be consumed");
         }
+        self.cached_initial_step = None;
         self.parser.consume_token(token)?;
         if self.parser.check_stop()? {
             self.complete = true;
@@ -282,24 +580,231 @@ impl GrammarRequest {
 }
 
 /// Pack llguidance's bit-per-token mask into the int32 row shape the package
-/// reads: word `w`, bit `b` = token `32*w + b`; the last word pads with zeros.
-///
-/// The bit order is an untested assumption against the device until a
-/// non-uniform reference row or the GPU probe settles it (earlier finding R2,
-/// every row the device has been fed is all-ones, which cannot
-/// distinguish LSB-first from MSB-first.
-fn pack_vob(vob: &toktrie::SimpleVob) -> Vec<u32> {
-    let words = vob.len().div_ceil(32);
-    let mut row = vec![0u32; words];
-    vob.iter_set_entries(|t| {
-        if let Some(word) = row.get_mut(t / 32) {
-            *word |= 1u32 << (t % 32);
-        }
-    });
+/// reads: word `w`, bit `b` = token `32*w + b`; any bits beyond `vob.len()`
+/// and any words up to `pad_words` (ids outside the tokenizer vocabulary) stay
+/// zero. `toktrie::SimpleVob` already stores this exact `Vec<u32>` bitset, so
+/// moving its backing vector avoids scanning up to 248k bits per step.
+fn pack_vob(vob: toktrie::SimpleVob, pad_words: usize) -> Vec<u32> {
+    let len = vob.len();
+    let words = len.div_ceil(32);
+    let mut row: Vec<u32> = vob.into();
+    row.truncate(words);
+    if row.len() < words {
+        row.resize(words, 0);
+    }
+    let rem = len % 32;
+    if rem != 0 && words > 0 {
+        row[words - 1] &= (1u32 << rem) - 1;
+    }
+    if row.len() < pad_words {
+        row.resize(pad_words, 0);
+    }
     row
 }
 
+const fn build_byte_level_lut() -> [u16; 512] {
+    let mut lut = [u16::MAX; 512];
+    let mut k = 0x100usize;
+    let mut b = 0usize;
+    while b <= 255 {
+        let self_mapped = (b >= b'!' as usize && b <= b'~' as usize)
+            || (b >= 0xA1 && b <= 0xAC)
+            || (b >= 0xAE && b <= 0xFF);
+        let idx = if self_mapped {
+            b
+        } else {
+            let out = k;
+            k += 1;
+            out
+        };
+        lut[idx] = b as u16;
+        b += 1;
+    }
+    lut
+}
+
+const BYTE_LEVEL_LUT: [u16; 512] = build_byte_level_lut();
+
+struct BorrowedStr<'a>(Cow<'a, str>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for BorrowedStr<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct BorrowedStrVisitor;
+        impl<'de> Visitor<'de> for BorrowedStrVisitor {
+            type Value = BorrowedStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_borrowed_str<E: de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Owned(v)))
+            }
+        }
+        let s = deserializer.deserialize_str(BorrowedStrVisitor)?;
+        Ok(BorrowedStr(match s.0 {
+            Cow::Borrowed(b) => Cow::Borrowed(b),
+            Cow::Owned(o) => Cow::Owned(o),
+        }))
+    }
+}
+
+struct VocabList<'a>(Vec<(Cow<'a, str>, usize)>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for VocabList<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct VocabVisitor<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> Visitor<'de> for VocabVisitor<'a> {
+            type Value = VocabList<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a vocab object mapping token strings to ids")
+            }
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut out = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((k, v)) = map.next_entry::<BorrowedStr<'a>, usize>()? {
+                    out.push((k.0, v));
+                }
+                Ok(VocabList(out))
+            }
+        }
+        deserializer.deserialize_map(VocabVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MinimalAddedToken<'a> {
+    id: usize,
+    #[serde(borrow)]
+    content: BorrowedStr<'a>,
+    special: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct MinimalModel<'a> {
+    #[serde(borrow)]
+    vocab: VocabList<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct MinimalTokenizerJson<'a> {
+    decoder: serde_json::Value,
+    #[serde(borrow)]
+    added_tokens: Vec<MinimalAddedToken<'a>>,
+    #[serde(borrow)]
+    model: MinimalModel<'a>,
+}
+
+/// Fast zero-DOM streaming extraction of token bytes from a HuggingFace
+/// `tokenizer.json`, skipping `model.merges` (hundreds of thousands of BPE
+/// merge strings unused by `llguidance`) and borrowing unescaped vocab keys
+/// directly from `bytes`. Returns `None` on any unusual or malformed input so
+/// `token_bytes` falls back to `llguidance::token_bytes_from_tokenizer_json`
+/// with identical error reporting.
+fn token_bytes_fast(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let parsed: MinimalTokenizerJson<'_> = serde_json::from_slice(bytes).ok()?;
+    let mut is_byte_level = false;
+    let mut is_byte_fallback = false;
+    let mut space_ch = ' ';
+
+    let decoder = &parsed.decoder;
+    if decoder["type"].as_str() == Some("ByteLevel") {
+        is_byte_level = true;
+    } else if decoder["type"].as_str() == Some("Sequence") {
+        if let Some(decoders) = decoder["decoders"].as_array() {
+            for item in decoders {
+                if item["type"].as_str() == Some("ByteFallback") {
+                    is_byte_fallback = true;
+                } else if item["type"].as_str() == Some("Replace")
+                    && item["content"].as_str() == Some(" ")
+                {
+                    if let Some(s) = item["pattern"]["String"].as_str() {
+                        let mut chars = s.chars();
+                        if let (Some(ch), None) = (chars.next(), chars.next()) {
+                            space_ch = ch;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !is_byte_fallback && !is_byte_level {
+        return None;
+    }
+
+    let mut max_id: Option<usize> = None;
+    for info in &parsed.added_tokens {
+        max_id = Some(max_id.map_or(info.id, |m| m.max(info.id)));
+    }
+    for &(_, tok_id) in &parsed.model.vocab.0 {
+        max_id = Some(max_id.map_or(tok_id, |m| m.max(tok_id)));
+    }
+    let len = match max_id {
+        None => return Some(Vec::new()),
+        Some(m) if m < 16_777_216 => m + 1,
+        Some(_) => return None,
+    };
+
+    let mut token_bytes = vec![Vec::new(); len];
+    for info in &parsed.added_tokens {
+        let src = info.content.0.as_bytes();
+        let mut out = Vec::with_capacity(src.len() + usize::from(info.special));
+        if info.special {
+            out.push(TokTrie::SPECIAL_TOKEN_MARKER);
+        }
+        out.extend_from_slice(src);
+        token_bytes[info.id] = out;
+    }
+
+    for (tok_name, tok_id) in parsed.model.vocab.0 {
+        if !token_bytes[tok_id].is_empty() {
+            continue;
+        }
+        let decoded = if is_byte_fallback {
+            if tok_name.len() == 6 && tok_name.starts_with("<0x") && tok_name.ends_with('>') {
+                let byte = u8::from_str_radix(&tok_name[3..5], 16).ok()?;
+                vec![byte]
+            } else if tok_name.starts_with("<0x") {
+                return None;
+            } else if space_ch == ' ' || !tok_name.contains(space_ch) {
+                tok_name.as_bytes().to_vec()
+            } else {
+                tok_name.replace(space_ch, " ").into_bytes()
+            }
+        } else {
+            let mut out = Vec::with_capacity(tok_name.len());
+            for c in tok_name.chars() {
+                let code = c as usize;
+                if code >= BYTE_LEVEL_LUT.len() {
+                    return None;
+                }
+                let b = BYTE_LEVEL_LUT[code];
+                if b > 0xFF {
+                    return None;
+                }
+                out.push(b as u8);
+            }
+            out
+        };
+        token_bytes[tok_id] = decoded;
+    }
+
+    Some(token_bytes)
+}
+
 fn token_bytes(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    if let Some(tokens) = token_bytes_fast(bytes) {
+        return Ok(tokens);
+    }
     let json: serde_json::Value =
         serde_json::from_slice(bytes).context("tokenizer.json does not parse")?;
     token_bytes_from_tokenizer_json(&json).context("llguidance cannot read this tokenizer.json")
@@ -332,6 +837,45 @@ mod tests {
         match req.step().expect("a mask step") {
             GrammarStep::Tokens(row) => row,
             GrammarStep::Complete => panic!("the grammar completed where a row was expected"),
+        }
+    }
+
+    #[test]
+    fn pack_vob_matches_iter_set_entries_across_widths_and_padding() {
+        fn ref_pack(vob: &toktrie::SimpleVob, pad_words: usize) -> Vec<u32> {
+            let words = vob.len().div_ceil(32);
+            let mut row = vec![0u32; words];
+            vob.iter_set_entries(|t| {
+                if let Some(word) = row.get_mut(t / 32) {
+                    *word |= 1u32 << (t % 32);
+                }
+            });
+            row.resize(pad_words, 0);
+            row
+        }
+
+        for len in [0usize, 1, 7, 31, 32, 33, 63, 64, 65, 255, 1025] {
+            for all_ones in [false, true] {
+                let mut vob = if all_ones {
+                    toktrie::SimpleVob::alloc_ones(len)
+                } else {
+                    toktrie::SimpleVob::alloc(len)
+                };
+                if !all_ones {
+                    for idx in (0..len).step_by(3) {
+                        vob.set(idx, true);
+                    }
+                    if len > 0 {
+                        vob.set(len - 1, true);
+                    }
+                }
+                let min_words = len.div_ceil(32);
+                for pad in [min_words, min_words + 3] {
+                    let expected = ref_pack(&vob, pad);
+                    let got = pack_vob(vob.clone(), pad);
+                    assert_eq!(got, expected, "len={len} all_ones={all_ones} pad={pad}");
+                }
+            }
         }
     }
 
@@ -593,115 +1137,220 @@ mod tests {
         "added_tokens": [{"id": 9, "content": "<|end|>", "special": true}]
     }"#;
 
-    /// The real-store check: the
-    /// engine built from a package's own tokenizer.json and its declared stop
-    /// set must declare exactly the mask width the package's graphs read -
-    /// `ceil(vocab/32)` int32 words - and every declared stop id must exist in
-    /// the tokenizer vocabulary. Hermetic by default; point EMBER_STORE_PACKAGE
-    /// at a package path to run it (receipt mode).
     #[test]
-    #[ignore]
-    fn a_store_packages_mask_width_matches_its_vocab() {
-        use std::io::{Read, Seek, SeekFrom};
+    fn fast_token_bytes_matches_llguidance_and_shares_tp4_engine() {
+        // 1. ByteLevel with large merges array + escaped tokens matches llguidance byte-for-byte.
+        let byte_level = r#"{
+            "decoder": {"type": "ByteLevel"},
+            "model": {
+                "type": "BPE",
+                "vocab": {"a": 0, "b": 1, "ab": 2, "\"": 3, "Ġhello": 4},
+                "merges": ["a b", "Ġ h", "e l", "l o"]
+            },
+            "added_tokens": [{"id": 5, "content": "<|end|>", "special": true}]
+        }"#;
+        let bl_val: serde_json::Value = serde_json::from_str(byte_level).unwrap();
+        assert_eq!(
+            token_bytes_fast(byte_level.as_bytes()).unwrap(),
+            token_bytes_from_tokenizer_json(&bl_val).unwrap()
+        );
 
-        let path = std::env::var("EMBER_STORE_PACKAGE")
-            .expect("set EMBER_STORE_PACKAGE to a package path for this check");
-        let mut pkg = crate::Package::open(std::path::Path::new(&path)).expect("package opens");
-        let tok = pkg
-            .read_blob("tokenizer")
-            .expect("the package carries its tokenizer blob");
-        // The package's declared stop set, from the same manifest tail the
-        // server reads (`contract_stage::frontend_settings`).
-        let mut f = std::fs::File::open(&path).expect("package file");
-        let size = f.metadata().expect("metadata").len();
-        let tail = size.min(8 << 20);
-        f.seek(SeekFrom::Start(size - tail)).expect("seek");
-        let mut buf = vec![0u8; tail as usize];
-        f.read_exact(&mut buf).expect("read tail");
-        let stop_ids = crate::parse_frontend_settings(&buf)
-            .expect("frontend settings parse")
-            .eos_token_ids;
-        assert!(
-            !stop_ids.is_empty(),
-            "{path}: the package declares no stop ids"
+        // 2. ByteFallback Sequence decoder with Replace + hex byte tokens matches llguidance.
+        let byte_fallback = r#"{
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+                    {"type": "ByteFallback"}
+                ]
+            },
+            "model": {
+                "vocab": {"<0x0A>": 0, "▁hi": 1, "world": 2},
+                "merges": []
+            },
+            "added_tokens": [{"id": 3, "content": "</s>", "special": true}]
+        }"#;
+        let bf_val: serde_json::Value = serde_json::from_str(byte_fallback).unwrap();
+        assert_eq!(
+            token_bytes_fast(byte_fallback.as_bytes()).unwrap(),
+            token_bytes_from_tokenizer_json(&bf_val).unwrap()
         );
-        // The real declared indexing, read from the same contract the stager
-        // walks: admission mask/flag are ActiveRow (one row per active lane),
-        // the sampling mask is RequestRow (one row per request slot). The ladder
-        // refuses any other binding before it builds a frame
-        // (`contract_stage::check_grammar_indexing`); this sweep proves the store
-        // packages are the accepted shape.
-        let model = crate::parse_model_contract(&buf).expect("the contract parses");
-        let mut grammar_inputs = 0;
-        for graph in &model.graphs {
-            for input in &graph.inputs {
-                let want = match input.name.as_str() {
-                    "admission_grammar_mask" | "admission_grammar_enabled" => {
-                        Some(crate::stage_contract::indexing::ACTIVE_ROW)
-                    }
-                    "sampling_grammar_mask" => Some(crate::stage_contract::indexing::REQUEST_ROW),
-                    _ => None,
-                };
-                if let Some(want) = want {
-                    assert_eq!(
-                        input.indexing, want,
-                        "{path}: {} declares {} at indexing {}",
-                        graph.name, input.name, input.indexing
-                    );
-                    grammar_inputs += 1;
-                }
-            }
+
+        // 3. Unsupported decoder falls back cleanly with llguidance's error.
+        let bad = r#"{"decoder":{"type":"Unknown"},"model":{"vocab":{}},"added_tokens":[]}"#;
+        assert!(token_bytes_fast(bad.as_bytes()).is_none());
+        assert!(token_bytes(bad.as_bytes()).is_err());
+
+        // 4. Concurrent TP4 rank loads share one Arc<GrammarEngineInner> via single-flight cache.
+        let bytes = Arc::new(byte_level.as_bytes().to_vec());
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let b = Arc::clone(&bytes);
+                std::thread::spawn(move || GrammarEngine::from_package(&b, &[5], 1).unwrap())
+            })
+            .collect();
+        let engines: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for other in &engines[1..] {
+            assert!(
+                Arc::ptr_eq(&engines[0].0, &other.0),
+                "concurrent ranks must share one GrammarEngineInner"
+            );
         }
-        assert!(
-            grammar_inputs > 0,
-            "{path}: the contract binds no grammar input"
-        );
-        // R1: the package's DECLARED row is the authority. Read it from the
-        // package's own plan (the same buffers its graphs bind), not from the
-        // tokenizer file, so this compares two independent sources.
-        let man_raw = pkg.manifest_raw.clone();
-        let meta = crate::payload::Metadata::parse(&man_raw, pkg.payload_len().unwrap())
-            .expect("manifest parses");
-        let dir = meta.directory().expect("directory parses");
-        let plan = crate::plan::LoadPlan::build(&dir).expect("plan builds");
-        let declared = plan
-            .buffers
-            .iter()
-            .find(|b| b.name == "sampling_grammar_mask")
-            .and_then(|b| b.shape.get(1).copied())
-            .expect("the plan declares sampling_grammar_mask");
-        let engine = GrammarEngine::from_package(&tok, &stop_ids, declared as usize)
-            .expect("engine builds from the package's own tokenizer and stop set");
-        // The independent comparison: the tokenizer-derived vocabulary (read
-        // from the tokenizer blob) must fit the row the plan declares (read from
-        // the manifest. `mask_words() == declared` is definitional - the engine
-        // stores the declared width - so it is not evidence; this fits-check and
-        // the row-length check below are.
-        assert!(
-            engine.vocab_size().div_ceil(32) <= declared as usize,
-            "tokenizer vocab {} words fits the plan-declared {declared}-word row",
-            engine.vocab_size().div_ceil(32)
+        // Failed builds are never cached or poisoned.
+        assert!(GrammarEngine::from_package(bad.as_bytes(), &[0], 1).is_err());
+        assert!(GrammarEngine::from_package(bad.as_bytes(), &[0], 1).is_err());
+    }
+
+    #[test]
+    fn sliced_bias_matches_unsliced_and_schema_cache_preserves_order_and_isolation() {
+        // Multi-token JSON vocabulary covering strings, whitespace, punctuation,
+        // numbers and multi-char tokens so `SlicedBiasComputer::general_slices()`
+        // exercises both slice hits and complementary trie walks.
+        const RICH_TOK: &str = r#"{
+            "decoder": {"type": "ByteLevel"},
+            "model": {"vocab": {
+                "{": 0, "}": 1, "\"": 2, ":": 3, ",": 4, "Ġ": 5, "Ċ": 6,
+                "a": 7, "b": 8, "c": 9, "1": 10, "2": 11,
+                "hello": 12, "world": 13, "Ġhello": 14, "a\"b": 15,
+                "\"a\"": 16, "\"b\"": 17, "ĠĠ": 18
+            }},
+            "added_tokens": [{"id": 19, "content": "<|end|>", "special": true}]
+        }"#;
+        let tbytes = token_bytes(RICH_TOK.as_bytes()).expect("rich tokenizer bytes");
+        let engine =
+            GrammarEngine::from_tokenizer_json(RICH_TOK.as_bytes(), 19, 1).expect("sliced engine");
+
+        // Build an unsliced reference factory over the exact same TokEnv.
+        let info = TokRxInfo::new(tbytes.len() as u32, 19);
+        let trie = TokTrie::from(&info, &tbytes).with_eos_tokens(&[19]);
+        let env: TokEnv = Arc::new(ApproximateTokEnv::new(trie));
+        let unsliced_factory =
+            ParserFactory::new(&env, toktrie::InferenceCapabilities::default(), &[])
+                .expect("unsliced factory");
+
+        let schema_ab = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "string"},
+                "b": {"type": "integer"}
+            },
+            "required": ["a", "b"],
+            "additionalProperties": false
+        });
+        // Trajectory: `{"a":"hello world","b":12}`
+        let trajectory = [0u32, 16, 3, 2, 12, 5, 13, 2, 4, 17, 3, 10, 11, 1];
+        let mut sliced_req = engine.request(schema_ab.clone()).expect("sliced req");
+        let mut unsliced_parser = unsliced_factory
+            .create_parser(TopLevelGrammar::from_json_schema(schema_ab.clone()))
+            .expect("unsliced parser");
+        unsliced_parser.start_without_prompt();
+
+        for &tok in &trajectory {
+            let got = row(&mut sliced_req);
+            assert!(!unsliced_parser.check_stop().unwrap());
+            let expected = pack_vob(unsliced_parser.compute_mask().unwrap(), 1);
+            assert_eq!(got, expected, "sliced mask diverged before token {tok}");
+            sliced_req.consume(tok).unwrap();
+            unsliced_parser.consume_token(tok).unwrap();
+        }
+        let got_final = sliced_req.step().unwrap();
+        let expected_final = if unsliced_parser.check_stop().unwrap() {
+            GrammarStep::Complete
+        } else {
+            GrammarStep::Tokens(pack_vob(unsliced_parser.compute_mask().unwrap(), 1))
+        };
+        assert_eq!(got_final, expected_final);
+
+        // Cache hit: calling `step()` twice returns the exact same initial row,
+        // and two interleaved requests diverge completely independently.
+        let mut req1 = engine.request(schema_ab.clone()).unwrap();
+        let mut req2 = engine.request(schema_ab.clone()).unwrap();
+        let init_a = row(&mut req1);
+        let init_b = row(&mut req1);
+        assert_eq!(init_a, init_b, "cached and live initial step must match");
+        assert_eq!(row(&mut req2), init_a);
+        req1.consume(0).unwrap(); // `{`
+        req1.consume(16).unwrap(); // `"a"`
+        req2.consume(0).unwrap(); // `{` only
+        let req1_mask = row(&mut req1);
+        let req2_mask = row(&mut req2);
+        assert_ne!(
+            req1_mask[0] & (1 << 3),
+            0,
+            "req1 expects `:` (or optional whitespace) after `\"a\"`"
         );
         assert_eq!(
-            engine.eos_ids(),
-            stop_ids.as_slice(),
-            "every declared stop id is in this tokenizer's vocabulary"
+            req2_mask[0] & (1 << 3),
+            0,
+            "req2 is still after `{{` and must not allow `:` or share req1's state"
         );
-        assert!(
-            engine.skipped_stop_ids().is_empty(),
-            "no declared stop id falls in the tokenizer gap on a store package"
+
+        // Calling `consume()` before `step()` on a cache hit invalidates cached_initial_step.
+        let mut req_consume_first = engine.request(schema_ab.clone()).unwrap();
+        req_consume_first.consume(0).unwrap();
+        assert_eq!(row(&mut req_consume_first), req2_mask);
+
+        // `preserve_order` key-order sensitivity: `{"a", "b"}` and `{"b", "a"}`
+        // must NOT alias in the schema cache.
+        let schema_ba: serde_json::Value = serde_json::from_str(
+            r#"{"type":"object","properties":{"b":{"type":"integer"},"a":{"type":"string"}},"required":["a","b"],"additionalProperties":false}"#,
+        )
+        .unwrap();
+        let mut req_ab = engine.request(schema_ab).unwrap();
+        let mut req_ba = engine.request(schema_ba).unwrap();
+        req_ab.consume(0).unwrap();
+        req_ba.consume(0).unwrap();
+        let after_brace_ab = row(&mut req_ab);
+        let after_brace_ba = row(&mut req_ba);
+        assert_ne!(
+            after_brace_ab, after_brace_ba,
+            "preserve_order property order changes the grammar and must not alias in cache"
         );
-        // A real schema compiles to a full declared-width row on the real vocab.
-        let mut req = engine
-            .request(serde_json::json!({"type": "object"}))
-            .expect("schema compiles on the real tokenizer");
-        let row = row(&mut req);
-        assert_eq!(row.len(), engine.mask_words());
-        println!(
-            "grammar store sweep: {path} vocab={} declared_words={declared} eos={:?} skipped={:?}",
-            engine.vocab_size(),
-            engine.eos_ids(),
-            engine.skipped_stop_ids()
-        );
+        assert_ne!(after_brace_ab[0] & (1 << 16), 0, "`\"a\"` allowed first");
+        assert_eq!(after_brace_ab[0] & (1 << 17), 0, "`\"b\"` forbidden first");
+        assert_ne!(after_brace_ba[0] & (1 << 17), 0, "`\"b\"` allowed first");
+        assert_eq!(after_brace_ba[0] & (1 << 16), 0, "`\"a\"` forbidden first");
+
+        // Empty-language schemas (`{"$ref": "#"}`) stay `!is_complete()` until `step()`
+        // on both miss and hit, while compile-time failures (`false`) are never cached.
+        for _ in 0..2 {
+            let mut r = engine.request(serde_json::json!({"$ref": "#"})).unwrap();
+            assert!(!r.is_complete());
+            assert_eq!(r.step().unwrap(), GrammarStep::Complete);
+            assert!(r.is_complete());
+            assert!(engine.request(serde_json::json!(false)).is_err());
+        }
+
+        // Bounded LRU eviction: inserting > MAX_CACHED_SCHEMAS distinct schemas
+        // keeps cache size capped and preserves exact masks.
+        for i in 0..(MAX_CACHED_SCHEMAS + 8) {
+            let s = serde_json::json!({"const": format!("a{i}")});
+            let mut r = engine.request(s).unwrap();
+            let _ = r.step().unwrap();
+        }
+        let cache_len = engine.0.schema_cache.lock().unwrap().entries.len();
+        assert_eq!(cache_len, MAX_CACHED_SCHEMAS);
+
+        // Multi-threaded concurrent admission sharing cached schemas.
+        let shared_schema = serde_json::json!({"enum": ["hello", "world"]});
+        let expected_row = row(&mut engine.request(shared_schema.clone()).unwrap());
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let eng = engine.clone();
+                let sch = shared_schema.clone();
+                let exp = expected_row.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        let mut r = eng.request(sch.clone()).unwrap();
+                        assert_eq!(row(&mut r), exp);
+                        r.consume(2).unwrap();
+                        let _ = row(&mut r);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

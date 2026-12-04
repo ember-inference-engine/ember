@@ -6,6 +6,15 @@ use super::*;
 /// holds at most the current step's launches and their predecessor.
 const MAX_DENSE_LAUNCH_TRACE: usize = 64;
 
+mod resident;
+use resident::{
+    can_skip_plan_grammar_masks, is_dense_resident_eligible, pack_dense_step_from_raw,
+    DenseRawMeta, DenseWriteSource, ZERO_STAGING_PAGE,
+};
+#[cfg(test)]
+use resident::{pack_dense_step_into_arena, DenseArenaSink, DensePendingOp, DenseResidentValue};
+pub(crate) use resident::{vmm_has_aliased_staging, DenseResident};
+
 impl Live {
     pub(super) fn dense_input_row(
         &self,
@@ -24,37 +33,94 @@ impl Live {
             budget: self.budget,
         }
     }
+
+    pub(super) fn dense_input_row_ref<'a>(
+        &'a self,
+        committed_steps: u32,
+        extra_steps: u32,
+        token: &'a [u32; 1],
+    ) -> crate::contract_stage::BatchLaneRef<'a> {
+        crate::contract_stage::BatchLaneRef {
+            slot: self.slot,
+            state_slot: self.state_slot,
+            generation: self.resume.generation,
+            consumed: self.ids.len() as i64 + i64::from(committed_steps) + i64::from(extra_steps),
+            pending: self.pending,
+            tokens: token,
+            pages: &self.pages,
+            sampling: &self.sampling,
+            budget: self.budget,
+        }
+    }
 }
 
 impl Serving {
-    /// Whether a split dense step may enqueue every group before the first
-    /// drain.
-    ///
-    /// The pipeline needs one completion frame per group: group N+1 writes the
-    /// next frame, and a later group that reused an earlier group's frame would
-    /// overwrite rows that have not been read yet. A logits dump reads the
-    /// serving stream and a logprob lane's request arrays are rewritten by
-    /// every `decode_batch` staging, so both keep the sequential order.
-    /// This path is opt-in: without `EMBER_DENSE_PREFETCH` the default boot
-    /// keeps the base order, and `EMBER_NO_DENSE_PREFETCH` still wins.
-    pub(crate) fn dense_groups_pipeline(&self, live: &[Live], groups: usize) -> bool {
-        // OMPCACHE (`77c8a175`) removed the post-decode session checkpoint, so
-        // there is no snapshot between two groups' launches for a pipelined
-        // group to overtake. Keep the package facts and the opt-in below.
-        self.s.session.is_some()
-            && self.logits_dump.is_none()
-            && !live.iter().any(|lane| lane.logprobs.is_some())
-            && !self.deterministic
-            && crate::session::record_layout(&self.s.plan).is_some_and(|layout| {
-                dense_group_pipeline_choice(
-                    dense_prefetch_opt_in(),
-                    groups,
-                    Some(dense_group_pipeline_frames(
-                        layout.frames(),
-                        self.engram_delivery.is_some(),
-                    )),
-                )
-            })
+    /// O(1) boot/wave preconditions for a prefetched dense step, evaluated
+    /// before collecting eligible lanes or scanning `model.graphs`.
+    #[inline]
+    pub(crate) fn dense_lookahead_boot_possible(&self) -> bool {
+        if self.deterministic || self.admission_join_active || self.logits_dump.is_some() {
+            return false;
+        }
+        let (has_session, frames, frame_index) = self.lookahead_completion_facts();
+        has_session && frame_index && frames.is_some_and(|count| count >= 2)
+    }
+
+    /// Lane-only preconditions for a prefetched dense step, evaluated before
+    /// selecting a decode graph or running `cover_plan`.
+    pub(crate) fn dense_lookahead_lanes_possible(&self, live: &[&Live]) -> bool {
+        if live.is_empty() || wave_runs_spec(live) {
+            return false;
+        }
+        let check_pool = self.kv_pool.is_some();
+        let page = self.page_tokens.max(1);
+        for &lane in live {
+            if lane.logprobs.is_some()
+                || lane.grammar.is_some()
+                || (check_pool && lane_grows_page(lane, page))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Graph-side preconditions for a prefetched dense step. `known_single_launch`
+    /// skips recomputing `planned_decode_launches` when the caller already knows
+    /// the policy stages one launch (e.g. a single-launch `cover` or `padded`
+    /// selection).
+    pub(crate) fn dense_lookahead_graph_possible(
+        &self,
+        lanes: usize,
+        graph: &str,
+        known_single_launch: bool,
+    ) -> bool {
+        if !known_single_launch
+            && planned_decode_launches(
+                self.decode_wave,
+                &self.contracts.model,
+                lanes,
+                &self.decode_exclude,
+                &self.decode_costs,
+            ) > 1
+        {
+            return false;
+        }
+        let Some(contract) = self
+            .contracts
+            .model
+            .graphs
+            .iter()
+            .find(|contract| contract.name == graph)
+        else {
+            return false;
+        };
+        contract.pending_token.as_deref() == Some("request_pending_token")
+            && crate::contract_stage::consumes_pending_page(contract)
+            && !contract
+                .inputs
+                .iter()
+                .any(|input| input.source == 8 || input.source == 9)
     }
 
     /// Whether the dense path can launch the next step before committing this
@@ -68,26 +134,9 @@ impl Serving {
         // Deterministic run: a prefetched step overlaps staging with the
         // previous launch. That is timing, not arithmetic, but the diagnostic
         // mode removes every overlap so a divergence is the graph's.
-        if self.deterministic {
-            return false;
-        }
-        // Width-8/16 A/B probe: force the no-prefetch arm.
-        if std::env::var_os("EMBER_NO_DENSE_PREFETCH").is_some() {
-            return false;
-        }
-        let Some(reason) = self.dense_lookahead_refusal(live, graph) else {
-            return true;
-        };
-        if std::env::var("EMBER_TRACE_OVERLAP").is_ok() {
-            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                serve_out!(
-                    "[overlap] no prefetch: {reason} (graph {graph}, {} lanes)",
-                    live.len()
-                );
-            }
-        }
-        false
+        self.dense_lookahead_boot_possible()
+            && self.dense_lookahead_lanes_possible(live)
+            && self.dense_lookahead_graph_possible(live.len(), graph, false)
     }
 
     /// The session facts the dense-lookahead verdict reads: whether this boot
@@ -107,20 +156,21 @@ impl Serving {
         }
         (
             true,
-            crate::session::record_layout(&self.s.plan).map(|layout| layout.frames()),
-            crate::session::plan_buffer_address(&self.s.plan, "frame_index").is_some(),
+            self.s.staging.record_layout.map(|layout| layout.frames()),
+            self.s.staging.frame_index_va.is_some(),
         )
     }
 
     /// The first fact that rules out a prefetched dense step, or `None` when it
-    /// is allowed. Kept separate so `EMBER_TRACE_OVERLAP` can name the refusal
-    /// without changing the hot predicate.
+    /// is allowed. Kept separate so the hot predicate stays a bare verdict and
+    /// a test can name the refusing fact directly.
     ///
     /// One lane is a valid wave: the successor's row fits the other completion
     /// frame and its input token is the device pending page, so the predicate
     /// must not require a companion lane. Requiring one made a lone active
     /// sequence run `stage -> launch -> sync -> readback -> commit -> next
     /// plan` with no overlap at all.
+    #[cfg(test)]
     pub(crate) fn dense_lookahead_refusal(
         &self,
         live: &[&Live],
@@ -137,75 +187,83 @@ impl Serving {
         // page boundary once per `page_tokens` steps, and refusing every step
         // cost the whole successor overlap under the session cache's auto-paged
         // pool — continuous admission's steady state after the flip
-        // .
+        //
         if self.kv_pool.is_some() && pooled_lane_grows_page(live, self.page_tokens) {
             return Some("a pooled lane grows its page table at this boundary");
         }
-        // The session cache used to launch a checkpoint from the drain at the
-        // exact consumed count of the committed step, which a prefetched
-        // successor would overtake (`8043ab64`). OMPCACHE (`77c8a175`) removed
-        // every post-decode checkpoint: the only checkpoint left is the
-        // page-whole boundary strictly inside the prompt, taken by the prefill
-        // ladder before the first decode launch (`plan_ladder` ->
-        // `default_ladder_session`, `session_prompt_span`). No decode step
-        // stages a snapshot graph, so a prefetched successor cannot overtake
-        // one. The finalizer still fences any prefetch naming the lane before
-        // it extends the entry (`finish_lane` -> `fence_prefetch_naming`), and
-        // the extension's span is the prompt boundary the prefill row holds.
-        // Keeping the old refusal here disabled the one-step prefetch for every
-        // `--session-cache on` boot: the acceptance replay's 181 s of exposed
-        // step overhead. Do not restore it without a decode-path snapshot.
+        // Check facts in the exact precedence order of `dense_lookahead_verdict`,
+        // skipping `planned_decode_launches` and `model.graphs` scans whenever an
+        // earlier precondition already refuses.
+        if live.is_empty() {
+            return Some("no live lane");
+        }
+        if self.admission_join_active {
+            return Some("a continuous join is pending or prefilling");
+        }
         let (has_session, frames, frame_index) = self.lookahead_completion_facts();
-        let contract = self
+        if !has_session {
+            return Some("no CUDA session");
+        }
+        if self.logits_dump.is_some() {
+            return Some("the logits dump reads the stream");
+        }
+        // A lookahead launch is one graph. A lane count that the configured
+        // policy stages as several launches must keep that ladder:
+        // prefetching one wider graph would change the per-token launch
+        // count. This is the policy's launch count, not the
+        // exact-width ladder's: a `cover` boot stages one padded launch for
+        // 31 rows, and the prefetched successor stages the same graph.
+        if planned_decode_launches(
+            self.decode_wave,
+            &self.contracts.model,
+            live.len(),
+            &self.decode_exclude,
+            &self.decode_costs,
+        ) > 1
+        {
+            return Some("the decode policy stages more than one launch");
+        }
+        if live.iter().any(|lane| lane.logprobs.is_some()) {
+            return Some("a lane requests logprobs");
+        }
+        if live.iter().any(|lane| lane.grammar.is_some()) {
+            return Some("a lane has a grammar");
+        }
+        if wave_runs_spec(live) {
+            return Some("a lane has an MTP sidecar");
+        }
+        let Some(contract) = self
             .contracts
             .model
             .graphs
             .iter()
-            .find(|contract| contract.name == graph);
-        let facts = DenseLookaheadFacts {
-            lanes: live.len(),
-            // No boot-level `mtp` fact: the arm policy made it dead weight
-            // (see `dense_lookahead_verdict`); `mtp_lane` below is the gate.
-            has_session,
-            logits_dump: self.logits_dump.is_some(),
-            // A lookahead launch is one graph. A lane count that the configured
-            // policy stages as several launches must keep that ladder:
-            // prefetching one wider graph would change the per-token launch
-            // count. This is the policy's launch count, not the
-            // exact-width ladder's: a `cover` boot stages one padded launch for
-            // 31 rows, and the prefetched successor stages the same graph.
-            groups: planned_decode_launches(
-                self.decode_wave,
-                &self.contracts.model,
-                live.len(),
-                &self.decode_exclude,
-                &self.decode_costs,
-            ),
-            logprob_lane: live.iter().any(|lane| lane.logprobs.is_some()),
-            grammar_lane: live.iter().any(|lane| lane.grammar.is_some()),
-            // Only the step that runs the speculative arm refuses the
-            // successor: a sidecar lane inside a dense wave is staged by the
-            // dense step like any other lane, so the prefetch is still its
-            // successor: the 15-lane mixed round's
-            // prefetch share fell 482/517 → 294/516 and it cost 22.12 ms
-            // against 17.34 ms).
-            mtp_lane: wave_runs_spec(live),
-            graph_contract: contract.is_some(),
-            frames,
-            frame_index,
-            pending_state_view: contract.and_then(|contract| contract.pending_token.as_deref())
-                == Some("request_pending_token"),
-            consumes_pending_page: contract
-                .is_some_and(crate::contract_stage::consumes_pending_page),
-            hosts_pending_input: contract.is_some_and(|contract| {
-                contract
-                    .inputs
-                    .iter()
-                    .any(|input| input.source == 8 || input.source == 9)
-            }),
-            join_active: self.admission_join_active,
+            .find(|contract| contract.name == graph)
+        else {
+            return Some("the graph has no contract");
         };
-        dense_lookahead_verdict(&facts)
+        let Some(frames) = frames else {
+            return Some("no completion_records layout");
+        };
+        if frames < 2 {
+            return Some("the completion table has one frame");
+        }
+        if !frame_index {
+            return Some("no frame_index buffer");
+        }
+        if contract.pending_token.as_deref() != Some("request_pending_token") {
+            return Some("the decode graph has no pending-token state view");
+        }
+        if !crate::contract_stage::consumes_pending_page(contract) {
+            return Some("the decode graph does not consume the pending page");
+        }
+        if contract
+            .inputs
+            .iter()
+            .any(|input| input.source == 8 || input.source == 9)
+        {
+            return Some("the decode graph hosts the pending token as an input");
+        }
+        None
     }
 
     /// The two ownership tags a dense row must still see when it is committed:
@@ -225,31 +283,6 @@ impl Serving {
         (lane.prefix_tag, lease)
     }
 
-    /// Diagnostic seam for `EMBER_DUMP_STAGE`: record this launch's writes in
-    /// the cumulative host image and, on the selected multi-row launch, write
-    /// the full contract-input dump. Off by default; a failed write is logged
-    /// and never fails the request.
-    pub(crate) fn dump_stage_sample(
-        &self,
-        graph: &str,
-        sequence: i64,
-        lanes: &[crate::contract_stage::BatchLane],
-        writes: &[&ember_core::FrameWrite],
-    ) {
-        if !crate::stage_dump::enabled() {
-            return;
-        }
-        let Some(contract) = self.contracts.model.graphs.iter().find(|c| c.name == graph) else {
-            return;
-        };
-        crate::stage_dump::record(&self.s.plan, writes);
-        if let Err(e) =
-            crate::stage_dump::dump_launch(graph, sequence, lanes, contract, &self.s.plan, writes)
-        {
-            serve_err!("[  warn  ] stage dump: {e}");
-        }
-    }
-
     /// The per-row state for the owned step, or `None` when this group must
     /// keep the signed graph's kernels.
     ///
@@ -259,10 +292,10 @@ impl Serving {
     /// slot + consumed position); a negative or repeated slot is a staging
     /// invariant violation and refuses the step rather than launching a frame
     /// the stager could not have meant.
-    pub(crate) fn owned_decode_rows(
+    pub(crate) fn owned_decode_rows_refs(
         &mut self,
         graph: &str,
-        lanes: &[crate::contract_stage::BatchLane],
+        lanes: &[crate::contract_stage::BatchLaneRef<'_>],
     ) -> Result<Option<Vec<crate::decode_batch::Row>>> {
         if !self.decode_step.ember() {
             return Ok(None);
@@ -274,7 +307,7 @@ impl Serving {
                 lanes.len()
             ),
             Some(_) => {
-                let rows = crate::decode_batch::rows_for_lanes(lanes)
+                let rows = crate::decode_batch::rows_for_lane_refs(lanes)
                     .map_err(|refusal| anyhow::anyhow!("decode step rows: {}", refusal.reason()))?;
                 return Ok(Some(rows));
             }
@@ -283,6 +316,85 @@ impl Serving {
             serve_err!("[  warn  ] Decode step.  {graph} keeps the package's kernels: {refusal}");
         }
         Ok(None)
+    }
+
+    /// Copy `request_pending_token` into the rank's device scratch on the
+    /// serving stream, before the successor prefetch is staged. Returns whether
+    /// a snapshot was taken (the package declares the page).
+    fn begin_pending_snapshot(&mut self) -> Result<bool> {
+        #[cfg(test)]
+        if self.pending_snapshot_probe.is_some() {
+            return Ok(true);
+        }
+        let scratch = match &mut self.pending_page_scratch {
+            Some(scratch) => scratch,
+            empty @ None => {
+                let Some((source, bytes)) = crate::session::pending_page_span(&self.s) else {
+                    return Ok(false);
+                };
+                empty.insert(PendingPageScratch {
+                    source,
+                    buf: ember_cuda::DeviceBuffer::new(bytes)?,
+                    event: DenseEvent::new(self.s.cuda.clone())?,
+                })
+            }
+        };
+        self.s.cuda.copy_dtod_async(
+            self.stream,
+            scratch.buf.as_ptr(),
+            scratch.source,
+            scratch.buf.byte_len(),
+        )?;
+        self.s
+            .cuda
+            .event_record(scratch.event.handle(), self.stream)?;
+        Ok(true)
+    }
+
+    /// Read the scratch only after the event recorded behind the device copy.
+    /// The copy precedes the successor on the serving stream, so this wait does
+    /// not include the successor's graph.
+    pub(crate) fn read_pending_snapshot(&self) -> Result<Vec<i64>> {
+        #[cfg(test)]
+        if let Some((event, page)) = self.pending_snapshot_probe.as_ref() {
+            self.wait_event_watched(
+                "pending snapshot probe",
+                event,
+                super::stall::RoundShape::default(),
+            )?;
+            return Ok(page.clone());
+        }
+        let scratch = self
+            .pending_page_scratch
+            .as_ref()
+            .context("missing pending-page snapshot")?;
+        self.wait_event_watched(
+            "pending snapshot event",
+            &scratch.event,
+            super::stall::RoundShape::default(),
+        )?;
+        let mut words = vec![0i64; scratch.buf.byte_len() / 8];
+        // SAFETY: the span is slots * 8 bytes, all bit patterns are valid i64s,
+        // and the synchronous copy releases its exclusive slice before decoding.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                words.as_mut_ptr().cast::<u8>(),
+                std::mem::size_of_val(words.as_slice()),
+            )
+        };
+        self.s
+            .readback()
+            .read(
+                crate::session::readback::Site::DensePendingSnapshot,
+                bytes,
+                scratch.buf.as_ptr(),
+            )
+            .context("read the pending-page snapshot")?;
+        #[cfg(target_endian = "big")]
+        words
+            .iter_mut()
+            .for_each(|word| *word = i64::from_le(*word));
+        Ok(words)
     }
 
     /// Stage one decode launch for `live` (whose rows are its physical slots)
@@ -307,6 +419,7 @@ impl Serving {
         completion_event: bool,
     ) -> Result<(DenseInflight, bool)> {
         debug_assert!(!live.is_empty(), "a dense launch needs at least one lane");
+        let round_started = std::time::Instant::now();
         // Capture the ownership tag of every row's pages now, on the host,
         // before the launch can read them. A hit has two owners: the pinned
         // cache entry for its restored prefix half and the lane's own suffix
@@ -316,6 +429,7 @@ impl Serving {
         // coherent-looking token read from another request's KV.
         let (prefix_tags, lease_tags): (Vec<u64>, Vec<u64>) =
             live.iter().map(|lane| self.dense_row_tags(lane)).unzip();
+        let builds_before = self.graph_builds;
         // `EMBER_PROFILE_STEPS`: one clock per phase, taken only when a timeline
         // was requested. The default path reads no clock here (profile.rs).
         let timed = self.step_log.is_some();
@@ -329,10 +443,39 @@ impl Serving {
         let since =
             |t: Option<std::time::Instant>| t.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let t_plan = clock();
-        let lanes: Vec<crate::contract_stage::BatchLane> = live
-            .iter()
-            .map(|lane| lane.dense_input_row(lane.steps, extra_steps))
-            .collect();
+        const INLINE_LANES: usize = 32;
+        let mut stack_tokens = [[0u32; 1]; INLINE_LANES];
+        let heap_tokens: Vec<[u32; 1]>;
+        let pending_tokens: &[[u32; 1]] = if live.len() <= INLINE_LANES {
+            for (dst, lane) in stack_tokens.iter_mut().zip(live) {
+                *dst = [lane.pending.max(0) as u32];
+            }
+            &stack_tokens[..live.len()]
+        } else {
+            heap_tokens = live
+                .iter()
+                .map(|lane| [lane.pending.max(0) as u32])
+                .collect();
+            &heap_tokens
+        };
+        let mut stack_lanes =
+            [live[0].dense_input_row_ref(live[0].steps, extra_steps, &pending_tokens[0]);
+                INLINE_LANES];
+        let heap_lanes: Vec<crate::contract_stage::BatchLaneRef<'_>>;
+        let lanes: &[crate::contract_stage::BatchLaneRef<'_>] = if live.len() <= INLINE_LANES {
+            for ((dst, lane), token) in stack_lanes.iter_mut().zip(live).zip(pending_tokens).skip(1)
+            {
+                *dst = lane.dense_input_row_ref(lane.steps, extra_steps, token);
+            }
+            &stack_lanes[..live.len()]
+        } else {
+            heap_lanes = live
+                .iter()
+                .zip(pending_tokens)
+                .map(|(lane, token)| lane.dense_input_row_ref(lane.steps, extra_steps, token))
+                .collect();
+            &heap_lanes
+        };
         // A per-lane `decode1` has one compact submission row, so the staged
         // `request_state_rows[0]` value is the only thing that can select the
         // lane's live state: the producer's rows are one-based
@@ -355,7 +498,7 @@ impl Serving {
         // input stages nothing here (each lane's init admission carries its own
         // settings), and one that does bind them was refused at admission - and
         // again by `decode_batch` - unless every lane agreed.
-        let sampling = live[0].sampling.clone();
+        let sampling = &live[0].sampling;
         let budget = live[0].budget;
         // A per-lane `decode1` launch is one compact submission row, but the
         // signed graph selects every per-request block through `row_slot_ids`
@@ -370,52 +513,82 @@ impl Serving {
         // an exact-width launch keeps the batched arm's live-only staging. The
         // dead rows are masked by `row_slot_ids = -1`, `sample_enabled = 0` and
         // the scalar `live_rows = live.len()`; see `contract_stage::decode_batch`.
-        let graph_width = crate::decode_batch::graph_width(graph).map_or(0, |width| width as usize);
-        let padded_rows =
-            self.decode_wave.padded() || (self.decode_wave.cover() && graph_width > live.len());
-        let (mut fr, report) = crate::contract_stage::decode_batch(
-            &self.contracts,
-            &self.s.plan,
-            graph,
-            &lanes,
-            &sampling,
-            budget,
-            &self.eos,
-            sequence,
-            staging,
-            padded_rows,
-        )?;
-        let plan_us = since(t_plan);
-        let t_stage = clock();
         // A grammar lane's mask is RequestRow-indexed, like its token and
         // pages: stage it at the lane's physical slot, not its position in
         // this launch, so a sub-wave (8,9) or a hole (0,2) cannot overwrite
-        // or leave stale the first group's rows. An unconstrained lane gets
-        // the all-ones disabled row.
+        // or leave stale the first group's rows. Pass `skip_grammar_slots` to
+        // `plan_graph` so unconstrained `sampling_grammar_mask` rows (up to
+        // 517-993 KiB/step) are never allocated and discarded in `fr.writes`.
         let words = self.grammar.as_ref().map_or(0, |boot| boot.mask_words);
-        if words > 0 {
-            stage_batch_grammar_refs(&mut fr, live, words);
+        let skip_grammar_slots = if words > 0 && can_skip_plan_grammar_masks(&self.contracts, graph)
+        {
+            u64::MAX
+        } else {
+            0
+        };
+        let graph_width = crate::decode_batch::graph_width(graph).map_or(0, |width| width as usize);
+        let padded_rows =
+            self.decode_wave.padded() || (self.decode_wave.cover() && graph_width > live.len());
+        let (mut fr, report) = {
+            let compiled =
+                self.dense_resident
+                    .compiled_graph(graph, &self.contracts, &self.s.plan)?;
+            crate::contract_stage::decode_batch_compiled_refs_skip_grammar(
+                compiled,
+                &self.contracts,
+                &self.s.plan,
+                graph,
+                lanes,
+                sampling,
+                budget,
+                &self.eos,
+                sequence,
+                staging,
+                padded_rows,
+                skip_grammar_slots,
+            )?
+        };
+        let plan_us = since(t_plan);
+        let t_stage = clock();
+        if self.logprob_geometry.is_some() {
+            fn make_requested<'a>(row: usize, l: &'a Live) -> RequestedLane<'a> {
+                RequestedLane {
+                    lane: row,
+                    slot: l.slot as usize,
+                    generation: l.resume.generation,
+                    sequence: None,
+                    request: l.logprobs.as_ref(),
+                    max_tokens: l
+                        .logprobs
+                        .as_ref()
+                        .map(|_| (l.budget as usize).saturating_sub(l.out.len())),
+                }
+            }
+            let mut stack_requested = [make_requested(0, live[0]); INLINE_LANES];
+            let heap_requested: Vec<RequestedLane<'_>>;
+            let requested: &[RequestedLane<'_>] = if live.len() <= INLINE_LANES {
+                for (dst, (row, l)) in stack_requested
+                    .iter_mut()
+                    .zip(live.iter().enumerate())
+                    .skip(1)
+                {
+                    *dst = make_requested(row, l);
+                }
+                &stack_requested[..live.len()]
+            } else {
+                heap_requested = live
+                    .iter()
+                    .enumerate()
+                    .map(|(row, l)| make_requested(row, l))
+                    .collect();
+                &heap_requested
+            };
+            crate::logprobs_live::stage_requests(
+                &mut self.s,
+                self.logprob_geometry.as_ref(),
+                requested,
+            )?;
         }
-        let requested: Vec<RequestedLane<'_>> = live
-            .iter()
-            .enumerate()
-            .map(|(row, l)| RequestedLane {
-                lane: row,
-                slot: l.slot as usize,
-                generation: l.resume.generation,
-                sequence: None,
-                request: l.logprobs.as_ref(),
-                max_tokens: l
-                    .logprobs
-                    .as_ref()
-                    .map(|_| (l.budget as usize).saturating_sub(l.out.len())),
-            })
-            .collect();
-        crate::logprobs_live::stage_requests(
-            &mut self.s,
-            self.logprob_geometry.as_ref(),
-            &requested,
-        )?;
         let stage_us = since(t_stage);
         let t_build = clock();
         // The phase-5 owned step takes the same per-row slots and absolute
@@ -423,7 +596,7 @@ impl Serving {
         // physical slot per row) and `page_tables` is addressed by that slot.
         // A graph whose declared width differs from this group keeps the
         // package's kernels; the seam never widens a graph.
-        let owned_rows = self.owned_decode_rows(graph, &lanes)?;
+        let owned_rows = self.owned_decode_rows_refs(graph, lanes)?;
         // M22: the split plan is built for the wave's last attention position.
         // A live lane's consumed = prompt + accepted tokens, and it may still
         // accept `budget` more, so prompt + budget bounds every position this
@@ -437,43 +610,241 @@ impl Serving {
             .then(|| self.dense_wave_request(live));
         let exec = self.ensure_built(graph, false, decode, owned_rows.as_deref())?;
         let build_us = since(t_build);
-        // An asynchronous pass is enqueued on the serving stream behind the
-        // launch already in flight: the copies execute after that graph, so
-        // they cannot overwrite the staging buffers it is still reading. A
-        // synchronous pass runs only when the stream is already idle.
-        let mut staged = None;
-        if asynchronous {
+        self.dense_resident
+            .prepare_for_step(self.wave_resident.non_dense_epoch(), self.submission);
+        self.wave_resident.invalidate_for_dense();
+        let skip_staging = self.dense_resident.skip_staging();
+        let grammar_byte_len = words * 4;
+        let mut grammar_stack: [(u64, Option<&[u32]>); INLINE_LANES] = [(0, None); INLINE_LANES];
+        let mut grammar_heap: Vec<(u64, Option<&[u32]>)> = Vec::new();
+        let mut grammar_count = 0usize;
+        if words > 0 {
+            for lane in live {
+                let offset = (lane.slot as usize * grammar_byte_len) as u64;
+                if skip_staging {
+                    let probe = ember_core::FrameWrite {
+                        launch: 0,
+                        buffer: "sampling_grammar_mask".to_string(),
+                        offset,
+                        alloc: None,
+                        data: None,
+                        len: grammar_byte_len,
+                        addr: 0,
+                        synchronous: false,
+                        stream: None,
+                    };
+                    if crate::skip_staging(&probe, &self.s.dir) {
+                        continue;
+                    }
+                }
+                let va = self.s.staging.scheduler_staging_va(
+                    "sampling_grammar_mask",
+                    offset,
+                    grammar_byte_len,
+                )?;
+                let row = (va, lane.grammar.as_ref().map(|g| g.launch_mask()));
+                if live.len() <= INLINE_LANES {
+                    grammar_stack[grammar_count] = row;
+                    grammar_count += 1;
+                } else {
+                    grammar_heap.push(row);
+                }
+            }
+        }
+        let grammar_rows: &[(u64, Option<&[u32]>)] = if live.len() <= INLINE_LANES {
+            &grammar_stack[..grammar_count]
+        } else {
+            &grammar_heap
+        };
+
+        self.dense_resident.raw_scratch.clear();
+        for (idx, w) in fr.writes.iter().enumerate() {
+            if w.launch != 0 {
+                continue;
+            }
+            if words > 0 && w.buffer == "sampling_grammar_mask" {
+                continue;
+            }
+            if skip_staging && crate::skip_staging(w, &self.s.dir) {
+                continue;
+            }
+            let va = self.s.staging.staging_va(w)?;
+            let len = w.data.as_ref().map_or(w.len, Vec::len);
+            if len == 0 {
+                continue;
+            }
+            self.dense_resident.raw_scratch.push(DenseRawMeta {
+                va,
+                len,
+                eligible: is_dense_resident_eligible(&w.buffer),
+                label: "dense_frame",
+                source: DenseWriteSource::FrameWrite(idx),
+            });
+        }
+        if grammar_byte_len > 0 {
+            for (idx, &(va, _)) in grammar_rows.iter().enumerate() {
+                self.dense_resident.raw_scratch.push(DenseRawMeta {
+                    va,
+                    len: grammar_byte_len,
+                    eligible: true,
+                    label: "sampling_grammar_mask",
+                    source: DenseWriteSource::GrammarRow(idx),
+                });
+            }
+        }
+        let leased_arena = if !self.dense_resident.raw_scratch.is_empty() {
+            self.dense_upload_arenas.pop().or_else(|| {
+                if self.dense_upload_arena_failed {
+                    return None;
+                }
+                match crate::session::RoundUploadArena::new(256 << 10) {
+                    Ok(arena) => Some(arena),
+                    Err(_) => {
+                        self.dense_upload_arena_failed = true;
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        let mut staged: Option<DenseStaged> = None;
+        let mut commit_dense_resident = false;
+        if let Some(mut arena) = leased_arena {
+            let allow_elide = !skip_staging && !super::state_write_enabled();
+            let write_count = match pack_dense_step_from_raw(
+                &mut self.dense_resident,
+                |idx| &fr.writes[idx],
+                grammar_rows,
+                allow_elide,
+                &mut arena,
+            ) {
+                Ok(n) => n,
+                Err(error) => {
+                    self.dense_resident.invalidate();
+                    self.return_dense_upload_arena(arena);
+                    return Err(error);
+                }
+            };
+            if write_count == 0 {
+                self.return_dense_upload_arena(arena);
+                commit_dense_resident = allow_elide;
+            } else {
+                let mut copy_err = None;
+                for &(va, offset, len, label) in &self.dense_resident.coalesced_copies {
+                    if let Err(error) = self
+                        .s
+                        .cuda
+                        .copy_htod_async(self.stream, va, arena.get(offset, len))
+                        .with_context(|| format!("batch staging {label} at {va:#x}"))
+                    {
+                        copy_err = Some(error);
+                        break;
+                    }
+                }
+                if let Some(error) = copy_err {
+                    self.drain_and_retire_dense_staged(Some(DenseStaged::arena(
+                        arena,
+                        write_count,
+                    )));
+                    return Err(error);
+                }
+                staged = Some(DenseStaged::arena(arena, write_count));
+                commit_dense_resident = allow_elide;
+            }
+        } else if asynchronous {
+            self.dense_resident.invalidate();
+            if words > 0 {
+                stage_batch_grammar_refs(&mut fr, live, words);
+            }
             for write in &mut fr.writes {
-                if write.data.is_none() {
+                if write.data.is_none() && write.len > ZERO_STAGING_PAGE.len() {
                     write.data = Some(vec![0u8; write.len]);
                 }
             }
-            for w in unskipped(fr.block(0), &self.s.dir) {
-                let va = staging_va(w, &self.s.plan, &self.s.dir)?;
-                let data = w
-                    .data
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("staging write {} lost its data", w.buffer))?;
+            // Resolve every VA before issuing the first async copy so a
+            // resolution error never drops `fr` with an earlier copy in flight.
+            let copy_err = {
+                let block = unskipped(fr.block(0), &self.s.dir);
+                let mut resolved: Vec<(u64, &ember_core::frame::FrameWrite)> =
+                    Vec::with_capacity(block.len());
+                for w in block {
+                    resolved.push((self.s.staging.staging_va(w)?, w));
+                }
+                let mut failed = None;
+                for (va, w) in resolved {
+                    let data: &[u8] = match w.data.as_deref() {
+                        Some(bytes) => bytes,
+                        None => &ZERO_STAGING_PAGE[..w.len],
+                    };
+                    if let Err(error) = self
+                        .s
+                        .cuda
+                        .copy_htod_async(self.stream, va, data)
+                        .with_context(|| format!("batch staging {} at {va:#x}", w.buffer))
+                    {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+                failed
+            };
+            let frame_staged = DenseStaged::frame(fr);
+            if let Some(error) = copy_err {
+                self.drain_and_retire_dense_staged(Some(frame_staged));
+                return Err(error);
+            }
+            staged = Some(frame_staged);
+        } else {
+            self.dense_resident.invalidate();
+            for meta in &self.dense_resident.raw_scratch {
+                let DenseWriteSource::FrameWrite(idx) = meta.source else {
+                    continue;
+                };
+                let w = &fr.writes[idx];
+                let va = meta.va;
+                let len = meta.len;
+                let data: &[u8] = match w.data.as_deref() {
+                    Some(bytes) => bytes,
+                    None if len <= ZERO_STAGING_PAGE.len() => &ZERO_STAGING_PAGE[..len],
+                    None => {
+                        if self.dense_zero_buf.len() < len {
+                            self.dense_zero_buf.resize(len, 0);
+                        }
+                        &self.dense_zero_buf[..len]
+                    }
+                };
                 self.s
                     .cuda
-                    .copy_htod_async(self.stream, va, data)
+                    .copy_htod(va, data)
                     .with_context(|| format!("batch staging {} at {va:#x}", w.buffer))?;
             }
-            staged = Some(fr);
-        } else {
-            let writes = unskipped(fr.block(0), &self.s.dir);
-            self.dump_stage_sample(graph, sequence, &lanes, &writes);
-            for w in writes {
-                let va = staging_va(w, &self.s.plan, &self.s.dir)?;
-                let data = w.data.clone().unwrap_or_else(|| vec![0u8; w.len]);
-                self.s
-                    .cuda
-                    .copy_htod(va, &data)
-                    .with_context(|| format!("batch staging {} at {va:#x}", w.buffer))?;
+            if !grammar_rows.is_empty() {
+                if self.dense_disabled_grammar_mask.len() < grammar_byte_len {
+                    self.dense_disabled_grammar_mask
+                        .resize(grammar_byte_len, 0xFF);
+                }
+                let mut mask_scratch: Vec<u8> = Vec::new();
+                for &(va, mask) in grammar_rows {
+                    let data: &[u8] = match mask {
+                        Some(m) => {
+                            mask_scratch.clear();
+                            mask_scratch.reserve(grammar_byte_len);
+                            for &word in m {
+                                mask_scratch.extend_from_slice(&word.to_le_bytes());
+                            }
+                            &mask_scratch
+                        }
+                        None => &self.dense_disabled_grammar_mask[..grammar_byte_len],
+                    };
+                    self.s.cuda.copy_htod(va, data).with_context(|| {
+                        format!("batch staging sampling_grammar_mask at {va:#x}")
+                    })?;
+                }
             }
         }
         self.submission = sequence;
-        if std::env::var("EMBER_TRACE_BATCH").is_ok() {
+        if self.trace_batch {
             serve_out!(
                 "[ batch ] step {trace_step} graph {graph} id {} lanes {} slots {:?} state {:?} \
                  consumed {:?} pending {:?} frame {:?}{}",
@@ -494,7 +865,13 @@ impl Serving {
         }
         let t_launch = clock();
         let engram_tokens = if self.engram_full() && self.engram_consumes(graph) {
-            self.engram_rows_for(graph)?
+            match self.engram_rows_for(graph) {
+                Ok(tokens) => tokens,
+                Err(error) => {
+                    self.drain_and_retire_dense_staged(staged);
+                    return Err(error);
+                }
+            }
         } else {
             0
         };
@@ -503,28 +880,23 @@ impl Serving {
         } else {
             live.len().min(engram_tokens)
         };
-        // The sampled step timeline arms two events around this launch only
-        // when the switch is on. Creation/recording failures never fail the
-        // step: an observation that cannot be taken is skipped, not served.
+        // The always-on device/wall account arms two events around every dense
+        // launch; the sampled step timeline reuses the same pair when it is on.
+        // Creation/recording failures never fail the step: an observation that
+        // cannot be taken is skipped, not served.
         let mut timeline = None;
-        if self.step_timeline.is_some() {
-            self.timeline_launch.set(None);
-            match (
-                DenseEvent::new(self.s.cuda.clone()),
-                DenseEvent::new(self.s.cuda.clone()),
-            ) {
-                (Ok(begin), Ok(end)) => {
-                    self.timeline_launch
-                        .set(Some((begin.handle(), end.handle())));
-                    self.timeline_events_ok.set(true);
-                    self.timeline_gate_ns.set(0);
-                    timeline = Some((begin, end));
-                }
-                (begin, end) => {
-                    drop((begin, end));
-                    if let Some(switch) = self.step_timeline.as_mut() {
-                        switch.note_event_error();
-                    }
+        self.timeline_launch.set(None);
+        match self.acquire_event_pair() {
+            Some((begin, end)) => {
+                self.timeline_launch
+                    .set(Some((begin.handle(), end.handle())));
+                self.timeline_events_ok.set(true);
+                self.timeline_gate_ns.set(0);
+                timeline = Some((begin, end));
+            }
+            None => {
+                if let Some(switch) = self.step_timeline.as_mut() {
+                    switch.note_event_error();
                 }
             }
         }
@@ -544,6 +916,7 @@ impl Serving {
                             .gap_flag()
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                     }
+                    self.drain_and_retire_dense_staged(staged);
                     return Err(error);
                 }
             };
@@ -552,24 +925,31 @@ impl Serving {
             end: Some(end),
             gate_ns: self.timeline_gate_ns.get(),
             events_ok: self.timeline_events_ok.get(),
-            gap: self
-                .step_timeline
-                .as_ref()
-                .map(|switch| switch.gap_flag())
-                .expect("a timeline step is armed only with the switch on"),
+            gap: self.step_timeline.as_ref().map(|switch| switch.gap_flag()),
         });
         let launch_us = since(t_launch);
         // The event is the boundary the readback drains on. Recording it after
         // the launch is what lets the next prefetch sit behind this step on the
-        // same stream without the drain waiting for it too.
+        // same stream without the drain waiting for it too. Reuse pooled CUDA
+        // events from `event_pool` instead of creating/destroying one per step.
         let event = if completion_event {
             // A failure after the launch is armed must not leave its ticket:
             // `engram` is a local here, so `?` drops it and its guard aborts
-            // the delivery.
-            let event = DenseEvent::new(self.s.cuda.clone())?;
-            // A failed record returns here; `event` drops and destroys the
-            // handle that was just created.
-            event.record(self.stream)?;
+            // the delivery. Also fence any queued async staging before return.
+            let event = match self.event_pool.pop() {
+                Some(ev) => ev,
+                None => match DenseEvent::new(self.s.cuda.clone()) {
+                    Ok(ev) => ev,
+                    Err(error) => {
+                        self.drain_and_retire_dense_staged(staged);
+                        return Err(error);
+                    }
+                },
+            };
+            if let Err(error) = event.record(self.stream) {
+                self.drain_and_retire_dense_staged(staged);
+                return Err(error);
+            }
             Some(event)
         } else {
             None
@@ -606,6 +986,26 @@ impl Serving {
             }
             self.note_round_launch(sequence, graph, rows, pad);
         }
+        let _ = crate::serve::mtp::executor_ledger::launch_dense(
+            graph,
+            sequence,
+            u64::try_from(trace_step).ok(),
+            crate::serve::mtp::executor_ledger::next_round(),
+            live,
+            self.graph_builds > builds_before,
+            build_us,
+            plan_us,
+            stage_us,
+            launch_us,
+            asynchronous,
+        );
+        if commit_dense_resident {
+            self.dense_resident.commit_pending(
+                self.wave_resident.non_dense_epoch(),
+                sequence,
+                staged.as_ref().and_then(DenseStaged::arena_ref),
+            );
+        }
         let inflight = DenseInflight {
             sequence,
             frame: report.frame,
@@ -622,6 +1022,7 @@ impl Serving {
             build_us,
             launch_us,
         };
+        self.note_dense_launch_started(sequence, round_started);
         Ok((inflight, report.pending_input))
     }
 
@@ -690,14 +1091,6 @@ impl Serving {
             pending_input,
             "prefetch launch for {graph} staged without the pending page"
         );
-        if std::env::var("EMBER_TRACE_OVERLAP").is_ok() {
-            serve_out!(
-                "[overlap] prefetch seq {} frame {} lanes {}",
-                inflight.sequence,
-                inflight.frame,
-                inflight.slots.len()
-            );
-        }
         self.dense_inflight = Some(inflight);
         Ok(())
     }
@@ -749,14 +1142,6 @@ impl Serving {
             pending_input,
             "prefetch launch for {graph} staged without the pending page"
         );
-        if std::env::var("EMBER_TRACE_OVERLAP").is_ok() {
-            serve_out!(
-                "[overlap] prefetch seq {} frame {} lanes {}",
-                inflight.sequence,
-                inflight.frame,
-                inflight.slots.len()
-            );
-        }
         self.dense_inflight = Some(inflight);
         Ok(())
     }
@@ -777,10 +1162,11 @@ impl Serving {
             anyhow::bail!("an inflight dense step has no completion event");
         };
         let copy = || {
-            crate::session::read_completion_table_async(
+            crate::session::read_completion_table_async_frame(
                 &self.s,
                 self.readback_stream,
                 event.handle(),
+                Some(inflight.frame),
             )
         };
         let stale = |(layout, raw): &(ember_core::completion::RecordLayout, Vec<u8>)| {
@@ -882,7 +1268,7 @@ impl Serving {
         };
         let (checks, row_to_live) = collect_page_tag_checks(self.page_tokens, inflight, live)?;
         let mut reported = std::collections::BTreeSet::new();
-        for mismatch in pool.verify_all(&checks) {
+        for mismatch in pool.verify_all(checks) {
             if !reported.insert(mismatch.row) {
                 continue;
             }
@@ -899,13 +1285,19 @@ impl Serving {
         Ok(())
     }
 
-    /// Wait for the serving stream. A test-only boot has no CUDA context and
-    /// therefore no launch to wait for.
-    pub(crate) fn sync_serving_stream(&self) -> Result<()> {
-        if self.s.session.is_none() {
-            return Ok(());
-        }
-        self.s.cuda.stream_sync(self.stream)
+    /// Wait for the serving stream on the decode path.
+    ///
+    /// The driver's own sync, unchanged on the round, under the watchdog
+    /// ([`super::stall::DECODE_STREAM_BOUND`]): the event-query poll would put
+    /// its 50 µs -> 1 ms sleep quantum inside every round. A wait with no
+    /// driver to park in (a CPU replay) returns at once. Every decode caller
+    /// names its round, so the stall dump names the site and lanes.
+    pub(crate) fn sync_serving_stream_at(
+        &self,
+        site: &'static str,
+        shape: super::stall::RoundShape,
+    ) -> Result<()> {
+        self.sync_stream_watched(site, shape)
     }
 
     /// Clear the Engram delivery's ledger, choosing the stop form when the rank
@@ -929,11 +1321,6 @@ impl Serving {
     /// Abandon a launch that could not be proven complete — a stop released the
     /// wait, or the launch's event query failed.
     ///
-    /// the rule has two halves and this is both: a rank may not block in a
-    /// device wait the stop cannot wake, and nothing a pending copy or launch
-    /// can still touch may be freed. The caller polled `cuEventQuery` and the
-    /// stop flag together, so the launch is *not* known to have finished:
-    ///
     /// * its `DenseInflight.staged` frame is the host source of H2D copies that
     ///   may still be queued on the serving stream
     ///   (`copy_htod_async(self.stream, va, data)`), so the record is retained
@@ -948,12 +1335,63 @@ impl Serving {
     /// use-after-free; a failed query leaves the context dead, where the same
     /// disposition costs nothing. Returns `true`, the same answer
     /// `fence_all_inflight` gives for "this fence owned the launch".
+    /// Return a proven-quiesced dense staging arena to the 2-slot pool.
+    pub(super) fn return_dense_upload_arena(&mut self, arena: crate::session::RoundUploadArena) {
+        if self.dense_upload_arenas.len() < 2 {
+            self.dense_upload_arenas.push(arena);
+        }
+    }
+
+    /// Fence `self.stream` after a mid-launch error with a stop-aware bounded
+    /// wait so an enqueued staging source (pinned arena or pageable fallback
+    /// frame) is either safely released/returned to the pool on proven sync or
+    /// leaked via [`DenseStaged`]'s [`UnprovenGuard`] without parking a
+    /// stop in an unbounded `cuStreamSynchronize`.
+    pub(super) fn drain_and_retire_dense_staged(&mut self, staged: Option<DenseStaged>) {
+        self.dense_resident.invalidate();
+        let Some(staged) = staged else {
+            return;
+        };
+        if shutdown::requested() {
+            drop(staged);
+            return;
+        }
+        let synced = self
+            .sync_stream_watched(
+                "dense staging error drain",
+                super::stall::RoundShape::default(),
+            )
+            .is_ok();
+        if synced {
+            if let Some(arena) = staged.release_proven() {
+                self.return_dense_upload_arena(arena);
+            }
+        }
+    }
+
+    /// Release a proven-completed launch's staging backing (returning a pinned
+    /// arena to the 2-slot pool or dropping a pageable fallback frame).
+    pub(super) fn retire_dense_staged(&mut self, inflight: &mut DenseInflight) {
+        if let Some(arena) = inflight.staged.take().and_then(DenseStaged::release_proven) {
+            self.return_dense_upload_arena(arena);
+        }
+    }
+
+    /// Return a proven-completed launch's CUDA completion event to `event_pool`
+    /// once no readback stream still waits on it.
+    pub(super) fn retire_dense_event(&mut self, inflight: &mut DenseInflight) {
+        if let Some(ev) = inflight.event.take() {
+            self.retire_event(ev);
+        }
+    }
+
     pub(crate) fn abandon_unproven_launch(&mut self, next: DenseInflight, why: &str) -> bool {
+        self.dense_resident.invalidate();
         // The launch can never be drained now; drop its round-trace metadata
         // with it instead of letting the map grow across a long wave.
         self.dense_launch_graphs.remove(&next.sequence);
         let rows = next.slots.len();
-        let writes = next.staged.as_ref().map_or(0, |frame| frame.writes.len());
+        let writes = next.staged.as_ref().map_or(0, DenseStaged::writes);
         if let Some(delivery) = self.engram_delivery.as_mut() {
             delivery.abort_at_stop();
         }
@@ -985,14 +1423,6 @@ impl Serving {
     /// still read or write. Waiting on the prefetch event is the ownership
     /// boundary; the overlap is lost only for the step on which a lane
     /// finishes.
-    ///
-    /// The wait polls (`DenseEvent::wait_until_stop`), so a SIGINT that arrives
-    /// after this call still ends it: a single entry check left the thread in
-    /// `cuEventSynchronize`, which is the hang.
-    /// A launch that does not stage this lane is never abandoned from here: a
-    /// stop gives up the whole launch as a unit at the wave seam, and dropping
-    /// one successor while decoding continues would advance the device state
-    /// behind the host's back.
     pub(crate) fn fence_prefetch_naming(&mut self, lane: &Live) -> bool {
         self.fence_dense_prefetch_naming(lane)
     }
@@ -1002,9 +1432,6 @@ impl Serving {
         let Some(next) = self.dense_inflight.as_ref() else {
             return false;
         };
-        // The row test comes first: a successor that does not stage this lane
-        // names none of its pages, so it must not be abandoned from here (a
-        // stop gives up the whole launch at the wave seam,.
         if next.row_for(lane).is_none() {
             return false;
         }
@@ -1014,24 +1441,40 @@ impl Serving {
         // them. The finished lane is no longer in `live`, so its row is simply
         // not read. Clearing here would lose the survivors' prefetched step and
         // advance the device state behind the host's back.
+        let record = self
+            .dense_inflight
+            .as_ref()
+            .map(|next| (next.frame, lane.slot));
         let (waited, clear) = match self
             .dense_inflight
             .as_ref()
             .and_then(|next| next.event.as_ref())
         {
-            Some(event) => (event.wait_until_stop(), false),
-            // A synchronous launch records no event, so the only proof left is
-            // a stream sync — which a stop cannot wake. Poll the flag instead
-            // and take the same unproven disposition as H2: the graph may still
-            // be writing this lane's pages, so the record is retained and the
-            // pool frozen rather than cleared and released.
+            Some(event) => (
+                event
+                    .wait_until_stop(super::stall::DECODE_STREAM_BOUND)
+                    .and_then(|end| {
+                        self.fence_wait_end("dense prefetch naming fence", end, record)
+                    }),
+                false,
+            ),
             None if shutdown::requested() => (Ok(false), true),
-            None => (self.sync_serving_stream().map(|()| true), true),
+            None => (
+                self.sync_stream_watched(
+                    "dense prefetch naming fence (no event)",
+                    super::stall::RoundShape::default(),
+                )
+                .map(|()| true),
+                true,
+            ),
         };
         match waited {
             Ok(true) => {
                 if clear {
-                    self.dense_inflight = None;
+                    if let Some(mut finished) = self.dense_inflight.take() {
+                        self.retire_dense_staged(&mut finished);
+                        self.retire_dense_event(&mut finished);
+                    }
                     self.dense_launch_graphs.remove(&sequence);
                 }
                 true
@@ -1056,7 +1499,7 @@ impl Serving {
                 );
                 self.context_dead = true;
                 // A failed query is no more proof of completion than a stop is
-                // keep the record and withhold every page, exactly as
+                //: keep the record and withhold every page, exactly as
                 // the stop branch does, instead of returning this lane's lease
                 // to a launch that may still write it.
                 let next = self
@@ -1092,9 +1535,16 @@ impl Serving {
         self.dense_launch_graphs.remove(&next.sequence);
         // A fence is not a request boundary: a stop must be able to abandon a
         // prefetched successor whose event cannot complete (a device-side wait
-        // the stop cannot interrupt). Poll so the rank reaches its drain.
+        // the stop cannot interrupt). Poll so the rank reaches its drain, with
+        // the decode deadline: a device wait the stop cannot wake must still
+        // end in a fault stop and a dump.
+        let record = next.slots.first().copied().map(|slot| (next.frame, slot));
+        let shape = super::stall::RoundShape::dense(&next);
         let completed = match next.event.as_ref() {
-            Some(event) => match event.wait_until_stop() {
+            Some(event) => match event
+                .wait_until_stop(super::stall::DECODE_STREAM_BOUND)
+                .and_then(|end| self.fence_wait_end("dense prefetch fence", end, record))
+            {
                 Ok(completed) => completed,
                 Err(error) => {
                     serve_err!("[  warn  ] could not drain a prefetched decode launch: {error:#}");
@@ -1103,7 +1553,7 @@ impl Serving {
                 }
             },
             None if crate::serve::shutdown::requested() => false,
-            None => match self.sync_serving_stream() {
+            None => match self.sync_stream_watched("dense prefetch fence (no event)", shape) {
                 Ok(()) => true,
                 Err(error) => {
                     serve_err!("[  warn  ] could not drain a prefetched decode launch: {error:#}");
@@ -1118,6 +1568,9 @@ impl Serving {
             self.abandon_unproven_launch(next, "the fence could not prove the launch complete");
             return true;
         }
+        let mut next = next;
+        self.retire_dense_staged(&mut next);
+        self.retire_dense_event(&mut next);
         // The fenced launch's delivery ticket must be consumed with it. Without
         // this, the next request's `finish` pops the abandoned launch's ticket:
         // it reports the wrong launch and can miss the new launch's gather
@@ -1129,14 +1582,29 @@ impl Serving {
         true
     }
 
+    /// Whether any completion row needs the pending page: a gated lane's
+    /// status-2 row published no token, so its terminal id exists only there.
+    /// A drain that does not need it skips the scratch read.
+    pub(crate) fn dense_rows_need_terminal(
+        rows: &[Option<(Vec<u32>, i64)>],
+        live: &[Live],
+    ) -> bool {
+        rows.iter().enumerate().any(|(row, published)| {
+            live.get(row)
+                .is_some_and(|lane| lane.eos != EosPolicy::default())
+                && matches!(published, Some((tokens, 2)) if tokens.is_empty())
+        })
+    }
+
     /// Map inflight completion rows to the per-lane sample and terminal flags.
     ///
     /// A status-2 row's token vector is empty when the device reported its stop
     /// without publishing it; the terminal id lives in `request_pending_token`.
-    /// The drain snapshots that page before the prefetch launch, so this is the
-    /// only place a non-default EOS policy can recover the id it must feed back.
-    /// A default policy keeps the old `-1` fallback: it never suppresses a
-    /// terminal, so the value is not needed and its counters stay unchanged.
+    /// The drain copies that page into its device scratch before the successor
+    /// prefetch can overwrite it, so this is the only place a non-default EOS
+    /// policy can recover the id it must feed back. A default policy keeps the
+    /// old `-1` fallback: it never suppresses a terminal, so the value is not
+    /// needed and its counters stay unchanged.
     pub(crate) fn dense_sampled_rows(
         rows: &[Option<(Vec<u32>, i64)>],
         slots: &[i64],
@@ -1172,42 +1640,13 @@ impl Serving {
         (sampled, terminal)
     }
 
-    /// Whether this drain may issue the successor launch before waiting on the
-    /// current step.
-    ///
-    /// The successor's staged bytes are a pure function of the live lanes'
-    /// host state (`launch_dense_step` re-reads only their tokens and pages),
-    /// so the order changes when a launch is enqueued, not what it stages or
-    /// what the current step commits. The facts that still require the wait
-    /// first are [`DenseDrainFacts`]: a non-default EOS policy reads the
-    /// device `request_pending_token` page after the wait, `EMBER_LOGITS_VERIFY`
-    /// reads the gather comparison there, and a live set the current launch
-    /// does not cover must never cross a new admission or group split. Full
-    /// Engram delivery is not one of them: the consumer event orders the
-    /// successor's copy and the launch guard owns its ticket.
-    pub(crate) fn prefetch_before_drain(
-        &self,
-        live: &[Live],
-        refs: &[&Live],
-        inflight: &DenseInflight,
-    ) -> bool {
-        dense_prefetch_first(&DenseDrainFacts {
-            lanes: live.len(),
-            pending_page_lane: live.iter().any(|lane| lane.eos != EosPolicy::default()),
-            verify: crate::logits_gather::verify_enabled(),
-            covers: inflight.covers(refs),
-        })
-    }
-
     /// Drain the launch enqueued by the previous step: prefetch the next step
     /// for the lanes that are still live, wait for the current step, then read
     /// and commit its rows. The prefetch is issued before the wait on the
     /// default path, so its staging is queued behind the current launch and the
-    /// device runs step N+1 while the host reads and commits step N. A
-    /// pending-page read or the logits verifier keeps the wait-first order;
-    /// [`dense_drain_schedule`] names both. Full Engram delivery keeps the
-    /// default order, and an error from either branch drops this launch record,
-    /// whose guard aborts the armed ticket.
+    /// device runs step N+1 while the host reads and commits step N. A gated
+    /// drain with no pending-page snapshot, and the logits verifier, keep the
+    /// wait-first order; [`dense_drain_schedule`] names both.
     ///
     /// `fence` marks the wave-end/abort drain: no request will read the rows,
     /// so a SIGINT must be able to abandon a launch whose event cannot complete
@@ -1229,37 +1668,95 @@ impl Serving {
         // step and its graph was recorded then.
         let launch = self.dense_launch_graphs.remove(&inflight.sequence);
         if let Some(launch) = &launch {
-            self.note_round_graph(&launch.graph);
+            self.note_round_graph(&launch.graph, RoundArm::Dense);
         }
         // A prefetched step can include a lane that finishes here: its rows are
         // discarded by `row_for`, and a slot that a later admission reuses is
         // rejected by the staged generation. Never prefetch across a boundary
         // that already changed the live set (a new admission or a group split).
         let refs: Vec<&Live> = live.iter().collect();
-        let prefetch_first = self.prefetch_before_drain(live, &refs, &inflight);
+        // A gated lane's terminal id can exist only in `request_pending_token`,
+        // and the successor is about to overwrite it. Copy the page into the
+        // rank's device scratch on the serving stream now, before the
+        // successor's H2D staging and graph; the drain reads the scratch only
+        // if a status-2 row has no token.
+        //
+        // No copy is needed when this drain cannot launch a successor: a fence
+        // never does, an installed world plan with no successor has none to
+        // stage, and the remaining facts keep the wait-first order anyway.
+        let lane_count = live.len();
+        let gated = live.iter().any(|lane| lane.eos != EosPolicy::default());
+        let verify = crate::logits_gather::verify_enabled();
+        let covers = inflight.covers(&refs);
+        let successor_planned = !fence
+            && self
+                .current_plan
+                .as_ref()
+                .is_none_or(|plan| plan.prefetch.is_some());
+        let pending_snapshot = if gated && successor_planned && !verify && lane_count > 0 && covers
+        {
+            match self.begin_pending_snapshot() {
+                Ok(taken) => taken,
+                Err(error) => {
+                    let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                        inflight.sequence,
+                        "read_failed",
+                    );
+                    self.dense_inflight = Some(inflight);
+                    return Err(error);
+                }
+            }
+        } else {
+            false
+        };
+        let prefetch_first = dense_prefetch_first(&DenseDrainFacts {
+            lanes: lane_count,
+            pending_page_lane: gated && !pending_snapshot,
+            verify,
+            covers,
+        });
         let order = dense_drain_schedule(prefetch_first);
         if order[0] == DenseDrainAction::Prefetch {
-            if std::env::var("EMBER_TRACE_OVERLAP").is_ok() {
-                serve_out!("[overlap] drain prefetch before wait");
+            if let Err(error) = self.prefetch_dense_successors(live, trace_step + 1) {
+                let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                    inflight.sequence,
+                    "prefetch_failed",
+                );
+                if pending_snapshot {
+                    // The gated drain has not waited on N; the abort fence still owns it.
+                    self.dense_inflight = Some(inflight);
+                }
+                return Err(error);
             }
-            self.prefetch_dense_successors(live, trace_step + 1)?;
         }
         let timed = self.step_log.is_some();
         let t_sync = timed.then(std::time::Instant::now);
+        let record = inflight
+            .slots
+            .first()
+            .copied()
+            .map(|slot| (inflight.frame, slot));
+        let shape = super::stall::RoundShape::dense(&inflight);
         let completed = if let Some(event) = inflight.event.as_ref() {
             // Wait through the event's owner: the production event forwards to
             // `cuda.event_sync`, and the test probe counts the wait without a
             // context. A fence polls so a SIGINT can abandon a successor whose
-            // device-side wait will never complete.
+            // device-side wait will never complete; the steady drain keeps the
+            // driver's own event wait under the decode watchdog, so the round
+            // pays no poll quantum either way.
             if fence {
-                event.wait_until_stop()
+                event
+                    .wait_until_stop(super::stall::DECODE_STREAM_BOUND)
+                    .and_then(|end| self.fence_wait_end("dense wave-end fence", end, record))
             } else {
-                event.wait().map(|()| true)
+                self.wait_event_watched("dense step event", event, shape)
+                    .map(|()| true)
             }
         } else if fence && crate::serve::shutdown::requested() {
             Ok(false)
         } else {
-            self.s.cuda.stream_sync(self.stream).map(|()| true)
+            self.sync_stream_watched("dense step drain (no event)", shape)
+                .map(|()| true)
         };
         match completed {
             Ok(true) => {}
@@ -1269,6 +1766,10 @@ impl Serving {
                 // stream waits, because a launch the stop could not prove
                 // complete may still read its staging frames and write its
                 // rows' pages.
+                let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                    inflight.sequence,
+                    "device_result_stopped",
+                );
                 self.abandon_unproven_launch(
                     inflight,
                     "the wave-end drain was released by the stop",
@@ -1279,6 +1780,10 @@ impl Serving {
                 // A failed query is not proof of completion either: keep the
                 // record, clear the delivery, and report the failure.
                 self.context_dead = true;
+                let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                    inflight.sequence,
+                    "device_result_unknown",
+                );
                 self.abandon_unproven_launch(
                     inflight,
                     "the drain could not query the launch's event",
@@ -1286,8 +1791,14 @@ impl Serving {
                 return Err(error);
             }
         }
-        // The launch is complete: consume its Engram ticket.
-        self.finish_engram_after(Ok(()))?;
+        // The launch is complete: return its staging arena to the pool before
+        // any post-wait prefetch runs, and consume its Engram ticket.
+        self.retire_dense_staged(&mut inflight);
+        if let Err(error) = self.finish_engram_after(Ok(())) {
+            let _ =
+                crate::serve::mtp::executor_ledger::fail_attempt(inflight.sequence, "wait_failed");
+            return Err(error);
+        }
         let sync_us = t_sync.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         self.finish_step_timeline(&mut inflight);
         if crate::logits_gather::verify_enabled() {
@@ -1300,34 +1811,78 @@ impl Serving {
         // wait above already proved the launch complete, so skip the
         // completion readback and keep the next request off the stale frame.
         if !inflight.has_live_row(live) {
+            self.retire_dense_event(&mut inflight);
             // The launch completed but no current lane has a row in it: the
             // drain still paid the wait, and the line records zero progress
             // rather than dropping the launch.
             if let Some(launch) = &launch {
                 self.note_round_drain(inflight.sequence, launch, 0);
             }
-            self.dump_logits()?;
+            if let Err(error) = self.dump_logits() {
+                let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                    inflight.sequence,
+                    "logits_dump_failed",
+                );
+                return Err(error);
+            }
             return Ok(Vec::new());
         }
-        // Read the pending page after this step is complete and before the
-        // prefetch can overwrite it. A status-2 completion row has no token
-        // vector: its terminal id exists only in this page. Only a gated lane
-        // can need it, so the default path pays no copy.
-        let pending_page = if live.iter().any(|lane| lane.eos != EosPolicy::default()) {
+        // A status-2 completion row has no token vector: its terminal id
+        // exists only in `request_pending_token`. In the wait-first order the
+        // device page is still this launch's, so read it before the successor
+        // is enqueued. A device snapshot is read later, only if a row needs it.
+        let mut pending_page = if gated && !pending_snapshot {
             crate::session::read_pending_page(&self.s)
         } else {
             Vec::new()
         };
         if order[1] == DenseDrainAction::Prefetch && !live.is_empty() && inflight.covers(&refs) {
-            self.prefetch_dense_successors(live, trace_step + 1)?;
+            if let Err(error) = self.prefetch_dense_successors(live, trace_step + 1) {
+                let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                    inflight.sequence,
+                    "prefetch_failed",
+                );
+                return Err(error);
+            }
         }
-        self.dump_logits()?;
+        if let Err(error) = self.dump_logits() {
+            let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                inflight.sequence,
+                "logits_dump_failed",
+            );
+            return Err(error);
+        }
         let t_read = timed.then(std::time::Instant::now);
-        let rows = self.read_inflight_rows(&inflight, live)?;
+        let rows = match self.read_inflight_rows(&inflight, live) {
+            Ok(rows) => rows,
+            Err(error) => {
+                let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                    inflight.sequence,
+                    "read_failed",
+                );
+                return Err(error);
+            }
+        };
+        // `read_inflight_rows` has finished synchronizing `readback_stream`
+        // behind `inflight.event`, so the CUDA event can safely return to the
+        // pool for the next launch.
+        self.retire_dense_event(&mut inflight);
+        if gated && pending_snapshot && Self::dense_rows_need_terminal(&rows, live) {
+            pending_page = match self.read_pending_snapshot() {
+                Ok(page) => page,
+                Err(error) => {
+                    let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                        inflight.sequence,
+                        "read_failed",
+                    );
+                    return Err(error);
+                }
+            };
+        }
         // `inflight` owns the completion event; its Drop destroys it on this
         // path and on every earlier `?`.
         let read_us = t_read.map_or(0u64, |t| t.elapsed().as_micros() as u64);
-        let lanes = live.len();
+        let lanes = lane_count;
         let (sampled, terminal) =
             Self::dense_sampled_rows(&rows, &inflight.slots, &pending_page, live, &self.eos);
         let mut commit: Vec<bool> = rows.iter().map(Option::is_some).collect();
@@ -1335,7 +1890,11 @@ impl Serving {
         // after it was staged (the finished lane's prefetch is the H1 case,
         // caught at finish). Verify every row that is still live before any
         // token is published; a mismatch fails that row and clears its commit.
-        self.fail_tag_mismatched_rows(&inflight, live, &mut commit)?;
+        if let Err(error) = self.fail_tag_mismatched_rows(&inflight, live, &mut commit) {
+            let _ =
+                crate::serve::mtp::executor_ledger::fail_attempt(inflight.sequence, "read_failed");
+            return Err(error);
+        }
         host_trace::begin_publication();
         let t_commit = host_trace::armed().then(std::time::Instant::now);
         let progress_before = self.round_progress_rows();
@@ -1345,6 +1904,41 @@ impl Serving {
             self.note_round_drain(inflight.sequence, launch, progress);
         }
         let commit_us = t_commit.map_or(0u64, |t| t.elapsed().as_micros() as u64);
+        if done.is_err() {
+            let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                inflight.sequence,
+                "commit_failed",
+            );
+        } else if let Some(identity) =
+            crate::serve::mtp::executor_ledger::take_launch(inflight.sequence)
+        {
+            let emitted: Vec<usize> = sampled
+                .iter()
+                .enumerate()
+                .map(|(row, &token)| {
+                    usize::from(token >= 0 && commit.get(row).copied().unwrap_or(false))
+                })
+                .collect();
+            let committed = commit.iter().filter(|committed| **committed).count();
+            let mut tail = crate::serve::mtp::executor_ledger::Outcome::new(if committed > 0 {
+                "success"
+            } else {
+                "idle"
+            });
+            tail.committed = committed;
+            tail.wall = crate::serve::mtp::executor_ledger::Wall {
+                plan_us: inflight.plan_us,
+                stage_us: inflight.stage_us,
+                build_us: inflight.build_us,
+                launch_us: inflight.launch_us,
+                sync_us,
+                read_us,
+                commit_us,
+                round_us: sync_us.saturating_add(read_us).saturating_add(commit_us),
+                ..crate::serve::mtp::executor_ledger::Wall::default()
+            };
+            crate::serve::mtp::executor_ledger::dense_outcome(&identity, &emitted, &commit, tail);
+        }
         let (publication_us, sink_us) = host_trace::publication_totals();
         host_trace::record(RoundSample {
             rank: self.rank,
@@ -1373,6 +1967,7 @@ impl Serving {
                     read_us,
                     commit_us,
                     total_us: 0,
+                    ..crate::profile::StepRec::default()
                 }
                 .close(),
             );
@@ -1430,12 +2025,14 @@ impl Serving {
     /// in flight while this group's rows are read and committed. `pending_input`
     /// is the launch's staged next-token mode, returned by `launch_dense_step`.
     ///
-    /// The wait polls too (`DenseEvent::wait_until_stop`): a pipelined MTP group
-    /// can be parked on the same unretiring launch the wave-end fence can, and
-    /// a stop that arrives during a blocking `cuEventSynchronize` holds the rank
-    /// to the 10 s watchdog. A stop wins here by abandoning the launch and the
-    /// whole wave — the group's rows cannot be committed without proof the
-    /// graph ran, and decoding must not continue over a state it advanced.
+    /// The wait is the decode watchdog's (`wait_event_watched`, with
+    /// `sync_stream_watched` when the launch staged no event): a pipelined MTP
+    /// group can be parked on the same unretiring launch the wave-end fence
+    /// can, and a stop that arrives during the driver's blocking
+    /// `cuEventSynchronize` is bounded by the watchdog's fault stop. A stop
+    /// wins here by abandoning the launch and the whole wave — the group's
+    /// rows cannot be committed without proof the graph ran, and decoding must
+    /// not continue over a state it advanced.
     pub(crate) fn drain_dense_group(
         &mut self,
         mut inflight: DenseInflight,
@@ -1447,35 +2044,57 @@ impl Serving {
         // was staged; the round line names it here.
         let launch = self.dense_launch_graphs.remove(&inflight.sequence);
         if let Some(launch) = &launch {
-            self.note_round_graph(&launch.graph);
+            self.note_round_graph(&launch.graph, RoundArm::Dense);
         }
         let timed = self.step_log.is_some();
         let t_sync = timed.then(std::time::Instant::now);
+        let shape = super::stall::RoundShape::dense(&inflight);
         let completed = if let Some(event) = inflight.event.as_ref() {
             // Wait through the event's owner, so the test probe counts the wait
-            // without a context.
-            event.wait_until_stop()
+            // without a context. The driver's own event wait, bounded by the
+            // decode watchdog: a group launch that never retires used to park
+            // the rank with no outcome.
+            self.wait_event_watched("dense group event", event, shape)
+                .map(|()| true)
         } else if crate::serve::shutdown::requested() {
             Ok(false)
         } else {
-            self.s.cuda.stream_sync(self.stream).map(|()| true)
+            self.sync_stream_watched("dense group drain (no event)", shape)
+                .map(|()| true)
         };
         match completed {
             Ok(true) => {}
             Ok(false) => {
+                let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                    inflight.sequence,
+                    "device_result_stopped",
+                );
                 self.abandon_unproven_launch(
                     inflight,
-                    "a pipelined group was released by the stop",
+                    "an undrained group launch was released by the stop",
                 );
                 return Err(shutdown::error());
             }
             Err(error) => {
                 self.context_dead = true;
+                let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                    inflight.sequence,
+                    "device_result_unknown",
+                );
                 self.abandon_unproven_launch(inflight, "the group drain's event query failed");
                 return Err(error);
             }
         }
-        self.finish_engram_after(Ok(()))?;
+        // The group launch is proven complete and no side-stream readback
+        // waits on its event, so both the staging arena and event can return
+        // to their pools immediately.
+        self.retire_dense_staged(&mut inflight);
+        self.retire_dense_event(&mut inflight);
+        if let Err(error) = self.finish_engram_after(Ok(())) {
+            let _ =
+                crate::serve::mtp::executor_ledger::fail_attempt(inflight.sequence, "wait_failed");
+            return Err(error);
+        }
         let sync_us = t_sync.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         self.finish_step_timeline(&mut inflight);
         if crate::logits_gather::verify_enabled() {
@@ -1483,7 +2102,13 @@ impl Serving {
                 serve_err!("[ verify ] logits gather mismatches {mismatches}");
             }
         }
-        self.dump_logits()?;
+        if let Err(error) = self.dump_logits() {
+            let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                inflight.sequence,
+                "logits_dump_failed",
+            );
+            return Err(error);
+        }
         let t_read = timed.then(std::time::Instant::now);
         // The record, status and legacy pending fallback are all RequestRow
         // (physical request slot) indexed, so this readback keys on
@@ -1501,8 +2126,7 @@ impl Serving {
             .map(|lane| lane.logprobs.is_some() || lane.grammar.is_some())
             .collect();
         let mut bulk = Vec::new();
-        // Width-8/16 A/B probe: force the per-lane readback arm.
-        if std::env::var_os("EMBER_NO_BULK_READBACK").is_none() && rich.iter().any(|rich| !*rich) {
+        if rich.iter().any(|rich| !*rich) {
             let slots: Vec<i64> = live
                 .iter()
                 .zip(&rich)
@@ -1565,53 +2189,49 @@ impl Serving {
                     read_us,
                     commit_us: 0,
                     total_us: 0,
+                    ..crate::profile::StepRec::default()
                 }
                 .close(),
             );
         }
-        if std::env::var("EMBER_TRACE_BATCH").is_ok() {
+        if self.trace_batch {
             let pids = crate::session::read_i64s(&self.s, "pending_token_ids", live.len()).ok();
             serve_out!("[ batch ] step {trace_step} sampled {sampled:?} inputs {pids:?}");
         }
-        if std::env::var("EMBER_TRACE_RECORD").is_ok() {
-            let slots = crate::session::read_i64s(&self.s, "row_slot_ids", 8).ok();
-            let gens = crate::session::read_i64s(&self.s, "row_generations", 8).ok();
-            let consumed = crate::session::read_i64s(&self.s, "consumed_tokens", 8).ok();
-            let live_rows = crate::session::read_bytes(&self.s, "live_rows", 4)
-                .map(|b| i32::from_le_bytes(b.try_into().unwrap()));
-            serve_out!(
-                "[ batch ] step {trace_step} staged live_rows={live_rows:?} row_slot_ids={slots:?} \
-                 row_generations={gens:?} consumed={consumed:?}"
-            );
-            crate::session::dump_records(&self.s, &format!("after decode step {trace_step}"))?;
-        }
-        let requested: Vec<RequestedLane<'_>> = live
-            .iter()
-            .enumerate()
-            .map(|(row, l)| RequestedLane {
-                lane: row,
-                slot: l.slot as usize,
-                generation: l.resume.generation,
-                sequence: Some(inflight.sequence),
-                request: l.logprobs.as_ref(),
-                max_tokens: l
-                    .logprobs
-                    .as_ref()
-                    .map(|_| (l.budget as usize).saturating_sub(l.out.len())),
-            })
-            .collect();
-        let publications = if requested.iter().any(|lane| lane.request.is_some()) {
-            let geometry = self.logprob_geometry.as_ref().ok_or_else(|| {
-                LogprobHttpError::internal("validated logprob request lost its package geometry")
-            })?;
-            Some(crate::logprobs_live::read_launch(
-                &self.s,
-                geometry,
-                signed_vocabulary(&self.contracts)?,
-                &self.eos,
-                Some(inflight.frame),
-                &requested,
-            )?)
+        let publications = if live.iter().any(|l| l.logprobs.is_some()) {
+            let requested: Vec<RequestedLane<'_>> = live
+                .iter()
+                .enumerate()
+                .map(|(row, l)| RequestedLane {
+                    lane: row,
+                    slot: l.slot as usize,
+                    generation: l.resume.generation,
+                    sequence: Some(inflight.sequence),
+                    request: l.logprobs.as_ref(),
+                    max_tokens: l
+                        .logprobs
+                        .as_ref()
+                        .map(|_| (l.budget as usize).saturating_sub(l.out.len())),
+                })
+                .collect();
+            let read = || {
+                let geometry = self.logprob_geometry.as_ref().ok_or_else(|| {
+                    LogprobHttpError::internal(
+                        "validated logprob request lost its package geometry",
+                    )
+                })?;
+                crate::logprobs_live::read_launch(
+                    &self.s,
+                    geometry,
+                    signed_vocabulary(&self.contracts)?,
+                    &self.eos,
+                    Some(inflight.frame),
+                    &requested,
+                )
+            };
+            Some(read().inspect_err(|_| {
+                crate::serve::mtp::executor_ledger::fail_attempt(inflight.sequence, "read_failed");
+            })?)
         } else {
             None
         };
@@ -1619,7 +2239,11 @@ impl Serving {
         let mut commit = vec![true; live.len()];
         // The stream is synced, so this launch's pages have been read. Check
         // every row's captured tag before committing any token.
-        self.fail_tag_mismatched_rows(&inflight, live, &mut commit)?;
+        if let Err(error) = self.fail_tag_mismatched_rows(&inflight, live, &mut commit) {
+            let _ =
+                crate::serve::mtp::executor_ledger::fail_attempt(inflight.sequence, "read_failed");
+            return Err(error);
+        }
         host_trace::begin_publication();
         let t_commit = host_trace::armed().then(std::time::Instant::now);
         let progress_before = self.round_progress_rows();
@@ -1635,6 +2259,41 @@ impl Serving {
             self.note_round_drain(inflight.sequence, launch, progress);
         }
         let commit_us = t_commit.map_or(0u64, |t| t.elapsed().as_micros() as u64);
+        if done.is_err() {
+            let _ = crate::serve::mtp::executor_ledger::fail_attempt(
+                inflight.sequence,
+                "commit_failed",
+            );
+        } else if let Some(identity) =
+            crate::serve::mtp::executor_ledger::take_launch(inflight.sequence)
+        {
+            let emitted: Vec<usize> = sampled
+                .iter()
+                .enumerate()
+                .map(|(row, &token)| {
+                    usize::from(token >= 0 && commit.get(row).copied().unwrap_or(false))
+                })
+                .collect();
+            let committed = commit.iter().filter(|committed| **committed).count();
+            let mut tail = crate::serve::mtp::executor_ledger::Outcome::new(if committed > 0 {
+                "success"
+            } else {
+                "idle"
+            });
+            tail.committed = committed;
+            tail.wall = crate::serve::mtp::executor_ledger::Wall {
+                plan_us: inflight.plan_us,
+                stage_us: inflight.stage_us,
+                build_us: inflight.build_us,
+                launch_us: inflight.launch_us,
+                sync_us,
+                read_us,
+                commit_us,
+                round_us: sync_us.saturating_add(read_us).saturating_add(commit_us),
+                ..crate::serve::mtp::executor_ledger::Wall::default()
+            };
+            crate::serve::mtp::executor_ledger::dense_outcome(&identity, &emitted, &commit, tail);
+        }
         let (publication_us, sink_us) = host_trace::publication_totals();
         host_trace::record(RoundSample {
             rank: self.rank,
@@ -1699,8 +2358,457 @@ impl Serving {
             completion_event: allow_lookahead,
             done: Vec::new(),
         };
-        run_dense_schedule(&mut runner, 1, allow_lookahead, false)?;
+        run_dense_schedule(&mut runner, 1, allow_lookahead)?;
         Ok(runner.done)
+    }
+}
+
+enum AdvanceTokens {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl AdvanceTokens {
+    #[inline]
+    fn from_slice(tokens: &[u32]) -> Self {
+        match tokens {
+            &[token] => Self::One(token),
+            other => Self::Many(other.to_vec()),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(token) => std::slice::from_ref(token),
+            Self::Many(tokens) => tokens.as_slice(),
+        }
+    }
+}
+
+type GrammarWorkItem = (usize, crate::grammar_serve::GrammarLane, AdvanceTokens);
+type GrammarWorkResult = (
+    usize,
+    crate::grammar_serve::GrammarLane,
+    std::result::Result<(), crate::grammar_serve::GrammarRefusal>,
+);
+
+enum GrammarWorkChunk {
+    Pending(Vec<GrammarWorkItem>),
+    Running,
+    Done(Vec<GrammarWorkResult>),
+}
+
+struct GrammarWorkBatch {
+    chunks: Vec<std::sync::Mutex<GrammarWorkChunk>>,
+    next: std::sync::atomic::AtomicUsize,
+    remaining: std::sync::atomic::AtomicUsize,
+    done: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+struct GrammarBatchItemGuard<'a>(&'a GrammarWorkBatch);
+
+impl Drop for GrammarBatchItemGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .0
+            .remaining
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            let (lock, cvar) = &self.0.done;
+            let mut finished = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            *finished = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+fn drain_grammar_batch(batch: &GrammarWorkBatch) {
+    use std::sync::atomic::Ordering;
+    let total = batch.chunks.len();
+    loop {
+        let idx = batch.next.fetch_add(1, Ordering::Relaxed);
+        if idx >= total {
+            break;
+        }
+        let _guard = GrammarBatchItemGuard(batch);
+        let items = {
+            let mut slot = batch.chunks[idx]
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match std::mem::replace(&mut *slot, GrammarWorkChunk::Running) {
+                GrammarWorkChunk::Pending(items) => items,
+                other => {
+                    *slot = other;
+                    continue;
+                }
+            }
+        };
+        let mut results = Vec::with_capacity(items.len());
+        for (row, mut lane, tokens) in items {
+            let res = lane.advance(tokens.as_slice());
+            results.push((row, lane, res));
+        }
+        let mut slot = batch.chunks[idx]
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *slot = GrammarWorkChunk::Done(results);
+    }
+}
+
+struct GrammarPoolQueue {
+    batches: std::collections::VecDeque<std::sync::Arc<GrammarWorkBatch>>,
+}
+
+/// Persistent worker pool for parallel multi-lane `GrammarLane::advance()`
+/// during dense decode commits.
+///
+/// Spawned lazily on the first batch with `>= 2` constrained lanes advancing
+/// simultaneously, capped at 8 total threads (caller + up to 7 workers) to
+/// avoid oversubscribing multi-rank TP hosts and cgroup quotas while adding
+/// zero threads on unconstrained or single-lane servers.
+struct GrammarAdvancePool {
+    queue: std::sync::Arc<(std::sync::Mutex<GrammarPoolQueue>, std::sync::Condvar)>,
+    extra_workers: usize,
+}
+
+impl GrammarAdvancePool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<GrammarAdvancePool> = std::sync::OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let extra_workers = cpus.saturating_sub(1).min(7);
+        let queue = std::sync::Arc::new((
+            std::sync::Mutex::new(GrammarPoolQueue {
+                batches: std::collections::VecDeque::new(),
+            }),
+            std::sync::Condvar::new(),
+        ));
+        for id in 0..extra_workers {
+            let q = std::sync::Arc::clone(&queue);
+            let _ = std::thread::Builder::new()
+                .name(format!("ember-grammar-{id}"))
+                .spawn(move || loop {
+                    let batch = {
+                        let (lock, cvar) = &*q;
+                        let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                        loop {
+                            while state.batches.front().is_some_and(|front| {
+                                front.next.load(std::sync::atomic::Ordering::Relaxed)
+                                    >= front.chunks.len()
+                            }) {
+                                state.batches.pop_front();
+                            }
+                            if let Some(front) = state.batches.front() {
+                                break std::sync::Arc::clone(front);
+                            }
+                            state = cvar
+                                .wait(state)
+                                .unwrap_or_else(|poison| poison.into_inner());
+                        }
+                    };
+                    drain_grammar_batch(&batch);
+                });
+        }
+        Self {
+            queue,
+            extra_workers,
+        }
+    }
+
+    fn run(&self, mut items: Vec<GrammarWorkItem>) -> Vec<GrammarWorkResult> {
+        let total = items.len();
+        if total <= 1 || self.extra_workers == 0 {
+            return items
+                .into_iter()
+                .map(|(row, mut lane, tokens)| {
+                    let result = lane.advance(tokens.as_slice());
+                    (row, lane, result)
+                })
+                .collect();
+        }
+        let threads = (self.extra_workers + 1).min(total);
+        let chunk_len = total.div_ceil(threads);
+        // Caller keeps the first chunk on its own stack so it does zero
+        // mutex/atomic work on its share while workers run the remaining chunks.
+        let rest = items.split_off(chunk_len.min(items.len()));
+        let local_items = items;
+        let mut chunks: Vec<std::sync::Mutex<GrammarWorkChunk>> =
+            Vec::with_capacity(threads.saturating_sub(1));
+        let mut rest_iter = rest.into_iter();
+        loop {
+            let chunk: Vec<GrammarWorkItem> = rest_iter.by_ref().take(chunk_len).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(std::sync::Mutex::new(GrammarWorkChunk::Pending(chunk)));
+        }
+        let worker_chunks = chunks.len();
+        let batch = std::sync::Arc::new(GrammarWorkBatch {
+            chunks,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            remaining: std::sync::atomic::AtomicUsize::new(worker_chunks),
+            done: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        });
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            while state.batches.front().is_some_and(|front| {
+                front.next.load(std::sync::atomic::Ordering::Relaxed) >= front.chunks.len()
+            }) {
+                state.batches.pop_front();
+            }
+            state.batches.push_back(std::sync::Arc::clone(&batch));
+            if worker_chunks == 1 {
+                cvar.notify_one();
+            } else {
+                cvar.notify_all();
+            }
+        }
+        let mut out = Vec::with_capacity(total);
+        for (row, mut lane, tokens) in local_items {
+            let result = lane.advance(tokens.as_slice());
+            out.push((row, lane, result));
+        }
+        // Help drain any remaining worker chunk before waiting.
+        drain_grammar_batch(&batch);
+        if batch.remaining.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            let (lock, cvar) = &batch.done;
+            let mut finished = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            while !*finished {
+                finished = cvar
+                    .wait(finished)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+        }
+        for slot in &batch.chunks {
+            let mut guard = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let GrammarWorkChunk::Done(results) =
+                std::mem::replace(&mut *guard, GrammarWorkChunk::Running)
+            {
+                out.extend(results);
+            }
+        }
+        out
+    }
+}
+
+impl Serving {
+    /// Commit sampled/terminal tokens for one dense lane before grammar advance
+    /// and publication finalization. Returns `Ok(true)` when the lane failed
+    /// closed with `SamplingNoPublication` and must skip post-commit work.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_dense_lane_tokens(
+        &self,
+        row: usize,
+        l: &mut Live,
+        width: u16,
+        sampled: &[i64],
+        terminal: &[bool],
+        publications: Option<&[crate::logprobs_live::LanePublication]>,
+    ) -> Result<bool> {
+        l.per_request.note_width(width);
+        let t = sampled.get(row).copied().unwrap_or(-1);
+        let is_terminal = terminal.get(row).copied().unwrap_or(false);
+        l.steps += 1;
+        if let Some(publication) =
+            publications.and_then(|all| all.iter().find(|publication| publication.lane == row))
+        {
+            if publication.tokens.len() != publication.entries.len() {
+                return Err(LogprobHttpError::invalid_output(
+                    "published token and logprob prefix lengths differ",
+                )
+                .into());
+            }
+            let generated_before = l.generated;
+            let eos_sampled = t >= 0 && self.eos.contains(&(t as u32));
+            let mut consumed = 0usize;
+            let mut matched_stop = false;
+            for (token, entry) in publication
+                .tokens
+                .iter()
+                .copied()
+                .zip(publication.entries.iter().cloned())
+            {
+                consumed += 1;
+                if l.holdback.push_into(
+                    token,
+                    Some(entry),
+                    &mut l.out,
+                    Some(&mut l.logprob_entries),
+                ) {
+                    matched_stop = true;
+                    break;
+                }
+            }
+            let published_last = consumed
+                .checked_sub(1)
+                .and_then(|at| publication.tokens.get(at).copied());
+            // The terminal this record published is the next generated
+            // token; it is suppressed when the request policy says so. The
+            // status word is authoritative even when the pending page did
+            // not yield the id, so the policy still applies at the token
+            // position rather than at a missing vector. A status-2 row at
+            // the spent budget is the cap, not a stop: its id was published
+            // as content, exactly like the non-publication arm below.
+            let capped = t >= 0
+                && is_terminal
+                && !publication.stopped
+                && !eos_sampled
+                && !matched_stop
+                && generated_before + consumed >= l.budget as usize;
+            let terminal =
+                matched_stop || publication.stopped || (is_terminal && !capped) || eos_sampled;
+            let suppressed =
+                !matched_stop && terminal && l.eos.suppresses(generated_before + consumed);
+            // The last published token is the next step's input; the
+            // per-slot pending row remains the fallback when the record
+            // carried no new token. A suppressed terminal is not in the
+            // publication, so its id comes from the pending read. Never
+            // overwrite the pending slot with `-1` when the id is missing:
+            // the lane is continuing.
+            if suppressed {
+                if t >= 0 {
+                    l.pending = t;
+                }
+            } else {
+                l.pending = published_last.map(i64::from).unwrap_or(t);
+            }
+            // The record does not carry the token that ends the answer;
+            // the pending slot is where the stop id appears. Count the
+            // published tokens and the terminal id exactly once, including
+            // a status-2 launch whose record was empty. A cap published its
+            // id, so it has no unpublished terminal to count.
+            let terminal_unpublished = !matched_stop
+                && !publication.stopped
+                && !capped
+                && (is_terminal || eos_sampled)
+                && (t < 0 || published_last != Some(t as u32));
+            l.generated +=
+                consumed + usize::from(publication.stopped) + usize::from(terminal_unpublished);
+            if terminal && !suppressed {
+                l.stopped = true;
+                l.done = true;
+            }
+        } else if is_terminal {
+            let eos_sampled = t >= 0 && self.eos.contains(&(t as u32));
+            let terminal = eos_sampled || (t < 0 && l.eos != EosPolicy::default());
+            let suppressed = terminal && l.eos.suppresses(l.generated);
+            let capped = t >= 0 && !eos_sampled && l.generated + 1 >= l.budget as usize;
+            if t >= 0 {
+                if capped && l.holdback.push_into(t as u32, None, &mut l.out, None) {
+                    l.stopped = true;
+                }
+                l.pending = t;
+                l.generated += 1;
+            } else if suppressed {
+                // Counted, like every suppressed terminal, even when the
+                // pending page did not yield its id.
+                l.generated += 1;
+            }
+            if !suppressed && !capped {
+                l.stopped = true;
+                l.done = true;
+            }
+        } else {
+            // The token this step sampled is the next step's input. Without this the
+            // batch resubmits the prefill's last token forever: nothing grows, the
+            // budget is never reached, and the request hangs.
+            l.pending = t;
+            l.generated += usize::from(t >= 0);
+            if t >= 0 {
+                let token = t as u32;
+                if self.eos.contains(&token) {
+                    if l.eos.suppresses(l.generated - 1) {
+                        // Sampled, counted and kept as the next input, but
+                        // not content and not an end.
+                    } else {
+                        l.stopped = true;
+                        l.done = true;
+                    }
+                } else if l.holdback.push_into(token, None, &mut l.out, None) {
+                    l.stopped = true;
+                    l.done = true;
+                }
+            }
+        }
+        // A decode step that published no token under a grammar completed it:
+        // the sampler's all-`-inf` guard left the staged `-1` sentinel. Finish
+        // with stop and count nothing; never feed the sentinel back as token 0.
+        if t < 0 && !is_terminal {
+            if grammar_completed_without_token(true, t, l.grammar.is_some()) {
+                if let Some(lane) = l.grammar.as_mut() {
+                    lane.complete = true;
+                }
+                l.stopped = true;
+                l.done = true;
+            } else if pending_sentinel_enabled()
+                || self
+                    .load_plan()
+                    .buffers
+                    .iter()
+                    .any(|b| b.name == "request_pending_token")
+            {
+                // A row whose sampler returned nothing is this lane's
+                // failure, not the cohort's: answer it with the typed error
+                // and let its siblings' publications commit. Before this,
+                // the error aborted the whole wave - closing every sibling
+                // and failing the world - for one request's fail-closed
+                // sample.
+                l.failure = Some(anyhow::Error::new(SamplingNoPublication::decode(l.slot)));
+                l.done = true;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn finalize_dense_lane(
+        &mut self,
+        l: &mut Live,
+        generated_before: usize,
+        emitted_round: &mut usize,
+    ) -> Result<()> {
+        // The batched prefill plan is cut at its first decode. The lane's
+        // session checkpoint row stays at the prompt split, written by the
+        // prefill ladder; a post-decode snapshot would move the row past
+        // the only span the next turn is guaranteed to repeat
+        // (`serve::session_prompt_span`).
+        if l.out.len() as u32 >= l.budget || l.generated >= l.budget as usize || l.steps >= l.budget
+        {
+            l.done = true;
+        }
+        if l.done || l.stopped {
+            let rows = l.logprobs.is_some().then_some(&mut l.logprob_entries);
+            l.holdback.finish_into(&mut l.out, rows);
+        }
+        l.timing.note(l.out.len(), std::time::Instant::now());
+        let t_publication = host_trace::armed().then(std::time::Instant::now);
+        let publication = stream_delta(l, &self.tokenizer, l.done || l.stopped);
+        if let Some(t) = t_publication {
+            host_trace::note_publication(t.elapsed().as_micros() as u64);
+        }
+        if let Err(e) = publication {
+            if !cancel_gone_lane(l, &e, &mut self.metrics) {
+                return Err(e);
+            }
+        }
+        // A dense step offers and accepts the lane's one token; the
+        // generated delta is what it actually committed (a settled row is
+        // not committed and never reaches this loop).
+        let emitted = l.generated.saturating_sub(generated_before);
+        if emitted > 0 {
+            *emitted_round = emitted_round.saturating_add(emitted);
+            // A dense step has no device-prefix confidence frame.
+            self.note_round_lane(l, RoundArm::Dense, 1, 1, emitted, None);
+        }
+        Ok(())
     }
 
     /// Apply one committed dense publication per live lane. `commit[i]` false
@@ -1719,253 +2827,116 @@ impl Serving {
         // per-request line reports the narrowest and widest step it ran in.
         // One u16 compare per lane per step, no clock read.
         let width = u16::try_from(live.len()).unwrap_or(u16::MAX);
-        for (row, l) in live.iter_mut().enumerate() {
-            if !commit.get(row).copied().unwrap_or(false) {
-                continue;
-            }
-            l.per_request.note_width(width);
-            let t = sampled.get(row).copied().unwrap_or(-1);
-            let is_terminal = terminal.get(row).copied().unwrap_or(false);
-            let before = l.out.len();
-            let generated_before = l.generated;
-            l.steps += 1;
-            if let Some(publication) =
-                publications.and_then(|all| all.iter().find(|publication| publication.lane == row))
-            {
-                if publication.tokens.len() != publication.entries.len() {
-                    return Err(LogprobHttpError::invalid_output(
-                        "published token and logprob prefix lengths differ",
-                    )
-                    .into());
-                }
-                let generated_before = l.generated;
-                let eos_sampled = t >= 0 && self.eos.contains(&(t as u32));
-                let mut consumed = 0usize;
-                let mut matched_stop = false;
-                for (token, entry) in publication
-                    .tokens
-                    .iter()
-                    .copied()
-                    .zip(publication.entries.iter().cloned())
-                {
-                    consumed += 1;
-                    let (visible, matched) = l.holdback.push(token, Some(entry));
-                    append_answer_tokens(&mut l.out, Some(&mut l.logprob_entries), visible);
-                    if matched {
-                        matched_stop = true;
-                        break;
-                    }
-                }
-                let published_last = consumed
-                    .checked_sub(1)
-                    .and_then(|at| publication.tokens.get(at).copied());
-                // The terminal this record published is the next generated
-                // token; it is suppressed when the request policy says so. The
-                // status word is authoritative even when the pending page did
-                // not yield the id, so the policy still applies at the token
-                // position rather than at a missing vector. A status-2 row at
-                // the spent budget is the cap, not a stop: its id was published
-                // as content, exactly like the non-publication arm below.
-                let capped = t >= 0
-                    && is_terminal
-                    && !publication.stopped
-                    && !eos_sampled
-                    && !matched_stop
-                    && generated_before + consumed >= l.budget as usize;
-                let terminal =
-                    matched_stop || publication.stopped || (is_terminal && !capped) || eos_sampled;
-                let suppressed =
-                    !matched_stop && terminal && l.eos.suppresses(generated_before + consumed);
-                // The last published token is the next step's input; the
-                // per-slot pending row remains the fallback when the record
-                // carried no new token. A suppressed terminal is not in the
-                // publication, so its id comes from the pending read. Never
-                // overwrite the pending slot with `-1` when the id is missing:
-                // the lane is continuing.
-                if suppressed {
-                    if t >= 0 {
-                        l.pending = t;
-                    }
-                } else {
-                    l.pending = published_last.map(i64::from).unwrap_or(t);
-                }
-                // The record does not carry the token that ends the answer;
-                // the pending slot is where the stop id appears. Count the
-                // published tokens and the terminal id exactly once, including
-                // a status-2 launch whose record was empty. A cap published its
-                // id, so it has no unpublished terminal to count.
-                let terminal_unpublished = !matched_stop
-                    && !publication.stopped
-                    && !capped
-                    && (is_terminal || eos_sampled)
-                    && (t < 0 || published_last != Some(t as u32));
-                l.generated +=
-                    consumed + usize::from(publication.stopped) + usize::from(terminal_unpublished);
-                if terminal && !suppressed {
-                    l.stopped = true;
-                    l.done = true;
-                }
-            } else if is_terminal {
-                // Completion status 2 is "finished", not necessarily "the model
-                // stopped": the graph writes it for a sampled terminal id and
-                // again when it reaches `max_new_tokens`: with
-                // `--max-new-tokens 8` the loop stops at the eighth token with
-                // status 2). The budget tells the two apart.
-                // - A row with no id is a terminal whose id lives only in the
-                //   pending page (`drain_dense_inflight` recovers it): a stop,
-                //   unless the EOS policy suppresses it.
-                // - A row that carries a content id and spends the request's
-                //   budget at that id is the cap: the id is content and the
-                //   lane ends at `length`, exactly as a speculative round's
-                //   `End::Length`. Leaving it unpublished and
-                //   reporting a stop failed every capped native tool call with
-                //   `incomplete_tool_call`.
-                // A sampled stop id under an EOS policy stays pending as the
-                // next input and never finishes the lane. Even a caller that
-                // could not recover the id must not retire the lane: the policy
-                // applies at the terminal's generated position, not at the
-                // missing vector.
-                let eos_sampled = t >= 0 && self.eos.contains(&(t as u32));
-                let terminal = eos_sampled || (t < 0 && l.eos != EosPolicy::default());
-                let suppressed = terminal && l.eos.suppresses(l.generated);
-                let capped = t >= 0 && !eos_sampled && l.generated + 1 >= l.budget as usize;
-                if t >= 0 {
-                    if capped {
-                        let (visible, matched) = l.holdback.push(t as u32, None);
-                        append_answer_tokens(&mut l.out, None, visible);
-                        if matched {
-                            l.stopped = true;
-                        }
-                    }
-                    l.pending = t;
-                    l.generated += 1;
-                } else if suppressed {
-                    // Counted, like every suppressed terminal, even when the
-                    // pending page did not yield its id.
-                    l.generated += 1;
-                }
-                if !suppressed && !capped {
-                    l.stopped = true;
-                    l.done = true;
-                }
-            } else {
-                // The token this step sampled is the next step's input. Without this the
-                // batch resubmits the prefill's last token forever: nothing grows, the
-                // budget is never reached, and the request hangs.
-                l.pending = t;
-                l.generated += usize::from(t >= 0);
-                if t >= 0 {
-                    let token = t as u32;
-                    if self.eos.contains(&token) {
-                        if l.eos.suppresses(l.generated - 1) {
-                            // Sampled, counted and kept as the next input, but
-                            // not content and not an end.
-                        } else {
-                            l.stopped = true;
-                            l.done = true;
-                        }
-                    } else {
-                        let (visible, matched) = l.holdback.push(token, None);
-                        append_answer_tokens(&mut l.out, None, visible);
-                        if matched {
-                            l.stopped = true;
-                            l.done = true;
-                        }
-                    }
-                }
-            }
-            // A decode step that published no token under a grammar completed it:
-            // the sampler's all-`-inf` guard left the staged `-1` sentinel. Finish
-            // with stop and count nothing; never feed the sentinel back as token 0.
-            if t < 0 && !is_terminal {
-                if grammar_completed_without_token(true, t, l.grammar.is_some()) {
-                    if let Some(lane) = l.grammar.as_mut() {
-                        lane.complete = true;
-                    }
-                    l.stopped = true;
-                    l.done = true;
-                } else if pending_sentinel_enabled()
-                    || self
-                        .load_plan()
-                        .buffers
+        let mut emitted_round = 0usize;
+
+        let grammar_committed = live
+            .iter()
+            .enumerate()
+            .filter(|&(row, l)| commit.get(row).copied().unwrap_or(false) && l.grammar.is_some())
+            .count();
+        let has_bad_pub = publications.is_some_and(|all| {
+            live.iter().enumerate().any(|(row, _)| {
+                commit.get(row).copied().unwrap_or(false)
+                    && all
                         .iter()
-                        .any(|b| b.name == "request_pending_token")
-                {
-                    // A row whose sampler returned nothing is this lane's
-                    // failure, not the cohort's: answer it with the typed error
-                    // and let its siblings' publications commit. Before this,
-                    // the error aborted the whole wave - closing every sibling
-                    // and failing the world - for one request's fail-closed
-                    // sample.
-                    l.failure = Some(anyhow::Error::new(SamplingNoPublication::decode(l.slot)));
-                    l.done = true;
+                        .any(|p| p.lane == row && p.tokens.len() != p.entries.len())
+            })
+        });
+
+        if grammar_committed < 2 || has_bad_pub {
+            for (row, l) in live.iter_mut().enumerate() {
+                if !commit.get(row).copied().unwrap_or(false) {
                     continue;
                 }
-            }
-            // Advance exactly the tokens this step accepted. Prose that ends the
-            // grammar's language completes the lane with stop, before the budget
-            // check can instead report length.
-            if let Some(lane) = l.grammar.as_mut() {
-                let consumed = l.out[before..].to_vec();
-                if !consumed.is_empty() {
-                    lane.advance(&consumed).map_err(anyhow::Error::new)?;
+                let before = l.out.len();
+                let generated_before = l.generated;
+                if self.commit_dense_lane_tokens(row, l, width, sampled, terminal, publications)? {
+                    continue;
                 }
-                if lane.complete {
+                // Advance exactly the tokens this step accepted. Prose that ends the
+                // grammar's language completes the lane with stop, before the budget
+                // check can instead report length.
+                if let Some(lane) = l.grammar.as_mut() {
+                    let consumed = &l.out[before..];
+                    if !consumed.is_empty() {
+                        lane.advance(consumed).map_err(anyhow::Error::new)?;
+                    }
+                    if lane.complete {
+                        l.stopped = true;
+                        l.done = true;
+                    }
+                }
+                self.finalize_dense_lane(l, generated_before, &mut emitted_round)?;
+            }
+        } else {
+            // Phase 1: commit tokens for every lane without advancing grammars.
+            let mut meta: Vec<(bool, usize, usize, bool)> = Vec::with_capacity(live.len());
+            for (row, l) in live.iter_mut().enumerate() {
+                if !commit.get(row).copied().unwrap_or(false) {
+                    meta.push((false, 0, 0, false));
+                    continue;
+                }
+                let before = l.out.len();
+                let generated_before = l.generated;
+                let skipped =
+                    self.commit_dense_lane_tokens(row, l, width, sampled, terminal, publications)?;
+                meta.push((true, before, generated_before, skipped));
+            }
+
+            // Phase 2: advance all constrained lanes with newly published tokens
+            // in parallel on the persistent work-stealing grammar pool.
+            let mut work: Vec<(usize, crate::grammar_serve::GrammarLane, AdvanceTokens)> =
+                Vec::with_capacity(grammar_committed);
+            for (row, (l, &(committed, before, _, skipped))) in
+                live.iter_mut().zip(meta.iter()).enumerate()
+            {
+                if !committed || skipped || l.out.len() <= before {
+                    continue;
+                }
+                if let Some(lane) = l.grammar.take() {
+                    let tokens = AdvanceTokens::from_slice(&l.out[before..]);
+                    work.push((row, lane, tokens));
+                }
+            }
+            let mut grammar_errs: Vec<Option<crate::grammar_serve::GrammarRefusal>> =
+                (0..live.len()).map(|_| None).collect();
+            if work.len() >= 2 {
+                for (row, lane, res) in GrammarAdvancePool::global().run(work) {
+                    live[row].grammar = Some(lane);
+                    if let Err(err) = res {
+                        grammar_errs[row] = Some(err);
+                    }
+                }
+            } else if let Some((row, mut lane, tokens)) = work.into_iter().next() {
+                let res = lane.advance(tokens.as_slice());
+                live[row].grammar = Some(lane);
+                if let Err(err) = res {
+                    grammar_errs[row] = Some(err);
+                }
+            }
+
+            // Phase 3: apply grammar verdicts and finalize in exact row order,
+            // preserving lowest-row error precedence across grammar and stream errors.
+            for (row, (l, &(committed, _, generated_before, skipped))) in
+                live.iter_mut().zip(meta.iter()).enumerate()
+            {
+                if !committed || skipped {
+                    continue;
+                }
+                if let Some(err) = grammar_errs[row].take() {
+                    return Err(anyhow::Error::new(err));
+                }
+                if l.grammar.as_ref().is_some_and(|lane| lane.complete) {
                     l.stopped = true;
                     l.done = true;
                 }
-            }
-            // The batched prefill plan is cut at its first decode. The lane's
-            // session checkpoint row stays at the prompt split, written by the
-            // prefill ladder; a post-decode snapshot would move the row past
-            // the only span the next turn is guaranteed to repeat
-            // (`serve::session_prompt_span`).
-            if l.out.len() as u32 >= l.budget
-                || l.generated >= l.budget as usize
-                || l.steps >= l.budget
-            {
-                l.done = true;
-            }
-            if l.done || l.stopped {
-                let released = l.holdback.finish();
-                if !released.is_empty() {
-                    if l.logprobs.is_some() {
-                        append_answer_tokens(&mut l.out, Some(&mut l.logprob_entries), released);
-                    } else {
-                        append_answer_tokens(&mut l.out, None, released);
-                    }
-                }
-            }
-            l.timing.note(l.out.len(), std::time::Instant::now());
-            let t_publication = host_trace::armed().then(std::time::Instant::now);
-            let publication = stream_delta(l, &self.tokenizer, l.done || l.stopped);
-            if let Some(t) = t_publication {
-                host_trace::note_publication(t.elapsed().as_micros() as u64);
-            }
-            if let Err(e) = publication {
-                if !cancel_gone_lane(l, &e, &mut self.metrics) {
-                    return Err(e);
-                }
-            }
-            // A dense step offers and accepts the lane's one token; the
-            // generated delta is what it actually committed (a settled row is
-            // not committed and never reaches this loop).
-            let emitted = l.generated.saturating_sub(generated_before);
-            if emitted > 0 {
-                self.note_round_lane(l.slot, 1, 1, emitted);
+                self.finalize_dense_lane(l, generated_before, &mut emitted_round)?;
             }
         }
-        let mut keep = Vec::with_capacity(live.len());
-        let mut done = Vec::new();
-        for lane in std::mem::take(live) {
-            if lane.done {
-                done.push(lane);
-            } else {
-                keep.push(lane);
-            }
-        }
-        *live = keep;
-        Ok(done)
+        // Single-step and grouped executors both publish once per drained
+        // dense group. A later failure discards the whole round's counts.
+        self.note_census_dense(emitted_round);
+        Ok(live.extract_if(.., |lane| lane.done).collect())
     }
 
     /// Record a finished lane's committed token ids for the world front.
@@ -1995,6 +2966,368 @@ impl Serving {
                 exact,
                 ambiguous: false,
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod dense_resident_tests {
+    use super::*;
+    /// CPU-backed upload sink implementing [`DenseArenaSink`] so host parity
+    /// tests execute identically in both default and `--features cuda` builds
+    /// on driverless hosts.
+    #[derive(Default)]
+    struct CpuTestArena {
+        buf: Vec<u8>,
+        used: usize,
+    }
+
+    impl CpuTestArena {
+        fn new(capacity: usize) -> Self {
+            Self {
+                buf: vec![0u8; capacity],
+                used: 0,
+            }
+        }
+    }
+
+    impl DenseArenaSink for CpuTestArena {
+        fn begin_round(&mut self, bytes: usize) -> Result<()> {
+            if bytes > self.buf.len() {
+                self.buf.resize(bytes.next_power_of_two().max(1 << 16), 0);
+            }
+            self.used = 0;
+            Ok(())
+        }
+
+        fn put(&mut self, bytes: &[u8]) -> Result<usize> {
+            let start = self.used;
+            let end = start + bytes.len();
+            self.buf[start..end].copy_from_slice(bytes);
+            self.used = end;
+            Ok(start)
+        }
+
+        fn put_filled(&mut self, len: usize, value: u8) -> Result<usize> {
+            let start = self.used;
+            let end = start + len;
+            self.buf[start..end].fill(value);
+            self.used = end;
+            Ok(start)
+        }
+
+        fn put_u32_le(&mut self, words: &[u32]) -> Result<usize> {
+            let start = self.used;
+            let end = start + words.len() * 4;
+            for (dst, &w) in self.buf[start..end].chunks_exact_mut(4).zip(words) {
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
+            self.used = end;
+            Ok(start)
+        }
+
+        fn get(&self, offset: usize, len: usize) -> &[u8] {
+            &self.buf[offset..offset + len]
+        }
+    }
+
+    fn mk_write(buffer: &str, data: Option<Vec<u8>>, len: usize) -> ember_core::FrameWrite {
+        ember_core::FrameWrite {
+            launch: 0,
+            buffer: buffer.to_string(),
+            offset: 0,
+            alloc: None,
+            data,
+            len,
+            addr: 0,
+            synchronous: false,
+            stream: None,
+        }
+    }
+
+    #[derive(Default)]
+    struct SparseVram(std::collections::BTreeMap<u64, u8>);
+
+    impl SparseVram {
+        fn write(&mut self, va: u64, bytes: &[u8]) {
+            self.0.extend((va..).zip(bytes.iter().copied()));
+        }
+
+        fn read_byte(&self, va: u64) -> u8 {
+            self.0.get(&va).copied().unwrap_or(0)
+        }
+    }
+
+    #[test]
+    fn dense_resident_overlap_and_wrap_fall_back_to_exact_frame_order() {
+        let mut arena = CpuTestArena::new(4096);
+        let mut resident = DenseResident::new(true, false);
+
+        // Two overlapping writes: second write must win in exact frame order.
+        let w1 = mk_write("page_tables", Some(vec![0xAA; 8]), 8);
+        let w2 = mk_write("page_tables", Some(vec![0xBB; 4]), 4);
+        let fws = [&w1, &w2];
+        let resolved = [(0x1000u64, 8usize), (0x1002u64, 4usize)];
+        let count =
+            pack_dense_step_into_arena(&mut resident, &fws, &resolved, &[], 0, true, &mut arena)
+                .unwrap();
+        assert_eq!(count, 2);
+        let mut vram = SparseVram::default();
+        for &(va, off, len, _) in &resident.coalesced_copies {
+            vram.write(va, arena.get(off, len));
+        }
+        let got: Vec<u8> = (0..8).map(|i| vram.read_byte(0x1000 + i)).collect();
+        assert_eq!(got, vec![0xAA, 0xAA, 0xBB, 0xBB, 0xBB, 0xBB, 0xAA, 0xAA]);
+        assert!(
+            resident.entries.is_empty(),
+            "overlap must invalidate shadow"
+        );
+
+        // Wrapping VA must also fall back without panicking or reordering.
+        let w_wrap = mk_write("page_tables", Some(vec![1, 2, 3, 4]), 4);
+        let count = pack_dense_step_into_arena(
+            &mut resident,
+            &[&w_wrap],
+            &[(u64::MAX - 1, 4)],
+            &[],
+            0,
+            true,
+            &mut arena,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(resident.coalesced_copies[0].0, u64::MAX - 1);
+    }
+
+    #[test]
+    fn dense_resident_excludes_ineligible_and_deterministic_boots_stay_verbatim() {
+        let mut arena = CpuTestArena::new(4096);
+        let mut resident = DenseResident::new(true, false);
+
+        // Ineligible buffers (`query_lengths`, `submission_sequence`,
+        // `frame_index`, `token_ids`, `request_pending_token`, unknown) must
+        // NEVER be elided across consecutive identical steps.
+        let ineligible = [
+            mk_write("query_lengths", Some(vec![1, 0, 0, 0]), 4),
+            mk_write("submission_sequence", Some(vec![2, 0, 0, 0]), 4),
+            mk_write("frame_index", Some(vec![3, 0, 0, 0]), 4),
+            mk_write("token_ids", Some(vec![4, 0, 0, 0]), 4),
+            mk_write("request_pending_token", Some(vec![5, 0, 0, 0]), 4),
+            mk_write("custom_unknown_buf", Some(vec![6, 0, 0, 0]), 4),
+        ];
+        let fws: Vec<&ember_core::FrameWrite> = ineligible.iter().collect();
+        // Deliberately non-contiguous VAs so coalescing does not merge them.
+        let resolved: Vec<(u64, usize)> = (0..fws.len())
+            .map(|i| (0x2000 + i as u64 * 64, 4))
+            .collect();
+        for step in 0..3 {
+            let count = pack_dense_step_into_arena(
+                &mut resident,
+                &fws,
+                &resolved,
+                &[],
+                0,
+                true,
+                &mut arena,
+            )
+            .unwrap();
+            assert_eq!(count, fws.len(), "step {step} must never elide ineligible");
+            resident.commit_pending(1, step as i64, Some(&arena));
+        }
+
+        // Deterministic boot (`enabled == false`) preserves exact frame order
+        // (even unsorted VAs) and emits every write verbatim.
+        let mut det = DenseResident::new(false, false);
+        let w_hi = mk_write("page_tables", Some(vec![0x11; 4]), 4);
+        let w_lo = mk_write("page_tables", Some(vec![0x22; 4]), 4);
+        let count = pack_dense_step_into_arena(
+            &mut det,
+            &[&w_hi, &w_lo],
+            &[(0x5004, 4), (0x5000, 4)],
+            &[],
+            0,
+            true,
+            &mut arena,
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(det.coalesced_copies[0].0, 0x5004);
+        assert_eq!(det.coalesced_copies[1].0, 0x5000);
+    }
+
+    #[test]
+    fn dense_resident_subrange_diff_handles_all_value_transitions() {
+        let mut arena = CpuTestArena::new(4096);
+        let mut resident = DenseResident::new(true, false);
+
+        // Step 1: unconstrained grammar (`AllOnes(64)`) + zero-filled page_tables.
+        let w_zero = mk_write("page_tables", None, 64);
+        let n1 = pack_dense_step_into_arena(
+            &mut resident,
+            &[&w_zero],
+            &[(0x1000, 64)],
+            &[(0x2000, None)],
+            64,
+            true,
+            &mut arena,
+        )
+        .unwrap();
+        assert_eq!(n1, 2);
+        resident.commit_pending(1, 1, Some(&arena));
+
+        // Step 2: identical -> 0 copies!
+        let n2 = pack_dense_step_into_arena(
+            &mut resident,
+            &[&w_zero],
+            &[(0x1000, 64)],
+            &[(0x2000, None)],
+            64,
+            true,
+            &mut arena,
+        )
+        .unwrap();
+        assert_eq!(n2, 0);
+        resident.commit_pending(1, 2, Option::<&CpuTestArena>::None);
+
+        // Step 3: flip 1 word in grammar mask (AllOnes -> Bytes) and 4 nonzero
+        // bytes in page_tables (AllZeros -> Bytes): only 4 bytes uploaded for each!
+        let mut mask = vec![u32::MAX; 16];
+        mask[7] = 0x1234_5678;
+        let mut pt = vec![0u8; 64];
+        pt[40..44].copy_from_slice(&0x0403_0201u32.to_le_bytes());
+        let w_pt = mk_write("page_tables", Some(pt.clone()), 64);
+        let n3 = pack_dense_step_into_arena(
+            &mut resident,
+            &[&w_pt],
+            &[(0x1000, 64)],
+            &[(0x2000, Some(&mask))],
+            64,
+            true,
+            &mut arena,
+        )
+        .unwrap();
+        assert_eq!(n3, 2);
+        assert_eq!(resident.coalesced_copies[0].0, 0x1000 + 40);
+        assert_eq!(resident.coalesced_copies[0].2, 4);
+        assert_eq!(resident.coalesced_copies[1].0, 0x2000 + 28);
+        assert_eq!(resident.coalesced_copies[1].2, 4);
+        resident.commit_pending(1, 3, Some(&arena));
+
+        // Step 4: flip 1 more grammar word (Bytes -> PatchArena) and revert
+        // grammar to unconstrained on step 5.
+        mask[9] = 0xDEAD_BEEF;
+        let n4 = pack_dense_step_into_arena(
+            &mut resident,
+            &[&w_pt],
+            &[(0x1000, 64)],
+            &[(0x2000, Some(&mask))],
+            64,
+            true,
+            &mut arena,
+        )
+        .unwrap();
+        assert_eq!(n4, 1);
+        assert_eq!(resident.coalesced_copies[0].0, 0x2000 + 36);
+        assert_eq!(resident.coalesced_copies[0].2, 4);
+        resident.commit_pending(1, 4, Some(&arena));
+
+        let n5 = pack_dense_step_into_arena(
+            &mut resident,
+            &[&w_pt],
+            &[(0x1000, 64)],
+            &[(0x2000, None)],
+            64,
+            true,
+            &mut arena,
+        )
+        .unwrap();
+        assert_eq!(n5, 1);
+        assert_eq!(resident.coalesced_copies[0].0, 0x2000);
+        assert_eq!(resident.coalesced_copies[0].2, 64);
+        resident.commit_pending(1, 5, Some(&arena));
+        assert_eq!(
+            resident.entries.get(&0x2000),
+            Some(&DenseResidentValue::AllOnes(64))
+        );
+    }
+
+    #[test]
+    fn dense_resident_in_place_page_table_append_elides_prefix_and_commits_tail() {
+        let mut resident = DenseResident::new(true, false);
+        let mut arena = CpuTestArena::default();
+        let mut pages = vec![10u8, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0];
+        let mk = |buf: &[u8]| ember_core::FrameWrite {
+            launch: 0,
+            buffer: "page_tables".into(),
+            offset: 0,
+            alloc: None,
+            data: Some(buf.to_vec()),
+            len: buf.len(),
+            addr: 0x4000,
+            synchronous: false,
+            stream: None,
+        };
+        let w0 = mk(&pages);
+        assert_eq!(
+            pack_dense_step_into_arena(
+                &mut resident,
+                &[&w0],
+                &[(0x4000, pages.len())],
+                &[],
+                0,
+                true,
+                &mut arena,
+            )
+            .unwrap(),
+            1
+        );
+        resident.commit_pending(1, 1, Some(&arena));
+
+        // Append +4 B (1 new KV page): must upload ONLY 4 B at 0x4010 via AppendArena.
+        pages.extend_from_slice(&[50, 0, 0, 0]);
+        let w1 = mk(&pages);
+        assert_eq!(
+            pack_dense_step_into_arena(
+                &mut resident,
+                &[&w1],
+                &[(0x4000, pages.len())],
+                &[],
+                0,
+                true,
+                &mut arena,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(resident.coalesced_copies[0].0, 0x4010);
+        assert_eq!(resident.coalesced_copies[0].2, 4);
+        assert!(matches!(
+            resident.pending_ops.as_slice(),
+            [DensePendingOp::AppendArena {
+                va: 0x4000,
+                prev_len: 16,
+                tail_len: 4,
+                ..
+            }]
+        ));
+        resident.commit_pending(1, 2, Some(&arena));
+        assert_eq!(
+            resident.entries.get(&0x4000),
+            Some(&DenseResidentValue::Bytes(pages.clone()))
+        );
+        // Next identical step must elide 100% (0 copies).
+        assert_eq!(
+            pack_dense_step_into_arena(
+                &mut resident,
+                &[&w1],
+                &[(0x4000, pages.len())],
+                &[],
+                0,
+                true,
+                &mut arena,
+            )
+            .unwrap(),
+            0
         );
     }
 }

@@ -14,14 +14,22 @@
 //! is false, `sort_keys` is false, declaration order and literal UTF-8 are
 //! preserved, and `<`, `>`, `&` and `'` are not rewritten.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::Mutex;
 
-use minijinja::value::{Kwargs, Rest, Value, ValueKind};
+use minijinja::value::{ArgType, Kwargs, Rest, Value, ValueKind};
 use minijinja::{Environment, Error as MjError, ErrorKind, State};
 use serde_json::Value as Json;
 
 use crate::chat::{Message, RenderOptions};
 use crate::{Error, Result};
+
+mod context;
+use context::*;
+#[rustfmt::skip]
+mod filters;
+use filters::*;
 
 /// A package template asset larger than this cannot be compiled. Shipped chat
 /// templates are tens of KiB; the bound keeps a hostile package from handing
@@ -109,6 +117,7 @@ impl ChatFamily {
 pub struct JinjaChatTemplate {
     env: Environment<'static>,
     family: Option<ChatFamily>,
+    tools_cache: Mutex<ToolsValueCache>,
 }
 
 impl JinjaChatTemplate {
@@ -129,6 +138,7 @@ impl JinjaChatTemplate {
         Ok(JinjaChatTemplate {
             env,
             family: ChatFamily::detect(source),
+            tools_cache: Mutex::new(ToolsValueCache::new()),
         })
     }
 
@@ -139,13 +149,16 @@ impl JinjaChatTemplate {
         tools: Option<&[Json]>,
         opts: &RenderOptions,
     ) -> Result<String> {
-        let context = context(messages, tools, opts, self.family)?;
+        let tool_args = validate_tool_arguments(messages)?;
+        let cached_tools = tools.map(|t| ToolsValueCache::get_or_build(&self.tools_cache, t));
+        let context = build_render_context(messages, &tool_args, cached_tools, opts, self.family);
         let template = self
             .env
             .get_template("chat")
             .map_err(|e| Error::Container(format!("chat template: {e}")))?;
-        let mut output = LimitedOutput::new(MAX_RENDER_OUTPUT_BYTES);
-        let result = template.render_captured_to(&context, &mut output);
+        let est_cap = estimate_render_capacity(messages, tools);
+        let mut output = LimitedOutput::with_capacity(est_cap, MAX_RENDER_OUTPUT_BYTES);
+        let result = template.render_captured_to(context, &mut output);
         if output.exceeded {
             return Err(Error::Container(format!(
                 "chat template: rendered output exceeds the {MAX_RENDER_OUTPUT_BYTES}-byte limit"
@@ -180,6 +193,7 @@ struct LimitedOutput {
 }
 
 impl LimitedOutput {
+    #[cfg(test)]
     fn new(limit: usize) -> Self {
         Self {
             bytes: Vec::new(),
@@ -188,17 +202,46 @@ impl LimitedOutput {
         }
     }
 
-    fn write_bytes(&mut self, bytes: &[u8]) -> std::result::Result<(), MjError> {
-        match std::io::Write::write_all(self, bytes) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(self.limit_error()),
+    fn with_capacity(capacity: usize, limit: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(capacity.min(limit)),
+            limit,
+            exceeded: false,
         }
     }
 
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.bytes.len())
+    }
+
+    #[inline]
+    fn write_byte(&mut self, byte: u8) -> std::result::Result<(), MjError> {
+        if self.bytes.len() >= self.limit {
+            self.exceeded = true;
+            return Err(self.limit_error());
+        }
+        self.bytes.push(byte);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) -> std::result::Result<(), MjError> {
+        let next = self.bytes.len().saturating_add(bytes.len());
+        if next > self.limit {
+            self.exceeded = true;
+            return Err(self.limit_error());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    #[inline]
     fn write_str(&mut self, text: &str) -> std::result::Result<(), MjError> {
         self.write_bytes(text.as_bytes())
     }
 
+    #[cold]
     fn limit_error(&self) -> MjError {
         MjError::new(
             ErrorKind::InvalidOperation,
@@ -281,55 +324,6 @@ fn environment() -> Environment<'static> {
     install_bounded_filters(&mut env);
     env.set_unknown_method_callback(unknown_method);
     env
-}
-
-/// Replace every built-in filter that can materialise an iterable or build a
-/// template-sized string with a bounded implementation. The audit table in
-///  names each path; the short
-/// version is that declared lengths are refused before `Vec::with_capacity`,
-/// unknown lengths are stopped while they are collected, and string output is
-/// checked before it is produced.
-fn install_bounded_filters(env: &mut Environment<'static>) {
-    // Eager iterable filters: collect through the shared budget first, then
-    // call the stock implementation on the already-bounded value so ordinary
-    // semantics (keys, attributes, kwarg handling) are unchanged.
-    env.add_filter("list", bounded_list);
-    env.add_filter("join", bounded_join);
-    env.add_filter("sort", bounded_sort);
-    env.add_filter("unique", bounded_unique);
-    env.add_filter("map", bounded_map);
-    env.add_filter("batch", bounded_batch);
-    env.add_filter("slice", bounded_slice);
-    env.add_filter("reverse", bounded_reverse);
-    env.add_filter("last", bounded_last);
-    env.add_filter("sum", bounded_sum);
-    env.add_filter("min", bounded_min);
-    env.add_filter("max", bounded_max);
-    env.add_filter("groupby", bounded_groupby);
-    env.add_filter("dictsort", bounded_dictsort);
-    env.add_filter("items", bounded_items);
-    env.add_filter("select", bounded_select);
-    env.add_filter("reject", bounded_reject);
-    env.add_filter("selectattr", bounded_selectattr);
-    env.add_filter("rejectattr", bounded_rejectattr);
-    env.add_filter("split", bounded_split);
-    env.add_filter("lines", bounded_lines);
-    // String production paths whose argument is a length.
-    env.add_filter("string", bounded_string);
-    env.add_filter("replace", bounded_replace);
-    env.add_filter("upper", bounded_upper);
-    env.add_filter("lower", bounded_lower);
-    env.add_filter("title", bounded_title);
-    env.add_filter("capitalize", bounded_capitalize);
-    env.add_filter("trim", bounded_trim);
-    env.add_filter("indent", bounded_indent);
-    env.add_filter("format", bounded_format);
-    env.add_filter("pprint", bounded_pprint);
-    env.add_filter("escape", bounded_escape);
-    env.add_filter("e", bounded_escape);
-    // `safe` stringifies its argument during argument conversion in the stock
-    // filter, before the function body can check the result.
-    env.add_filter("safe", bounded_safe);
 }
 
 fn filter_resource_error(filter: &str, detail: impl std::fmt::Display) -> MjError {
@@ -472,8 +466,41 @@ impl ContentBudget {
         mode: StringifyMode,
         filter: &str,
     ) -> std::result::Result<(), MjError> {
-        let mut stack = vec![(value.clone(), 0usize, true)];
-        while let Some((value, depth, is_root)) = stack.pop() {
+        // Zero-allocation fast paths for cached containers, scalars, and strings.
+        if mode == StringifyMode::Display {
+            if let Some(bounds) = cached_display_bounds(value) {
+                if bounds.max_rel_depth <= MAX_VALUE_NESTING
+                    && self.elements.saturating_add(bounds.elements) <= MAX_VALUE_ELEMENTS
+                    && self.used.saturating_add(bounds.bytes) <= self.limit
+                {
+                    self.used += bounds.bytes;
+                    self.elements += bounds.elements;
+                    return Ok(());
+                }
+            }
+        }
+        match value.kind() {
+            ValueKind::String => {
+                let text = value.as_str().unwrap_or_default();
+                return self.charge_string(text, mode == StringifyMode::Pretty, filter);
+            }
+            ValueKind::Bytes => {
+                let amount = if mode == StringifyMode::Pretty {
+                    debug_bytes_len(value)
+                } else {
+                    display_bytes_len(value)
+                }
+                .ok_or_else(|| {
+                    filter_resource_error(filter, "byte-string length overflowed the byte budget")
+                })?;
+                return self.charge(amount, filter);
+            }
+            ValueKind::Seq | ValueKind::Iterable | ValueKind::Map => {}
+            _ => return self.charge(32, filter),
+        }
+        let mut stack: Vec<(Value, usize, bool)> = Vec::new();
+        let mut current = Some((value.clone(), 0usize, true));
+        while let Some((value, depth, is_root)) = current.take().or_else(|| stack.pop()) {
             if depth > MAX_VALUE_NESTING {
                 return Err(filter_resource_error(
                     filter,
@@ -481,6 +508,18 @@ impl ContentBudget {
                         "value nesting is deeper than the {MAX_VALUE_NESTING}-level stringification limit"
                     ),
                 ));
+            }
+            if mode == StringifyMode::Display {
+                if let Some(bounds) = cached_display_bounds(&value) {
+                    if depth.saturating_add(bounds.max_rel_depth) <= MAX_VALUE_NESTING
+                        && self.elements.saturating_add(bounds.elements) <= MAX_VALUE_ELEMENTS
+                        && self.used.saturating_add(bounds.bytes) <= self.limit
+                    {
+                        self.used += bounds.bytes;
+                        self.elements += bounds.elements;
+                        continue;
+                    }
+                }
             }
             match value.kind() {
                 ValueKind::String => {
@@ -615,10 +654,10 @@ impl ContentBudget {
                     }
                     self.charge(2, filter)?;
                     let mut seen = 0usize;
-                    for key in value
-                        .try_iter()
-                        .map_err(|error| filter_resource_error(filter, error))?
-                    {
+                    let mut charge_pair = |key: Value,
+                                           item: Value,
+                                           stack: &mut Vec<(Value, usize, bool)>|
+                     -> std::result::Result<(), MjError> {
                         seen = seen.saturating_add(1);
                         if seen > MAX_VALUE_ELEMENTS {
                             return Err(filter_resource_error(
@@ -660,13 +699,10 @@ impl ContentBudget {
                             // charging a flat 32 bytes before `get_item` sees
                             // it.
                             ValueKind::Seq | ValueKind::Iterable | ValueKind::Map => {
-                                stack.push((key.clone(), depth + 1, false));
+                                stack.push((key, depth + 1, false));
                             }
                             _ => self.charge(32, filter)?,
                         }
-                        let item = value
-                            .get_item(&key)
-                            .map_err(|error| filter_resource_error(filter, error))?;
                         self.charge(structure, filter)?;
                         match item.kind() {
                             ValueKind::String => {
@@ -690,6 +726,30 @@ impl ContentBudget {
                             }
                             _ => self.charge(1, filter)?,
                         }
+                        Ok(())
+                    };
+                    if let Some(map) = value.downcast_object_ref::<JsonMapObj>() {
+                        for (key, item) in &map.entries {
+                            charge_pair(key.clone(), item.clone(), &mut stack)?;
+                        }
+                    } else if let Some(map) = value.downcast_object_ref::<CachedJsonMap>() {
+                        for (key, item) in &map.entries {
+                            charge_pair(key.clone(), item.clone(), &mut stack)?;
+                        }
+                    } else if let Some(pairs) = value.as_object().and_then(|o| o.try_iter_pairs()) {
+                        for (key, item) in pairs {
+                            charge_pair(key, item, &mut stack)?;
+                        }
+                    } else {
+                        for key in value
+                            .try_iter()
+                            .map_err(|error| filter_resource_error(filter, error))?
+                        {
+                            let item = value
+                                .get_item(&key)
+                                .map_err(|error| filter_resource_error(filter, error))?;
+                            charge_pair(key, item, &mut stack)?;
+                        }
                     }
                 }
                 _ => self.charge(32, filter)?,
@@ -712,13 +772,41 @@ fn pretty_indent_charge(depth: usize) -> usize {
 
 /// The byte length of Rust's `Debug` spelling of a string, without building it.
 /// `Debug for str` quotes the value and escapes control characters, quotes and
-/// backslashes; `char::escape_debug` is the same escape spelling. Counting its
-/// iterator is allocation-free even for an 8 MiB string.
+/// backslashes; `char::escape_debug` is the same escape spelling. Counting via
+/// a direct ASCII byte fast path matches `char::escape_debug` byte-for-byte
+/// while avoiding per-character iterator overhead on printable ASCII text.
 fn debug_string_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
     let mut total = 2usize;
-    for character in text.chars() {
-        for escaped in character.escape_debug() {
-            total = total.checked_add(escaped.len_utf8())?;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (0x20..=0x7e).contains(&b) {
+            let add = if matches!(b, b'"' | b'\\' | b'\'') {
+                2usize
+            } else {
+                1usize
+            };
+            total = total.checked_add(add)?;
+            i += 1;
+        } else if matches!(b, b'\t' | b'\r' | b'\n') {
+            total = total.checked_add(2)?;
+            i += 1;
+        } else if b == 0 {
+            // `'\0'.escape_debug()` is `\0` (2 bytes).
+            total = total.checked_add(2)?;
+            i += 1;
+        } else if b < 0x80 {
+            // Remaining ASCII C0/DEL control bytes escape as `\u{x}` or `\u{xx}`.
+            let add = if b < 0x10 { 5usize } else { 6usize };
+            total = total.checked_add(add)?;
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().expect("valid UTF-8 boundary");
+            for escaped in ch.escape_debug() {
+                total = total.checked_add(escaped.len_utf8())?;
+            }
+            i += ch.len_utf8();
         }
     }
     Some(total)
@@ -809,880 +897,6 @@ fn collect_materialized(value: &Value, filter: &str) -> std::result::Result<Vec<
     Ok(items)
 }
 
-fn push_bounded(out: &mut String, text: &str, filter: &str) -> std::result::Result<(), MjError> {
-    if out.len().saturating_add(text.len()) > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            filter,
-            format!("string output exceeds the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit"),
-        ));
-    }
-    out.push_str(text);
-    Ok(())
-}
-
-fn bounded_list(_state: &State, value: Value) -> std::result::Result<Value, MjError> {
-    Ok(Value::from(collect_materialized(&value, "list")?))
-}
-
-fn bounded_join(
-    _state: &State,
-    value: &Value,
-    joiner: Option<Value>,
-) -> std::result::Result<Value, MjError> {
-    // `Option<String>` would stringify a compound separator during argument
-    // conversion, before this function could check it. Keep the raw Value and
-    // prove its content fits first.
-    let joiner = match joiner {
-        Some(joiner) if !joiner.is_none() && !joiner.is_undefined() => {
-            check_value_content_bounds(&joiner, StringifyMode::Display, "join")?;
-            joiner.to_string()
-        }
-        _ => String::new(),
-    };
-    if joiner.len() > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            "join",
-            format!(
-                "separator is {} bytes, over the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit",
-                joiner.len()
-            ),
-        ));
-    }
-    check_materialized_len(value, "join")?;
-    check_value_content_bounds(value, StringifyMode::Display, "join")?;
-    let mut out = String::new();
-    for (count, item) in value
-        .try_iter()
-        .map_err(|error| filter_resource_error("join", error))?
-        .enumerate()
-    {
-        if count >= MAX_MATERIALIZED_ELEMENTS {
-            return Err(filter_resource_error(
-                "join",
-                format!(
-                    "value exceeds the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
-                ),
-            ));
-        }
-        if count != 0 {
-            push_bounded(&mut out, &joiner, "join")?;
-        }
-        if let Some(text) = item.as_str() {
-            push_bounded(&mut out, text, "join")?;
-        } else {
-            push_bounded(&mut out, &item.to_string(), "join")?;
-        }
-    }
-    Ok(Value::from(out))
-}
-
-fn bounded_sort(
-    state: &State,
-    value: Value,
-    kwargs: Kwargs,
-) -> std::result::Result<Value, MjError> {
-    let items = collect_materialized(&value, "sort")?;
-    minijinja::filters::sort(state, Value::from(items), kwargs)
-}
-
-fn bounded_unique(
-    state: &State,
-    value: Value,
-    kwargs: Kwargs,
-) -> std::result::Result<Value, MjError> {
-    let items = collect_materialized(&value, "unique")?;
-    minijinja::filters::unique(state, Value::from(items), kwargs)
-}
-
-fn add_output_weight(
-    budget: &mut ContentBudget,
-    value: &Value,
-    filter: &str,
-) -> std::result::Result<(), MjError> {
-    check_materialized_len(value, filter)?;
-    budget.charge_value(value, StringifyMode::Display, filter)
-}
-
-fn bounded_map(
-    state: &State,
-    value: Value,
-    args: Rest<Value>,
-) -> std::result::Result<Value, MjError> {
-    // The stock filter maps every item and only then returns the Vec. A filter
-    // invoked by `map` can create a large string for every item, so this path
-    // keeps the stock attribute mapping but charges each filter result to the
-    // running output budget before the next item runs.
-    let items = collect_materialized(&value, "map")?;
-    let has_attribute = {
-        let (_, kwargs): (&[Value], Kwargs) = minijinja::value::from_args(&args)
-            .map_err(|error| filter_resource_error("map", error))?;
-        kwargs.has("attribute")
-    };
-    if has_attribute {
-        return minijinja::filters::map(state, Value::from(items), args).map(Value::from);
-    }
-
-    let (positional, _kwargs): (&[Value], Kwargs) =
-        minijinja::value::from_args(&args).map_err(|error| filter_resource_error("map", error))?;
-    let filter_name = positional
-        .first()
-        .ok_or_else(|| filter_resource_error("map", "filter name is required"))?;
-    let filter_name = filter_name
-        .as_str()
-        .ok_or_else(|| filter_resource_error("map", "filter name must be a string"))?;
-    let mut rv = Vec::with_capacity(items.len());
-    let mut output_weight = ContentBudget::new(MAX_RENDER_OUTPUT_BYTES);
-    for item in items {
-        let mut new_args = Vec::with_capacity(positional.len());
-        new_args.push(item);
-        new_args.extend(positional.iter().skip(1).cloned());
-        let mapped = state
-            .apply_filter(filter_name, &new_args)
-            .map_err(|error| filter_resource_error("map", error))?;
-        add_output_weight(&mut output_weight, &mapped, "map")?;
-        rv.push(mapped);
-    }
-    Ok(Value::from(rv))
-}
-
-fn bounded_batch(
-    state: &State,
-    value: Value,
-    count: usize,
-    fill_with: Option<Value>,
-) -> std::result::Result<Value, MjError> {
-    if count > MAX_MATERIALIZED_ELEMENTS {
-        return Err(filter_resource_error(
-            "batch",
-            format!(
-                "batch size {count} is over the {MAX_MATERIALIZED_ELEMENTS}-element filter limit"
-            ),
-        ));
-    }
-    let items = collect_materialized(&value, "batch")?;
-    minijinja::filters::batch(state, Value::from(items), count, fill_with)
-}
-
-fn bounded_slice(
-    state: &State,
-    value: Value,
-    count: usize,
-    fill_with: Option<Value>,
-) -> std::result::Result<Value, MjError> {
-    if count > MAX_MATERIALIZED_ELEMENTS {
-        return Err(filter_resource_error(
-            "slice",
-            format!(
-                "slice count {count} is over the {MAX_MATERIALIZED_ELEMENTS}-element filter limit"
-            ),
-        ));
-    }
-    let items = collect_materialized(&value, "slice")?;
-    minijinja::filters::slice(state, Value::from(items), count, fill_with)
-}
-
-fn bounded_reverse(_state: &State, value: &Value) -> std::result::Result<Value, MjError> {
-    if let Some(text) = value.as_str() {
-        if text.len() > MAX_RENDER_OUTPUT_BYTES {
-            return Err(filter_resource_error(
-                "reverse",
-                format!(
-                    "string is {} bytes, over the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit",
-                    text.len()
-                ),
-            ));
-        }
-        let reversed: String = text.chars().rev().collect();
-        return Ok(if value.is_safe() {
-            Value::from_safe_string(reversed)
-        } else {
-            Value::from(reversed)
-        });
-    }
-    let mut items = collect_materialized(value, "reverse")?;
-    items.reverse();
-    Ok(Value::from(items))
-}
-
-fn bounded_last(_state: &State, value: Value) -> std::result::Result<Value, MjError> {
-    if let Some(text) = value.as_str() {
-        return Ok(text
-            .chars()
-            .next_back()
-            .map_or(Value::UNDEFINED, Value::from));
-    }
-    let items = collect_materialized(&value, "last")?;
-    Ok(items.last().cloned().unwrap_or(Value::UNDEFINED))
-}
-
-fn bounded_sum(state: &State, value: Value) -> std::result::Result<Value, MjError> {
-    let items = collect_materialized(&value, "sum")?;
-    minijinja::filters::sum(state, Value::from(items))
-}
-
-fn bounded_min(state: &State, value: Value) -> std::result::Result<Value, MjError> {
-    let items = collect_materialized(&value, "min")?;
-    minijinja::filters::min(state, Value::from(items))
-}
-
-fn bounded_max(state: &State, value: Value) -> std::result::Result<Value, MjError> {
-    let items = collect_materialized(&value, "max")?;
-    minijinja::filters::max(state, Value::from(items))
-}
-
-fn bounded_groupby(
-    value: Value,
-    attribute: Option<&str>,
-    kwargs: Kwargs,
-) -> std::result::Result<Value, MjError> {
-    let items = collect_materialized(&value, "groupby")?;
-    minijinja::filters::groupby(Value::from(items), attribute, kwargs)
-}
-
-fn bounded_dictsort(value: &Value, kwargs: Kwargs) -> std::result::Result<Value, MjError> {
-    check_materialized_len(value, "dictsort")?;
-    check_value_content_bounds(value, StringifyMode::Display, "dictsort")?;
-    minijinja::filters::dictsort(value, kwargs)
-}
-
-fn bounded_items(value: &Value) -> std::result::Result<Value, MjError> {
-    check_materialized_len(value, "items")?;
-    check_value_content_bounds(value, StringifyMode::Display, "items")?;
-    minijinja::filters::items(value)
-}
-
-fn bounded_select(
-    state: &State,
-    value: Value,
-    test_name: Option<String>,
-    args: Rest<Value>,
-) -> std::result::Result<Value, MjError> {
-    let items = collect_materialized(&value, "select")?;
-    minijinja::filters::select(state, Value::from(items), test_name.map(Into::into), args)
-        .map(Value::from)
-}
-
-fn bounded_reject(
-    state: &State,
-    value: Value,
-    test_name: Option<String>,
-    args: Rest<Value>,
-) -> std::result::Result<Value, MjError> {
-    let items = collect_materialized(&value, "reject")?;
-    minijinja::filters::reject(state, Value::from(items), test_name.map(Into::into), args)
-        .map(Value::from)
-}
-
-fn bounded_selectattr(
-    state: &State,
-    value: Value,
-    attr: String,
-    test_name: Option<String>,
-    args: Rest<Value>,
-) -> std::result::Result<Value, MjError> {
-    let items = collect_materialized(&value, "selectattr")?;
-    minijinja::filters::selectattr(
-        state,
-        Value::from(items),
-        attr.into(),
-        test_name.map(Into::into),
-        args,
-    )
-    .map(Value::from)
-}
-
-fn bounded_rejectattr(
-    state: &State,
-    value: Value,
-    attr: String,
-    test_name: Option<String>,
-    args: Rest<Value>,
-) -> std::result::Result<Value, MjError> {
-    let items = collect_materialized(&value, "rejectattr")?;
-    minijinja::filters::rejectattr(
-        state,
-        Value::from(items),
-        attr.into(),
-        test_name.map(Into::into),
-        args,
-    )
-    .map(Value::from)
-}
-
-fn bounded_split(
-    value: &Value,
-    split: Option<Value>,
-    maxsplits: Option<i64>,
-) -> std::result::Result<Value, MjError> {
-    // A compound separator would be stringified by argument conversion in the
-    // stock filter. Budget it while it is still a Value.
-    let split = match split {
-        Some(split) if !split.is_none() && !split.is_undefined() => {
-            check_value_content_bounds(&split, StringifyMode::Display, "split")?;
-            Some(split.to_string())
-        }
-        _ => None,
-    };
-    let text = value
-        .as_str()
-        .ok_or_else(|| filter_resource_error("split", "expected a string"))?;
-    if text.len() > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            "split",
-            format!(
-                "string is {} bytes, over the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit",
-                text.len()
-            ),
-        ));
-    }
-    let limit = maxsplits.and_then(|x| if x >= 0 { Some(x as usize + 1) } else { None });
-    let mut out = Vec::new();
-    let mut bytes = 0usize;
-    let mut push = |part: &str| -> std::result::Result<(), MjError> {
-        if out.len() >= MAX_MATERIALIZED_ELEMENTS {
-            return Err(filter_resource_error(
-                "split",
-                format!(
-                    "value exceeds the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
-                ),
-            ));
-        }
-        bytes = bytes.saturating_add(part.len());
-        if bytes > MAX_RENDER_OUTPUT_BYTES {
-            return Err(filter_resource_error(
-                "split",
-                format!("parts exceed the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit"),
-            ));
-        }
-        out.push(if value.is_safe() {
-            Value::from_safe_string(part.to_string())
-        } else {
-            Value::from(part)
-        });
-        Ok(())
-    };
-    match (split.as_deref(), limit) {
-        (None, None) => {
-            for part in text.split_whitespace() {
-                push(part)?;
-            }
-        }
-        (Some(sep), None) => {
-            for part in text.split(sep) {
-                push(part)?;
-            }
-        }
-        (None, Some(limit)) => {
-            for part in splitn_whitespace(text, limit) {
-                push(part)?;
-            }
-        }
-        (Some(sep), Some(limit)) => {
-            for part in text.splitn(limit, sep) {
-                push(part)?;
-            }
-        }
-    }
-    Ok(Value::from(out))
-}
-
-/// The whitespace `splitn` used by the stock filter: at most `maxsplits`
-/// fields, with leading/trailing whitespace skipped and no empty fields.
-fn splitn_whitespace(text: &str, maxsplits: usize) -> Vec<&str> {
-    // This is the stock minijinja `splitn_whitespace` iterator, collected into
-    // a bounded Vec by the caller.
-    let mut out = Vec::new();
-    let mut splits = 1;
-    let mut skip_ws = true;
-    let mut split_start = None;
-    let mut last_split_end = 0;
-    for (idx, character) in text.char_indices() {
-        if splits >= maxsplits && !skip_ws {
-            continue;
-        } else if character.is_whitespace() {
-            if let Some(old) = split_start {
-                out.push(&text[old..idx]);
-                split_start = None;
-                last_split_end = idx;
-                splits += 1;
-                skip_ws = true;
-            }
-        } else {
-            skip_ws = false;
-            if split_start.is_none() {
-                split_start = Some(idx);
-                last_split_end = idx;
-            }
-        }
-    }
-    let rest = &text[last_split_end..];
-    if !rest.is_empty() {
-        out.push(rest);
-    }
-    out
-}
-
-fn bounded_lines(value: &Value) -> std::result::Result<Value, MjError> {
-    let text = value
-        .as_str()
-        .ok_or_else(|| filter_resource_error("lines", "expected a string"))?;
-    if text.len() > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            "lines",
-            format!(
-                "string is {} bytes, over the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit",
-                text.len()
-            ),
-        ));
-    }
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if out.len() >= MAX_MATERIALIZED_ELEMENTS {
-            return Err(filter_resource_error(
-                "lines",
-                format!(
-                    "value exceeds the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
-                ),
-            ));
-        }
-        out.push(if value.is_safe() {
-            Value::from_safe_string(line.to_string())
-        } else {
-            Value::from(line)
-        });
-    }
-    Ok(Value::from(out))
-}
-
-fn bounded_string(state: &State, value: &Value) -> std::result::Result<Value, MjError> {
-    if value.kind() == ValueKind::String {
-        return Ok(value.clone());
-    }
-    check_materialized_len(value, "string")?;
-    // `state.format` builds the whole Display string before returning it. Walk
-    // the compound first so 1,000 elements each holding an 8 MiB string are a
-    // typed refusal, not a 1 GiB allocation.
-    check_value_content_bounds(value, StringifyMode::Display, "string")?;
-    let text = state
-        .format(value.clone())
-        .map_err(|error| filter_resource_error("string", error))?;
-    if text.len() > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            "string",
-            format!("string output exceeds the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit"),
-        ));
-    }
-    Ok(Value::from(text))
-}
-
-fn bounded_safe(state: &State, value: Value) -> std::result::Result<Value, MjError> {
-    // The stock `safe` filter takes a String, so argument conversion would
-    // stringify a compound before the function body. This is the only remaining
-    // stock string-producing filter not otherwise overridden.
-    if value.kind() != ValueKind::String {
-        check_value_content_bounds(&value, StringifyMode::Display, "safe")?;
-    }
-    // StringInput keeps the stock argument semantics (including undefined
-    // behavior); the content budget above already bounds its allocation.
-    let text = string_input(state, &value)?.as_str().to_string();
-    if text.len() > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            "safe",
-            format!("string output exceeds the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit"),
-        ));
-    }
-    Ok(Value::from_safe_string(text))
-}
-
-fn string_input<'a>(
-    state: &State,
-    value: &'a Value,
-) -> std::result::Result<minijinja::value::StringInput<'a>, MjError> {
-    minijinja::value::StringInput::new(state, value)
-        .map_err(|error| filter_resource_error("string", error))
-}
-
-fn bounded_replace(
-    state: &State,
-    value: &Value,
-    from: &Value,
-    to: &Value,
-) -> std::result::Result<Value, MjError> {
-    // StringInput stringifies a compound receiver/argument. Charge all three
-    // against one budget before any of those conversions can allocate.
-    let mut budget = ContentBudget::new(MAX_RENDER_OUTPUT_BYTES);
-    for part in [value, from, to] {
-        budget.charge_value(part, StringifyMode::Display, "replace")?;
-    }
-    let value = string_input(state, value)?;
-    let from = string_input(state, from)?;
-    let to = string_input(state, to)?;
-    let text = value.as_str();
-    let old = from.as_str();
-    let new = to.as_str();
-    let occurrences = if old.is_empty() {
-        text.chars().count() + 1
-    } else {
-        text.matches(old).count()
-    };
-    let estimated = text
-        .len()
-        .saturating_sub(occurrences.saturating_mul(old.len()))
-        .saturating_add(occurrences.saturating_mul(new.len()));
-    if estimated > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            "replace",
-            format!("estimated output is {estimated} bytes, over the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit"),
-        ));
-    }
-    minijinja::filters::replace(state, value, from, to)
-}
-
-fn case_filter(
-    value: &Value,
-    filter: &str,
-    transform: impl FnOnce(&str) -> String,
-) -> std::result::Result<Value, MjError> {
-    let text = value
-        .as_str()
-        .ok_or_else(|| filter_resource_error(filter, "expected a string"))?;
-    if text.len() > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            filter,
-            format!(
-                "string is {} bytes, over the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit",
-                text.len()
-            ),
-        ));
-    }
-    let output = transform(text);
-    if output.len() > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            filter,
-            format!("output exceeds the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit"),
-        ));
-    }
-    Ok(if value.is_safe() {
-        Value::from_safe_string(output)
-    } else {
-        Value::from(output)
-    })
-}
-
-fn bounded_upper(_state: &State, value: &Value) -> std::result::Result<Value, MjError> {
-    case_filter(value, "upper", str::to_uppercase)
-}
-
-fn bounded_lower(_state: &State, value: &Value) -> std::result::Result<Value, MjError> {
-    case_filter(value, "lower", str::to_lowercase)
-}
-
-fn bounded_title(_state: &State, value: &Value) -> std::result::Result<Value, MjError> {
-    case_filter(value, "title", |text| {
-        let mut out = String::with_capacity(text.len());
-        let mut capitalize = true;
-        for character in text.chars() {
-            if character.is_ascii_punctuation() || character.is_whitespace() {
-                out.push(character);
-                capitalize = true;
-            } else if capitalize {
-                out.extend(character.to_uppercase());
-                capitalize = false;
-            } else {
-                out.extend(character.to_lowercase());
-            }
-        }
-        out
-    })
-}
-
-fn bounded_capitalize(_state: &State, value: &Value) -> std::result::Result<Value, MjError> {
-    case_filter(value, "capitalize", |text| {
-        let mut chars = text.chars();
-        match chars.next() {
-            None => String::new(),
-            Some(first) => {
-                first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
-            }
-        }
-    })
-}
-
-fn bounded_trim(
-    _state: &State,
-    value: &Value,
-    chars: Option<Value>,
-) -> std::result::Result<Value, MjError> {
-    let chars = match chars {
-        Some(chars) if !chars.is_none() && !chars.is_undefined() => {
-            check_value_content_bounds(&chars, StringifyMode::Display, "trim")?;
-            Some(chars.to_string())
-        }
-        _ => None,
-    };
-    let text = value
-        .as_str()
-        .ok_or_else(|| filter_resource_error("trim", "expected a string"))?;
-    if text.len() > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            "trim",
-            format!(
-                "string is {} bytes, over the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit",
-                text.len()
-            ),
-        ));
-    }
-    let output = match chars {
-        Some(chars) => {
-            let chars: Vec<char> = chars.chars().collect();
-            text.trim_matches(&chars[..]).to_string()
-        }
-        None => text.trim().to_string(),
-    };
-    Ok(if value.is_safe() {
-        Value::from_safe_string(output)
-    } else {
-        Value::from(output)
-    })
-}
-
-fn strip_trailing_newline(mut input: &str) -> &str {
-    if let Some(stripped) = input.strip_suffix('\n') {
-        input = stripped;
-    }
-    if let Some(stripped) = input.strip_suffix('\r') {
-        input = stripped;
-    }
-    input
-}
-
-fn bounded_indent(
-    value: &Value,
-    width: Option<usize>,
-    indent_first_line: Option<bool>,
-    indent_blank_lines: Option<bool>,
-    kwargs: Kwargs,
-) -> std::result::Result<Value, MjError> {
-    let width = match width {
-        Some(width) => width,
-        None => kwargs.get::<Option<usize>>("width")?.unwrap_or(4),
-    };
-    let indent_first_line = match indent_first_line {
-        Some(value) => value,
-        None => kwargs.get::<Option<bool>>("first")?.unwrap_or(false),
-    };
-    let indent_blank_lines = match indent_blank_lines {
-        Some(value) => value,
-        None => kwargs.get::<Option<bool>>("blank")?.unwrap_or(false),
-    };
-    kwargs.assert_all_used()?;
-    let text = value
-        .as_str()
-        .ok_or_else(|| filter_resource_error("indent", "expected a string"))?;
-    if width > MAX_FILTER_FIELD_BYTES {
-        return Err(filter_resource_error(
-            "indent",
-            format!("indent width {width} is over the {MAX_FILTER_FIELD_BYTES}-byte filter limit"),
-        ));
-    }
-    let text = strip_trailing_newline(text);
-    let line_count = text.matches('\n').count().saturating_add(1);
-    let estimated = text.len().saturating_add(line_count.saturating_mul(width));
-    if estimated > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            "indent",
-            format!("estimated output is {estimated} bytes, over the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit"),
-        ));
-    }
-    let indent = " ".repeat(width);
-    let mut output = String::with_capacity(estimated);
-    let mut iterator = text.split('\n');
-    if !indent_first_line {
-        if let Some(first) = iterator.next() {
-            push_bounded(&mut output, first, "indent")?;
-            push_bounded(&mut output, "\n", "indent")?;
-        }
-    }
-    for line in iterator {
-        if line.is_empty() {
-            if indent_blank_lines {
-                push_bounded(&mut output, &indent, "indent")?;
-            }
-        } else {
-            push_bounded(&mut output, &indent, "indent")?;
-            push_bounded(&mut output, line, "indent")?;
-        }
-        push_bounded(&mut output, "\n", "indent")?;
-    }
-    let output_len = strip_trailing_newline(&output).len();
-    output.truncate(output_len);
-    Ok(if value.is_safe() {
-        Value::from_safe_string(output)
-    } else {
-        Value::from(output)
-    })
-}
-
-fn bounded_format(
-    state: &State,
-    format_str: &Value,
-    format_args: Rest<Value>,
-) -> std::result::Result<Value, MjError> {
-    let format = format_str
-        .as_str()
-        .ok_or_else(|| filter_resource_error("format", "value is not a string"))?;
-    if format.len() > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            "format",
-            format!(
-                "format string is {} bytes, over the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit",
-                format.len()
-            ),
-        ));
-    }
-    if format_args.0.len() > MAX_MATERIALIZED_ELEMENTS {
-        return Err(filter_resource_error(
-            "format",
-            format!(
-                "{} arguments, over the {MAX_MATERIALIZED_ELEMENTS}-element filter limit",
-                format_args.0.len()
-            ),
-        ));
-    }
-    let mut largest_width = 0usize;
-    let mut fields = 0usize;
-    let mut chars = format.char_indices().peekable();
-    while let Some((index, character)) = chars.next() {
-        if character != '%' {
-            continue;
-        }
-        if chars.peek().is_some_and(|(_, next)| *next == '%') {
-            chars.next();
-            continue;
-        }
-        fields += 1;
-        let mut width = 0usize;
-        let mut precision = 0usize;
-        let mut seen_dot = false;
-        let mut position = index + 1;
-        // Skip printf flags before the width. `0` is also a digit, so it is
-        // handled by the width loop below rather than consumed as a flag.
-        while let Some((_, next)) = chars.peek().copied() {
-            if matches!(next, '#' | '-' | '+' | ' ') {
-                chars.next();
-                position = position.saturating_add(1);
-            } else {
-                break;
-            }
-        }
-        while let Some((_, next)) = chars.peek().copied() {
-            if next.is_ascii_digit() {
-                let digit = next.to_digit(10).unwrap_or(0) as usize;
-                if seen_dot {
-                    precision = precision.saturating_mul(10).saturating_add(digit);
-                } else {
-                    width = width.saturating_mul(10).saturating_add(digit);
-                }
-                chars.next();
-            } else if next == '.' && !seen_dot {
-                seen_dot = true;
-                chars.next();
-            } else if matches!(next, '*' | '$') {
-                return Err(filter_resource_error(
-                    "format",
-                    "variable width/precision is not accepted by the bounded formatter",
-                ));
-            } else {
-                break;
-            }
-            position = position.saturating_add(1);
-        }
-        if width > MAX_FILTER_FIELD_BYTES || precision > MAX_FILTER_FIELD_BYTES {
-            return Err(filter_resource_error(
-                "format",
-                format!(
-                    "field width/precision is over the {MAX_FILTER_FIELD_BYTES}-byte filter limit"
-                ),
-            ));
-        }
-        largest_width = largest_width.max(width).max(precision);
-        let _ = position;
-    }
-    // The stock formatter stringifies every non-numeric argument. A safe
-    // format string additionally HTML-escapes arguments (up to 6x), so charge
-    // compound content in Display mode before the stock filter runs.
-    let safe_format = format_str.is_safe();
-    let argument_limit = if safe_format {
-        MAX_RENDER_OUTPUT_BYTES / 6
-    } else {
-        MAX_RENDER_OUTPUT_BYTES
-    };
-    let mut argument_budget = ContentBudget::new(argument_limit);
-    for argument in &format_args.0 {
-        argument_budget.charge_value(argument, StringifyMode::Display, "format")?;
-    }
-    let argument_bytes = if safe_format {
-        argument_budget.used.saturating_mul(6)
-    } else {
-        argument_budget.used
-    };
-    let estimate = format
-        .len()
-        .saturating_add(argument_bytes)
-        .saturating_add(fields.saturating_mul(largest_width));
-    if estimate > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            "format",
-            format!("estimated output is {estimate} bytes, over the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit"),
-        ));
-    }
-    minijinja::filters::format(state, format_str, format_args)
-}
-
-fn bounded_pprint(_state: &State, value: &Value) -> std::result::Result<Value, MjError> {
-    check_materialized_len(value, "pprint")?;
-    // `pprint` is `format!("{value:#?}")`: it walks the whole compound and adds
-    // Debug escaping, newlines and four-space indentation per level. Budget
-    // that pretty spelling before the stock formatter builds it.
-    check_value_content_bounds(value, StringifyMode::Pretty, "pprint")?;
-    let output = minijinja::filters::pprint(value);
-    if output.len() > MAX_RENDER_OUTPUT_BYTES {
-        return Err(filter_resource_error(
-            "pprint",
-            format!("output exceeds the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit"),
-        ));
-    }
-    Ok(Value::from(output))
-}
-
-fn bounded_escape(state: &State, value: &Value) -> std::result::Result<Value, MjError> {
-    if value.is_safe() {
-        return Ok(value.clone());
-    }
-    // HTML escaping expands a byte to at most six (`&quot;`). For a compound,
-    // stock `escape` first Debug-stringifies it and then escapes the result, so
-    // the preflight must cover both passes. The /6 limit keeps that worst case
-    // under the render bound without checking a finished allocation.
-    check_value_content_bounds_with_limit(
-        value,
-        StringifyMode::Display,
-        "escape",
-        MAX_RENDER_OUTPUT_BYTES / 6,
-    )?;
-    let output = minijinja::filters::escape(state, value)
-        .map_err(|error| filter_resource_error("escape", error))?;
-    if output
-        .as_str()
-        .is_some_and(|text| text.len() > MAX_RENDER_OUTPUT_BYTES)
-    {
-        return Err(filter_resource_error(
-            "escape",
-            format!("output exceeds the {MAX_RENDER_OUTPUT_BYTES}-byte filter limit"),
-        ));
-    }
-    Ok(output)
-}
-
 fn compile_error(e: MjError) -> Error {
     Error::Container(format!("chat template: {e}"))
 }
@@ -1737,69 +951,121 @@ fn bounded_debug(state: &State, args: Rest<Value>) -> std::result::Result<String
 /// `<`, `>`, `&`, `'`. A template may override `ensure_ascii`, `sort_keys`,
 /// `indent` (a width or a literal string) and `separators`; an unknown keyword
 /// is an error instead of being silently ignored.
-fn tojson(value: Value, kwargs: Kwargs) -> std::result::Result<String, MjError> {
-    let indent = match kwargs.get::<Option<Value>>("indent")? {
-        None => None,
-        Some(value) if matches!(value.kind(), ValueKind::None) => None,
-        Some(value) => {
-            if let Some(text) = value.as_str() {
-                if text.len() > MAX_TOJSON_INDENT_BYTES {
-                    return Err(tojson_error(format!(
-                        "indent string is {} bytes, over the {MAX_TOJSON_INDENT_BYTES}-byte limit",
-                        text.len()
-                    )));
-                }
-                // The length is checked while the template string is still
-                // borrowed; only an accepted indentation is copied.
-                Some(text.to_owned())
-            } else {
-                let width = value
-                    .as_i64()
-                    .ok_or_else(|| tojson_error("indent must be an integer or string"))?;
-                let width = usize::try_from(width.max(0))
-                    .map_err(|_| tojson_error("indent is too large"))?;
-                if width > MAX_TOJSON_INDENT_BYTES {
-                    return Err(tojson_error(format!(
-                        "indent width {width} is over the {MAX_TOJSON_INDENT_BYTES}-byte limit"
-                    )));
-                }
-                // Width is bounded first, so this repeat can never be the
-                // unbounded allocation that i64::MAX used to request.
-                Some(" ".repeat(width))
+fn tojson(value: Value, args: Rest<Value>) -> std::result::Result<Value, MjError> {
+    if args.0.is_empty() {
+        if let Some(cached) = cached_default_tojson(&value) {
+            return Ok(cached);
+        }
+        return format_mj_value_to_value(&value, &DEFAULT_JSON_FMT, MAX_RENDER_OUTPUT_BYTES);
+    }
+    if args.0.len() != 1 {
+        return Err(MjError::new(
+            ErrorKind::TooManyArguments,
+            "too many arguments",
+        ));
+    }
+    let kwargs = Kwargs::from_value(Some(&args.0[0]))
+        .map_err(|_| MjError::new(ErrorKind::TooManyArguments, "too many arguments"))?;
+    let mut has_indent = false;
+    let mut has_separators = false;
+    let mut has_ensure_ascii = false;
+    let mut has_sort_keys = false;
+    let mut seen_str_keys = 0usize;
+    for key in kwargs.args() {
+        seen_str_keys += 1;
+        match key {
+            "indent" => has_indent = true,
+            "separators" => has_separators = true,
+            "ensure_ascii" => has_ensure_ascii = true,
+            "sort_keys" => has_sort_keys = true,
+            other => {
+                return Err(MjError::new(
+                    ErrorKind::TooManyArguments,
+                    format!("unknown keyword argument '{other}'"),
+                ));
             }
         }
+    }
+    if args.0[0].len().is_some_and(|total| total != seen_str_keys) {
+        return Err(MjError::new(
+            ErrorKind::InvalidOperation,
+            "non string keys passed to kwargs",
+        ));
+    }
+    let indent = if has_indent {
+        match kwargs.peek::<Option<Value>>("indent")? {
+            None => None,
+            Some(value) if matches!(value.kind(), ValueKind::None) => None,
+            Some(value) => {
+                if let Some(text) = value.as_str() {
+                    if text.len() > MAX_TOJSON_INDENT_BYTES {
+                        return Err(tojson_error(format!(
+                            "indent string is {} bytes, over the {MAX_TOJSON_INDENT_BYTES}-byte limit",
+                            text.len()
+                        )));
+                    }
+                    // The length is checked while the template string is still
+                    // borrowed; only an accepted indentation is copied.
+                    Some(text.to_owned())
+                } else {
+                    let width = value
+                        .as_i64()
+                        .ok_or_else(|| tojson_error("indent must be an integer or string"))?;
+                    let width = usize::try_from(width.max(0))
+                        .map_err(|_| tojson_error("indent is too large"))?;
+                    if width > MAX_TOJSON_INDENT_BYTES {
+                        return Err(tojson_error(format!(
+                            "indent width {width} is over the {MAX_TOJSON_INDENT_BYTES}-byte limit"
+                        )));
+                    }
+                    // Width is bounded first, so this repeat can never be the
+                    // unbounded allocation that i64::MAX used to request.
+                    Some(" ".repeat(width))
+                }
+            }
+        }
+    } else {
+        None
     };
-    let separators = tojson_separators(&kwargs)?;
-    let ensure_ascii = kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false);
-    let sort_keys = kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
-    kwargs.assert_all_used()?;
-    // Check the template value before the serde conversion: conversion itself
-    // is recursive and clones every string, so an unbounded value could abort
-    // here before the formatter ever sees a byte.
-    check_tojson_value_bounds(&value)?;
-    let (item_separator, key_separator) = match separators {
-        Some((item, key)) => (item, key),
-        None => (
-            if indent.is_some() {
-                ",".into()
-            } else {
-                ", ".into()
-            },
-            ": ".into(),
-        ),
+    let separators = if has_separators {
+        tojson_separators(&kwargs)?
+    } else {
+        None
     };
-    let json = serde_json::to_value(&value)
-        .map_err(|e| tojson_error(format!("cannot serialize value as JSON: {e}")))?;
-    format_json_value(
-        &json,
-        &JsonFormatting {
-            ensure_ascii,
-            indent,
-            item_separator,
-            key_separator,
-            sort_keys,
-        },
-    )
+    let ensure_ascii = if has_ensure_ascii {
+        kwargs
+            .peek::<Option<bool>>("ensure_ascii")?
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let sort_keys = if has_sort_keys {
+        kwargs.peek::<Option<bool>>("sort_keys")?.unwrap_or(false)
+    } else {
+        false
+    };
+    let (item_separator, key_separator): (&str, &str) = match separators.as_ref() {
+        Some((item, key)) => (item.as_str(), key.as_str()),
+        None => (if indent.is_some() { "," } else { ", " }, ": "),
+    };
+    if !ensure_ascii
+        && !sort_keys
+        && indent.is_none()
+        && item_separator == ", "
+        && key_separator == ": "
+    {
+        if let Some(cached) = cached_default_tojson(&value) {
+            return Ok(cached);
+        }
+    }
+    let fmt = JsonFmt {
+        ensure_ascii,
+        indent: indent.as_deref(),
+        item_separator,
+        key_separator,
+        sort_keys,
+    };
+    format_mj_value_to_value(&value, &fmt, MAX_RENDER_OUTPUT_BYTES)
 }
 
 fn tojson_error(message: impl Into<String>) -> MjError {
@@ -1810,7 +1076,7 @@ fn tojson_error(message: impl Into<String>) -> MjError {
 /// first. Lengths are checked against [`MAX_TOJSON_SEPARATOR_BYTES`] while the
 /// template value still owns the bytes.
 fn tojson_separators(kwargs: &Kwargs) -> std::result::Result<Option<(String, String)>, MjError> {
-    let Some(value) = kwargs.get::<Option<Value>>("separators")? else {
+    let Some(value) = kwargs.peek::<Option<Value>>("separators")? else {
         return Ok(None);
     };
     if matches!(value.kind(), ValueKind::None) {
@@ -1843,6 +1109,7 @@ fn tojson_separators(kwargs: &Kwargs) -> std::result::Result<Option<(String, Str
 /// can clone it or recurse through it. The size estimate is a lower bound on
 /// the serialized bytes, so it never refuses ordinary loader values; the exact
 /// output bound is enforced again by the formatter's sink.
+#[cfg(test)]
 fn check_tojson_value_bounds(value: &Value) -> std::result::Result<(), MjError> {
     let mut stack = vec![(value.clone(), 0usize)];
     let mut estimated = 0usize;
@@ -1975,6 +1242,7 @@ fn check_tojson_value_bounds(value: &Value) -> std::result::Result<(), MjError> 
 }
 
 /// The JSON spelling selected by a template's `tojson` keywords.
+#[cfg(test)]
 struct JsonFormatting {
     ensure_ascii: bool,
     indent: Option<String>,
@@ -1983,6 +1251,7 @@ struct JsonFormatting {
     sort_keys: bool,
 }
 
+#[cfg(test)]
 impl Default for JsonFormatting {
     fn default() -> Self {
         Self {
@@ -1995,11 +1264,43 @@ impl Default for JsonFormatting {
     }
 }
 
+/// Borrowed view of [`JsonFormatting`] used inside hot streaming formatters so
+/// default `tojson` calls avoid allocating separator strings.
+struct JsonFmt<'a> {
+    ensure_ascii: bool,
+    indent: Option<&'a str>,
+    item_separator: &'a str,
+    key_separator: &'a str,
+    sort_keys: bool,
+}
+
+const DEFAULT_JSON_FMT: JsonFmt<'static> = JsonFmt {
+    ensure_ascii: false,
+    indent: None,
+    item_separator: ", ",
+    key_separator: ": ",
+    sort_keys: false,
+};
+
+#[cfg(test)]
+impl JsonFormatting {
+    fn as_fmt(&self) -> JsonFmt<'_> {
+        JsonFmt {
+            ensure_ascii: self.ensure_ascii,
+            indent: self.indent.as_deref(),
+            item_separator: &self.item_separator,
+            key_separator: &self.key_separator,
+            sort_keys: self.sort_keys,
+        }
+    }
+}
+
 /// `json.dumps` with the loader's escaping, separators and object order.
 ///
 /// The result is written through a byte-bounded sink from the first byte, so
 /// indentation, separators, strings and nested values all count against
 /// [`MAX_RENDER_OUTPUT_BYTES`] while they are produced.
+#[cfg(test)]
 fn format_json_value(
     value: &Json,
     formatting: &JsonFormatting,
@@ -2013,24 +1314,498 @@ fn format_json_value(
 /// The DSML encoder's tool schemas must byte-match the reference encoder's
 /// output, and that reference builds every schema with exactly this call.
 pub(crate) fn python_dumps(value: &Json) -> Result<String> {
-    format_json_value(value, &JsonFormatting::default())
-        .map_err(|error| Error::Container(format!("dsml to_json: {error}")))
+    let fmt = JsonFmt {
+        ensure_ascii: false,
+        indent: None,
+        item_separator: ", ",
+        key_separator: ": ",
+        sort_keys: false,
+    };
+    let mut out = LimitedOutput::with_capacity(256, MAX_RENDER_OUTPUT_BYTES);
+    write_json(value, &fmt, 0, &mut out)
+        .map_err(|error| Error::Container(format!("dsml to_json: {error}")))?;
+    String::from_utf8(out.into_bytes()).map_err(|error| {
+        Error::Container(format!(
+            "dsml to_json: serialized value is not UTF-8: {error}"
+        ))
+    })
 }
 
+#[cfg(test)]
 fn format_json_value_with_limit(
     value: &Json,
     formatting: &JsonFormatting,
     limit: usize,
 ) -> std::result::Result<String, MjError> {
-    let mut out = LimitedOutput::new(limit);
-    write_json(value, formatting, 0, &mut out)?;
+    let mut out = LimitedOutput::with_capacity(256, limit);
+    write_json(value, &formatting.as_fmt(), 0, &mut out)?;
     String::from_utf8(out.into_bytes())
         .map_err(|error| tojson_error(format!("serialized value is not UTF-8: {error}")))
 }
 
+/// Single-pass streaming serializer directly from a `minijinja::Value` into
+/// `LimitedOutput`, enforcing nesting, element-materialization, and byte
+/// output bounds inline without cloning into an intermediate `serde_json::Value`.
+#[cfg(test)]
+fn format_mj_value_with_limit(
+    value: &Value,
+    fmt: &JsonFmt<'_>,
+    limit: usize,
+) -> std::result::Result<String, MjError> {
+    let init_cap = match value.kind() {
+        ValueKind::String => value.as_str().map_or(16, |s| s.len().saturating_add(2)),
+        ValueKind::Map | ValueKind::Seq | ValueKind::Iterable => 256,
+        _ => 32,
+    }
+    .min(64 * 1024);
+    let mut out = LimitedOutput::with_capacity(init_cap, limit);
+    write_mj_value(value, fmt, 0, &mut out)?;
+    String::from_utf8(out.into_bytes())
+        .map_err(|error| tojson_error(format!("serialized value is not UTF-8: {error}")))
+}
+
+/// Same as `format_mj_value_with_limit`, returning a minijinja `Value` directly
+/// so scalars and short plain strings format on the stack with zero heap
+/// allocations for `LimitedOutput`.
+fn format_mj_value_to_value(
+    value: &Value,
+    fmt: &JsonFmt<'_>,
+    limit: usize,
+) -> std::result::Result<Value, MjError> {
+    match value.kind() {
+        ValueKind::None | ValueKind::Undefined | ValueKind::Invalid if limit >= 4 => {
+            return Ok(Value::from("null"));
+        }
+        ValueKind::Bool => {
+            let text = if value.is_true() { "true" } else { "false" };
+            if limit >= text.len() {
+                return Ok(Value::from(text));
+            }
+        }
+        ValueKind::Number => {
+            if value.is_integer() {
+                if let Ok(v) = i64::try_from(value.clone()) {
+                    let mut buf = [0u8; 24];
+                    let text = format_i64_stack(v, &mut buf);
+                    if limit >= text.len() {
+                        return Ok(Value::from(text));
+                    }
+                } else if let Ok(v) = u64::try_from(value.clone()) {
+                    let mut buf = [0u8; 24];
+                    let text = format_u64_stack(v, &mut buf);
+                    if limit >= text.len() {
+                        return Ok(Value::from(text));
+                    }
+                }
+            } else if let Ok(f) = f64::try_from(value.clone()) {
+                if f.is_finite() {
+                    let mut buf = [0u8; 48];
+                    let text = format_python_float_stack(f, &mut buf);
+                    if limit >= text.len() {
+                        return Ok(Value::from(text));
+                    }
+                } else if limit >= 4 {
+                    return Ok(Value::from("null"));
+                }
+            }
+        }
+        ValueKind::String if !fmt.ensure_ascii => {
+            if let Some(s) = value.as_str() {
+                if s.len() <= 254
+                    && s.len() + 2 <= limit
+                    && !s
+                        .as_bytes()
+                        .iter()
+                        .any(|&b| JSON_ESCAPE_LUT[b as usize] != 0)
+                {
+                    let mut buf = [0u8; 256];
+                    buf[0] = b'"';
+                    buf[1..1 + s.len()].copy_from_slice(s.as_bytes());
+                    buf[1 + s.len()] = b'"';
+                    let text = std::str::from_utf8(&buf[..s.len() + 2]).expect("valid UTF-8");
+                    return Ok(Value::from(text));
+                }
+            }
+        }
+        _ => {}
+    }
+    let init_cap = match value.kind() {
+        ValueKind::String => value.as_str().map_or(16, |s| s.len().saturating_add(2)),
+        ValueKind::Map | ValueKind::Seq | ValueKind::Iterable => 256,
+        _ => 32,
+    }
+    .min(64 * 1024);
+    let mut out = LimitedOutput::with_capacity(init_cap, limit);
+    write_mj_value(value, fmt, 0, &mut out)?;
+    let text = std::str::from_utf8(&out.bytes)
+        .map_err(|error| tojson_error(format!("serialized value is not UTF-8: {error}")))?;
+    Ok(Value::from(text))
+}
+
+fn write_slice_seq(
+    items: &[Value],
+    fmt: &JsonFmt<'_>,
+    level: usize,
+    out: &mut LimitedOutput,
+) -> std::result::Result<(), MjError> {
+    if level > MAX_TOJSON_NESTING {
+        return Err(tojson_error(format!(
+            "value nesting is deeper than the {MAX_TOJSON_NESTING}-level limit"
+        )));
+    }
+    let len = items.len();
+    if len > MAX_MATERIALIZED_ELEMENTS {
+        return Err(tojson_error(format!(
+            "sequence declares {len} elements, over the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
+        )));
+    }
+    if len.saturating_add(2) > out.remaining() {
+        return Err(out.limit_error());
+    }
+    out.write_byte(b'[')?;
+    for (index, item) in items.iter().enumerate() {
+        if index != 0 {
+            out.write_str(fmt.item_separator)?;
+        }
+        write_newline(fmt, level + 1, out)?;
+        write_mj_value(item, fmt, level + 1, out)?;
+    }
+    if !items.is_empty() {
+        write_newline(fmt, level, out)?;
+    }
+    out.write_byte(b']')
+}
+
+fn write_slice_map(
+    entries: &[(Value, Value)],
+    fmt: &JsonFmt<'_>,
+    level: usize,
+    out: &mut LimitedOutput,
+) -> std::result::Result<(), MjError> {
+    if level > MAX_TOJSON_NESTING {
+        return Err(tojson_error(format!(
+            "value nesting is deeper than the {MAX_TOJSON_NESTING}-level limit"
+        )));
+    }
+    let len = entries.len();
+    if len > MAX_MATERIALIZED_ELEMENTS {
+        return Err(tojson_error(format!(
+            "map declares {len} entries, over the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
+        )));
+    }
+    out.write_byte(b'{')?;
+    if fmt.sort_keys {
+        let mut sorted: Vec<(&str, &Value)> = Vec::with_capacity(len.min(1024));
+        let mut key_bytes = 0usize;
+        let rem = out.remaining();
+        for (k, v) in entries {
+            let ks = k.as_str().ok_or_else(|| {
+                tojson_error("cannot serialize value as JSON: key must be a string")
+            })?;
+            key_bytes = key_bytes.saturating_add(ks.len()).saturating_add(4);
+            if key_bytes > rem {
+                return Err(out.limit_error());
+            }
+            sorted.push((ks, v));
+        }
+        sorted.sort_by(|left, right| left.0.cmp(right.0));
+        for (index, (key, item)) in sorted.iter().enumerate() {
+            if index != 0 {
+                out.write_str(fmt.item_separator)?;
+            }
+            write_newline(fmt, level + 1, out)?;
+            write_json_string(key, fmt.ensure_ascii, out)?;
+            out.write_str(fmt.key_separator)?;
+            write_mj_value(item, fmt, level + 1, out)?;
+        }
+        if !sorted.is_empty() {
+            write_newline(fmt, level, out)?;
+        }
+    } else {
+        for (index, (k, item)) in entries.iter().enumerate() {
+            if index != 0 {
+                out.write_str(fmt.item_separator)?;
+            }
+            write_newline(fmt, level + 1, out)?;
+            let ks = k.as_str().ok_or_else(|| {
+                tojson_error("cannot serialize value as JSON: key must be a string")
+            })?;
+            write_json_string(ks, fmt.ensure_ascii, out)?;
+            out.write_str(fmt.key_separator)?;
+            write_mj_value(item, fmt, level + 1, out)?;
+        }
+        if !entries.is_empty() {
+            write_newline(fmt, level, out)?;
+        }
+    }
+    out.write_byte(b'}')
+}
+
+fn write_cached_map(
+    map: &CachedJsonMap,
+    fmt: &JsonFmt<'_>,
+    level: usize,
+    out: &mut LimitedOutput,
+) -> std::result::Result<(), MjError> {
+    write_slice_map(&map.entries, fmt, level, out)
+}
+
+fn write_cached_seq(
+    seq: &CachedJsonSeq,
+    fmt: &JsonFmt<'_>,
+    level: usize,
+    out: &mut LimitedOutput,
+) -> std::result::Result<(), MjError> {
+    write_slice_seq(&seq.items, fmt, level, out)
+}
+
+fn mj_map_key<'a>(key: &'a Value, remaining: usize) -> std::result::Result<Cow<'a, str>, MjError> {
+    match key.kind() {
+        ValueKind::String => Ok(Cow::Borrowed(key.as_str().unwrap_or(""))),
+        ValueKind::Number if key.is_integer() => {
+            if let Ok(v) = i64::try_from(key.clone()) {
+                let mut buf = [0u8; 24];
+                Ok(Cow::Owned(format_i64_stack(v, &mut buf).to_owned()))
+            } else if let Ok(v) = u64::try_from(key.clone()) {
+                let mut buf = [0u8; 24];
+                Ok(Cow::Owned(format_u64_stack(v, &mut buf).to_owned()))
+            } else {
+                Err(tojson_error(
+                    "cannot serialize value as JSON: key must be a string",
+                ))
+            }
+        }
+        ValueKind::Bytes => {
+            if json_bytes_len(key).unwrap_or(usize::MAX) > remaining {
+                Err(tojson_error(format!(
+                    "value is larger than the {MAX_RENDER_OUTPUT_BYTES}-byte render limit"
+                )))
+            } else {
+                Err(tojson_error(
+                    "cannot serialize value as JSON: key must be a string",
+                ))
+            }
+        }
+        _ => Err(tojson_error(
+            "cannot serialize value as JSON: key must be a string",
+        )),
+    }
+}
+
+fn write_mj_value(
+    value: &Value,
+    fmt: &JsonFmt<'_>,
+    level: usize,
+    out: &mut LimitedOutput,
+) -> std::result::Result<(), MjError> {
+    if level > MAX_TOJSON_NESTING {
+        return Err(tojson_error(format!(
+            "value nesting is deeper than the {MAX_TOJSON_NESTING}-level limit"
+        )));
+    }
+    match value.kind() {
+        ValueKind::None | ValueKind::Undefined | ValueKind::Invalid => out.write_bytes(b"null"),
+        ValueKind::Bool => out.write_bytes(if value.is_true() { b"true" } else { b"false" }),
+        ValueKind::Number => {
+            if value.is_integer() {
+                if let Ok(v) = i64::try_from(value.clone()) {
+                    return write_i64(v, out);
+                }
+                if let Ok(v) = u64::try_from(value.clone()) {
+                    return write_u64(v, out);
+                }
+                let json = serde_json::to_value(value)
+                    .map_err(|e| tojson_error(format!("cannot serialize value as JSON: {e}")))?;
+                return write_json(&json, fmt, level, out);
+            }
+            let f = f64::try_from(value.clone())
+                .map_err(|e| tojson_error(format!("cannot serialize value as JSON: {e}")))?;
+            if f.is_finite() {
+                write_python_float(f, out)
+            } else {
+                // `serde_json::to_value` maps non-finite f64 to JSON null.
+                out.write_bytes(b"null")
+            }
+        }
+        ValueKind::String => write_json_string(value.as_str().unwrap_or(""), fmt.ensure_ascii, out),
+        ValueKind::Bytes => {
+            if json_bytes_len(value).unwrap_or(usize::MAX) > out.remaining() {
+                return Err(out.limit_error());
+            }
+            let bytes = value.as_bytes().unwrap_or(&[]);
+            out.write_byte(b'[')?;
+            for (index, &b) in bytes.iter().enumerate() {
+                if index != 0 {
+                    out.write_str(fmt.item_separator)?;
+                }
+                write_newline(fmt, level + 1, out)?;
+                write_u64(u64::from(b), out)?;
+            }
+            if !bytes.is_empty() {
+                write_newline(fmt, level, out)?;
+            }
+            out.write_byte(b']')
+        }
+        ValueKind::Seq | ValueKind::Iterable => {
+            if let Some(seq) = value.downcast_object_ref::<CachedJsonSeq>() {
+                return write_slice_seq(&seq.items, fmt, level, out);
+            }
+            if let Some(len) = value.len() {
+                if len > MAX_MATERIALIZED_ELEMENTS {
+                    return Err(tojson_error(format!(
+                        "sequence declares {len} elements, over the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
+                    )));
+                }
+                if len.saturating_add(2) > out.remaining() {
+                    return Err(out.limit_error());
+                }
+            }
+            out.write_byte(b'[')?;
+            let mut seen = 0usize;
+            for item in value.try_iter()? {
+                seen = seen.saturating_add(1);
+                if seen > MAX_MATERIALIZED_ELEMENTS {
+                    return Err(tojson_error(format!(
+                        "sequence exceeds the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
+                    )));
+                }
+                if seen != 1 {
+                    out.write_str(fmt.item_separator)?;
+                }
+                write_newline(fmt, level + 1, out)?;
+                write_mj_value(&item, fmt, level + 1, out)?;
+            }
+            if seen != 0 {
+                write_newline(fmt, level, out)?;
+            }
+            out.write_byte(b']')
+        }
+        ValueKind::Map => {
+            if let Some(map) = value.downcast_object_ref::<CachedJsonMap>() {
+                return write_slice_map(&map.entries, fmt, level, out);
+            }
+            if let Some(map) = value.downcast_object_ref::<JsonMapObj>() {
+                return write_slice_map(&map.entries, fmt, level, out);
+            }
+            if let Some(len) = value.len() {
+                if len > MAX_MATERIALIZED_ELEMENTS {
+                    return Err(tojson_error(format!(
+                        "map declares {len} entries, over the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
+                    )));
+                }
+            }
+            out.write_byte(b'{')?;
+            if fmt.sort_keys {
+                let mut entries: Vec<(String, Value)> =
+                    Vec::with_capacity(value.len().unwrap_or(0).min(1024));
+                let mut key_bytes = 0usize;
+                let rem = out.remaining();
+                if let Some(pairs) = value.as_object().and_then(|o| o.try_iter_pairs()) {
+                    for (k, v) in pairs {
+                        if entries.len() >= MAX_MATERIALIZED_ELEMENTS {
+                            return Err(tojson_error(format!(
+                                "map exceeds the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
+                            )));
+                        }
+                        let ks = mj_map_key(&k, rem.saturating_sub(key_bytes))?.into_owned();
+                        key_bytes = key_bytes.saturating_add(ks.len()).saturating_add(4);
+                        if key_bytes > rem {
+                            return Err(out.limit_error());
+                        }
+                        entries.push((ks, v));
+                    }
+                } else {
+                    for k in value.try_iter()? {
+                        if entries.len() >= MAX_MATERIALIZED_ELEMENTS {
+                            return Err(tojson_error(format!(
+                                "map exceeds the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
+                            )));
+                        }
+                        let ks = mj_map_key(&k, rem.saturating_sub(key_bytes))?.into_owned();
+                        key_bytes = key_bytes.saturating_add(ks.len()).saturating_add(4);
+                        if key_bytes > rem {
+                            return Err(out.limit_error());
+                        }
+                        let v = value.get_item(&k)?;
+                        entries.push((ks, v));
+                    }
+                }
+                entries.sort_by(|left, right| left.0.cmp(&right.0));
+                let non_empty = !entries.is_empty();
+                for (index, (key, item)) in entries.into_iter().enumerate() {
+                    if index != 0 {
+                        out.write_str(fmt.item_separator)?;
+                    }
+                    write_newline(fmt, level + 1, out)?;
+                    write_json_string(&key, fmt.ensure_ascii, out)?;
+                    out.write_str(fmt.key_separator)?;
+                    write_mj_value(&item, fmt, level + 1, out)?;
+                }
+                if non_empty {
+                    write_newline(fmt, level, out)?;
+                }
+            } else {
+                let mut seen = 0usize;
+                if let Some(pairs) = value.as_object().and_then(|o| o.try_iter_pairs()) {
+                    for (k, item) in pairs {
+                        seen = seen.saturating_add(1);
+                        if seen > MAX_MATERIALIZED_ELEMENTS {
+                            return Err(tojson_error(format!(
+                                "map exceeds the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
+                            )));
+                        }
+                        if seen != 1 {
+                            out.write_str(fmt.item_separator)?;
+                        }
+                        write_newline(fmt, level + 1, out)?;
+                        let ks = mj_map_key(&k, out.remaining())?;
+                        write_json_string(&ks, fmt.ensure_ascii, out)?;
+                        out.write_str(fmt.key_separator)?;
+                        write_mj_value(&item, fmt, level + 1, out)?;
+                    }
+                } else {
+                    for k in value.try_iter()? {
+                        seen = seen.saturating_add(1);
+                        if seen > MAX_MATERIALIZED_ELEMENTS {
+                            return Err(tojson_error(format!(
+                                "map exceeds the {MAX_MATERIALIZED_ELEMENTS}-element materialization limit"
+                            )));
+                        }
+                        if seen != 1 {
+                            out.write_str(fmt.item_separator)?;
+                        }
+                        write_newline(fmt, level + 1, out)?;
+                        let ks = mj_map_key(&k, out.remaining())?;
+                        write_json_string(&ks, fmt.ensure_ascii, out)?;
+                        out.write_str(fmt.key_separator)?;
+                        let item = value.get_item(&k)?;
+                        write_mj_value(&item, fmt, level + 1, out)?;
+                    }
+                }
+                if seen != 0 {
+                    write_newline(fmt, level, out)?;
+                }
+            }
+            out.write_byte(b'}')
+        }
+        ValueKind::Plain => {
+            let mut text = BoundedText::new(out.remaining());
+            if write!(text, "{value}").is_err() || text.exceeded {
+                return Err(out.limit_error());
+            }
+            write_json_string(&text.text, fmt.ensure_ascii, out)
+        }
+        _ => {
+            let json = serde_json::to_value(value)
+                .map_err(|e| tojson_error(format!("cannot serialize value as JSON: {e}")))?;
+            write_json(&json, fmt, level, out)
+        }
+    }
+}
+
 fn write_json(
     value: &Json,
-    formatting: &JsonFormatting,
+    formatting: &JsonFmt<'_>,
     level: usize,
     out: &mut LimitedOutput,
 ) -> std::result::Result<(), MjError> {
@@ -2040,27 +1815,30 @@ fn write_json(
         )));
     }
     match value {
-        Json::Null => out.write_str("null"),
-        Json::Bool(true) => out.write_str("true"),
-        Json::Bool(false) => out.write_str("false"),
+        Json::Null => out.write_bytes(b"null"),
+        Json::Bool(true) => out.write_bytes(b"true"),
+        Json::Bool(false) => out.write_bytes(b"false"),
         Json::Number(n) => {
             // Python prints an integral float with a trailing `.0`, and chooses
             // scientific notation at its own thresholds (1e16, 1e-05). A JSON
             // integer stays an integer: only a non-integer token is a float.
+            if let Some(i) = n.as_i64() {
+                return write_i64(i, out);
+            }
+            if let Some(u) = n.as_u64() {
+                return write_u64(u, out);
+            }
             if let Some(f) = n.as_f64() {
-                let is_integer_text = n.as_i64().is_some() || n.as_u64().is_some();
-                if !is_integer_text {
-                    return out.write_str(&python_float_repr(f));
-                }
+                return write_python_float(f, out);
             }
             out.write_str(&n.to_string())
         }
         Json::String(s) => write_json_string(s, formatting.ensure_ascii, out),
         Json::Array(items) => {
-            out.write_str("[")?;
+            out.write_byte(b'[')?;
             for (index, item) in items.iter().enumerate() {
                 if index != 0 {
-                    out.write_str(&formatting.item_separator)?;
+                    out.write_str(formatting.item_separator)?;
                 }
                 write_newline(formatting, level + 1, out)?;
                 write_json(item, formatting, level + 1, out)?;
@@ -2068,43 +1846,254 @@ fn write_json(
             if !items.is_empty() {
                 write_newline(formatting, level, out)?;
             }
-            out.write_str("]")
+            out.write_byte(b']')
         }
         Json::Object(map) => {
-            out.write_str("{")?;
-            let mut entries: Vec<_> = map.iter().collect();
+            out.write_byte(b'{')?;
             if formatting.sort_keys {
+                let mut entries: Vec<_> = map.iter().collect();
                 entries.sort_by(|left, right| left.0.cmp(right.0));
-            }
-            for (index, (key, item)) in entries.into_iter().enumerate() {
-                if index != 0 {
-                    out.write_str(&formatting.item_separator)?;
+                for (index, (key, item)) in entries.into_iter().enumerate() {
+                    if index != 0 {
+                        out.write_str(formatting.item_separator)?;
+                    }
+                    write_newline(formatting, level + 1, out)?;
+                    write_json_string(key, formatting.ensure_ascii, out)?;
+                    out.write_str(formatting.key_separator)?;
+                    write_json(item, formatting, level + 1, out)?;
                 }
-                write_newline(formatting, level + 1, out)?;
-                write_json_string(key, formatting.ensure_ascii, out)?;
-                out.write_str(&formatting.key_separator)?;
-                write_json(item, formatting, level + 1, out)?;
+            } else {
+                for (index, (key, item)) in map.iter().enumerate() {
+                    if index != 0 {
+                        out.write_str(formatting.item_separator)?;
+                    }
+                    write_newline(formatting, level + 1, out)?;
+                    write_json_string(key, formatting.ensure_ascii, out)?;
+                    out.write_str(formatting.key_separator)?;
+                    write_json(item, formatting, level + 1, out)?;
+                }
             }
             if !map.is_empty() {
                 write_newline(formatting, level, out)?;
             }
-            out.write_str("}")
+            out.write_byte(b'}')
         }
     }
 }
 
+#[inline]
 fn write_newline(
-    formatting: &JsonFormatting,
+    formatting: &JsonFmt<'_>,
     level: usize,
     out: &mut LimitedOutput,
 ) -> std::result::Result<(), MjError> {
-    if let Some(indent) = &formatting.indent {
-        out.write_str("\n")?;
+    if let Some(indent) = formatting.indent {
+        out.write_byte(b'\n')?;
         for _ in 0..level {
             out.write_str(indent)?;
         }
     }
     Ok(())
+}
+
+#[inline]
+fn format_u64_stack(mut v: u64, buf: &mut [u8; 24]) -> &str {
+    let mut pos = buf.len();
+    if v == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while v > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).expect("ASCII digits")
+}
+
+#[inline]
+fn format_i64_stack(v: i64, buf: &mut [u8; 24]) -> &str {
+    let neg = v < 0;
+    let mut mag = v.unsigned_abs();
+    let mut pos = buf.len();
+    if mag == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).expect("ASCII digits")
+}
+
+#[inline]
+fn write_u64(v: u64, out: &mut LimitedOutput) -> std::result::Result<(), MjError> {
+    let mut buf = [0u8; 24];
+    out.write_str(format_u64_stack(v, &mut buf))
+}
+
+#[inline]
+fn write_i64(v: i64, out: &mut LimitedOutput) -> std::result::Result<(), MjError> {
+    let mut buf = [0u8; 24];
+    out.write_str(format_i64_stack(v, &mut buf))
+}
+
+struct StackWriter {
+    buf: [u8; 48],
+    len: usize,
+}
+
+impl std::io::Write for StackWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let take = data.len().min(avail);
+        self.buf[self.len..self.len + take].copy_from_slice(&data[..take]);
+        self.len += take;
+        if take < data.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "stack float buffer full",
+            ));
+        }
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Zero-allocation Python 3 `repr(float)` / `json.dumps(float)` formatter into
+/// a caller-owned 48-byte stack buffer.
+fn format_python_float_stack(value: f64, out: &mut [u8; 48]) -> &str {
+    if value.is_nan() {
+        return "NaN";
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        };
+    }
+    let negative = value.is_sign_negative();
+    let magnitude = value.abs();
+    if magnitude == 0.0 {
+        return if negative { "-0.0" } else { "0.0" };
+    }
+    let mut raw_writer = StackWriter {
+        buf: [0u8; 48],
+        len: 0,
+    };
+    let raw_bytes: &[u8] = if serde_json::to_writer(&mut raw_writer, &magnitude).is_ok() {
+        &raw_writer.buf[..raw_writer.len]
+    } else {
+        raw_writer.len = 0;
+        let _ = std::io::Write::write_fmt(&mut raw_writer, format_args!("{magnitude:?}"));
+        &raw_writer.buf[..raw_writer.len]
+    };
+
+    let exp_pos = raw_bytes.iter().position(|&b| b == b'e' || b == b'E');
+    let (mantissa, exponent) = match exp_pos {
+        Some(pos) => {
+            let exp_str = std::str::from_utf8(&raw_bytes[pos + 1..]).unwrap_or("0");
+            (&raw_bytes[..pos], exp_str.parse::<i32>().unwrap_or(0))
+        }
+        None => (raw_bytes, 0i32),
+    };
+
+    let mut digits = [0u8; 32];
+    let mut dlen = 0usize;
+    let mut int_len = mantissa.len();
+    for (idx, &b) in mantissa.iter().enumerate() {
+        if b == b'.' {
+            int_len = idx;
+        } else if dlen < digits.len() {
+            digits[dlen] = b;
+            dlen += 1;
+        }
+    }
+    let mut decimal_pos = int_len as i32 + exponent;
+    let mut start = 0usize;
+    while start < dlen && digits[start] == b'0' {
+        start += 1;
+        decimal_pos -= 1;
+    }
+    let mut end = dlen;
+    while end > start + 1 && digits[end - 1] == b'0' {
+        end -= 1;
+    }
+    let dig = &digits[start..end];
+    let exp10 = decimal_pos - 1;
+
+    #[inline]
+    fn push_byte(buf: &mut [u8; 48], n: &mut usize, b: u8) {
+        buf[*n] = b;
+        *n += 1;
+    }
+    #[inline]
+    fn push_slice(buf: &mut [u8; 48], n: &mut usize, s: &[u8]) {
+        buf[*n..*n + s.len()].copy_from_slice(s);
+        *n += s.len();
+    }
+    let mut n = 0usize;
+    if negative {
+        push_byte(out, &mut n, b'-');
+    }
+    if !(-4..16).contains(&exp10) {
+        if !dig.is_empty() {
+            push_byte(out, &mut n, dig[0]);
+            if dig.len() > 1 {
+                push_byte(out, &mut n, b'.');
+                push_slice(out, &mut n, &dig[1..]);
+            }
+        }
+        push_byte(out, &mut n, b'e');
+        push_byte(out, &mut n, if exp10 < 0 { b'-' } else { b'+' });
+        let mag = exp10.unsigned_abs();
+        if mag >= 100 {
+            push_byte(out, &mut n, b'0' + (mag / 100) as u8);
+            push_byte(out, &mut n, b'0' + ((mag / 10) % 10) as u8);
+            push_byte(out, &mut n, b'0' + (mag % 10) as u8);
+        } else {
+            push_byte(out, &mut n, b'0' + (mag / 10) as u8);
+            push_byte(out, &mut n, b'0' + (mag % 10) as u8);
+        }
+    } else if decimal_pos <= 0 {
+        push_slice(out, &mut n, b"0.");
+        for _ in 0..(-decimal_pos) {
+            push_byte(out, &mut n, b'0');
+        }
+        push_slice(out, &mut n, dig);
+    } else {
+        let pos = decimal_pos as usize;
+        if pos >= dig.len() {
+            push_slice(out, &mut n, dig);
+            for _ in 0..(pos - dig.len()) {
+                push_byte(out, &mut n, b'0');
+            }
+            push_slice(out, &mut n, b".0");
+        } else {
+            push_slice(out, &mut n, &dig[..pos]);
+            push_byte(out, &mut n, b'.');
+            push_slice(out, &mut n, &dig[pos..]);
+        }
+    }
+    std::str::from_utf8(&out[..n]).expect("ASCII float")
+}
+
+#[inline]
+fn write_python_float(value: f64, out: &mut LimitedOutput) -> std::result::Result<(), MjError> {
+    let mut buf = [0u8; 48];
+    out.write_str(format_python_float_stack(value, &mut buf))
 }
 
 /// Python 3's `repr(float)` / `json.dumps(float)` formatting.
@@ -2116,87 +2105,32 @@ fn write_newline(
 /// `1238722067160939.25` tie upward (`.3`), so it cannot supply the digits.
 /// `serde_json`'s float serializer uses the same round-nearest/ties-to-even
 /// shortest conversion as CPython; only its notation thresholds and exponent
-/// spelling differ, so use it for the digits and reformat below.
+/// spelling differ, so use it for the digits and reformat on the stack.
+#[cfg(test)]
 fn python_float_repr(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value.is_sign_negative() {
-            "-Infinity".to_string()
-        } else {
-            "Infinity".to_string()
-        };
-    }
-    let negative = value.is_sign_negative();
-    let magnitude = value.abs();
-    if magnitude == 0.0 {
-        return if negative {
-            "-0.0".into()
-        } else {
-            "0.0".into()
-        };
-    }
-    // Shortest Python-compatible significant digits. The fallback can only be
-    // reached if f64 serialization itself fails, which serde_json does not do;
-    // keeping it avoids an `unwrap` in the render path.
-    let raw = serde_json::to_string(&magnitude).unwrap_or_else(|_| format!("{magnitude:?}"));
-    let (mantissa, exponent) = raw
-        .split_once(['e', 'E'])
-        .map_or((raw.as_str(), 0i32), |(m, e)| {
-            (m, e.parse::<i32>().unwrap_or(0))
-        });
-    let int_len = mantissa.find('.').unwrap_or(mantissa.len());
-    let mut digits: String = mantissa.chars().filter(|ch| *ch != '.').collect();
-    let mut decimal_pos = int_len as i32 + exponent;
-    let leading = digits.chars().take_while(|ch| *ch == '0').count();
-    if leading > 0 {
-        digits.drain(..leading);
-        decimal_pos -= leading as i32;
-    }
-    while digits.len() > 1 && digits.ends_with('0') {
-        digits.pop();
-    }
-    let exp10 = decimal_pos - 1;
-    let mut out = String::new();
-    if negative {
-        out.push('-');
-    }
-    if !(-4..16).contains(&exp10) {
-        let mut chars = digits.chars();
-        if let Some(first) = chars.next() {
-            out.push(first);
-            let rest: String = chars.collect();
-            if !rest.is_empty() {
-                out.push('.');
-                out.push_str(&rest);
-            }
-        }
-        let sign = if exp10 < 0 { '-' } else { '+' };
-        let magnitude = exp10.unsigned_abs();
-        let _ = write!(out, "e{sign}{magnitude:02}");
-    } else if decimal_pos <= 0 {
-        out.push_str("0.");
-        for _ in 0..(-decimal_pos) {
-            out.push('0');
-        }
-        out.push_str(&digits);
-    } else {
-        let pos = decimal_pos as usize;
-        if pos >= digits.len() {
-            out.push_str(&digits);
-            for _ in 0..(pos - digits.len()) {
-                out.push('0');
-            }
-            out.push_str(".0");
-        } else {
-            out.push_str(&digits[..pos]);
-            out.push('.');
-            out.push_str(&digits[pos..]);
-        }
-    }
-    out
+    let mut buf = [0u8; 48];
+    format_python_float_stack(value, &mut buf).to_owned()
 }
+
+/// Escaping classification table for UTF-8 bytes when `ensure_ascii == false`:
+/// `0` = copy verbatim, `1` = `\u00xx` control char, otherwise the ASCII
+/// letter after `\` (`"`, `\`, `b`, `t`, `n`, `f`, `r`).
+const JSON_ESCAPE_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 0x20 {
+        t[i] = 1;
+        i += 1;
+    }
+    t[b'"' as usize] = b'"';
+    t[b'\\' as usize] = b'\\';
+    t[0x08] = b'b';
+    t[b'\t' as usize] = b't';
+    t[b'\n' as usize] = b'n';
+    t[0x0c] = b'f';
+    t[b'\r' as usize] = b'r';
+    t
+};
 
 fn write_json_string(
     s: &str,
@@ -2208,38 +2142,62 @@ fn write_json_string(
     // optional ASCII pass. `<`, `>`, `&` and `'` are ordinary characters and
     // are never rewritten. Escaping writes directly to the bounded sink, so a
     // large input string never produces an unbounded second copy.
-    out.write_str("\"")?;
+    out.write_byte(b'"')?;
+    let bytes = s.as_bytes();
     let mut run_start = 0usize;
-    for (index, character) in s.char_indices() {
-        let short_escape = match character {
-            '"' => Some(b'"'),
-            '\\' => Some(b'\\'),
-            '\u{08}' => Some(b'b'),
-            '\t' => Some(b't'),
-            '\n' => Some(b'n'),
-            '\u{0c}' => Some(b'f'),
-            '\r' => Some(b'r'),
-            _ => None,
-        };
-        let unicode_escape =
-            (character as u32) < 0x20 || (ensure_ascii && (character as u32) > 0x7e);
-        if short_escape.is_none() && !unicode_escape {
-            continue;
+    if !ensure_ascii {
+        for (i, &b) in bytes.iter().enumerate() {
+            let esc = JSON_ESCAPE_LUT[b as usize];
+            if esc == 0 {
+                continue;
+            }
+            if run_start < i {
+                out.write_bytes(&bytes[run_start..i])?;
+            }
+            if esc == 1 {
+                write_u16_escape(u16::from(b), out)?;
+            } else {
+                out.write_bytes(&[b'\\', esc])?;
+            }
+            run_start = i + 1;
         }
-        out.write_str(&s[run_start..index])?;
-        if let Some(short) = short_escape {
-            out.write_bytes(&[b'\\', short])?;
-        } else if (character as u32) < 0x20 {
-            write_u16_escape(character as u16, out)?;
-        } else {
-            for unit in character.encode_utf16(&mut [0; 2]) {
-                write_u16_escape(*unit, out)?;
+    } else {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x7f {
+                let esc = JSON_ESCAPE_LUT[b as usize];
+                if esc == 0 {
+                    i += 1;
+                    continue;
+                }
+                if run_start < i {
+                    out.write_bytes(&bytes[run_start..i])?;
+                }
+                if esc == 1 {
+                    write_u16_escape(u16::from(b), out)?;
+                } else {
+                    out.write_bytes(&[b'\\', esc])?;
+                }
+                i += 1;
+                run_start = i;
+            } else {
+                if run_start < i {
+                    out.write_bytes(&bytes[run_start..i])?;
+                }
+                let ch = s[i..].chars().next().expect("valid UTF-8 boundary");
+                for unit in ch.encode_utf16(&mut [0; 2]) {
+                    write_u16_escape(*unit, out)?;
+                }
+                i += ch.len_utf8();
+                run_start = i;
             }
         }
-        run_start = index + character.len_utf8();
     }
-    out.write_str(&s[run_start..])?;
-    out.write_str("\"")
+    if run_start < bytes.len() {
+        out.write_bytes(&bytes[run_start..])?;
+    }
+    out.write_byte(b'"')
 }
 
 fn write_u16_escape(unit: u16, out: &mut LimitedOutput) -> std::result::Result<(), MjError> {
@@ -2305,9 +2263,10 @@ fn unknown_method(
             let split = if args.is_empty() {
                 None
             } else {
-                Some(arg_str(args, 0, method)?.to_string())
+                let _ = arg_str(args, 0, method)?;
+                Some(args[0].clone())
             };
-            return bounded_split(value, split.map(Value::from), None);
+            return bounded_split(value, split, None);
         }
         "strip" | "lstrip" | "rstrip" => {
             let text = method_string(value, method)?;
@@ -2326,6 +2285,9 @@ fn unknown_method(
                     _ => text.trim_end_matches(set),
                 }
             };
+            if trimmed.len() == text.len() && !value.is_safe() {
+                return Ok(value.clone());
+            }
             return Ok(Value::from(trimmed));
         }
         "replace" => {
@@ -2337,7 +2299,7 @@ fn unknown_method(
         "upper" => return bounded_upper(state, value),
         "items" => {
             if value.kind() == ValueKind::Map {
-                return state.apply_filter("items", std::slice::from_ref(value));
+                return bounded_items(value);
             }
         }
         "keys" => {
@@ -2397,676 +2359,379 @@ fn unknown_method(
 }
 
 // ---------------------------------------------------------------------------
-// Context
+// Borrowing zero-DOM template context
 // ---------------------------------------------------------------------------
 
-fn context(
-    messages: &[Message],
-    tools: Option<&[Json]>,
-    opts: &RenderOptions,
-    family: Option<ChatFamily>,
-) -> Result<Json> {
-    let mut root = serde_json::Map::new();
-    let mut rendered = Vec::with_capacity(messages.len());
-    for message in messages {
-        rendered.push(message_json(message)?);
-    }
-    root.insert("messages".into(), Json::Array(rendered));
-    if let Some(tools) = tools {
-        root.insert("tools".into(), Json::Array(tools.to_vec()));
-    }
-    root.insert(
-        "add_generation_prompt".into(),
-        Json::Bool(opts.add_generation_prompt),
-    );
-    if let Some(enable_thinking) = opts.enable_thinking {
-        root.insert("enable_thinking".into(), Json::Bool(enable_thinking));
-    }
-    if let Some(effort) = &opts.reasoning_effort {
-        root.insert("reasoning_effort".into(), Json::String(effort.clone()));
-    }
-    if let Some(preserve) = opts.preserve_thinking {
-        root.insert("preserve_thinking".into(), Json::Bool(preserve));
-    }
-    if family == Some(ChatFamily::Glm53) {
-        root.insert("clear_thinking".into(), Json::Bool(false));
-    }
-    Ok(Json::Object(root))
+enum ValidatedToolArgs<'a> {
+    Borrowed(&'a Json),
+    Owned(Json),
 }
 
-fn message_json(message: &Message) -> Result<Json> {
-    let mut map = serde_json::Map::new();
-    map.insert("role".into(), Json::String(message.role.clone()));
-    map.insert("content".into(), Json::String(message.content.clone()));
-    if let Some(reasoning) = &message.reasoning {
-        map.insert("reasoning_content".into(), Json::String(reasoning.clone()));
-    }
-    if !message.tool_calls.is_empty() {
-        let mut calls = Vec::with_capacity(message.tool_calls.len());
-        for call in &message.tool_calls {
-            calls.push(tool_call_json(call)?);
+impl ValidatedToolArgs<'_> {
+    fn as_json(&self) -> &Json {
+        match self {
+            Self::Borrowed(j) => j,
+            Self::Owned(j) => j,
         }
-        map.insert("tool_calls".into(), Json::Array(calls));
     }
-    if let Some(id) = &message.tool_call_id {
-        map.insert("tool_call_id".into(), Json::String(id.clone()));
-    }
-    Ok(Json::Object(map))
 }
 
-fn tool_call_json(call: &crate::chat::ToolCallMessage) -> Result<Json> {
-    let arguments = function_arguments(&call.name, &call.arguments)?;
-    let mut function = serde_json::Map::new();
-    function.insert("name".into(), Json::String(call.name.clone()));
-    function.insert("arguments".into(), arguments);
-    let mut map = serde_json::Map::new();
-    if let Some(id) = &call.id {
-        map.insert("id".into(), Json::String(id.clone()));
+/// Pre-validate every tool call's `arguments` before template execution so
+/// malformed histories fail with the exact typed error, while borrowing
+/// already-object arguments without cloning.
+fn validate_tool_arguments(messages: &[Message]) -> Result<Vec<ValidatedToolArgs<'_>>> {
+    let total_calls: usize = messages.iter().map(|m| m.tool_calls.len()).sum();
+    if total_calls == 0 {
+        return Ok(Vec::new());
     }
-    map.insert("type".into(), Json::String("function".into()));
-    map.insert("function".into(), Json::Object(function));
-    Ok(Json::Object(map))
+    let mut out = Vec::with_capacity(total_calls);
+    for message in messages {
+        for call in &message.tool_calls {
+            out.push(validate_one_tool_argument(&call.name, &call.arguments)?);
+        }
+    }
+    Ok(out)
 }
 
 /// The templates call `.items()` on the arguments, so the renderer needs a JSON
 /// object. A client may carry them as a JSON string; parse that, and refuse
 /// anything that is not an object by name instead of emitting a string the
 /// template would stringify differently.
-fn function_arguments(name: &str, arguments: &Json) -> Result<Json> {
-    let parsed = match arguments {
-        Json::Object(map) => return Ok(Json::Object(map.clone())),
-        Json::String(text) => serde_json::from_str::<Json>(text).map_err(|e| {
-            Error::Container(format!(
-                "tool call arguments for {name} are not a JSON object ({e}): {text}"
-            ))
-        })?,
-        other => other.clone(),
-    };
-    match parsed {
-        Json::Object(map) => Ok(Json::Object(map)),
+fn validate_one_tool_argument<'a>(
+    name: &str,
+    arguments: &'a Json,
+) -> Result<ValidatedToolArgs<'a>> {
+    match arguments {
+        Json::Object(_) => Ok(ValidatedToolArgs::Borrowed(arguments)),
+        Json::String(text) => {
+            let parsed = serde_json::from_str::<Json>(text).map_err(|e| {
+                Error::Container(format!(
+                    "tool call arguments for {name} are not a JSON object ({e}): {text}"
+                ))
+            })?;
+            match parsed {
+                Json::Object(_) => Ok(ValidatedToolArgs::Owned(parsed)),
+                _ => Err(Error::Container(format!(
+                    "tool call arguments for {name} are not a JSON object: {arguments}"
+                ))),
+            }
+        }
         _ => Err(Error::Container(format!(
             "tool call arguments for {name} are not a JSON object: {arguments}"
         ))),
     }
 }
 
+fn estimate_render_capacity(messages: &[Message], tools: Option<&[Json]>) -> usize {
+    let msg_bytes: usize = messages
+        .iter()
+        .map(|m| {
+            m.content
+                .len()
+                .saturating_add(m.reasoning.as_ref().map_or(0, String::len))
+                .saturating_add(64)
+        })
+        .sum();
+    let tool_bytes = tools.map_or(0, |t| t.len().saturating_mul(768));
+    msg_bytes
+        .saturating_add(tool_bytes)
+        .saturating_add(1024)
+        .min(256 * 1024)
+}
+
 #[cfg(test)]
-mod tests {
+#[rustfmt::skip]
+mod tests;
+
+#[cfg(test)]
+mod fast_path_tests {
     use super::*;
     use serde_json::json;
 
-    fn plain() -> Vec<Message> {
-        vec![Message::user("Hello there!")]
-    }
-
     #[test]
-    fn tojson_defaults_to_the_official_loader_policy() {
-        // Helios's own format_json regression value, rendered through the same
-        // `tojson` filter the templates use. Insertion order is `z`, then `a`.
-        let value = json!({"z": "<é>😀&'", "a": [1e-6, false, null]});
-        let got = render_chat_template(
-            "{{ tools[0] | tojson }}",
-            &plain(),
-            Some(&[value]),
-            &RenderOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(got, "{\"z\": \"<é>😀&'\", \"a\": [1e-06, false, null]}");
-        for escaped in ["\\u003c", "\\u003e", "\\u0026", "\\u0027", "\\u00e9"] {
-            assert!(!got.contains(escaped), "HTML/ASCII rewrite: {got}");
+    fn debug_string_len_matches_char_escape_debug_for_all_ascii_and_unicode() {
+        let mut sample = String::new();
+        for b in 0u8..=127u8 {
+            sample.push(b as char);
+        }
+        sample.push_str("café 日本語 🚀 \u{0085}\u{2028}\u{2029}\u{10ffff}");
+        let expected: usize = 2 + sample
+            .chars()
+            .flat_map(char::escape_debug)
+            .map(char::len_utf8)
+            .sum::<usize>();
+        assert_eq!(debug_string_len(&sample), Some(expected));
+        for b in 0u8..=127u8 {
+            let s = (b as char).to_string();
+            let want = 2
+                + (b as char)
+                    .escape_debug()
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+            assert_eq!(debug_string_len(&s), Some(want), "byte {b:#x}");
         }
     }
 
     #[test]
-    fn tojson_honors_ensure_ascii_sort_keys_separators_and_indent() {
-        let value = json!({"z": "<é>😀&'", "a": [1e-6, false, null]});
-        let ascii = render_chat_template(
-            "{{ tools[0] | tojson(ensure_ascii=true, sort_keys=true, separators=[',', ':']) }}",
-            &plain(),
-            Some(std::slice::from_ref(&value)),
-            &RenderOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            ascii,
-            "{\"a\":[1e-06,false,null],\"z\":\"<\\u00e9>\\ud83d\\ude00&'\"}"
-        );
-
-        let indented = render_chat_template(
-            "{{ tools[0] | tojson(indent=2) }}",
-            &plain(),
-            Some(&[json!({"x": 2})]),
-            &RenderOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(indented, "{\n  \"x\": 2\n}");
-
-        let string_indent = render_chat_template(
-            "{{ tools[0] | tojson(indent='\t') }}",
-            &plain(),
-            Some(&[json!({"x": 2})]),
-            &RenderOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(string_indent, "{\n\t\"x\": 2\n}");
-    }
-
-    #[test]
-    fn tojson_refuses_an_unknown_keyword_instead_of_silently_ignoring_it() {
-        let error = render_chat_template(
-            "{{ tools[0] | tojson(bogus=true) }}",
-            &plain(),
-            Some(&[json!({"z": 1, "a": 2})]),
-            &RenderOptions::default(),
-        )
-        .expect_err("unknown tojson keyword must be refused");
-        assert!(error.to_string().contains("bogus"), "{error}");
-    }
-
-    #[test]
-    fn tojson_refuses_oversized_integer_indent_before_allocation() {
-        // Both of these used to ask `" ".repeat(width)` for a
-        // gigabyte or more. The declared width bound is checked first.
-        for width in [i64::MAX, 1_000_000_000_i64] {
-            let template = format!("{{{{ tools[0] | tojson(indent={width}) }}}}");
-            let started = std::time::Instant::now();
-            let error = render_chat_template(
-                &template,
-                &plain(),
-                Some(&[json!({"x": 1})]),
-                &RenderOptions::default(),
-            )
-            .expect_err("oversized indent must be refused");
-            assert!(error.to_string().contains("indent"), "{width}: {error}");
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
-                "indent {width} did not fail quickly"
-            );
-        }
-    }
-
-    #[test]
-    fn tojson_bounds_indent_string_and_separator_lengths() {
-        let value = json!({"x": 1});
-        let render = |template: &str| {
-            render_chat_template(
-                template,
-                &plain(),
-                Some(std::slice::from_ref(&value)),
-                &RenderOptions::default(),
-            )
-        };
-
-        // An integer indent at the declared width is ordinary loader output.
-        let at_limit = format!("{{{{ tools[0] | tojson(indent={MAX_TOJSON_INDENT_BYTES}) }}}}");
-        assert!(render(&at_limit).is_ok());
-        let over_limit = format!(
-            "{{{{ tools[0] | tojson(indent={}) }}}}",
-            MAX_TOJSON_INDENT_BYTES + 1
-        );
-        let error = render(&over_limit).expect_err("indent width over the limit");
-        assert!(error.to_string().contains("indent width"), "{error}");
-
-        // A literal string indent is length-checked while it is still borrowed.
-        let indent = "x".repeat(100_000);
-        let template = format!("{{{{ tools[0] | tojson(indent='{indent}') }}}}");
-        let started = std::time::Instant::now();
-        let error = render(&template).expect_err("huge string indent");
-        assert!(error.to_string().contains("indent string"), "{error}");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "huge string indent did not fail quickly"
-        );
-
-        // Both separators are bounded before either is copied.
-        let separator = "s".repeat(100_000);
-        let template = format!("{{{{ tools[0] | tojson(separators=['{separator}', ':']) }}}}");
-        let started = std::time::Instant::now();
-        let error = render(&template).expect_err("huge separator");
-        assert!(error.to_string().contains("separator"), "{error}");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "huge separator did not fail quickly"
-        );
-
-        let at_limit = format!(
-            "{{{{ tools[0] | tojson(separators=['{}', ':']) }}}}",
-            "s".repeat(MAX_TOJSON_SEPARATOR_BYTES)
-        );
-        assert!(render(&at_limit).is_ok());
-        let over_limit = format!(
-            "{{{{ tools[0] | tojson(separators=['{}', ':']) }}}}",
-            "s".repeat(MAX_TOJSON_SEPARATOR_BYTES + 1)
-        );
-        let error = render(&over_limit).expect_err("separator over the limit");
-        assert!(error.to_string().contains("separator"), "{error}");
-    }
-
-    #[test]
-    fn tojson_refuses_deeply_nested_values_quickly() {
-        // Building the nested value is ordinary template work; serializing it
-        // is not. The depth is checked iteratively before `to_value`, so this
-        // does not recurse through the nested Rust frames.
-        let depth = 1_000usize;
-        let template = format!(
-            "{{% set ns = namespace(x=[]) %}}{{% for i in range({depth}) %}}{{% set ns.x = [ns.x] %}}{{% endfor %}}{{{{ ns.x | tojson }}}}"
-        );
-        let started = std::time::Instant::now();
-        let error = render_chat_template(
-            &template,
-            &plain(),
-            Some(&[json!({"x": 1})]),
-            &RenderOptions::default(),
-        )
-        .expect_err("deep nesting must be refused");
-        assert!(error.to_string().contains("nesting"), "{error}");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "deep nesting did not fail quickly"
-        );
-    }
-
-    #[test]
-    fn tojson_string_escaping_matches_serde_json_and_the_ascii_pass() {
-        // The formatter now escapes straight into the bounded sink instead of
-        // building a quoted copy first. Keep that byte-for-byte identical to
-        // serde_json plus the loader's optional ASCII pass.
-        use std::fmt::Write as _;
-
-        let mut sample: String = (0u32..0x20)
-            .map(|code| char::from_u32(code).expect("control character"))
-            .collect();
-        sample.push_str("\"\\/<> &'~\u{7f}é天😀\u{10ffff}");
-
-        for ensure_ascii in [false, true] {
-            let formatting = JsonFormatting {
-                ensure_ascii,
-                ..JsonFormatting::default()
-            };
-            let got = format_json_value(&json!(sample), &formatting).unwrap();
-            let quoted = serde_json::to_string(&sample).unwrap();
-            let expected = if ensure_ascii {
-                let mut expected = String::new();
-                for character in quoted.chars() {
-                    if character <= '\u{7e}' {
-                        expected.push(character);
-                    } else {
-                        for unit in character.encode_utf16(&mut [0; 2]) {
-                            let _ = write!(expected, "\\u{unit:04x}");
-                        }
-                    }
-                }
-                expected
-            } else {
-                quoted
-            };
-            assert_eq!(got, expected, "ensure_ascii={ensure_ascii}");
-        }
-    }
-
-    #[test]
-    fn json_formatter_enforces_the_render_bound_from_the_first_byte() {
-        let formatting = JsonFormatting::default();
-        // `"abcd"` is exactly six bytes; one more byte is refused.
-        assert_eq!(
-            format_json_value_with_limit(&json!("abcd"), &formatting, 6).unwrap(),
-            "\"abcd\""
-        );
-        let error = format_json_value_with_limit(&json!("abcde"), &formatting, 6)
-            .expect_err("six-byte sink cannot hold a seven-byte string");
-        assert!(error.to_string().contains("render limit"), "{error}");
-
-        // Indentation and separators are charged to the same sink, not to a
-        // buffer that is checked only after the whole value exists.
-        let indented = JsonFormatting {
-            indent: Some("  ".into()),
-            ..JsonFormatting::default()
-        };
-        let value = json!({"a": [1, 2]});
-        let exact = format_json_value(&value, &indented).unwrap().len();
-        assert!(format_json_value_with_limit(&value, &indented, exact).is_ok());
-        assert!(format_json_value_with_limit(&value, &indented, exact - 1).is_err());
-    }
-
-    #[test]
-    fn tojson_value_size_is_checked_before_serde_conversion() {
-        // The value itself already exists; the point is that the renderer must
-        // not clone it into a second unbounded `serde_json::Value` first.
-        let oversized = Value::from("x".repeat(MAX_RENDER_OUTPUT_BYTES + 1));
-        let started = std::time::Instant::now();
-        let error = check_tojson_value_bounds(&oversized)
-            .expect_err("a value over the render bound must be refused");
-        assert!(error.to_string().contains("render limit"), "{error}");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "oversized value did not fail quickly"
-        );
-
-        // Bytes expand to a JSON array of decimal numbers; a 2 MiB byte string
-        // is over the 8 MiB lower bound before serde_json sees it.
-        let bytes = Value::from_bytes(vec![0u8; MAX_RENDER_OUTPUT_BYTES / 4]);
-        let error = check_tojson_value_bounds(&bytes)
-            .expect_err("oversized Bytes must be refused before serde conversion");
-        assert!(error.to_string().contains("render limit"), "{error}");
-        let map = Value::from_object(BytesMap {
-            key: bytes,
-            value: Value::from(1),
+    fn direct_tojson_matches_serde_json_path_across_types_and_options() {
+        let payload = json!({
+            "z_str": "hello \"world\" \\ \t\n\r\u{0008}\u{000c}\u{0001} café 日本語",
+            "a_int": -9007199254740993i64,
+            "b_uint": u64::MAX,
+            "c_float": [0.0, -0.0, 1.0, 1e15, 1e16, 1e-4, 1e-5, std::f64::consts::PI],
+            "d_bool": [true, false, null],
+            "e_nested": {"k2": [1, 2, 3], "k1": {}}
         });
-        let error = check_tojson_value_bounds(&map)
-            .expect_err("a Bytes map key must be charged before serde conversion");
-        assert!(error.to_string().contains("render limit"), "{error}");
-    }
-
-    #[test]
-    fn tojson_refuses_a_lazy_sequence_while_it_is_iterated() {
-        // The value has no declared length, so the only safe rule is a running
-        // element count inside the iteration loop. This must return before the
-        // stack or serde_json can grow with the sequence.
-        let value =
-            Value::make_iterable(|| (0..(MAX_MATERIALIZED_ELEMENTS + 64)).map(|_| Value::from("")));
-        let started = std::time::Instant::now();
-        let error = check_tojson_value_bounds(&value)
-            .expect_err("an unbounded lazy sequence must be refused");
-        assert!(
-            error.to_string().contains("materialization limit"),
-            "{error}"
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "lazy sequence did not fail quickly"
-        );
-    }
-
-    #[test]
-    fn family_detection_is_exact() {
-        let qwen = "<|im_start|>assistant\n<function=example_function_name>";
-        let glm = "[gMASK]<sop><|assistant|><arg_key>";
-        assert_eq!(ChatFamily::detect(qwen), Some(ChatFamily::Qwen38));
-        assert_eq!(ChatFamily::detect(glm), Some(ChatFamily::Glm53));
-        assert_eq!(
-            ChatFamily::detect("<function=example_function_name>"),
-            Some(ChatFamily::Qwen38)
-        );
-        assert_eq!(
-            ChatFamily::detect("[gMASK]<sop><arg_key>"),
-            Some(ChatFamily::Glm53)
-        );
-        assert_eq!(
-            ChatFamily::detect("<｜Assistant｜>"),
-            Some(ChatFamily::DeepSeekV41)
-        );
-        assert_eq!(
-            ChatFamily::detect("<|DSML|tool_calls>"),
-            Some(ChatFamily::DeepSeekV41)
-        );
-        // Half a signature is not a match.
-        assert_eq!(ChatFamily::detect("[gMASK]<sop>"), None);
-        assert_eq!(ChatFamily::detect("<arg_key>"), None);
-        // An arbitrary template is unknown rather than guessed at.
-        assert_eq!(ChatFamily::detect("{{ messages }}"), None);
-        assert_eq!(ChatFamily::detect(""), None);
-        // Qwen and GLM never classify as each other.
-        assert_ne!(ChatFamily::detect(qwen), Some(ChatFamily::Glm53));
-        assert_ne!(ChatFamily::detect(glm), Some(ChatFamily::Qwen38));
-    }
-
-    #[test]
-    fn python_float_goldens_match_byte_for_byte() {
-        // Generated by CPython 3.11: `json.dumps(v)` has the same float text as
-        // `repr(v)` and Jinja's `tojson` (allow_nan defaults to true).
-        let goldens: &[(f64, &str)] = &[
-            (1e300, "1e+300"),
-            (1e-7, "1e-07"),
-            (1e20, "1e+20"),
-            (1.0, "1.0"),
-            (0.0, "0.0"),
-            (-0.0, "-0.0"),
-            (1e16, "1e+16"),
-            (1e15, "1000000000000000.0"),
-            (1e-4, "0.0001"),
-            (1e-5, "1e-05"),
-            (1e-6, "1e-06"),
-            (1.5e-5, "1.5e-05"),
-            (std::f64::consts::PI, "3.141592653589793"),
-            (0.1, "0.1"),
-            (1.2345678901234567, "1.2345678901234567"),
-            (1.234e16, "1.234e+16"),
-            (1234567890123456.0, "1234567890123456.0"),
-            (9007199254740992.0, "9007199254740992.0"),
-            (5e-324, "5e-324"),
-            (1.7976931348623157e308, "1.7976931348623157e+308"),
-            (2.2250738585072014e-308, "2.2250738585072014e-308"),
-            // The exact binary value is...39.25. CPython's
-            // shortest tie break chooses the even final digit, not Rust
-            // Debug's upward `.3`.
-            (f64::from_bits(0x43119a71d3277dad), "1238722067160939.2"),
-        ];
-        for (value, expected) in goldens {
-            let formatting = JsonFormatting {
+        let mj_val = Value::from_serialize(&payload);
+        let cases = [
+            JsonFormatting::default(),
+            JsonFormatting {
                 ensure_ascii: true,
-                ..JsonFormatting::default()
-            };
-            assert_eq!(
-                format_json_value(&json!(value), &formatting).unwrap(),
-                *expected,
-                "{value:?}"
-            );
+                sort_keys: true,
+                indent: Some("  ".into()),
+                item_separator: ",".into(),
+                key_separator: ": ".into(),
+            },
+            JsonFormatting {
+                ensure_ascii: true,
+                sort_keys: false,
+                indent: None,
+                item_separator: ",".into(),
+                key_separator: ":".into(),
+            },
+        ];
+        for fmt in &cases {
+            let via_json = format_json_value(&payload, fmt).unwrap();
+            let via_mj =
+                format_mj_value_with_limit(&mj_val, &fmt.as_fmt(), MAX_RENDER_OUTPUT_BYTES)
+                    .unwrap();
+            assert_eq!(via_mj, via_json);
         }
-        // Python's json.dumps(allow_nan=True) spelling, not a panic or a
-        // non-JSON token.
-        assert_eq!(python_float_repr(f64::NAN), "NaN");
-        assert_eq!(python_float_repr(f64::INFINITY), "Infinity");
-        assert_eq!(python_float_repr(f64::NEG_INFINITY), "-Infinity");
-    }
+        // Bytes serialize as JSON decimal array and enforce output limits.
+        let bytes_val = Value::from_bytes(vec![0u8, 7, 42, 255]);
+        let via_json =
+            format_json_value(&serde_json::to_value(&bytes_val).unwrap(), &cases[0]).unwrap();
+        let via_mj =
+            format_mj_value_with_limit(&bytes_val, &cases[0].as_fmt(), MAX_RENDER_OUTPUT_BYTES)
+                .unwrap();
+        assert_eq!(via_mj, via_json);
+        assert_eq!(via_mj, "[0, 7, 42, 255]");
 
-    #[test]
-    fn python_float_broad_and_targeted_goldens_have_zero_mismatches() {
-        use std::io::Read;
-
-        // Generated once by CPython (see fixtures/template/generate.py). The
-        // renderer reads the checked-in goldens; it never invokes Python.
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/template/python-float-goldens.tsv.gz");
-        let mut text = String::new();
-        flate2::read::GzDecoder::new(
-            std::fs::File::open(&path)
-                .unwrap_or_else(|error| panic!("open {}: {error}", path.display())),
-        )
-        .read_to_string(&mut text)
-        .expect("gunzip float goldens");
-
-        let mut broad = 0usize;
-        let mut targeted = 0usize;
-        let mut extra = 0usize;
-        let mut mismatches = Vec::new();
-        for (line_number, line) in text.lines().enumerate() {
-            let mut parts = line.split('\t');
-            let tag = parts.next().expect("tag");
-            let bits = parts.next().expect("bits");
-            let expected = parts.next().expect("repr");
-            assert!(
-                parts.next().is_none(),
-                "line {}: extra column",
-                line_number + 1
-            );
-            match tag {
-                "broad" => broad += 1,
-                "targeted" => targeted += 1,
-                "extra" => extra += 1,
-                other => panic!("line {}: unknown tag {other:?}", line_number + 1),
-            }
-            let bits = u64::from_str_radix(bits, 16)
-                .unwrap_or_else(|error| panic!("line {}: bits: {error}", line_number + 1));
-            let value = f64::from_bits(bits);
-            let observed = python_float_repr(value);
-            if observed != expected {
-                mismatches.push(format!("{tag} {bits:016x}: {observed:?} != {expected:?}"));
-            }
-        }
-
-        assert_eq!(broad, 15_028, "broad suite");
-        assert_eq!(targeted, 105_530, "targeted .25/.75/.5 suite");
-        assert!(extra >= 22, "notation and exact-bit controls: {extra}");
-        assert!(
-            mismatches.is_empty(),
-            "{} CPython float mismatches (first 8): {:#?}",
-            mismatches.len(),
-            &mismatches[..mismatches.len().min(8)]
-        );
-
-        let exact = f64::from_bits(0x43119a71d3277dad);
-        assert_eq!(exact.to_bits(), 0x43119a71d3277dad);
-        assert_eq!(exact.fract(), 0.25);
-        assert_eq!(python_float_repr(exact), "1238722067160939.2");
-    }
-
-    #[derive(Debug)]
-    struct BytesMap {
-        key: Value,
-        value: Value,
-    }
-
-    impl minijinja::value::Object for BytesMap {
-        fn repr(self: &std::sync::Arc<Self>) -> minijinja::value::ObjectRepr {
-            minijinja::value::ObjectRepr::Map
-        }
-
-        fn get_value(self: &std::sync::Arc<Self>, key: &Value) -> Option<Value> {
-            (key == &self.key).then(|| self.value.clone())
-        }
-
-        fn enumerate(self: &std::sync::Arc<Self>) -> minijinja::value::Enumerator {
-            minijinja::value::Enumerator::Iter(Box::new(std::iter::once(self.key.clone())))
-        }
-
-        fn enumerator_len(self: &std::sync::Arc<Self>) -> Option<usize> {
-            Some(1)
-        }
-    }
-
-    #[test]
-    fn content_budget_charges_bytes_in_sequences_and_map_keys() {
-        // A printable root byte string uses its lossy-UTF-8 Display length, not
-        // the Debug spelling used for nested Bytes.
-        let printable = Value::from_bytes(vec![b'x'; MAX_RENDER_OUTPUT_BYTES / 2]);
-        assert!(
-            check_value_content_bounds(&printable, StringifyMode::Display, "bytes").is_ok(),
-            "a printable root byte string under the render bound must be accepted"
-        );
-        let root = Value::from_bytes(vec![b'x'; MAX_RENDER_OUTPUT_BYTES + 1]);
-        let error = check_value_content_bounds(&root, StringifyMode::Display, "bytes")
-            .expect_err("a root byte string over the Display budget must be refused");
-        assert!(
-            error.to_string().contains("stringification limit"),
-            "root Bytes: {error}"
-        );
-
-        // `Display` of a root byte string is lossy UTF-8, but `pprint` uses
-        // `{:#?}` and pays the escaped Debug length at the root too.
-        let control = Value::from_bytes(vec![0u8; MAX_RENDER_OUTPUT_BYTES / 4]);
-        check_value_content_bounds(&control, StringifyMode::Display, "bytes")
-            .expect("a 2 MiB NUL byte string has a 2 MiB lossy Display");
-        let error = check_value_content_bounds(&control, StringifyMode::Pretty, "bytes")
-            .expect_err("pprint must charge the root Bytes escaped length");
-        assert!(
-            error.to_string().contains("stringification limit"),
-            "root Bytes pprint: {error}"
-        );
-
-        let bytes = Value::from_bytes(vec![0u8; MAX_RENDER_OUTPUT_BYTES / 4]);
-        let nested = Value::from(vec![bytes.clone()]);
-        let error = check_value_content_bounds(&nested, StringifyMode::Display, "bytes")
-            .expect_err("nested Bytes must be charged by their Debug length");
-        assert!(
-            error.to_string().contains("stringification limit"),
-            "nested Bytes: {error}"
-        );
-
-        let map = Value::from_object(BytesMap {
-            key: bytes,
-            value: Value::from(1),
-        });
-        let error = check_value_content_bounds(&map, StringifyMode::Display, "bytes")
-            .expect_err("a Bytes map key must be charged by its Debug length");
-        assert!(
-            error.to_string().contains("stringification limit"),
-            "Bytes map key: {error}"
-        );
-
-        // Printable bytes render one byte per input byte. A 2 MiB
-        // printable key is a valid one-entry map (2,097,160 Display bytes),
-        // not an 8 MiB Debug worst case.
-        let printable_key = Value::from_bytes(vec![b'x'; 2 * 1024 * 1024]);
-        let printable_map = Value::from_object(BytesMap {
-            key: printable_key.clone(),
-            value: Value::from(1),
-        });
-        let actual = format!("{printable_map}");
-        assert_eq!(actual.len(), 2_097_160);
+        // Non-finite floats serialize as `null`, matching `serde_json::to_value`.
+        let nan_val = Value::from(f64::NAN);
         assert_eq!(
-            debug_bytes_len(&printable_key),
-            Some(2 * 1024 * 1024 + 3),
-            "nested printable Bytes are charged their actual escape_ascii length"
+            format_mj_value_with_limit(&nan_val, &cases[0].as_fmt(), MAX_RENDER_OUTPUT_BYTES)
+                .unwrap(),
+            "null"
         );
-        check_value_content_bounds(&printable_map, StringifyMode::Display, "bytes")
-            .expect("a printable Bytes map key under the render bound must be accepted");
-
-        // The installed `string` filter uses `ContentBudget` and `state.format`;
-        // its output for the accepted value stays byte-identical to Display.
-        let env = environment();
-        let rendered = env
-            .render_str(
-                "{{ value | string }}",
-                minijinja::context! { value => printable_map },
-            )
-            .expect("the installed string filter must accept the printable map");
-        assert_eq!(rendered, actual);
     }
 
     #[test]
-    fn debug_bytes_len_matches_the_actual_escape_ascii_spelling() {
-        for raw in [
-            b"printable ascii".to_vec(),
-            (0..=255).collect::<Vec<u8>>(),
-            b"\"'\\\t\n\r\x7f\x80".to_vec(),
-            vec![b'x'; 2 * 1024 * 1024],
-        ] {
-            let value = Value::from_bytes(raw);
-            assert_eq!(
-                debug_bytes_len(&value),
-                Some(format!("{value:?}").len()),
-                "debug_bytes_len must equal the actual Debug spelling"
-            );
+    fn tools_cache_preserves_key_order_number_spelling_lru_and_concurrency() {
+        let tmpl = JinjaChatTemplate::compile("{{ tools[0] | tojson }}").unwrap();
+        let msgs = [Message::user("hi")];
+        let opts = RenderOptions::default();
+
+        // Key insertion order must never alias in the tools cache.
+        let za: Vec<Json> = vec![serde_json::from_str(r#"{"z": 1, "a": 2}"#).unwrap()];
+        let az: Vec<Json> = vec![serde_json::from_str(r#"{"a": 2, "z": 1}"#).unwrap()];
+        assert_eq!(
+            tmpl.render(&msgs, Some(&za), &opts).unwrap(),
+            r#"{"z": 1, "a": 2}"#
+        );
+        assert_eq!(
+            tmpl.render(&msgs, Some(&az), &opts).unwrap(),
+            r#"{"a": 2, "z": 1}"#
+        );
+        assert_eq!(
+            tmpl.render(&msgs, Some(&za), &opts).unwrap(),
+            r#"{"z": 1, "a": 2}"#
+        );
+        assert_eq!(tmpl.tools_cache.lock().unwrap().len(), 2);
+
+        // Integer vs float vs signed-zero spellings must never alias.
+        let num_cases = [
+            (r#"{"v": 1}"#, r#"{"v": 1}"#),
+            (r#"{"v": 1.0}"#, r#"{"v": 1.0}"#),
+            (r#"{"v": 0.0}"#, r#"{"v": 0.0}"#),
+            (r#"{"v": -0.0}"#, r#"{"v": -0.0}"#),
+            (r#"{"v": -1}"#, r#"{"v": -1}"#),
+        ];
+        for (raw, want) in num_cases {
+            let t: Vec<Json> = vec![serde_json::from_str(raw).unwrap()];
+            assert_eq!(tmpl.render(&msgs, Some(&t), &opts).unwrap(), want);
+        }
+        assert_eq!(tmpl.tools_cache.lock().unwrap().len(), 7);
+
+        // LRU eviction bounds memory to `TOOLS_CACHE_CAPACITY`.
+        for i in 0..(TOOLS_CACHE_CAPACITY + 8) {
+            let t = vec![json!({"id": i, "name": format!("tool_{i}")})];
+            let rendered = tmpl.render(&msgs, Some(&t), &opts).unwrap();
+            assert_eq!(rendered, format!(r#"{{"id": {i}, "name": "tool_{i}"}}"#));
+        }
+        assert_eq!(tmpl.tools_cache.lock().unwrap().len(), TOOLS_CACHE_CAPACITY);
+
+        // Concurrent threads sharing one compiled template produce identical output.
+        let shared = std::sync::Arc::new(JinjaChatTemplate::compile("{{ tools | tojson }}").unwrap());
+        let tools_a = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Look up a record",
+                "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}
+            }
+        })];
+        let tools_b = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "search",
+                "description": "Search records",
+                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
+            }
+        })];
+        let want_a = shared.render(&msgs, Some(&tools_a), &opts).unwrap();
+        let want_b = shared.render(&msgs, Some(&tools_b), &opts).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|tid| {
+                let tmpl = std::sync::Arc::clone(&shared);
+                let ta = tools_a.clone();
+                let tb = tools_b.clone();
+                let wa = want_a.clone();
+                let wb = want_b.clone();
+                std::thread::spawn(move || {
+                    let m = [Message::user("hi")];
+                    let o = RenderOptions::default();
+                    for step in 0..32 {
+                        let (t, w) = if (tid + step) % 2 == 0 {
+                            (&ta, &wa)
+                        } else {
+                            (&tb, &wb)
+                        };
+                        assert_eq!(tmpl.render(&m, Some(t), &o).unwrap(), *w);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
     }
 
     #[test]
-    fn hostile_templates_are_resource_bounded() {
-        let nested =
-            "{% for i in range(100000) %}{% for j in range(100000) %}x{% endfor %}{% endfor %}";
-        let compiled = JinjaChatTemplate::compile(nested).expect("the loop template compiles");
-        let started = std::time::Instant::now();
-        let error = compiled
-            .render(&plain(), None, &RenderOptions::default())
-            .expect_err("the nested loop must exhaust fuel");
-        assert!(
-            error.to_string().contains("fuel"),
-            "typed resource refusal: {error}"
+    fn cached_display_bounds_matches_live_content_budget_byte_for_byte() {
+        let mut wide = serde_json::Map::new();
+        for i in 0..16 {
+            wide.insert(
+                format!("prop_{i:02}"),
+                json!({
+                    "type": "string",
+                    "desc": format!("line \"quoted\"\n\t café {i}"),
+                    "vals": [i, -i, 1.5, true, false, null, []]
+                }),
+            );
+        }
+        let tools = vec![json!({
+            "type": "function",
+            "empty_obj": {},
+            "empty_arr": [],
+            "wide": Json::Object(wide),
+        })];
+
+        let cache = Mutex::new(ToolsValueCache::new());
+        let cached_root = ToolsValueCache::get_or_build(&cache, &tools);
+        let serde_root = Value::from_serialize(&tools);
+
+        // Compare cached root and nested map/seq nodes against a live walk.
+        let mut live = ContentBudget::new(MAX_RENDER_OUTPUT_BYTES);
+        live.charge_value(&serde_root, StringifyMode::Display, "test")
+            .unwrap();
+        let bounds = cached_display_bounds(&cached_root).expect("root bounds");
+        assert_eq!(bounds.bytes, live.used);
+        assert_eq!(bounds.elements, live.elements);
+
+        let cached_tool = cached_root.get_item(&Value::from(0)).unwrap();
+        let serde_tool = serde_root.get_item(&Value::from(0)).unwrap();
+        let mut live_tool = ContentBudget::new(MAX_RENDER_OUTPUT_BYTES);
+        live_tool
+            .charge_value(&serde_tool, StringifyMode::Display, "test")
+            .unwrap();
+        let tool_bounds = cached_display_bounds(&cached_tool).expect("tool bounds");
+        assert_eq!(tool_bounds.bytes, live_tool.used);
+        assert_eq!(tool_bounds.elements, live_tool.elements);
+
+        // Tighter limit below `bounds.bytes` falls through to the exact refusal.
+        let mut tight = ContentBudget::new(bounds.bytes - 1);
+        let err = tight
+            .charge_value(&cached_root, StringifyMode::Display, "test")
+            .expect_err("tight budget must refuse");
+        assert!(err.to_string().contains("stringification limit"), "{err}");
+    }
+
+    #[test]
+    fn cached_json_and_zero_copy_trim_strip_match_stock_semantics() {
+        let mut props = serde_json::Map::new();
+        for i in 0..15 {
+            props.insert(format!("k{i:02}"), json!(i));
+        }
+        let tools = vec![json!({
+            "name": "fn_wide",
+            "props": Json::Object(props),
+            "nums": [0, -7, 1.25, true, false, null],
+            "plain": "hello",
+            "escaped": "a\"b\nc"
+        })];
+
+        let src = concat!(
+            "eq={{ tools[0].plain == 'hello' }}|",
+            "in={{ 'k14' in tools[0].props and 'missing' not in tools[0].props }}|",
+            "get={{ tools[0].props.get('k14') }}/{{ tools[0].props.get('nope', 'def') }}|",
+            "items_len={{ tools[0].props.items()|length }}|",
+            "sort={{ tools[0].nums|tojson(ensure_ascii=true, sort_keys=true) }}|",
+            "trim1={{ 'clean'|trim }}|",
+            "trim2={{ '  dirty  '|trim }}|",
+            "trim3={{ 'xxcleanxx'|trim('x') }}|",
+            "trim_safe={{ 'clean'|safe|trim is safe }}|",
+            "strip1={{ 'clean'.strip() }}|",
+            "strip2={{ '  dirty  '.strip() }}|",
+            "strip3={{ 'abcleanba'.strip('ab') }}|",
+            "lstrip={{ '  a  '.lstrip() }}|",
+            "rstrip={{ '  a  '.rstrip() }}|",
+            "rev={{ messages[::-1]|map(attribute='role')|join(',') }}"
         );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "the fuel bound must fail quickly"
+        let tmpl = JinjaChatTemplate::compile(src).unwrap();
+        let msgs = [
+            Message::system("s"),
+            Message::user("u"),
+            Message::assistant("a"),
+        ];
+        let opts = RenderOptions::default();
+        let first = tmpl.render(&msgs, Some(&tools), &opts).unwrap();
+        let second = tmpl.render(&msgs, Some(&tools), &opts).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            first,
+            "eq=True|in=True|get=14/def|items_len=15|sort=[0, -7, 1.25, true, false, null]|trim1=clean|trim2=dirty|trim3=clean|trim_safe=True|strip1=clean|strip2=dirty|strip3=clean|lstrip=a  |rstrip=  a|rev=assistant,user,system"
         );
 
-        let oversized = "x".repeat(MAX_TEMPLATE_BYTES + 1);
-        let error = match JinjaChatTemplate::compile(&oversized) {
-            Ok(_) => panic!("template size bound"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("template source"), "{error}");
+        // Positional arguments and unknown keywords to `tojson` are still refused.
+        let bad_pos = JinjaChatTemplate::compile("{{ tools[0]|tojson(2) }}").unwrap();
+        assert!(bad_pos.render(&msgs, Some(&tools), &opts).is_err());
+        let bad_kw = JinjaChatTemplate::compile("{{ tools[0]|tojson(unknown=1) }}").unwrap();
+        assert!(bad_kw.render(&msgs, Some(&tools), &opts).is_err());
 
-        let mut writer = LimitedOutput::new(4);
-        assert!(std::io::Write::write_all(&mut writer, b"abcdef").is_err());
-        assert!(writer.exceeded);
+        // `strip()` clears safe flag even on no-op inputs, matching `Value::from(trimmed)`.
+        let strip_safe =
+            JinjaChatTemplate::compile("{{ ('clean'|safe).strip() is safe }}").unwrap();
+        assert_eq!(strip_safe.render(&msgs, None, &opts).unwrap(), "False");
+
+        // `debug()` and `pprint` work cleanly over direct `RenderContextObj`/`CachedJsonMap`.
+        let dbg_tmpl =
+            JinjaChatTemplate::compile("{{ debug(tools[0].nums) }}|{{ messages[0]|pprint }}")
+                .unwrap();
+        let dbg_out = dbg_tmpl.render(&msgs, Some(&tools), &opts).unwrap();
+        assert!(
+            dbg_out.contains("1.25") && dbg_out.contains("\"role\": \"system\""),
+            "{dbg_out}"
+        );
     }
 }

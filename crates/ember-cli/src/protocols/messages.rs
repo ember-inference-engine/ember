@@ -43,9 +43,6 @@ pub struct MessagesRequest {
     pub output_format: Option<Value>,
 }
 
-/// Parse `POST /v1/messages` (and its `count_tokens` sibling) against the
-/// Anthropic surface described by. `require_max_tokens` is true for
-/// generation and false for token counting, which has no output budget.
 pub fn parse_messages(
     body: &Value,
     require_max_tokens: bool,
@@ -266,13 +263,6 @@ pub fn parse_messages_with_surface(
     })
 }
 
-/// Map the Anthropic `output_config` object onto the canonical chat
-/// `response_format` control. The reference reads `output_config.format` into
-/// the same generation constraint as chat (`decode.rs`, `Protocol::Messages =>
-/// &body["output_config"]["format"]`) with the schema at `format.schema`;
-/// `output_config.effort` is advisory request metadata, Anthropic
-/// histories), so it is validated but not forwarded — the package's template
-/// still decides the thinking level.
 fn parse_output_config(value: Option<&Value>) -> Result<Option<Value>, ProtocolError> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(None);
@@ -658,6 +648,62 @@ impl MessagesStream {
             }),
         ));
         frames
+    }
+
+    /// Render [`Self::delta`] directly into a caller-owned SSE byte buffer.
+    ///
+    /// Opening events (`message_start`, `content_block_start`) run once per
+    /// stream; steady-state text deltas serialize straight into `out` with no
+    /// intermediate `serde_json::Map`, `Value`, or `Vec<SseFrame>`
+    /// allocations, preserving the exact `preserve_order` key sequence.
+    pub fn write_delta_into(&mut self, text: &str, out: &mut Vec<u8>) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.started || !self.block_started {
+            for frame in self.start() {
+                frame.render_into(out);
+            }
+            if !self.block_started {
+                self.block_started = true;
+                let block = SseFrame::named(
+                    "content_block_start",
+                    json!({
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "text", "text": ""},
+                    }),
+                );
+                block.render_into(out);
+            }
+        }
+        #[derive(serde::Serialize)]
+        struct MessagesTextDelta<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            text: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct MessagesContentBlockDelta<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            index: u32,
+            delta: MessagesTextDelta<'a>,
+        }
+        out.extend_from_slice(b"event: content_block_delta\ndata: ");
+        serde_json::to_writer(
+            &mut *out,
+            &MessagesContentBlockDelta {
+                kind: "content_block_delta",
+                index: 0,
+                delta: MessagesTextDelta {
+                    kind: "text_delta",
+                    text,
+                },
+            },
+        )
+        .expect("a Messages delta serialises into a byte buffer");
+        out.extend_from_slice(b"\n\n");
     }
 
     /// Close the block and the message with one terminal pair. An empty answer

@@ -111,9 +111,141 @@ pub struct Graph {
     pub records: Vec<Record>,
 }
 
+/// Minimum graph blob size / record count before spawning worker threads in
+/// [`Graph::parse`] and [`Graph::encode`]. Below these thresholds the
+/// single-threaded path avoids framing-table / thread-spawn overhead.
+const PARALLEL_PARSE_MIN_BYTES: usize = 256 << 10;
+const PARALLEL_CODEC_MIN_RECORDS: usize = 1024;
+const PARALLEL_CODEC_MAX_WORKERS: usize = 16;
+
+#[inline]
+fn graph_codec_workers(records: usize) -> usize {
+    if records < PARALLEL_CODEC_MIN_RECORDS {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(PARALLEL_CODEC_MAX_WORKERS);
+    cpus.min((records / 512).max(1))
+}
+
+/// Write-only sink shared by `Vec<u8>` and fixed-size `MaybeUninit<u8>` slices
+/// so `Graph::encode` writes straight into its final buffer in parallel with
+/// zero intermediate allocations or reallocations.
+trait ByteSink {
+    fn push_byte(&mut self, b: u8);
+    fn extend_bytes(&mut self, src: &[u8]);
+}
+
+impl ByteSink for Vec<u8> {
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) {
+        self.push(b);
+    }
+
+    #[inline(always)]
+    fn extend_bytes(&mut self, src: &[u8]) {
+        self.extend_from_slice(src);
+    }
+}
+
+struct UninitSliceWriter<'a> {
+    buf: &'a mut [std::mem::MaybeUninit<u8>],
+    pos: usize,
+}
+
+impl ByteSink for UninitSliceWriter<'_> {
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) {
+        self.buf[self.pos].write(b);
+        self.pos += 1;
+    }
+
+    #[inline(always)]
+    fn extend_bytes(&mut self, src: &[u8]) {
+        let end = self.pos + src.len();
+        let dst = &mut self.buf[self.pos..end];
+        // SAFETY: `MaybeUninit<u8>` has size 1 and alignment 1 (identical to `u8`),
+        // `dst` is bounds-checked to `src.len()` bytes via slice indexing, and
+        // `src` and `dst` cannot overlap because `dst` is uniquely borrowed.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+        }
+        self.pos = end;
+    }
+}
+
+/// Drops any initialized prefix of a `&mut [MaybeUninit<Record>]` chunk on
+/// error or unwind so parallel `Graph::parse` never leaks memory when a sibling
+/// chunk fails.
+struct RecordInitGuard<'a> {
+    slice: &'a mut [std::mem::MaybeUninit<Record>],
+    init: usize,
+}
+
+impl Drop for RecordInitGuard<'_> {
+    fn drop(&mut self) {
+        for slot in &mut self.slice[..self.init] {
+            // SAFETY: `0..self.init` are the exact slots initialized via `write`
+            // by the worker that owns this guard.
+            unsafe {
+                slot.assume_init_drop();
+            }
+        }
+    }
+}
+
+fn encode_records_into_uninit(records: &[Record], dst: &mut [std::mem::MaybeUninit<u8>]) -> usize {
+    let mut w = UninitSliceWriter { buf: dst, pos: 0 };
+    for r in records {
+        let body_len = encoded_record_len(r);
+        w.extend_bytes(&(body_len as u32).to_le_bytes());
+        encode_record_sink(r, &mut w);
+    }
+    w.pos
+}
+
 impl Graph {
     pub fn parse(blob: &[u8]) -> Result<Self> {
-        let mut records = Vec::new();
+        Self::parse_with_workers(blob, PARALLEL_CODEC_MAX_WORKERS)
+    }
+
+    /// Parse a graph blob while capping inner worker threads to `max_workers`.
+    ///
+    /// Batch loaders that already parallelize across graphs pass `1` (or
+    /// `cpus / batch_workers`) so workers do not oversubscribe the CPU, while
+    /// keeping the exact framing and lowest-record-index error semantics of
+    /// [`Self::parse`].
+    pub fn parse_with_workers(blob: &[u8], max_workers: usize) -> Result<Self> {
+        if blob.len() < PARALLEL_PARSE_MIN_BYTES {
+            let mut records = Vec::with_capacity(blob.len() / 256);
+            let mut off = 0usize;
+            while off + 4 <= blob.len() {
+                let n = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap()) as usize;
+                if n == 0 || off + 4 + n > blob.len() {
+                    return Err(Error::Graph(format!(
+                        "bad record length {n} at byte {off} (remaining {})",
+                        blob.len() - off
+                    )));
+                }
+                let body = &blob[off + 4..off + 4 + n];
+                records.push(parse_record(body)?);
+                off += 4 + n;
+            }
+            if off != blob.len() {
+                return Err(Error::Graph(format!(
+                    "{} trailing bytes after last record",
+                    blob.len() - off
+                )));
+            }
+            return Ok(Graph { records });
+        }
+
+        // First validate framing across the whole blob and collect `(start, end)`
+        // record spans. Framing errors keep identical byte-offset messages; body
+        // decode errors below preserve lowest-record-index precedence.
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(blob.len() / 128);
         let mut off = 0usize;
         while off + 4 <= blob.len() {
             let n = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap()) as usize;
@@ -123,9 +255,10 @@ impl Graph {
                     blob.len() - off
                 )));
             }
-            let body = &blob[off + 4..off + 4 + n];
-            records.push(parse_record(body)?);
-            off += 4 + n;
+            let start = off + 4;
+            let end = start + n;
+            spans.push((start, end));
+            off = end;
         }
         if off != blob.len() {
             return Err(Error::Graph(format!(
@@ -133,15 +266,159 @@ impl Graph {
                 blob.len() - off
             )));
         }
+
+        let workers = graph_codec_workers(spans.len()).min(max_workers.max(1));
+        if workers <= 1 {
+            let mut records = Vec::with_capacity(spans.len());
+            for &(start, end) in &spans {
+                records.push(parse_record(&blob[start..end])?);
+            }
+            return Ok(Graph { records });
+        }
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let total_recs = spans.len();
+        let chunk_len = total_recs.div_ceil(workers);
+        let lowest_err = AtomicUsize::new(usize::MAX);
+        let mut records: Vec<Record> = Vec::with_capacity(total_recs);
+        let mut first_err: Option<Error> = None;
+        {
+            let mut rest = &mut records.spare_capacity_mut()[..total_recs];
+            let mut dst_chunks: Vec<&mut [std::mem::MaybeUninit<Record>]> =
+                Vec::with_capacity(workers);
+            for span_chunk in spans.chunks(chunk_len) {
+                let (head, tail) = rest.split_at_mut(span_chunk.len());
+                dst_chunks.push(head);
+                rest = tail;
+            }
+            let results: Vec<(RecordInitGuard<'_>, Result<()>)> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(dst_chunks.len());
+                for (chunk_idx, (span_chunk, dst_chunk)) in
+                    spans.chunks(chunk_len).zip(dst_chunks).enumerate()
+                {
+                    let err_ref = &lowest_err;
+                    handles.push(scope.spawn(move || {
+                        let mut guard = RecordInitGuard {
+                            slice: dst_chunk,
+                            init: 0,
+                        };
+                        for &(start, end) in span_chunk {
+                            if chunk_idx >= err_ref.load(Ordering::Relaxed) {
+                                return (guard, Ok(()));
+                            }
+                            match parse_record(&blob[start..end]) {
+                                Ok(rec) => {
+                                    guard.slice[guard.init].write(rec);
+                                    guard.init += 1;
+                                }
+                                Err(e) => {
+                                    err_ref.fetch_min(chunk_idx, Ordering::AcqRel);
+                                    return (guard, Err(e));
+                                }
+                            }
+                        }
+                        (guard, Ok(()))
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("graph parse worker panicked"))
+                    .collect()
+            });
+            for (_, res) in &results {
+                if res.is_err() {
+                    // Break on the lowest chunk index error; all guards drop on scope exit.
+                    break;
+                }
+            }
+            if results.iter().all(|(_, res)| res.is_ok()) {
+                let mut initialized = 0usize;
+                for (guard, _) in results {
+                    initialized += guard.init;
+                    std::mem::forget(guard);
+                }
+                debug_assert_eq!(initialized, total_recs);
+                // SAFETY: every chunk succeeded without early abort, so every
+                // element in `0..total_recs` was initialized via `write` and
+                // its guard was forgotten to transfer ownership to `records`.
+                unsafe {
+                    records.set_len(total_recs);
+                }
+            } else {
+                for (guard, res) in results {
+                    drop(guard);
+                    if first_err.is_none() {
+                        if let Err(e) = res {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(Graph { records })
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        for r in &self.records {
-            let body = encode_record(r);
-            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            out.extend_from_slice(&body);
+        let workers = graph_codec_workers(self.records.len());
+        if workers <= 1 {
+            let total: usize = self.records.iter().map(|r| 4 + encoded_record_len(r)).sum();
+            let mut out = Vec::with_capacity(total);
+            let written =
+                encode_records_into_uninit(&self.records, &mut out.spare_capacity_mut()[..total]);
+            assert_eq!(written, total, "graph encode byte length mismatch");
+            // SAFETY: `encode_records_into_uninit` wrote exactly `total` bytes
+            // across `0..total` of `out`'s spare capacity.
+            unsafe {
+                out.set_len(total);
+            }
+            return out;
+        }
+        let chunk_len = self.records.len().div_ceil(workers);
+        let chunk_sizes: Vec<usize> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in self.records.chunks(chunk_len) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|r| 4 + encoded_record_len(r))
+                        .sum::<usize>()
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("graph size worker panicked"))
+                .collect()
+        });
+        let total: usize = chunk_sizes.iter().sum();
+        let mut out = Vec::with_capacity(total);
+        {
+            let mut rest = &mut out.spare_capacity_mut()[..total];
+            let mut dst_chunks: Vec<&mut [std::mem::MaybeUninit<u8>]> =
+                Vec::with_capacity(chunk_sizes.len());
+            for &sz in &chunk_sizes {
+                let (head, tail) = rest.split_at_mut(sz);
+                dst_chunks.push(head);
+                rest = tail;
+            }
+            let written_total: usize = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(dst_chunks.len());
+                for (chunk, dst) in self.records.chunks(chunk_len).zip(dst_chunks) {
+                    handles.push(scope.spawn(move || encode_records_into_uninit(chunk, dst)));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("graph encode worker panicked"))
+                    .sum()
+            });
+            assert_eq!(written_total, total, "parallel graph encode byte mismatch");
+        }
+        // SAFETY: every disjoint chunk slice of `out[..total]` was filled to its
+        // exact precomputed length (`written_total == total`).
+        unsafe {
+            out.set_len(total);
         }
         out
     }
@@ -161,7 +438,7 @@ impl Graph {
     }
 
     /// The edges to add beside the signed ones when the `skipped` records are
-    /// left out of a build (`EMBER_SKIP_KERNELS`).
+    /// left out of a build.
     ///
     /// A captured graph orders most kernels through their stream predecessor
     /// alone, so dropping a record together with its edges also frees
@@ -173,30 +450,198 @@ impl Graph {
     /// without reading the graph, when nothing is skipped.
     pub fn bridges(&self, skipped: &[usize]) -> Vec<Edge> {
         use std::collections::{HashMap, HashSet};
+        use std::rc::Rc;
         if skipped.is_empty() {
             return Vec::new();
         }
-        let skipped: HashSet<u64> = skipped.iter().map(|&record| record as u64).collect();
-        let mut parents: HashMap<u64, Vec<u64>> = HashMap::new();
-        let mut present: HashSet<(u64, u64)> = HashSet::new();
-        for edge in self.edges() {
-            present.insert((edge.from, edge.to));
-            if skipped.contains(&edge.to) {
-                parents.entry(edge.to).or_default().push(edge.from);
+        enum SkipLookup {
+            Dense(Vec<u32>),
+            Sparse(HashMap<u64, u32>),
+        }
+        impl SkipLookup {
+            #[inline]
+            fn get(&self, id: u64) -> Option<usize> {
+                match self {
+                    Self::Dense(table) => usize::try_from(id)
+                        .ok()
+                        .and_then(|idx| table.get(idx).copied())
+                        .filter(|&v| v != u32::MAX)
+                        .map(|v| v as usize),
+                    Self::Sparse(map) => map.get(&id).map(|&v| v as usize),
+                }
             }
         }
+
+        let max_skip = skipped.iter().copied().max().unwrap_or(0);
+        let mut num_skipped = 0usize;
+        let skip_lookup = if max_skip < (1 << 20) {
+            let mut table = vec![u32::MAX; max_skip + 1];
+            for &record in skipped {
+                if table[record] == u32::MAX {
+                    table[record] = num_skipped as u32;
+                    num_skipped += 1;
+                }
+            }
+            SkipLookup::Dense(table)
+        } else {
+            let mut map = HashMap::with_capacity(skipped.len());
+            for &record in skipped {
+                let id = record as u64;
+                if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(id) {
+                    slot.insert(num_skipped as u32);
+                    num_skipped += 1;
+                }
+            }
+            SkipLookup::Sparse(map)
+        };
+
+        let mut parents: Vec<Vec<u64>> = vec![Vec::new(); num_skipped];
+        let mut leaving: Vec<&Edge> = Vec::new();
+        let mut leaving_targets: HashSet<u64> = HashSet::new();
+        for edge in self.edges() {
+            let from_skip = skip_lookup.get(edge.from);
+            let to_skip = skip_lookup.get(edge.to);
+            if let Some(to_idx) = to_skip {
+                parents[to_idx].push(edge.from);
+            } else if from_skip.is_some() {
+                leaving.push(edge);
+                leaving_targets.insert(edge.to);
+            }
+        }
+        if leaving.is_empty() {
+            return Vec::new();
+        }
+
+        // Only edges targeting a kept node that receives a leaving edge can
+        // collide with a generated bridge `(parent, edge.to)`.
+        let mut present: HashSet<(u64, u64)> = HashSet::with_capacity(leaving_targets.len() * 4);
+        for edge in self.edges() {
+            if leaving_targets.contains(&edge.to) && skip_lookup.get(edge.from).is_none() {
+                present.insert((edge.from, edge.to));
+            }
+        }
+
+        // Iterative memoized post-order traversal over the skipped subgraph.
+        // Uses `Rc<[u64]>` so serial chains inside a skipped block share their
+        // kept-ancestor set in O(1) without copying. Falls back to per-edge
+        // DFS if a malformed graph contains a cycle among skipped nodes.
+        let mut state: Vec<u8> = vec![0; num_skipped];
+        let mut memo: Vec<Rc<[u64]>> = vec![Rc::from([]); num_skipped];
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        let mut scratch: Vec<u64> = Vec::new();
+        let mut has_cycle = false;
+
+        'memo: for edge in &leaving {
+            let root = skip_lookup
+                .get(edge.from)
+                .expect("leaving edge starts at a skipped record");
+            if state[root] == 2 {
+                continue;
+            }
+            state[root] = 1;
+            stack.push((root, 0));
+            while let Some((u, pos)) = stack.last_mut() {
+                let u_idx = *u;
+                if *pos < parents[u_idx].len() {
+                    let parent = parents[u_idx][*pos];
+                    *pos += 1;
+                    if let Some(p_idx) = skip_lookup.get(parent) {
+                        if state[p_idx] == 0 {
+                            state[p_idx] = 1;
+                            stack.push((p_idx, 0));
+                        } else if state[p_idx] == 1 {
+                            has_cycle = true;
+                            break 'memo;
+                        }
+                    }
+                } else {
+                    // All skipped parents are computed; build or share `memo[u_idx]`.
+                    let mut single_shared: Option<Rc<[u64]>> = None;
+                    let mut need_merge = false;
+                    for &parent in &parents[u_idx] {
+                        if let Some(p_idx) = skip_lookup.get(parent) {
+                            let p_anc = &memo[p_idx];
+                            if p_anc.is_empty() {
+                                continue;
+                            }
+                            match &single_shared {
+                                None => single_shared = Some(Rc::clone(p_anc)),
+                                Some(prev)
+                                    if Rc::ptr_eq(prev, p_anc)
+                                        || prev.as_ref() == p_anc.as_ref() => {}
+                                Some(_) => {
+                                    need_merge = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            need_merge = true;
+                            break;
+                        }
+                    }
+                    memo[u_idx] = if !need_merge {
+                        single_shared.unwrap_or_else(|| Rc::from([]))
+                    } else {
+                        scratch.clear();
+                        for &parent in &parents[u_idx] {
+                            if let Some(p_idx) = skip_lookup.get(parent) {
+                                scratch.extend_from_slice(&memo[p_idx]);
+                            } else {
+                                scratch.push(parent);
+                            }
+                        }
+                        scratch.sort_unstable();
+                        scratch.dedup();
+                        Rc::from(scratch.as_slice())
+                    };
+                    state[u_idx] = 2;
+                    stack.pop();
+                }
+            }
+        }
+
         let mut bridges = Vec::new();
-        let leaving = |edge: &&Edge| skipped.contains(&edge.from) && !skipped.contains(&edge.to);
-        for edge in self.edges().filter(leaving) {
-            let mut pending = vec![edge.from];
-            let mut seen = HashSet::new();
-            while let Some(record) = pending.pop() {
-                if !seen.insert(record) {
+        if !has_cycle {
+            for edge in leaving {
+                let from_idx = skip_lookup
+                    .get(edge.from)
+                    .expect("leaving edge starts at a skipped record");
+                for &parent in memo[from_idx].iter() {
+                    if present.insert((parent, edge.to)) {
+                        bridges.push(Edge {
+                            from: parent,
+                            to: edge.to,
+                            tag: edge.tag,
+                        });
+                    }
+                }
+            }
+            return bridges;
+        }
+
+        // Cyclic skipped subgraph fallback: exact per-leaving-edge DFS.
+        let mut seen: Vec<u32> = vec![0; num_skipped];
+        let mut stamp: u32 = 0;
+        let mut pending: Vec<usize> = Vec::new();
+        for edge in leaving {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                seen.fill(0);
+                stamp = 1;
+            }
+            let root = skip_lookup
+                .get(edge.from)
+                .expect("leaving edge starts at a skipped record");
+            pending.clear();
+            pending.push(root);
+            while let Some(record_idx) = pending.pop() {
+                if seen[record_idx] == stamp {
                     continue;
                 }
-                for &parent in parents.get(&record).map_or(&[][..], Vec::as_slice) {
-                    if skipped.contains(&parent) {
-                        pending.push(parent);
+                seen[record_idx] = stamp;
+                for &parent in &parents[record_idx] {
+                    if let Some(p_idx) = skip_lookup.get(parent) {
+                        pending.push(p_idx);
                     } else if present.insert((parent, edge.to)) {
                         bridges.push(Edge {
                             from: parent,
@@ -214,61 +659,9 @@ impl Graph {
     /// builder lowers it to the record 0 -> 1 dependency no signed edge carries.
     pub const SHADOW: [u8; 12] = [0x10, 0x01, 0x1a, 0x08, 0, 0, 0, 0, 0, 0, 0, 0];
 
-    /// Every edge a build adds beside the signed ones: [`Self::bridges`], and
-    /// under `chain` ([`CHAIN_GRAPH_ENV`]) one untagged edge between each pair
-    /// of consecutive kept records.
-    ///
-    /// A chained build is the graph as one stream would have captured it: the
-    /// same nodes in record order, with nothing left to overlap, so its device
-    /// time minus the signed build's is the overlap the signed build realises.
-    /// An edge the build already has (signed, bridged, or the builder's own
-    /// record 0 -> 1 edge for a [`Self::SHADOW`] meta) is not repeated: the
-    /// driver refuses a dependency it already holds. Record order is an
-    /// execution order only when every signed edge runs forward, so a graph
-    /// with a backward edge is refused rather than closed into a cycle.
-    ///
-    /// Only `skipped` records are stepped over. A record the builder leaves
-    /// without a node for another reason (a suffix launch, a record limit)
-    /// breaks the chain there, and its links show in the build's dangling count.
-    pub fn ordering(&self, skipped: &[usize], chain: bool) -> Result<Vec<Edge>> {
-        let mut extra = self.bridges(skipped);
-        if !chain {
-            return Ok(extra);
-        }
-        if let Some(edge) = self.edges().find(|edge| edge.from >= edge.to) {
-            return Err(Error::Graph(format!(
-                "a chained build needs forward record order; edge {} -> {} runs backward",
-                edge.from, edge.to
-            )));
-        }
-        let signed = self.edges().chain(&extra);
-        let mut present: std::collections::HashSet<(u64, u64)> =
-            signed.map(|edge| (edge.from, edge.to)).collect();
-        // Edges index record slots: every record but the edges themselves.
-        let slots = || {
-            self.records
-                .iter()
-                .filter(|r| !matches!(r, Record::Edge(_)))
-        };
-        let shadow =
-            |slot: &Record| matches!(slot, Record::Meta(m) if m.as_slice() == Self::SHADOW);
-        if slots().skip(2).any(shadow) {
-            present.insert((0, 1));
-        }
-        let mut previous = None;
-        for record in (0..slots().count()).filter(|record| !skipped.contains(record)) {
-            let record = record as u64;
-            if let Some(from) = previous.replace(record) {
-                if present.insert((from, record)) {
-                    extra.push(Edge {
-                        from,
-                        to: record,
-                        tag: [0; 8],
-                    });
-                }
-            }
-        }
-        Ok(extra)
+    /// Every edge a build adds beside the signed ones: [`Self::bridges`].
+    pub fn ordering(&self, skipped: &[usize]) -> Result<Vec<Edge>> {
+        Ok(self.bridges(skipped))
     }
 
     pub fn binds(&self) -> impl Iterator<Item = &Bind> {
@@ -293,26 +686,19 @@ impl Graph {
     }
 
     pub fn counts(&self) -> (usize, usize, usize, usize) {
-        let n = self.nodes().count();
-        let e = self.edges().count();
-        let b = self.binds().count();
-        // Event waits count as meta: the signed census the manifest records
-        // calls them meta.
-        (n, e, b, self.records.len() - n - e - b)
+        let (mut n, mut e, mut b, mut m) = (0usize, 0usize, 0usize, 0usize);
+        for r in &self.records {
+            match r {
+                Record::Node(_) => n += 1,
+                Record::Edge(_) => e += 1,
+                Record::Bind(_) => b += 1,
+                // Event waits count as meta: the signed census the manifest records
+                // calls them meta.
+                Record::Memset(_) | Record::EventWait(_) | Record::Meta(_) => m += 1,
+            }
+        }
+        (n, e, b, m)
     }
-}
-
-/// Environment switch naming the graphs to build as one chain, comma-separated
-/// ([`Graph::ordering`]). Diagnostic only: a chained graph has nothing to overlap.
-pub const CHAIN_GRAPH_ENV: &str = "EMBER_CHAIN_GRAPH";
-
-/// Whether [`CHAIN_GRAPH_ENV`] names `graph`; unset names none.
-pub fn chain_selected(graph: &str) -> bool {
-    chain_selected_from(std::env::var(CHAIN_GRAPH_ENV).ok().as_deref(), graph)
-}
-
-fn chain_selected_from(raw: Option<&str>, graph: &str) -> bool {
-    raw.is_some_and(|names| names.split(',').any(|name| name.trim() == graph))
 }
 
 fn parse_dims(bytes: &[u8]) -> Result<[u64; 3]> {
@@ -327,90 +713,102 @@ fn parse_dims(bytes: &[u8]) -> Result<[u64; 3]> {
 }
 
 fn parse_record(body: &[u8]) -> Result<Record> {
-    let m = Msg::new(body);
-    let fields = pb::fields(body)?;
-    let nums: Vec<u32> = {
-        let mut v: Vec<u32> = fields.iter().map(|f| f.num).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    match nums.as_slice() {
-        // node wrapper: exactly one field, number 1, a message
-        [1] if fields[0].wire == 2 => {
-            let inner = Msg::new(fields[0].as_bytes().unwrap());
-            parse_node(inner)
+    // Fast path 1: canonical Edge `{ 1: from, 2: to, 3: 8-byte tag }`.
+    if body.first() == Some(&0x08) {
+        let mut p = 1usize;
+        if let Ok(from) = pb::read_varint(body, &mut p) {
+            if body.get(p) == Some(&0x10) {
+                p += 1;
+                if let Ok(to) = pb::read_varint(body, &mut p) {
+                    if body.len() == p + 10 && body[p] == 0x1a && body[p + 1] == 0x08 {
+                        let tag: [u8; 8] = body[p + 2..p + 10].try_into().unwrap();
+                        return Ok(Record::Edge(Edge { from, to, tag }));
+                    }
+                }
+            }
         }
-        // binding: only field 3, a message
-        [3] if fields[0].wire == 2 => {
-            let sub = Msg::new(fields[0].as_bytes().unwrap());
-            let src = sub.msg(1)?.unwrap_or(Msg::new(&[]));
-            let dst = sub.msg(2)?.unwrap_or(Msg::new(&[]));
-            Ok(Record::Bind(Bind {
-                src: src.str_or(1, "")?,
-                src_offset: src.u64_or(2, 0)?,
-                dst: dst.str_or(1, "")?,
-                dst_offset: dst.u64_or(2, 0)?,
-                size: sub.u64_or(3, 0)?,
-            }))
+    }
+    // Fast path 2: canonical Node wrapper `{ 1: NodeMsg }` covering all of `body`.
+    if body.first() == Some(&0x0a) {
+        let mut p = 1usize;
+        if let Ok(n) = pb::read_varint(body, &mut p) {
+            if usize::try_from(n)
+                .ok()
+                .is_some_and(|len| p + len == body.len())
+            {
+                return parse_node(&body[p..]);
+            }
+        }
+    }
+    let mut mask: u8 = 0;
+    let mut has_other = false;
+    let mut first: Option<pb::Field<'_>> = None;
+    let mut f1: Option<pb::Field<'_>> = None;
+    let mut f2: Option<pb::Field<'_>> = None;
+    let mut f3: Option<pb::Field<'_>> = None;
+    for field in pb::iter_fields(body) {
+        let field = field?;
+        if first.is_none() {
+            first = Some(field);
+        }
+        match field.num {
+            1 => {
+                mask |= 1 << 1;
+                if f1.is_none() {
+                    f1 = Some(field);
+                }
+            }
+            2 => {
+                mask |= 1 << 2;
+                if f2.is_none() {
+                    f2 = Some(field);
+                }
+            }
+            3 => {
+                mask |= 1 << 3;
+                if f3.is_none() {
+                    f3 = Some(field);
+                }
+            }
+            5 => mask |= 1 << 5,
+            6 => mask |= 1 << 6,
+            _ => has_other = true,
+        }
+    }
+    if has_other {
+        return Ok(Record::Meta(body.to_vec()));
+    }
+    match mask {
+        // node wrapper: only field 1, first occurrence is a message
+        0b0000_0010 if first.is_some_and(|f| f.wire == 2) => {
+            parse_node(first.unwrap().as_bytes().unwrap())
+        }
+        // binding: only field 3, first occurrence is a message
+        0b0000_1000 if first.is_some_and(|f| f.wire == 2) => {
+            parse_bind(first.unwrap().as_bytes().unwrap())
         }
         // memset: only field 2, the official `Memset` message:
         // destination=1, pitch=2, value=3, element_size=4, width=5, height=6.
-        [2] if fields[0].wire == 2 => {
-            let sub = Msg::new(fields[0].as_bytes().unwrap());
-            let dst = sub.msg(1)?.unwrap_or(Msg::new(&[]));
-            let memset = Memset {
-                dst: dst.str_or(1, "")?,
-                dst_offset: dst.u64_or(2, 0)?,
-                pitch: sub.u64_or(2, 0)?,
-                // `uint32` fields: a varint wider than 32 bits is not a value
-                // the official decoder can hold either.
-                value: u32::try_from(sub.u64_or(3, 0)?)
-                    .map_err(|_| Error::Graph("memset value exceeds uint32".into()))?,
-                element_size: u32::try_from(sub.u64_or(4, 0)?)
-                    .map_err(|_| Error::Graph("memset element size exceeds uint32".into()))?,
-                width: sub.u64_or(5, 0)?,
-                height: sub.u64_or(6, 0)?,
-                raw: body.to_vec(),
-            };
-            // The official package validator refuses these dimensions
-            // (`helios/src/runtime_package/format.rs:581-603`); a record that
-            // reaches a launch with a zero element size cannot be issued.
-            if !matches!(memset.element_size, 1 | 2 | 4)
-                || memset
-                    .width
-                    .checked_mul(u64::from(memset.element_size))
-                    .is_none_or(|n| n == 0)
-                || memset.height == 0
-                || (memset.height > 1
-                    && memset.pitch < memset.width * u64::from(memset.element_size))
-            {
-                return Err(Error::Graph(
-                    "invalid memset dimensions (element_size must be 1, 2 or 4; \
-                     width*element_size and height must be non-zero; pitch must \
-                     cover one row when height > 1)"
-                        .into(),
-                ));
-            }
-            Ok(Record::Memset(memset))
+        0b0000_0100 if first.is_some_and(|f| f.wire == 2) => {
+            parse_memset(first.unwrap().as_bytes().unwrap(), body)
         }
-        [1, 2, 3] => {
-            let tag = m.bytes(3)?.unwrap_or(&[]);
+        // edge: exact field set {1, 2, 3}
+        0b0000_1110 => {
+            let tag = f3.and_then(|f| f.as_bytes()).unwrap_or(&[]);
             let mut t = [0u8; 8];
-            for (i, b) in tag.iter().take(8).enumerate() {
-                t[i] = *b;
-            }
+            let copy = tag.len().min(8);
+            t[..copy].copy_from_slice(&tag[..copy]);
             Ok(Record::Edge(Edge {
-                from: m.u64_or(1, 0)?,
-                to: m.u64_or(2, 0)?,
+                from: f1.and_then(|f| f.as_u64()).unwrap_or(0),
+                to: f2.and_then(|f| f.as_u64()).unwrap_or(0),
                 tag: t,
             }))
         }
         // event wait: only field 5 (the Node oneof's `event_wait`, which is what
         // the signed graphs carry) or field 6 (the CUDA node kind the capture
         // path switches on), a message {1: event name}
-        [5] | [6] if fields[0].wire == 2 => {
-            let field = fields[0].as_bytes().unwrap();
+        0b0010_0000 | 0b0100_0000 if first.is_some_and(|f| f.wire == 2) => {
+            let field = first.unwrap().as_bytes().unwrap();
             match event_wait_name(field) {
                 Some(event) => Ok(Record::EventWait(EventWait {
                     event,
@@ -422,6 +820,105 @@ fn parse_record(body: &[u8]) -> Result<Record> {
         }
         _ => Ok(Record::Meta(body.to_vec())),
     }
+}
+
+fn parse_endpoint(buf: &[u8]) -> Result<(String, u64)> {
+    let mut name: Option<pb::Field<'_>> = None;
+    let mut offset: Option<pb::Field<'_>> = None;
+    for field in pb::iter_fields(buf) {
+        let field = field?;
+        match field.num {
+            1 if name.is_none() => name = Some(field),
+            2 if offset.is_none() => offset = Some(field),
+            _ => {}
+        }
+    }
+    let name = name
+        .and_then(|f| f.as_bytes())
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let offset = offset.and_then(|f| f.as_u64()).unwrap_or(0);
+    Ok((name, offset))
+}
+
+fn parse_bind(buf: &[u8]) -> Result<Record> {
+    let mut f1: Option<pb::Field<'_>> = None;
+    let mut f2: Option<pb::Field<'_>> = None;
+    let mut f3: Option<pb::Field<'_>> = None;
+    for field in pb::iter_fields(buf) {
+        let field = field?;
+        match field.num {
+            1 if f1.is_none() => f1 = Some(field),
+            2 if f2.is_none() => f2 = Some(field),
+            3 if f3.is_none() => f3 = Some(field),
+            _ => {}
+        }
+    }
+    let (src, src_offset) = parse_endpoint(f1.and_then(|f| f.as_bytes()).unwrap_or(&[]))?;
+    let (dst, dst_offset) = parse_endpoint(f2.and_then(|f| f.as_bytes()).unwrap_or(&[]))?;
+    let size = f3.and_then(|f| f.as_u64()).unwrap_or(0);
+    Ok(Record::Bind(Bind {
+        src,
+        src_offset,
+        dst,
+        dst_offset,
+        size,
+    }))
+}
+
+fn parse_memset(buf: &[u8], raw_body: &[u8]) -> Result<Record> {
+    let mut f1: Option<pb::Field<'_>> = None;
+    let mut f2: Option<pb::Field<'_>> = None;
+    let mut f3: Option<pb::Field<'_>> = None;
+    let mut f4: Option<pb::Field<'_>> = None;
+    let mut f5: Option<pb::Field<'_>> = None;
+    let mut f6: Option<pb::Field<'_>> = None;
+    for field in pb::iter_fields(buf) {
+        let field = field?;
+        match field.num {
+            1 if f1.is_none() => f1 = Some(field),
+            2 if f2.is_none() => f2 = Some(field),
+            3 if f3.is_none() => f3 = Some(field),
+            4 if f4.is_none() => f4 = Some(field),
+            5 if f5.is_none() => f5 = Some(field),
+            6 if f6.is_none() => f6 = Some(field),
+            _ => {}
+        }
+    }
+    let (dst, dst_offset) = parse_endpoint(f1.and_then(|f| f.as_bytes()).unwrap_or(&[]))?;
+    let memset = Memset {
+        dst,
+        dst_offset,
+        pitch: f2.and_then(|f| f.as_u64()).unwrap_or(0),
+        // `uint32` fields: a varint wider than 32 bits is not a value
+        // the official decoder can hold either.
+        value: u32::try_from(f3.and_then(|f| f.as_u64()).unwrap_or(0))
+            .map_err(|_| Error::Graph("memset value exceeds uint32".into()))?,
+        element_size: u32::try_from(f4.and_then(|f| f.as_u64()).unwrap_or(0))
+            .map_err(|_| Error::Graph("memset element size exceeds uint32".into()))?,
+        width: f5.and_then(|f| f.as_u64()).unwrap_or(0),
+        height: f6.and_then(|f| f.as_u64()).unwrap_or(0),
+        raw: raw_body.to_vec(),
+    };
+    // The official package validator refuses these dimensions
+    // (`helios/src/runtime_package/format.rs:581-603`); a record that
+    // reaches a launch with a zero element size cannot be issued.
+    if !matches!(memset.element_size, 1 | 2 | 4)
+        || memset
+            .width
+            .checked_mul(u64::from(memset.element_size))
+            .is_none_or(|n| n == 0)
+        || memset.height == 0
+        || (memset.height > 1 && memset.pitch < memset.width * u64::from(memset.element_size))
+    {
+        return Err(Error::Graph(
+            "invalid memset dimensions (element_size must be 1, 2 or 4; \
+             width*element_size and height must be non-zero; pitch must \
+             cover one row when height > 1)"
+                .into(),
+        ));
+    }
+    Ok(Record::Memset(memset))
 }
 
 /// The event name in an event-wait record's field: `{1: name}`, or a bare
@@ -439,120 +936,294 @@ fn event_wait_name(field: &[u8]) -> Option<String> {
     None
 }
 
-fn parse_node(m: Msg<'_>) -> Result<Record> {
-    // EMBER_NODE_FIELDS reports which field numbers a kernel record carries.
-    // The runtime's own serialiser lists an `attributes` member that this
-    // parser does not read, so the dump is how the field is located in a real
-    // package rather than guessed.
-    if std::env::var_os("EMBER_NODE_FIELDS").is_some() {
-        let mut nums: Vec<u32> = m
-            .fields()
-            .map(|f| f.iter().map(|x| x.num).collect())
-            .unwrap_or_default();
-        nums.sort_unstable();
-        nums.dedup();
-        eprintln!(
-            "NODEFIELDS {:?} len={}",
-            nums,
-            m.fields().map(|f| f.len()).unwrap_or(0)
-        );
-    }
-    let grid = parse_dims(m.bytes(2)?.unwrap_or(&[]))?;
-    let block = parse_dims(m.bytes(3)?.unwrap_or(&[]))?;
-    let mut args = Vec::new();
-    for a in m.msgs(5)? {
-        match a.get(1)? {
-            Some(Val::Bytes(b)) => args.push(b.to_vec()),
-            Some(Val::Varint(v)) => args.push(v.to_le_bytes().to_vec()),
-            _ => args.push(Vec::new()),
+#[inline]
+fn parse_node_arg(buf: &[u8]) -> Result<Vec<u8>> {
+    // Fast path for the common `{ 1: <bytes> }` argument wrapper whose length
+    // is a single-byte varint covering the entire submessage.
+    if buf.len() >= 2 && buf[0] == 0x0a {
+        let b1 = buf[1];
+        if b1 < 0x80 && 2 + usize::from(b1) == buf.len() {
+            return Ok(buf[2..].to_vec());
         }
     }
-    let mut slots = Vec::new();
-    for s in m.msgs(6)? {
-        let blob = s
-            .msg(2)?
-            .and_then(|b| b.bytes(1).ok().flatten())
-            .unwrap_or(&[])
-            .to_vec();
-        slots.push(Slot {
-            index: s.u64_or(1, 0)?,
-            blob,
-        });
+    let mut f1: Option<Val<'_>> = None;
+    for field in pb::iter_fields(buf) {
+        let field = field?;
+        if f1.is_none() && field.num == 1 {
+            f1 = Some(field.value);
+        }
     }
+    Ok(match f1 {
+        Some(Val::Bytes(b)) => b.to_vec(),
+        Some(Val::Varint(v)) => v.to_le_bytes().to_vec(),
+        _ => Vec::new(),
+    })
+}
+
+fn parse_node_slot(buf: &[u8]) -> Result<Slot> {
+    let mut f1: Option<pb::Field<'_>> = None;
+    let mut f2: Option<pb::Field<'_>> = None;
+    for field in pb::iter_fields(buf) {
+        let field = field?;
+        match field.num {
+            1 if f1.is_none() => f1 = Some(field),
+            2 if f2.is_none() => f2 = Some(field),
+            _ => {}
+        }
+    }
+    let blob = f2
+        .and_then(|f| f.as_bytes())
+        .and_then(|b| Msg::new(b).bytes(1).ok().flatten())
+        .unwrap_or(&[])
+        .to_vec();
+    Ok(Slot {
+        index: f1.and_then(|f| f.as_u64()).unwrap_or(0),
+        blob,
+    })
+}
+
+fn parse_node(buf: &[u8]) -> Result<Record> {
+    let mut f1: Option<pb::Field<'_>> = None;
+    let mut f2: Option<pb::Field<'_>> = None;
+    let mut f3: Option<pb::Field<'_>> = None;
+    let mut f4: Option<pb::Field<'_>> = None;
+    let mut args = Vec::new();
+    let mut slots = Vec::new();
+    for field in pb::iter_fields(buf) {
+        let field = field?;
+        match field.num {
+            1 if f1.is_none() => f1 = Some(field),
+            2 if f2.is_none() => f2 = Some(field),
+            3 if f3.is_none() => f3 = Some(field),
+            4 if f4.is_none() => f4 = Some(field),
+            5 => {
+                if let Val::Bytes(b) = field.value {
+                    if args.is_empty() {
+                        args.reserve(8);
+                    }
+                    args.push(parse_node_arg(b)?);
+                }
+            }
+            6 => {
+                if let Val::Bytes(b) = field.value {
+                    slots.push(parse_node_slot(b)?);
+                }
+            }
+            _ => {}
+        }
+    }
+    let grid = parse_dims(f2.and_then(|f| f.as_bytes()).unwrap_or(&[]))?;
+    let block = parse_dims(f3.and_then(|f| f.as_bytes()).unwrap_or(&[]))?;
     Ok(Record::Node(Node {
-        catalog: m.u64_or(1, 0)?,
+        catalog: f1.and_then(|f| f.as_u64()).unwrap_or(0),
         grid,
         block,
-        shared: m.u64_or(4, 0)?,
+        shared: f4.and_then(|f| f.as_u64()).unwrap_or(0),
         args,
         slots,
     }))
 }
 
-fn put_dims(out: &mut Vec<u8>, num: u32, d: [u64; 3]) {
-    let mut b = Vec::with_capacity(9);
-    for x in d {
-        pb::put_varint(&mut b, x);
+#[inline]
+fn varint_len(v: u64) -> usize {
+    if v < (1 << 7) {
+        1
+    } else if v < (1 << 14) {
+        2
+    } else if v < (1 << 21) {
+        3
+    } else if v < (1 << 28) {
+        4
+    } else {
+        (64 - v.leading_zeros() as usize).div_ceil(7)
     }
-    pb::put_bytes(out, num, &b);
+}
+
+#[inline]
+fn dims_encoded_len(d: [u64; 3]) -> usize {
+    varint_len(d[0]) + varint_len(d[1]) + varint_len(d[2])
+}
+
+#[inline(always)]
+fn put_varint_sink<S: ByteSink>(out: &mut S, mut v: u64) {
+    if v < 0x80 {
+        out.push_byte(v as u8);
+    } else if v < (1 << 14) {
+        out.extend_bytes(&[((v & 0x7f) as u8) | 0x80, (v >> 7) as u8]);
+    } else {
+        let mut tmp = [0u8; 10];
+        let mut n = 0usize;
+        while v >= 0x80 {
+            tmp[n] = ((v as u8) & 0x7f) | 0x80;
+            v >>= 7;
+            n += 1;
+        }
+        tmp[n] = v as u8;
+        out.extend_bytes(&tmp[..=n]);
+    }
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn put_varint_fast(out: &mut Vec<u8>, v: u64) {
+    put_varint_sink(out, v);
+}
+
+#[inline(always)]
+fn put_bytes_sink<S: ByteSink>(out: &mut S, tag_byte: u8, b: &[u8]) {
+    out.push_byte(tag_byte);
+    put_varint_sink(out, b.len() as u64);
+    out.extend_bytes(b);
+}
+
+#[inline]
+fn put_dims_sink<S: ByteSink>(out: &mut S, tag_byte: u8, d: [u64; 3]) {
+    let body_len = dims_encoded_len(d);
+    out.push_byte(tag_byte);
+    put_varint_sink(out, body_len as u64);
+    put_varint_sink(out, d[0]);
+    put_varint_sink(out, d[1]);
+    put_varint_sink(out, d[2]);
+}
+
+#[inline]
+fn node_inner_len(n: &Node) -> usize {
+    let mut len = 0usize;
+    if n.catalog != 0 {
+        len += 1 + varint_len(n.catalog);
+    }
+    let g_len = dims_encoded_len(n.grid);
+    len += 1 + varint_len(g_len as u64) + g_len;
+    let b_len = dims_encoded_len(n.block);
+    len += 1 + varint_len(b_len as u64) + b_len;
+    if n.shared != 0 {
+        len += 1 + varint_len(n.shared);
+    }
+    for a in &n.args {
+        let arg_inner = 1 + varint_len(a.len() as u64) + a.len();
+        len += 1 + varint_len(arg_inner as u64) + arg_inner;
+    }
+    for s in &n.slots {
+        let blob_inner = 1 + varint_len(s.blob.len() as u64) + s.blob.len();
+        let slot_inner = 1 + varint_len(s.index) + 1 + varint_len(blob_inner as u64) + blob_inner;
+        len += 1 + varint_len(slot_inner as u64) + slot_inner;
+    }
+    len
+}
+
+#[inline]
+fn bind_lengths(b: &Bind) -> (usize, usize, usize) {
+    let mut src_len = 1 + varint_len(b.src.len() as u64) + b.src.len();
+    if b.src_offset != 0 {
+        src_len += 1 + varint_len(b.src_offset);
+    }
+    let mut dst_len = 1 + varint_len(b.dst.len() as u64) + b.dst.len();
+    if b.dst_offset != 0 {
+        dst_len += 1 + varint_len(b.dst_offset);
+    }
+    let mut sub_len =
+        1 + varint_len(src_len as u64) + src_len + 1 + varint_len(dst_len as u64) + dst_len;
+    if b.size != 0 {
+        sub_len += 1 + varint_len(b.size);
+    }
+    (src_len, dst_len, sub_len)
+}
+
+pub fn encoded_record_len(r: &Record) -> usize {
+    match r {
+        Record::Node(n) => {
+            let inner = node_inner_len(n);
+            1 + varint_len(inner as u64) + inner
+        }
+        Record::Edge(e) => 1 + varint_len(e.from) + 1 + varint_len(e.to) + 2 + e.tag.len(),
+        Record::Bind(b) => {
+            let (_, _, sub_len) = bind_lengths(b);
+            1 + varint_len(sub_len as u64) + sub_len
+        }
+        Record::Memset(m) => m.raw.len(),
+        Record::EventWait(w) => w.raw.len(),
+        Record::Meta(raw) => raw.len(),
+    }
+}
+
+fn encode_record_sink<S: ByteSink>(r: &Record, out: &mut S) {
+    match r {
+        Record::Node(n) => {
+            let inner_len = node_inner_len(n);
+            out.push_byte(0x0a);
+            put_varint_sink(out, inner_len as u64);
+            if n.catalog != 0 {
+                out.push_byte(0x08);
+                put_varint_sink(out, n.catalog);
+            }
+            put_dims_sink(out, 0x12, n.grid);
+            put_dims_sink(out, 0x1a, n.block);
+            if n.shared != 0 {
+                out.push_byte(0x20);
+                put_varint_sink(out, n.shared);
+            }
+            for a in &n.args {
+                let arg_inner = 1 + varint_len(a.len() as u64) + a.len();
+                out.push_byte(0x2a);
+                put_varint_sink(out, arg_inner as u64);
+                put_bytes_sink(out, 0x0a, a);
+            }
+            for s in &n.slots {
+                let blob_inner = 1 + varint_len(s.blob.len() as u64) + s.blob.len();
+                let slot_inner =
+                    1 + varint_len(s.index) + 1 + varint_len(blob_inner as u64) + blob_inner;
+                out.push_byte(0x32);
+                put_varint_sink(out, slot_inner as u64);
+                out.push_byte(0x08);
+                put_varint_sink(out, s.index);
+                out.push_byte(0x12);
+                put_varint_sink(out, blob_inner as u64);
+                put_bytes_sink(out, 0x0a, &s.blob);
+            }
+        }
+        Record::Edge(e) => {
+            out.push_byte(0x08);
+            put_varint_sink(out, e.from);
+            out.push_byte(0x10);
+            put_varint_sink(out, e.to);
+            put_bytes_sink(out, 0x1a, &e.tag);
+        }
+        Record::Bind(b) => {
+            let (src_len, dst_len, sub_len) = bind_lengths(b);
+            out.push_byte(0x1a);
+            put_varint_sink(out, sub_len as u64);
+            out.push_byte(0x0a);
+            put_varint_sink(out, src_len as u64);
+            put_bytes_sink(out, 0x0a, b.src.as_bytes());
+            if b.src_offset != 0 {
+                out.push_byte(0x10);
+                put_varint_sink(out, b.src_offset);
+            }
+            out.push_byte(0x12);
+            put_varint_sink(out, dst_len as u64);
+            put_bytes_sink(out, 0x0a, b.dst.as_bytes());
+            if b.dst_offset != 0 {
+                out.push_byte(0x10);
+                put_varint_sink(out, b.dst_offset);
+            }
+            if b.size != 0 {
+                out.push_byte(0x18);
+                put_varint_sink(out, b.size);
+            }
+        }
+        Record::Memset(m) => out.extend_bytes(&m.raw),
+        Record::EventWait(w) => out.extend_bytes(&w.raw),
+        Record::Meta(raw) => out.extend_bytes(raw),
+    }
+}
+
+pub fn encode_record_into(r: &Record, out: &mut Vec<u8>) {
+    encode_record_sink(r, out);
 }
 
 pub fn encode_record(r: &Record) -> Vec<u8> {
-    let mut out = Vec::new();
-    match r {
-        Record::Node(n) => {
-            let mut inner = Vec::new();
-            if n.catalog != 0 {
-                pb::put_u64(&mut inner, 1, n.catalog);
-            }
-            put_dims(&mut inner, 2, n.grid);
-            put_dims(&mut inner, 3, n.block);
-            if n.shared != 0 {
-                pb::put_u64(&mut inner, 4, n.shared);
-            }
-            for a in &n.args {
-                let mut arg = Vec::with_capacity(a.len() + 4);
-                pb::put_bytes(&mut arg, 1, a);
-                pb::put_msg(&mut inner, 5, &arg);
-            }
-            for s in &n.slots {
-                let mut b = Vec::new();
-                pb::put_bytes(&mut b, 1, &s.blob);
-                let mut slot = Vec::new();
-                pb::put_u64(&mut slot, 1, s.index);
-                pb::put_msg(&mut slot, 2, &b);
-                pb::put_msg(&mut inner, 6, &slot);
-            }
-            pb::put_msg(&mut out, 1, &inner);
-        }
-        Record::Edge(e) => {
-            pb::put_u64(&mut out, 1, e.from);
-            pb::put_u64(&mut out, 2, e.to);
-            pb::put_bytes(&mut out, 3, &e.tag);
-        }
-        Record::Bind(b) => {
-            let mut src = Vec::new();
-            pb::put_str(&mut src, 1, &b.src);
-            if b.src_offset != 0 {
-                pb::put_u64(&mut src, 2, b.src_offset);
-            }
-            let mut dst = Vec::new();
-            pb::put_str(&mut dst, 1, &b.dst);
-            if b.dst_offset != 0 {
-                pb::put_u64(&mut dst, 2, b.dst_offset);
-            }
-            let mut sub = Vec::new();
-            pb::put_msg(&mut sub, 1, &src);
-            pb::put_msg(&mut sub, 2, &dst);
-            if b.size != 0 {
-                pb::put_u64(&mut sub, 3, b.size);
-            }
-            pb::put_msg(&mut out, 3, &sub);
-        }
-        Record::Memset(m) => out.extend_from_slice(&m.raw),
-        Record::EventWait(w) => out.extend_from_slice(&w.raw),
-        Record::Meta(raw) => out.extend_from_slice(raw),
-    }
+    let mut out = Vec::with_capacity(encoded_record_len(r));
+    encode_record_into(r, &mut out);
     out
 }
 
@@ -655,6 +1326,51 @@ mod tests {
         let mut blob = (body.len() as u32).to_le_bytes().to_vec();
         blob.extend_from_slice(body);
         blob
+    }
+
+    #[test]
+    fn launch_and_bind_are_independent_of_wire_field_order() {
+        let catalog = b"\x08\x11";
+        let grid = b"\x12\x04\x81\x01\x03\x05"; // packed [129, 3, 5]
+        let block = b"\x1a\x03\x04\x02\x08";
+        let shared = b"\x20\x60";
+        let arg = b"\x2a\x06\x0a\x04\xff\0\x80\x7f";
+        // The second argument (300) may be eight literal bytes or a varint.
+        let bytes = b"\x2a\x0a\x0a\x08\x2c\x01\0\0\0\0\0\0";
+        let varint = b"\x2a\x03\x08\xac\x02";
+        let layouts: [([&[u8]; 6], &[u8]); 2] = [
+            (
+                [catalog, grid, block, shared, arg, bytes],
+                b"\x1a\x14\x0a\x07\x0a\x03src\x10\x0b\x12\x07\x0a\x03dst\x10\x0d\x18\x40",
+            ),
+            (
+                [arg, shared, block, varint, catalog, grid],
+                b"\x1a\x14\x18\x40\x12\x07\x10\x0d\x0a\x03dst\x0a\x07\x10\x0b\x0a\x03src",
+            ),
+        ];
+        let expected = [
+            Record::Node(Node {
+                catalog: 17,
+                grid: [129, 3, 5],
+                block: [4, 2, 8],
+                shared: 96,
+                args: vec![vec![0xff, 0, 0x80, 0x7f], 300u64.to_le_bytes().to_vec()],
+                slots: vec![],
+            }),
+            Record::Bind(Bind {
+                src: "src".into(),
+                src_offset: 11,
+                dst: "dst".into(),
+                dst_offset: 13,
+                size: 64,
+            }),
+        ];
+        for (fields, bind) in layouts {
+            let inner = fields.concat();
+            let node = [&[0x0a, inner.len() as u8][..], &inner].concat();
+            let blob = [record(&node), record(bind)].concat();
+            assert_eq!(Graph::parse(&blob).unwrap().records, expected);
+        }
     }
 
     /// A record whose only top-level field is 5 is the runtime's event-wait
@@ -866,79 +1582,260 @@ mod tests {
         assert_eq!(bridged(&graph, &[2]), [(0, 4, 6), (1, 3, 5), (1, 4, 6)]);
     }
 
-    /// One placeholder record per entry of `slots`, then the edges (tag 1): the
-    /// index space a build uses. Returns `(from, to, tag[0])` of every added edge.
-    fn ordered(slots: &[&[u8]], edges: &[(u64, u64)], skipped: &[usize]) -> Vec<(u64, u64, u8)> {
-        let slots = slots.iter().map(|meta| Record::Meta(meta.to_vec()));
-        let edges = edges.iter().map(|&(from, to)| {
-            Record::Edge(Edge {
-                from,
-                to,
-                tag: [1; 8],
-            })
-        });
-        let graph = Graph {
-            records: slots.chain(edges).collect(),
-        };
-        let bridges = graph.bridges(skipped);
-        assert_eq!(graph.ordering(skipped, false).unwrap(), bridges);
-        let extra = graph.ordering(skipped, true).unwrap();
-        extra.iter().map(|e| (e.from, e.to, e.tag[0])).collect()
-    }
-
-    const NODE: &[u8] = &[];
-
     #[test]
-    fn a_chained_build_orders_two_lanes_without_repeating_a_signed_edge() {
-        // 0 forks to the lanes 1 -> 3 and 2 -> 4, which join at 5.
-        let lanes = [(0, 1), (0, 2), (1, 3), (2, 4), (3, 5), (4, 5)];
-        assert_eq!(
-            ordered(&[NODE; 6], &lanes, &[]),
-            [(1, 2, 0), (2, 3, 0), (3, 4, 0)]
-        );
-        // A graph that is one chain already gains nothing.
-        assert_eq!(ordered(&[NODE; 3], &[(0, 1), (1, 2)], &[]), []);
-    }
+    fn memoized_bridges_matches_naive_oracle_on_dags_diamonds_sparse_ids_and_cycles() {
+        use std::collections::{HashMap, HashSet};
+        fn naive_bridges(graph: &Graph, skipped: &[usize]) -> Vec<(u64, u64, [u8; 8])> {
+            if skipped.is_empty() {
+                return Vec::new();
+            }
+            let skip_set: HashSet<u64> = skipped.iter().map(|&r| r as u64).collect();
+            let mut parents: HashMap<u64, Vec<u64>> = HashMap::new();
+            let mut present: HashSet<(u64, u64)> = HashSet::new();
+            for e in graph.edges() {
+                present.insert((e.from, e.to));
+                if skip_set.contains(&e.to) {
+                    parents.entry(e.to).or_default().push(e.from);
+                }
+            }
+            let mut out = Vec::new();
+            for e in graph
+                .edges()
+                .filter(|e| skip_set.contains(&e.from) && !skip_set.contains(&e.to))
+            {
+                let mut pending = vec![e.from];
+                let mut seen = HashSet::new();
+                while let Some(r) = pending.pop() {
+                    if !seen.insert(r) {
+                        continue;
+                    }
+                    for &p in parents.get(&r).map_or(&[][..], Vec::as_slice) {
+                        if skip_set.contains(&p) {
+                            pending.push(p);
+                        } else if present.insert((p, e.to)) {
+                            out.push((p, e.to, e.tag));
+                        }
+                    }
+                }
+            }
+            out.sort_unstable();
+            out
+        }
 
-    #[test]
-    fn a_chained_build_steps_over_a_skipped_record_and_the_shadow_edge() {
-        // Skipping 2 bridges 0 -> 4 with the tag 2 -> 4 carried; 3 -> 4 closes the chain.
-        let lanes = [(0, 1), (0, 2), (1, 3), (2, 4), (3, 5), (4, 5)];
-        assert_eq!(ordered(&[NODE; 6], &lanes, &[2]), [(0, 4, 1), (3, 4, 0)]);
-        // The builder adds record 0 -> 1 for a shadow meta past the second slot.
-        let shadow: &[u8] = &Graph::SHADOW;
-        let after = ordered(&[NODE, NODE, NODE, shadow], &[], &[]);
-        assert_eq!(after, [(1, 2, 0), (2, 3, 0)]);
-        let before = ordered(&[NODE, shadow, NODE], &[], &[]);
-        assert_eq!(before, [(0, 1, 0), (1, 2, 0)]);
-    }
+        // 1. Multi-stream DAG with diamonds, duplicate targets and pre-existing edges.
+        let mut records = Vec::new();
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF1;
+        for i in 0..80u64 {
+            records.push(Record::Edge(Edge {
+                from: i,
+                to: i + 1,
+                tag: [(i as u8), 1, 0, 0, 0, 0, 0, 0],
+            }));
+            for k in 0..3u8 {
+                rng = rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let jump = 2 + (rng % 8);
+                if i + jump <= 80 {
+                    records.push(Record::Edge(Edge {
+                        from: i,
+                        to: i + jump,
+                        tag: [k, jump as u8, 0, 0, 0, 0, 0, 0],
+                    }));
+                }
+            }
+        }
+        let dag = Graph { records };
+        for skip in [
+            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+            vec![5, 6, 10, 11, 12, 30, 31, 32, 33, 60],
+            vec![10, 10, 11, 11], // duplicates in skipped slice
+        ] {
+            let mut got: Vec<_> = dag
+                .bridges(&skip)
+                .into_iter()
+                .map(|e| (e.from, e.to, e.tag))
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, naive_bridges(&dag, &skip));
+        }
 
-    #[test]
-    fn a_chained_build_refuses_a_graph_whose_record_order_is_not_an_execution_order() {
-        let graph = Graph {
+        // 2. Malformed graph with a cycle inside the skipped subgraph (fallback path).
+        let cyclic = Graph {
             records: vec![
-                Record::Meta(Vec::new()),
-                Record::Meta(Vec::new()),
+                Record::Edge(Edge {
+                    from: 0,
+                    to: 1,
+                    tag: [1; 8],
+                }),
                 Record::Edge(Edge {
                     from: 1,
-                    to: 0,
-                    tag: [0; 8],
+                    to: 2,
+                    tag: [2; 8],
+                }),
+                Record::Edge(Edge {
+                    from: 2,
+                    to: 1,
+                    tag: [3; 8],
+                }),
+                Record::Edge(Edge {
+                    from: 2,
+                    to: 3,
+                    tag: [4; 8],
+                }),
+                Record::Edge(Edge {
+                    from: 5,
+                    to: 2,
+                    tag: [5; 8],
                 }),
             ],
         };
-        assert!(graph.ordering(&[], false).unwrap().is_empty());
-        let refused = graph.ordering(&[], true).unwrap_err().to_string();
-        assert!(refused.contains("edge 1 -> 0 runs backward"), "{refused}");
+        let mut got_cyc: Vec<_> = cyclic
+            .bridges(&[1, 2])
+            .into_iter()
+            .map(|e| (e.from, e.to, e.tag))
+            .collect();
+        got_cyc.sort_unstable();
+        assert_eq!(got_cyc, naive_bridges(&cyclic, &[1, 2]));
+
+        // 3. Sparse high record ids (>= 1 << 20) exercising the HashMap lookup path.
+        let hi = (1usize << 20) + 7;
+        let sparse = Graph {
+            records: vec![
+                Record::Edge(Edge {
+                    from: 42,
+                    to: hi as u64,
+                    tag: [9; 8],
+                }),
+                Record::Edge(Edge {
+                    from: hi as u64,
+                    to: 99,
+                    tag: [8; 8],
+                }),
+            ],
+        };
+        let mut got_sparse: Vec<_> = sparse
+            .bridges(&[hi])
+            .into_iter()
+            .map(|e| (e.from, e.to, e.tag))
+            .collect();
+        got_sparse.sort_unstable();
+        assert_eq!(got_sparse, naive_bridges(&sparse, &[hi]));
     }
 
     #[test]
-    fn a_chained_build_is_selected_by_exact_graph_name_only() {
-        let pipe = "prefill8192-pipe";
-        assert!(!chain_selected_from(None, pipe));
-        assert!(!chain_selected_from(Some(""), pipe));
-        assert!(!chain_selected_from(Some("prefill8192"), pipe));
-        assert!(chain_selected_from(Some(pipe), pipe));
-        let both = Some("prefill4096, prefill8192-pipe");
-        assert!(chain_selected_from(both, pipe));
+    fn zero_alloc_graph_encode_and_counts_match_varint_boundaries() {
+        for v in [
+            0u64,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            (1u64 << 21) - 1,
+            1u64 << 21,
+            (1u64 << 28) - 1,
+            1u64 << 28,
+            u64::from(u32::MAX),
+            u64::MAX,
+        ] {
+            let mut expected = Vec::new();
+            pb::put_varint(&mut expected, v);
+            assert_eq!(varint_len(v), expected.len(), "varint_len({v})");
+            let mut fast = Vec::new();
+            put_varint_fast(&mut fast, v);
+            assert_eq!(fast, expected, "put_varint_fast({v})");
+        }
+        // Synthetic multi-byte varint Node + Bind + Edge round-trip.
+        let synthetic = Graph {
+            records: vec![
+                Record::Node(Node {
+                    catalog: 1 << 29,
+                    grid: [128, 16_384, 1 << 22],
+                    block: [1, 256, 1],
+                    shared: 65_536,
+                    args: vec![vec![0xAB; 128], vec![1, 2, 3, 4, 5, 6, 7, 8]],
+                    slots: vec![Slot {
+                        index: 1024,
+                        blob: vec![0xCD; 64],
+                    }],
+                }),
+                Record::Bind(Bind {
+                    src: "device-0".into(),
+                    src_offset: 0,
+                    dst: "device-1".into(),
+                    dst_offset: 1 << 20,
+                    size: 1 << 16,
+                }),
+                Record::Edge(Edge {
+                    from: 0,
+                    to: 16_385,
+                    tag: [1, 2, 3, 4, 5, 6, 7, 8],
+                }),
+            ],
+        };
+        let encoded = synthetic.encode();
+        let reparsed = Graph::parse(&encoded).unwrap();
+        assert_eq!(reparsed.records, synthetic.records);
+        assert_eq!(synthetic.counts(), (1, 1, 1, 0));
+    }
+
+    #[test]
+    fn parallel_graph_parse_and_encode_preserve_exact_bytes_and_lowest_error_precedence() {
+        let record = Record::Node(Node { catalog: 7, grid: [1; 3], block: [32, 1, 1], shared: 0, args: vec![vec![42; 512]], slots: vec![] });
+        let bytes = 4 + encoded_record_len(&record);
+        let count = PARALLEL_CODEC_MIN_RECORDS.max(PARALLEL_PARSE_MIN_BYTES.div_ceil(bytes));
+        let blob = Graph { records: vec![record; count] }.encode();
+        let parsed = Graph::parse_with_workers(&blob, 2).unwrap();
+        assert_eq!(parsed.records.len(), count);
+        assert_eq!(
+            parsed.encode(),
+            blob,
+            "parallel parse+encode must be byte-exact"
+        );
+
+        // Verify lowest-record-index error precedence across parallel worker chunks:
+        // record 3 has an invalid memset (element_size=3), while a much later record
+        // has a truncated protobuf body. The error from record 3 must always win.
+        let mut bad_memset_body = Vec::new();
+        let mut memset_inner = Vec::new();
+        let mut ep = Vec::new();
+        pb::put_bytes(&mut ep, 1, b"device-0");
+        pb::put_bytes(&mut memset_inner, 1, &ep);
+        pb::put_u64(&mut memset_inner, 4, 3); // invalid element_size
+        pb::put_u64(&mut memset_inner, 5, 4);
+        pb::put_u64(&mut memset_inner, 6, 1);
+        pb::put_bytes(&mut bad_memset_body, 2, &memset_inner);
+
+        let mut bad_blob = Vec::with_capacity(blob.len() + 64);
+        // Prepend 3 valid edges, then the bad memset at record 3, then `blob`, then a bad varint record.
+        let edge_raw = encode_record(&Record::Edge(Edge {
+            from: 1,
+            to: 2,
+            tag: [7; 8],
+        }));
+        for _ in 0..3 {
+            bad_blob.extend_from_slice(&(edge_raw.len() as u32).to_le_bytes());
+            bad_blob.extend_from_slice(&edge_raw);
+        }
+        bad_blob.extend_from_slice(&(bad_memset_body.len() as u32).to_le_bytes());
+        bad_blob.extend_from_slice(&bad_memset_body);
+        bad_blob.extend_from_slice(&blob);
+        // Trailing truncated varint record in the final chunk.
+        let trunc_body: [u8; 2] = [0x08, 0x80];
+        bad_blob.extend_from_slice(&(trunc_body.len() as u32).to_le_bytes());
+        bad_blob.extend_from_slice(&trunc_body);
+
+        let err = Graph::parse(&bad_blob).unwrap_err().to_string();
+        assert!(
+            err.contains("invalid memset dimensions"),
+            "lowest-chunk error must win, got: {err}"
+        );
+
+        // Framing errors (zero length and trailing bytes) still fail with exact diagnostics.
+        let mut trailing = blob.clone();
+        trailing.extend_from_slice(&[0x01, 0x02]);
+        let err_tail = Graph::parse(&trailing).unwrap_err().to_string();
+        assert!(err_tail.contains("2 trailing bytes"), "{err_tail}");
     }
 }

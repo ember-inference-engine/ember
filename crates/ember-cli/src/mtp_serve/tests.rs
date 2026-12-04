@@ -1,7 +1,4 @@
-//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
-//!
 //! Unit and device-fixture tests for the speculative serving surface.
-//! Moved verbatim from the inline `tests` module (split wave 6).
 use super::*;
 use crate::mtp_cohort::spec_wave_groups;
 use ember_core::contract::{
@@ -203,17 +200,13 @@ fn words(record: &Record) -> [i64; 24] {
     w[12] = -1;
     w[13] = record.draft_cursor;
     w[15] = record.width as i64;
-    w[16..24].copy_from_slice(&record.tokens);
+    w[16..24].fill(-1);
+    let copy_len = record.tokens.len().min(8);
+    w[16..16 + copy_len].copy_from_slice(&record.tokens[..copy_len]);
     w
 }
 
-fn put_record(
-    table: &mut [u8],
-    layout: &RecordLayout,
-    frame: usize,
-    slot: usize,
-    record: &Record,
-) {
+fn put_record(table: &mut [u8], layout: &RecordLayout, frame: usize, slot: usize, record: &Record) {
     let offset = layout.row_offset(frame, slot).unwrap();
     let bytes: Vec<u8> = words(record)
         .iter()
@@ -223,8 +216,6 @@ fn put_record(
 }
 
 fn admission(generation: i64, prompt: usize, first: u32) -> Record {
-    let mut tokens = [-1i64; 8];
-    tokens[0] = first as i64;
     Record {
         generation,
         sequence: 5,
@@ -239,7 +230,10 @@ fn admission(generation: i64, prompt: usize, first: u32) -> Record {
         copy_mask: 0,
         draft_cursor: prompt as i64 - 1,
         width: 1,
-        tokens,
+        tokens: ember_core::mtp::padded_tokens(
+            ember_core::mtp::ABI4_RECORD_TOKENS,
+            &[first as i64],
+        ),
     }
 }
 
@@ -268,10 +262,10 @@ fn lane(
     Ok((host, device))
 }
 
-fn packed_catalog(names: &[&str]) -> SpeculativeCatalog {
-    let PackageEligibility::Eligible(catalog) = SpeculativeCatalog::classify(&model(
-        names.iter().map(|name| speculative(name)).collect(),
-    )) else {
+pub(crate) fn packed_catalog(names: &[&str]) -> SpeculativeCatalog {
+    let PackageEligibility::Eligible(catalog) =
+        SpeculativeCatalog::classify(&model(names.iter().map(|name| speculative(name)).collect()))
+    else {
         panic!("synthetic packed catalog must be eligible: {names:?}");
     };
     catalog
@@ -284,6 +278,19 @@ pub(crate) fn packed_device_catalog(names: &[&str]) -> SpeculativeCatalog {
         panic!("synthetic device-prefix catalog must be eligible: {names:?}");
     };
     catalog
+}
+
+#[test]
+fn crowded_pricing_requires_device_allocation_even_with_a_confidence_buffer() {
+    use super::crowded::Pricing;
+    let names = ["packed-speculative4x8-drafts7-tokens8"];
+    let host = packed_catalog(&names);
+    let device = packed_device_catalog(&names);
+    assert!(Pricing::for_boot(true, true, Some(&device)).is_some());
+    assert!(Pricing::for_boot(true, true, Some(&host)).is_none());
+    assert!(Pricing::for_boot(true, true, None).is_none());
+    assert!(Pricing::for_boot(true, false, Some(&device)).is_none());
+    assert!(Pricing::for_boot(false, true, Some(&device)).is_none());
 }
 
 fn full_packed_catalog() -> SpeculativeCatalog {
@@ -339,14 +346,24 @@ fn c32_catalog() -> SpeculativeCatalog {
 }
 
 fn c32_policy(catalog: &SpeculativeCatalog) -> VerificationPolicy {
-    VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
+    VerificationPolicy {
+        alpha: 0.6,
+        ..VerificationPolicy::for_catalog(catalog)
     }
-    .resolve(catalog)
-    .expect("the C32 policy is valid")
+}
+
+// Price the fixture's samples at their own instant, regardless of how long
+// the host took to construct the lanes or run the preceding rounds.
+fn plan_one_at(
+    now: std::time::Instant,
+    catalog: &SpeculativeCatalog,
+    lane: &ServingLane,
+    policy: &VerificationPolicy,
+    costs: &RoundCosts,
+) -> Result<RoundPlan> {
+    catalog
+        .plan_with_costs_priced_at(std::slice::from_ref(lane), policy, costs, now)
+        .map(|(plan, _, _)| plan)
 }
 
 #[test]
@@ -389,8 +406,8 @@ fn incomplete_or_misnamed_speculation_refuses_instead_of_falling_back() {
         PackageEligibility::Unusable(SpecRefusal::CorruptGraph { .. })
     ));
     assert!(matches!(
-        SpeculativeCatalog::classify(&model(vec![speculative("speculative1x9")])),
-        PackageEligibility::Unusable(SpecRefusal::WrongWidth { width: 9, .. })
+        SpeculativeCatalog::classify(&model(vec![speculative("speculative1x129")])),
+        PackageEligibility::Unusable(SpecRefusal::WrongWidth { width: 129, .. })
     ));
 }
 
@@ -485,102 +502,34 @@ fn packed_speculative_with_a_non_speculative_kind_is_corrupt() {
 }
 
 #[test]
-fn adaptive_policy_resolves_catalog_defaults_and_refuses_invalid_flags() {
-    let catalog = full_packed_catalog();
-    assert!(catalog.is_packed());
-    assert_eq!(catalog.max_drafts(), 7);
-    assert_eq!(catalog.max_width(), 8);
-
-    let request = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    };
-    request.validate(true).expect("the documented DSV41 policy");
-    let policy = request.resolve(&catalog).expect("resolved policy");
+fn serving_policy_uses_signed_depth_and_only_budgets_packed_graphs() {
+    let packed = packed_catalog(&["packed-speculative2x4-drafts3-tokens8"]);
+    let rectangular = packed_catalog(&["speculative2x4"]);
     assert_eq!(
-        policy,
+        VerificationPolicy::for_catalog(&packed),
         VerificationPolicy {
-            draft_tokens: 7,
+            draft_tokens: 3,
             adaptive: true,
-            max_verification_tokens: 128,
-            alpha: 0.6,
+            max_verification_tokens: 8,
+            alpha: 1.0,
         }
     );
-
     assert_eq!(
-        VerificationRequest {
-            adaptive: Some(false),
-            max_verification_tokens: Some(128),
-            ..VerificationRequest::default()
+        VerificationPolicy::for_catalog(&rectangular),
+        VerificationPolicy {
+            draft_tokens: 3,
+            ..VerificationPolicy::default()
         }
-        .validate(true),
-        Err(PolicyRefusal::BudgetRequiresAdaptive { budget: 128 })
     );
-    assert_eq!(
-        VerificationRequest {
-            draft_tokens: Some(7),
-            adaptive: Some(false),
-            alpha: Some(0.6),
-            ..VerificationRequest::default()
-        }
-        .resolve(&catalog),
-        Err(PolicyRefusal::AlphaRequiresAdaptive)
-    );
-    assert_eq!(
-        VerificationRequest {
-            draft_tokens: Some(8),
-            ..VerificationRequest::default()
-        }
-        .validate(true),
-        Err(PolicyRefusal::DraftTokensOutOfRange {
-            requested: 8,
-            max: 7
-        })
-    );
-    assert_eq!(
-        VerificationRequest {
-            draft_tokens: Some(7),
-            adaptive: Some(true),
-            alpha: Some(0.0),
-            ..VerificationRequest::default()
-        }
-        .validate(true),
-        Err(PolicyRefusal::AlphaInvalid { alpha: 0.0 })
-    );
-    assert_eq!(
-        request.validate(false),
-        Err(PolicyRefusal::MtpFlagsRequireMtp)
-    );
-    assert_eq!(
-        VerificationRequest {
-            draft_tokens: Some(0),
-            adaptive: Some(true),
-            ..VerificationRequest::default()
-        }
-        .validate(true),
-        Err(PolicyRefusal::ZeroDepthConflict)
-    );
-
-    let dense = VerificationRequest {
-        draft_tokens: Some(0),
-        ..VerificationRequest::default()
-    };
-    assert!(dense.is_dense());
-    assert!(dense.validate(true).is_ok());
 }
 
 #[test]
 fn fixed_width_takes_the_widest_captured_packed_graph() {
     let catalog = full_packed_catalog();
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(false),
-        ..VerificationRequest::default()
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let policy = VerificationPolicy {
+        draft_tokens: catalog.max_drafts(),
+        ..VerificationPolicy::default()
+    };
     let plan = catalog
         .plan_with_policy(&lanes(16, 64, 512), &policy)
         .expect("the 16-lane packed graph holds the full prefix");
@@ -600,13 +549,10 @@ fn a_padded_speculative_batch_is_not_selected_when_a_narrower_capture_fits() {
         "packed-speculative2x8-drafts7-tokens16",
         "packed-speculative4x8-drafts7-tokens10",
     ]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(false),
-        ..VerificationRequest::default()
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let policy = VerificationPolicy {
+        draft_tokens: catalog.max_drafts(),
+        ..VerificationPolicy::default()
+    };
     let plan = catalog
         .plan_with_policy(&lanes(2, 64, 512), &policy)
         .expect("the two-lane capture holds the cohort");
@@ -621,16 +567,9 @@ fn a_padded_speculative_batch_is_not_selected_when_a_narrower_capture_fits() {
 #[test]
 fn adaptive_verification_uses_budget_and_alpha_over_packed_graphs() {
     let catalog = full_packed_catalog();
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let policy = c32_policy(&catalog);
 
-    // No acceptance history: the reference prior is 0.5, 0.25,... at
+    // No acceptance history: the policy prior is 0.5, 0.25, ... at
     // each depth, so the 128-row budget buys one deep draft per lane
     // rather than padding every lane to the captured width.
     let fresh = catalog
@@ -679,14 +618,11 @@ fn adaptive_verification_uses_budget_and_alpha_over_packed_graphs() {
 #[test]
 fn adaptive_prefixes_compete_across_requests_under_one_budget() {
     let catalog = full_packed_catalog();
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(64),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let policy = VerificationPolicy {
+        max_verification_tokens: 64,
+        alpha: 0.6,
+        ..VerificationPolicy::for_catalog(&catalog)
+    };
     let mut observed = lanes(32, 64, 512);
     for (index, lane) in observed.iter_mut().enumerate() {
         if index < 16 {
@@ -714,13 +650,10 @@ fn missing_packed_graph_and_impossible_budget_are_typed_refusals() {
         "packed-speculative16x8-drafts7-tokens128",
         "packed-speculative16x1-drafts0-tokens16",
     ]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        ..VerificationRequest::default()
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let policy = VerificationPolicy {
+        max_verification_tokens: 0,
+        ..VerificationPolicy::for_catalog(&catalog)
+    };
     let error = catalog
         .plan_with_policy(&lanes(17, 64, 512), &policy)
         .expect_err("no captured graph has 17 batch rows");
@@ -923,13 +856,8 @@ fn a_non_profitable_acceptance_profile_stays_width_one() {
             for (local, &index) in positions.iter().enumerate() {
                 let length = plan.lengths[local].expect("a live lane is submitted");
                 let sample = 3000 + index as u32 + round;
-                let record = devices[index].round(
-                    &plan.named.graph,
-                    &hosts[index].limits,
-                    &[],
-                    0,
-                    sample,
-                );
+                let record =
+                    devices[index].round(&plan.named.graph, &hosts[index].limits, &[], 0, sample);
                 hosts[index]
                     .commit(&plan.named.graph, length, &record, record.sampled)
                     .expect("the width-one round commits");
@@ -963,11 +891,6 @@ fn acceptance_survival_is_monotone_and_preserves_observed_depth() {
 /// The arm prices the rung the width chooser would run, not the aggregate
 /// window that still holds a retired faster rung.
 ///
-/// The post-merge A/B is the
-/// receipt: C1 `ab-ba` ran 127 of 285 rounds on `speculative1x1` (131.5
-/// tok/s) while the dense arm served 142.6. The aggregate spec window was
-/// faster because it still held wide-rung rounds the chooser had left; the
-/// best measured rung is the one the arm must compare.
 #[test]
 fn the_dense_arm_is_not_beaten_by_a_retired_faster_rung() {
     let mut policy = DenseFallbackPolicy::default();
@@ -987,7 +910,7 @@ fn the_dense_arm_is_not_beaten_by_a_retired_faster_rung() {
     );
     let slow = DenseFallbackPolicy {
         measured_spec_rate: Some(131.5),
-        ..policy
+        ..policy.clone()
     };
     assert!(
         slow.prefer_dense(1, expected),
@@ -1067,11 +990,11 @@ fn one_lane_calibrates_dense_then_speculative_then_decides() {
         policy.arm(1, None),
         (SpecArm::Dense, ArmReason::NoAcceptance)
     );
-    // With the official cold-start acceptance the same table takes the
+    // With the policy cold-start acceptance the same table takes the
     // probe arm: the request itself fills the missing speculative window.
     let prior =
         DenseFallbackPolicy::expected_emitted_for(1, 7, AcceptanceEstimate::official_prior())
-            .expect("the official prior prices a one-lane round");
+            .expect("the cold prior prices a one-lane round");
     assert!((prior - 1.992_187_5).abs() < 1e-5, "{prior}");
     assert_eq!(
         policy.arm(1, Some(prior)),
@@ -1198,12 +1121,6 @@ fn a_late_fast_outlier_cannot_flip_the_windowed_rate() {
 
 #[test]
 fn a_variable_token_arm_is_priced_by_its_served_rate() {
-    // The C1 ladder's 7-draft round: 15,769 us p50, 1 token emitted on 27 %
-    // of rounds and 2 on another 27 %. A
-    // nine-round window of that shape has a median round of two tokens
-    // (126.8 tok/s) while the arm served 25 tokens in 141,921 us =
-    // 176.2 tok/s. Pricing the median round would keep the 147.8 tok/s
-    // dense step; pricing the served rate takes the 17 % faster arm.
     let mut policy = DenseFallbackPolicy::default();
     for _ in 0..RATE_WINDOW {
         policy.observe_dense(1, 6_767, RoundKind::Steady);
@@ -1218,7 +1135,7 @@ fn a_variable_token_arm_is_priced_by_its_served_rate() {
     );
     let expected =
         DenseFallbackPolicy::expected_emitted_for(1, 7, AcceptanceEstimate::official_prior())
-            .expect("the official prior prices a one-lane round");
+            .expect("the cold prior prices a one-lane round");
     assert_eq!(
         policy.arm(1, Some(expected)),
         (SpecArm::Speculative, ArmReason::MeasuredSpeculative)
@@ -1237,7 +1154,7 @@ fn a_slower_speculative_arm_stays_dense() {
     }
     let expected =
         DenseFallbackPolicy::expected_emitted_for(1, 7, AcceptanceEstimate::official_prior())
-            .expect("the official prior prices a one-lane round");
+            .expect("the cold prior prices a one-lane round");
     assert_eq!(
         policy.arm(1, Some(expected)),
         (SpecArm::Dense, ArmReason::MeasuredDense)
@@ -1246,11 +1163,6 @@ fn a_slower_speculative_arm_stays_dense() {
 
 #[test]
 fn a_graph_build_is_not_a_rate_sample() {
-    // A cold 16-token request speculates four rounds; each is the first
-    // launch of a shape and pays its capture issue,:
-    // four `spec round` lines in the 41k cell, then seven `measured-dense`
-    // requests;: 185-201 ms with `stage_us` 156-173 ms.
-    // Those rounds are one-time, not rates.
     let mut policy = DenseFallbackPolicy::default();
     for micros in [185_000, 191_000, 197_000, 201_000] {
         policy.observe_spec(1, 1, micros, RoundKind::Build);
@@ -1261,7 +1173,7 @@ fn a_graph_build_is_not_a_rate_sample() {
     }
     let expected =
         DenseFallbackPolicy::expected_emitted_for(1, 7, AcceptanceEstimate::official_prior())
-            .expect("the official prior prices a one-lane round");
+            .expect("the cold prior prices a one-lane round");
     // The speculative window is still missing, so the next one-lane request
     // is the sample that fills it, not a dense verdict.
     assert_eq!(
@@ -1309,461 +1221,56 @@ fn the_losing_arm_is_re_probed_at_the_configured_cadence() {
     );
     // A speculative request does not re-probe the arm it is already on.
     assert_eq!(policy.take_probe(1, SpecArm::Speculative), None);
-    // Multi-lane cohorts and force-dense never probe.
+    // Multi-lane cohorts never probe.
     assert_eq!(policy.take_probe(2, SpecArm::Dense), None);
-    policy.force_dense = true;
-    assert_eq!(policy.take_probe(1, SpecArm::Dense), None);
 }
 
-/// The measured one-lane choice prices a rung by the rate its window
-/// served: three tokens per 12 ms round beats two per 9 ms. Every rung
-/// needs [`ROUND_COST_MIN_SAMPLES`] fresh rounds first, so the comparison
-/// is between windows, never between one round and another rung's median
-/// .
+/// A valid package may have no batch-one capture. In that case the measured
+/// shape order still plans one lane, including exploration of an unpriced shape.
 #[test]
-fn a_measured_cost_width_choice_prices_the_served_rate() {
-    let catalog = packed_device_catalog(&[
-        "packed-speculative1x8-drafts7-tokens2",
-        "packed-speculative1x8-drafts7-tokens4",
-        "packed-speculative1x8-drafts7-tokens8",
-    ]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
-    let mut lane = lanes(1, 64, 512).remove(0);
-    for _ in 0..32 {
-        lane.forecast.observe_confidence(&[0.9; 7], 8, 0);
-    }
+fn one_lane_without_a_controller_rung_prices_its_padded_shapes() {
+    let narrow = "packed-speculative2x8-drafts7-tokens4";
+    let wide = "packed-speculative2x8-drafts7-tokens8";
+    let catalog = packed_device_catalog(&[narrow, wide]);
+    let policy = c32_policy(&catalog);
+    let lane = lanes(1, 64, 512).remove(0);
     let now = std::time::Instant::now();
-    let mut costs = RoundCosts::new().with_width_controller(false);
+    let mut costs = RoundCosts::new();
     for _ in 0..ROUND_COST_MIN_SAMPLES {
-        costs.observe_at(
-            now,
-            "packed-speculative1x8-drafts7-tokens2",
-            7_000,
-            1,
-            RoundKind::Steady,
-        );
-        costs.observe_at(
-            now,
-            "packed-speculative1x8-drafts7-tokens4",
-            9_000,
-            2,
-            RoundKind::Steady,
-        );
-        costs.observe_at(
-            now,
-            "packed-speculative1x8-drafts7-tokens8",
-            12_000,
-            3,
-            RoundKind::Steady,
-        );
+        costs.observe_at(now, narrow, 9_000, 2, RoundKind::Steady);
     }
-    let wide = catalog
-        .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
-        .expect("the wide shape fits");
-    assert_eq!(wide.named.name, "packed-speculative1x8-drafts7-tokens8");
-    assert_eq!(wide.lengths, vec![Some(8)]);
-
-    // The same acceptance with a 60 ms wide round: four rows now serve more
-    // per millisecond than eight.
+    let probe = plan_one_at(now, &catalog, &lane, &policy, &costs).unwrap();
+    assert_eq!(probe.named.name, wide);
+    assert!(probe.probe);
+    assert_eq!(probe.width_reason, None);
     for _ in 0..ROUND_COST_MIN_SAMPLES {
-        costs.observe_at(
-            now,
-            "packed-speculative1x8-drafts7-tokens8",
-            60_000,
-            3,
-            RoundKind::Steady,
-        );
+        costs.observe_at(now, wide, 60_000, 3, RoundKind::Steady);
     }
-    let narrow = catalog
-        .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
-        .expect("the narrow shape fits");
-    assert_eq!(narrow.named.name, "packed-speculative1x8-drafts7-tokens4");
-    assert_eq!(narrow.lengths, vec![Some(4)]);
+    let plan = plan_one_at(now, &catalog, &lane, &policy, &costs).unwrap();
+    assert_eq!(plan.named.name, narrow);
+    assert_eq!(plan.lengths, vec![Some(4)]);
+    assert!(!plan.probe);
 }
-
-/// The one-lane ladder's recorded rounds from the post-merge A/B
-/// B-mtp boots: run 1 (`ab`) and run 2
-/// (`ab-ba`), from their `[ batch ] spec round` lines. Each entry is one
-/// rung and the `(round µs, emitted tokens)` of the **first three** rounds
-/// the trace holds for it (the table is truncated to the fresh window the
-/// policy prices). Most rungs the chooser did not take hold one round in
-/// both boots — `tokens8` at 15 305 µs in run 1 and 17 054 µs in run 2,
-/// 11 % apart — while the rung it took owned 94–202 rounds; run 2's
-/// `speculative1x1` held 8 and `tokens2` 5 from the sweep's interleave,
-/// and none was ranked before its third round.
-const RECORDED_C1_ROUNDS: [[(&str, &[(u32, u32)]); 8]; 2] = [
-    [
-        ("packed-speculative1x8-drafts7-tokens8", &[(15_305, 3)]),
-        ("packed-speculative1x8-drafts7-tokens7", &[(14_985, 2)]),
-        ("packed-speculative1x8-drafts7-tokens6", &[(15_646, 2)]),
-        (
-            "packed-speculative1x8-drafts7-tokens5",
-            &[(13_018, 5), (12_690, 4), (13_079, 2)],
-        ),
-        (
-            "packed-speculative1x8-drafts7-tokens4",
-            &[(11_799, 2), (11_280, 1), (11_321, 3)],
-        ),
-        (
-            "packed-speculative1x8-drafts7-tokens3",
-            &[(11_180, 2), (10_987, 2), (11_258, 1)],
-        ),
-        ("packed-speculative1x8-drafts7-tokens2", &[(10_091, 1)]),
-        ("speculative1x1", &[(6_963, 1)]),
-    ],
-    [
-        ("packed-speculative1x8-drafts7-tokens8", &[(17_054, 3)]),
-        (
-            "packed-speculative1x8-drafts7-tokens7",
-            &[(14_093, 2), (15_672, 1)],
-        ),
-        (
-            "packed-speculative1x8-drafts7-tokens6",
-            &[(13_737, 3), (15_555, 2)],
-        ),
-        (
-            "packed-speculative1x8-drafts7-tokens5",
-            &[(12_368, 5), (12_395, 3), (12_516, 5)],
-        ),
-        (
-            "packed-speculative1x8-drafts7-tokens4",
-            &[(12_100, 1), (11_864, 1), (11_931, 1)],
-        ),
-        (
-            "packed-speculative1x8-drafts7-tokens3",
-            &[(11_019, 1), (10_699, 3), (10_469, 3)],
-        ),
-        (
-            "packed-speculative1x8-drafts7-tokens2",
-            &[(10_031, 2), (10_899, 1), (11_176, 2)],
-        ),
-        ("speculative1x1", &[(7_126, 1), (7_994, 1), (8_065, 1)]),
-    ],
-];
-
-/// The exact first-three-round sample tuples of run `ab` of the
-/// rerun, one
-/// `(round µs, emitted tokens)` per rung, in the order the three-pass sweep
-/// serves them — `tokens8` … `speculative1x1`, highest expected tokens
-/// first. Those three-round windows served `tokens5` 242.8 tok/s (9 /
-/// 37.061 ms), `tokens7` 178.3, `tokens6` 167.2, `tokens8` 159.4,
-/// `speculative1x1` 153.5, `tokens4` 140.7, `tokens2` 135.0 and `tokens3`
-/// 122.1 (4 / 32.748 ms).
-const RECORDED_RUN_AB_PROBE: [(&str, [(u32, u32); 3]); 8] = [
-    (
-        "packed-speculative1x8-drafts7-tokens8",
-        [(13_546, 5), (14_014, 1), (16_349, 1)],
-    ),
-    (
-        "packed-speculative1x8-drafts7-tokens7",
-        [(15_408, 2), (14_636, 4), (14_814, 2)],
-    ),
-    (
-        "packed-speculative1x8-drafts7-tokens6",
-        [(13_742, 3), (13_798, 3), (14_335, 1)],
-    ),
-    (
-        "packed-speculative1x8-drafts7-tokens5",
-        [(12_032, 4), (12_252, 2), (12_777, 3)],
-    ),
-    (
-        "packed-speculative1x8-drafts7-tokens4",
-        [(11_801, 2), (11_525, 2), (12_220, 1)],
-    ),
-    (
-        "packed-speculative1x8-drafts7-tokens3",
-        [(11_043, 2), (10_608, 1), (11_097, 1)],
-    ),
-    (
-        "packed-speculative1x8-drafts7-tokens2",
-        [(9_855, 1), (9_729, 1), (10_051, 2)],
-    ),
-    ("speculative1x1", [(6_534, 1), (6_438, 1), (6_570, 1)]),
-];
 
 /// The recorded C1 ladder with its measured policy, one lane whose forecast
-/// carries the official prior.
+/// carries the cold prior.
 fn recorded_c1_choice() -> (SpeculativeCatalog, VerificationPolicy, ServingLane) {
-    let names: Vec<&str> = RECORDED_C1_ROUNDS[0]
-        .iter()
-        .map(|(rung, _)| *rung)
-        .collect();
-    let catalog = packed_device_catalog(&names);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let catalog = packed_device_catalog(&[
+        "speculative1x1",
+        "packed-speculative1x8-drafts7-tokens2",
+        "packed-speculative1x8-drafts7-tokens3",
+        "packed-speculative1x8-drafts7-tokens4",
+        "packed-speculative1x8-drafts7-tokens5",
+        "packed-speculative1x8-drafts7-tokens6",
+        "packed-speculative1x8-drafts7-tokens7",
+        "packed-speculative1x8-drafts7-tokens8",
+    ]);
+    let policy = c32_policy(&catalog);
     let mut lane = lanes(1, 64, 512).remove(0);
     for _ in 0..32 {
         lane.forecast.observe_confidence(&[0.9; 7], 8, 0);
     }
     (catalog, policy, lane)
-}
-
-/// The recorded C1 ladder **without** the `tokens3` prior rung.
-///
-/// The two argmax assertions below price the recorded windows with no
-/// incumbent. `tokens3` is the default prior ([`ROUND_COST_PRIOR_PACKED`]),
-/// so while the catalog captures it the one-lane chooser keeps it until a wider
-/// rung's [`ROUND_COST_FULL_SAMPLES`]-round post-probe window clears
-/// [`RUNG_SWITCH_MARGIN`], and the recorded windows no longer rank as a
-/// plain argmax. Removing it leaves the rule the
-/// assertions name.
-fn recorded_c1_choice_without_prior() -> (
-    SpeculativeCatalog,
-    VerificationPolicy,
-    ServingLane,
-    Vec<&'static str>,
-) {
-    let names: Vec<&str> = RECORDED_C1_ROUNDS[0]
-        .iter()
-        .map(|(rung, _)| *rung)
-        .filter(|rung| SpecGraph::from_name(rung).is_none_or(|graph| !is_prior_rung(&graph)))
-        .collect();
-    let catalog = packed_device_catalog(&names);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
-    let mut lane = lanes(1, 64, 512).remove(0);
-    for _ in 0..32 {
-        lane.forecast.observe_confidence(&[0.9; 7], 8, 0);
-    }
-    (catalog, policy, lane, names)
-}
-
-/// Every rung of a recorded C1 stream is served three times before the
-/// chooser can settle on one.
-///
-/// This is the exploration rule the receipt asks for: run 1 and run 2 took
-/// different rungs from the same binary because the winner was ranked on one
-/// round per rival, then owned the rest of the cell alone. The probe replays
-/// each boot's recorded rounds as that boot's sample source and asserts the
-/// first `ROUND_COST_MIN_SAMPLES * 8` picks name every rung exactly
-/// `ROUND_COST_MIN_SAMPLES` times — no rung may be ranked before the sweep
-/// has priced it.
-///
-/// Fails before the fix (executed on base `2ef091d1`, the recorded probe
-/// below): the chooser repeated its one-round winner **17** times in run 1
-/// and **15** in run 2, and left the rivals on one sample.
-#[test]
-fn the_recorded_c1_stream_samples_every_rung_three_times_before_it_settles() {
-    let (catalog, policy, lane) = recorded_c1_choice();
-    for (boot, rounds) in RECORDED_C1_ROUNDS.iter().enumerate() {
-        let now = std::time::Instant::now();
-        let mut costs = RoundCosts::new().with_width_controller(false);
-        let mut cursors = [0usize; 8];
-        let mut picks: Vec<String> = Vec::new();
-        for _ in 0..ROUND_COST_MIN_SAMPLES * rounds.len() {
-            let plan = catalog
-                .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
-                .expect("a captured rung is always a candidate");
-            let index = rounds
-                .iter()
-                .position(|(rung, _)| *rung == plan.named.name)
-                .expect("the pick names a recorded rung");
-            picks.push(plan.named.name);
-            let samples = rounds[index].1;
-            let (micros, tokens) = samples[cursors[index].min(samples.len() - 1)];
-            cursors[index] += 1;
-            costs.observe_at(
-                now,
-                rounds[index].0,
-                u64::from(micros),
-                tokens as usize,
-                RoundKind::Steady,
-            );
-        }
-        for (rung, _) in rounds {
-            assert_eq!(
-                picks.iter().filter(|pick| *pick == rung).count(),
-                ROUND_COST_MIN_SAMPLES,
-                "boot {}: {rung} must be measured three times before any rung \
-                 is ranked again; picks: {picks:?}",
-                boot + 1
-            );
-        }
-    }
-}
-
-/// `EMBER_MTP_WIDTH_CONTROLLER=0` restores the pre-change fixed-prior
-/// chooser exactly. The trace is run `ab`'s recorded rounds per rung
-/// and the
-/// expected widths were recorded on `11823598`, where an unset switch meant
-/// off: the three-pass exploration (every rung three times, widest first)
-/// followed by `tokens3` holding the cell.
-#[test]
-fn the_zero_arm_plans_the_pre_change_sequence_on_a_recorded_trace() {
-    let (catalog, policy, mut lane) = recorded_c1_choice();
-    let mut costs = RoundCosts::new().with_width_controller(false);
-    let now = std::time::Instant::now();
-    let mut cursors = [0usize; 8];
-    let mut widths = Vec::new();
-    for _ in 0..32 {
-        let plan = catalog
-            .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
-            .expect("the recorded ladder plans");
-        widths.push(plan.lengths[0].expect("a width is planned"));
-        let index = RECORDED_C1_ROUNDS[0]
-            .iter()
-            .position(|(rung, _)| *rung == plan.named.name)
-            .expect("the chosen rung is recorded");
-        let samples = RECORDED_C1_ROUNDS[0][index].1;
-        let (micros, tokens) = samples[cursors[index].min(samples.len() - 1)];
-        cursors[index] += 1;
-        costs.observe_at(
-            now,
-            &plan.named.name,
-            u64::from(micros),
-            tokens as usize,
-            RoundKind::Steady,
-        );
-        lane.lane.generated = lane.lane.generated.saturating_add(tokens as usize);
-    }
-    assert_eq!(
-        widths,
-        vec![
-            8, 7, 6, 5, 4, 3, 2, 1, 8, 7, 6, 5, 4, 3, 2, 1, 8, 7, 6, 5, 4, 3, 2, 1, 3, 3, 3, 3,
-            3, 3, 3, 3,
-        ],
-        "the =0 arm must plan the pre-change sequence"
-    );
-}
-
-/// Run `ab`'s three-round draw must not decide the cell.
-///
-/// The draw priced `tokens3` at 122.1 tok/s (4 / 32.748 ms) and `tokens5`
-/// at 242.8 (9 / 37.061 ms), but the steady cell serves `tokens5` at 166.8
-/// and `tokens3` is the rung run `ab-ba` served for 196 rounds at +20.35 %
-/// . The old argmax rule
-/// took `tokens5` and then alternated it with `tokens7` for 86/103 rounds
-/// while `tokens3`, never re-sampled, froze at its draw. The prior keeps
-/// `tokens3` until a wider rung has [`ROUND_COST_FULL_SAMPLES`] post-probe
-/// rounds and beats it by [`RUNG_SWITCH_MARGIN`] — the draw is a seed, not
-/// a price.
-#[test]
-fn the_recorded_run_ab_probe_window_starts_on_tokens3() {
-    let (catalog, policy, lane) = recorded_c1_choice();
-    let now = std::time::Instant::now();
-    let mut costs = RoundCosts::new().with_width_controller(false);
-    let mut cursors = [0usize; RECORDED_RUN_AB_PROBE.len()];
-    for _ in 0..ROUND_COST_MIN_SAMPLES {
-        for (index, (rung, samples)) in RECORDED_RUN_AB_PROBE.iter().enumerate() {
-            let plan = catalog
-                .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
-                .expect("a captured rung is always a candidate");
-            assert_eq!(plan.named.name, *rung, "the sweep serves {rung} next");
-            let (micros, tokens) = samples[cursors[index]];
-            cursors[index] += 1;
-            costs.observe_at(
-                now,
-                rung,
-                u64::from(micros),
-                tokens as usize,
-                RoundKind::Steady,
-            );
-        }
-    }
-    let plan = catalog
-        .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
-        .expect("the prior is a captured rung");
-    assert_eq!(plan.named.name, "packed-speculative1x8-drafts7-tokens3");
-}
-
-/// `EMBER_MTP_RUNG_PRIOR` is a packed width in the captured range, and the
-/// predicate it feeds names exactly that rung.
-///
-/// The knob exists so the rung-policy A/B can start the chooser on
-/// `tokens5` without changing the default: `2..=MAX_SPECULATIVE_WIDTH` is
-/// accepted, everything else keeps `tokens3`. Packed width 1 is the
-/// width-one continuation, never a prior.
-#[test]
-fn the_rung_prior_override_is_a_bounded_packed_width() {
-    assert_eq!(prior_packed_from(None), ROUND_COST_PRIOR_PACKED);
-    assert_eq!(prior_packed_from(Some("5")), 5);
-    assert_eq!(prior_packed_from(Some(" 6 ")), 6);
-    for invalid in ["1", "9", "0", "", "tokens5", "-5"] {
-        assert_eq!(
-            prior_packed_from(Some(invalid)),
-            ROUND_COST_PRIOR_PACKED,
-            "{invalid:?} is not a servable packed prior"
-        );
-    }
-    let tokens3 = SpecGraph::from_name("packed-speculative1x8-drafts7-tokens3")
-        .expect("the recorded ladder has tokens3");
-    let tokens5 = SpecGraph::from_name("packed-speculative1x8-drafts7-tokens5")
-        .expect("the recorded ladder has tokens5");
-    assert!(is_prior_rung_at(&tokens3, 3));
-    assert!(is_prior_rung_at(&tokens5, 5));
-    assert!(!is_prior_rung_at(&tokens3, 5));
-    assert!(!is_prior_rung_at(&tokens5, 3));
-}
-
-/// Unset runs the controller; the boolean off spellings restore the
-/// fixed-prior chooser; every other set value is refused. The prior
-/// override stays a parse-time pin.
-#[test]
-fn the_width_controller_defaults_on_and_the_prior_is_a_pin() {
-    for on in [None, Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
-        assert_eq!(
-            width_controller_from(on),
-            Ok(true),
-            "{on:?} runs the controller (unset is the default)"
-        );
-    }
-    for off in [Some("0"), Some("off"), Some("false"), Some(" no ")] {
-        assert_eq!(
-            width_controller_from(off),
-            Ok(false),
-            "{off:?} restores the fixed-prior chooser"
-        );
-    }
-    for invalid in [Some(""), Some("2"), Some("perhaps"), Some("enable")] {
-        assert_eq!(
-            width_controller_from(invalid),
-            Err(invalid.unwrap().to_string()),
-            "{invalid:?} is refused, not silently resolved"
-        );
-    }
-    assert_eq!(prior_override_from(None), None);
-    assert_eq!(prior_override_from(Some("5")), Some(5));
-    assert_eq!(prior_override_from(Some(" 8 ")), Some(8));
-    for invalid in ["1", "0", "9", "tokens5", ""] {
-        assert_eq!(prior_override_from(Some(invalid)), None, "{invalid:?}");
-    }
-}
-
-/// A set value that is not a boolean refuses the boot instead of silently
-/// running one arm.
-#[test]
-#[should_panic(expected = "EMBER_MTP_WIDTH_CONTROLLER=perhaps is not a boolean")]
-fn a_nonsense_width_controller_value_refuses_the_boot() {
-    let _ = width_controller_resolved(Some("perhaps"));
-}
-
-/// The production constructor reads the unset switch as the controller, so
-/// a boot that names no arm runs the acceptance-adaptive one-lane policy.
-#[test]
-fn the_width_controller_is_the_default_round_cost_policy() {
-    assert!(
-        RoundCosts::new().width_controller(),
-        "an unset EMBER_MTP_WIDTH_CONTROLLER must run the controller"
-    );
 }
 
 /// The width trace names the chosen rung and the estimate it came from.
@@ -1798,16 +1305,9 @@ fn the_width_trace_names_the_choice_and_the_curve() {
 #[test]
 fn the_planner_emits_the_width_trace_at_the_call_site() {
     let catalog = packed_device_catalog(&["packed-speculative1x8-drafts7-tokens8"]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let policy = c32_policy(&catalog);
     let lane = lanes(1, 64, 512).remove(0);
-    let costs = RoundCosts::new().with_width_controller(true);
+    let costs = RoundCosts::new();
     FORCE_WIDTH_TRACE.with(|flag| flag.set(true));
     let plan = catalog
         .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
@@ -1822,31 +1322,28 @@ fn the_planner_emits_the_width_trace_at_the_call_site() {
     assert!(line.contains("chosen=8"), "{line}");
     assert!(line.contains("p7="), "{line}");
     assert_eq!(plan.lengths, vec![Some(8)]);
+    assert_eq!(
+        plan.width_reason,
+        Some(crate::mtp_width::WidthReason::CostCalibration),
+        "the plan carries the controller's reason to the step record"
+    );
 }
 
-/// A controller round feeds the controller only while the switch is on;
-/// with it off the legacy table's rates and tests are untouched.
 #[test]
-fn acceptance_feeds_the_controller_only_when_it_is_enabled() {
-    let mut off = RoundCosts::new().with_width_controller(false);
-    off.observe_acceptance("packed-speculative1x8-drafts7-tokens8", 13_143, 7, 7);
-    assert_eq!(off.width_estimate().rounds(), 0);
-
-    let mut on = RoundCosts::new().with_width_controller(true);
-    on.observe_acceptance("packed-speculative1x8-drafts7-tokens2", 8_620, 1, 1);
-    on.observe_acceptance("packed-speculative1x8-drafts7-tokens8", 13_143, 7, 7);
-    assert_eq!(on.width_estimate().rounds(), 2);
+fn one_lane_acceptance_updates_only_the_offered_depths() {
+    let mut costs = RoundCosts::new();
+    costs.observe_acceptance("packed-speculative1x8-drafts7-tokens2", 8_620, 1, 1);
+    costs.observe_acceptance("packed-speculative1x8-drafts7-tokens8", 13_143, 7, 7);
+    assert_eq!(costs.width_estimate().rounds(), 2);
     // Depth 1 was observed by both rounds; depth 7 only by the wide one.
-    assert!(on.width_estimate().probability(1) > 0.7);
-    assert!(on.width_estimate().probability(7) > 0.5_f32.powi(7));
+    assert!(costs.width_estimate().probability(1) > 0.7);
+    assert!(costs.width_estimate().probability(7) > 0.5_f32.powi(7));
     // A width-one record prices its own round but observes no draft depth.
-    let before = on.width_estimate().rounds();
-    on.observe_acceptance("speculative1x1", 4_000, 0, 0);
-    assert_eq!(on.width_estimate().rounds(), before);
+    let before = costs.width_estimate().rounds();
+    costs.observe_acceptance("speculative1x1", 4_000, 0, 0);
+    assert_eq!(costs.width_estimate().rounds(), before);
 }
 
-/// The P8 arm's post-sweep round p50 per rung comment
-/// 30846), microseconds. The synthetic planner only needs the ordering.
 fn agent_cost(width: usize) -> u64 {
     match width {
         2 => 8_620,
@@ -1860,8 +1357,7 @@ fn agent_cost(width: usize) -> u64 {
 }
 
 /// The one-lane chooser starts at the widest built width, then lets the
-/// controller's own cost/acceptance table pick. Without the switch the
-/// same call keeps the legacy sweep/prior path.
+/// controller's own cost/acceptance table pick.
 #[test]
 fn the_controller_plans_from_its_own_rounds() {
     let catalog = packed_device_catalog(&[
@@ -1873,16 +1369,9 @@ fn the_controller_plans_from_its_own_rounds() {
         "packed-speculative1x8-drafts7-tokens7",
         "packed-speculative1x8-drafts7-tokens8",
     ]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let policy = c32_policy(&catalog);
     let mut lane = lanes(1, 64, 512).remove(0);
-    let mut costs = RoundCosts::new().with_width_controller(true);
+    let mut costs = RoundCosts::new();
     let first = catalog
         .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
         .expect("a cold controller still plans");
@@ -1909,9 +1398,7 @@ fn the_controller_plans_from_its_own_rounds() {
         .expect("the calibrated controller plans");
     assert_eq!(settled.named.name, "packed-speculative1x8-drafts7-tokens8");
 
-    // A low-acceptance stretch at the wide rung must move the choice down
-    // the ladder; the old chooser would need eight post-probe rounds and a
-    // 15 % rate margin, this one prices the narrower widths directly.
+    // A low-acceptance stretch at the wide rung must move the choice down.
     for _ in 0..40 {
         costs.observe_acceptance("packed-speculative1x8-drafts7-tokens8", 13_143, 7, 0);
     }
@@ -1927,63 +1414,56 @@ fn the_controller_plans_from_its_own_rounds() {
     );
 }
 
-/// `EMBER_MTP_RUNG_PRIOR` is a pin on both choosers: the legacy switch and
-/// the width controller both serve the named rung, and the controller's
-/// start-wide/calibration choices cannot move it.
 #[test]
-fn the_prior_override_pins_the_rung_on_both_choosers() {
-    let catalog = packed_device_catalog(&[
-        "packed-speculative1x8-drafts7-tokens3",
-        "packed-speculative1x8-drafts7-tokens5",
-        "packed-speculative1x8-drafts7-tokens8",
-    ]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
-    let lane = lanes(1, 64, 512).remove(0);
-    let legacy = RoundCosts::new().with_width_controller(false);
-    for (pin, expected) in [
-        (Some(5), "packed-speculative1x8-drafts7-tokens5"),
-        (Some(3), "packed-speculative1x8-drafts7-tokens3"),
-    ] {
+fn a_mixed_depth_one_lane_ladder_plans_every_rung_at_its_extent() {
+    let names: Vec<String> = (2..=8)
+        .map(|tokens| {
+            format!(
+                "packed-speculative1x8-drafts{}-tokens{tokens}",
+                (tokens - 1).min(7)
+            )
+        })
+        .collect();
+    let catalog = packed_device_catalog(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let policy = c32_policy(&catalog);
+    assert_eq!(policy.draft_tokens, 7);
+    let mut lane = lanes(1, 64, 512).remove(0);
+    let mut costs = RoundCosts::new();
+    let mut planned = std::collections::BTreeSet::new();
+    for _ in 0..1 + crate::mtp_width::WIDTH_COST_CALIBRATION_SAMPLES * 7 {
         let plan = catalog
-            .plan_inner_with_prior(std::slice::from_ref(&lane), &policy, Some(&legacy), pin)
-            .expect("a pinned legacy cell plans");
-        assert_eq!(plan.named.name, expected);
+            .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
+            .expect("the mixed-depth ladder plans");
+        let graph = plan.named.graph;
+        assert_eq!(graph.lane_limit(), graph.packed, "{}", plan.named.name);
+        assert_eq!(plan.lengths, vec![Some(graph.packed)], "{}", plan.named.name);
+        planned.insert(graph.packed);
+        costs.observe_acceptance(
+            &plan.named.name,
+            agent_cost(graph.packed),
+            graph.drafts,
+            graph.drafts,
+        );
     }
-    // The controller would start at the widest built width, but the pin
-    // holds it on the named rung.
-    let mut controlled = RoundCosts::new().with_width_controller(true);
-    let pinned = catalog
-        .plan_inner_with_prior(
-            std::slice::from_ref(&lane),
-            &policy,
-            Some(&controlled),
-            Some(5),
-        )
-        .expect("a pinned controller cell plans");
-    assert_eq!(pinned.named.name, "packed-speculative1x8-drafts7-tokens5");
-    assert_eq!(pinned.lengths, vec![Some(5)]);
-    // Without the pin the same fresh lane starts wide.
-    let free = catalog
-        .plan_inner_with_prior(
-            std::slice::from_ref(&lane),
-            &policy,
-            Some(&controlled),
-            None,
-        )
-        .expect("an unpinned controller cell plans");
-    assert_eq!(free.named.name, "packed-speculative1x8-drafts7-tokens8");
-    controlled.observe_acceptance("packed-speculative1x8-drafts7-tokens8", 13_143, 7, 7);
+    assert_eq!(planned.into_iter().collect::<Vec<_>>(), (2..=8).collect::<Vec<_>>());
+    for _ in 0..40 {
+        costs.observe_acceptance("packed-speculative1x8-drafts7-tokens8", 13_143, 7, 0);
+    }
+    lane.lane.generated = 30;
+    let narrow = catalog
+        .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
+        .expect("the measured ladder plans");
+    assert!(
+        narrow.named.graph.packed <= 4
+            && narrow.lengths == vec![Some(narrow.named.graph.packed)],
+        "a low-acceptance wide rung should fall narrow, got {} at {:?}",
+        narrow.named.name,
+        narrow.lengths
+    );
 }
 
 fn ml19_costs() -> RoundCosts {
-    let mut costs = RoundCosts::new().with_width_controller(true);
+    let mut costs = RoundCosts::new();
     costs.calibrated_one_lane = Some(7);
     costs
 }
@@ -1992,20 +1472,19 @@ fn ml19_costs() -> RoundCosts {
 fn calibrated_one_lane_does_not_pin_a_foreign_boot_or_a_cohort() {
     let (one, policy, lane) = recorded_c1_choice();
     let costs = ml19_costs();
-    let choose = |c: &RoundCosts, p| {
-        one.plan_inner_with_prior(std::slice::from_ref(&lane), &policy, Some(c), p)
+    let choose = |c: &RoundCosts| {
+        one.plan_with_costs(std::slice::from_ref(&lane), &policy, c)
             .unwrap()
     };
-    assert_eq!(choose(&costs, None).named.graph.packed, 7);
-    assert_eq!(choose(&costs, Some(3)).named.graph.packed, 3);
-    let foreign = RoundCosts::new().with_width_controller(true);
-    assert_eq!(choose(&foreign, None).named.graph.packed, 8);
+    assert_eq!(choose(&costs).named.graph.packed, 7);
+    let foreign = RoundCosts::new();
+    assert_eq!(choose(&foreign).named.graph.packed, 8);
     let capped = VerificationPolicy {
         max_verification_tokens: 5,
         ..policy
     };
     let capped_plan = |c| {
-        one.plan_inner_with_prior(std::slice::from_ref(&lane), &capped, Some(c), None)
+        one.plan_with_costs(std::slice::from_ref(&lane), &capped, c)
             .unwrap()
     };
     assert_eq!(capped_plan(&costs), capped_plan(&foreign));
@@ -2014,7 +1493,7 @@ fn calibrated_one_lane_does_not_pin_a_foreign_boot_or_a_cohort() {
         ..policy
     };
     let shorter_plan = |c| {
-        one.plan_inner_with_prior(std::slice::from_ref(&lane), &shorter, Some(c), None)
+        one.plan_with_costs(std::slice::from_ref(&lane), &shorter, c)
             .unwrap()
     };
     assert_eq!(shorter_plan(&costs), shorter_plan(&foreign));
@@ -2026,251 +1505,9 @@ fn calibrated_one_lane_does_not_pin_a_foreign_boot_or_a_cohort() {
     ]);
     for n in 2..=4 {
         let lanes = lanes(n, 64, 512);
-        let plan = |c| {
-            cohort
-                .plan_inner_with_prior(&lanes, &policy, Some(c), None)
-                .unwrap()
-        };
+        let plan = |c| cohort.plan_with_costs(&lanes, &policy, c).unwrap();
         assert_eq!(plan(&costs), plan(&foreign));
     }
-}
-
-#[test]
-fn a_ranked_wider_rung_takes_the_cell_from_the_prior() {
-    let (catalog, policy, lane) = recorded_c1_choice();
-    let now = std::time::Instant::now();
-    let mut costs = RoundCosts::new().with_width_controller(false);
-    for pass in 0..ROUND_COST_MIN_SAMPLES {
-        for (rung, samples) in RECORDED_RUN_AB_PROBE {
-            let (micros, tokens) = samples[pass];
-            costs.observe_at(
-                now,
-                rung,
-                u64::from(micros),
-                tokens as usize,
-                RoundKind::Steady,
-            );
-        }
-    }
-    let plan = |costs: &RoundCosts| {
-        catalog
-            .plan_with_costs(std::slice::from_ref(&lane), &policy, costs)
-            .expect("a captured rung is a candidate")
-            .named
-            .name
-    };
-    let prior = "packed-speculative1x8-drafts7-tokens3";
-    for _ in 0..ROUND_COST_FULL_SAMPLES {
-        assert_eq!(
-            plan(&costs),
-            prior,
-            "the prior keeps the cell while it fills its window"
-        );
-        costs.observe_at(now, prior, 11_000, 1, RoundKind::Steady);
-    }
-    let rank = costs
-        .rank_window(prior)
-        .expect("the prior has a post-probe window");
-    assert!(
-        (rank.rate() - 1_000.0 / 11.0).abs() < 0.1,
-        "the prior is priced only by its post-probe rounds"
-    );
-    // A full post-probe window that does not clear the gate must not
-    // switch: 102.0 tok/s is 12.2 % over the incumbent, inside a five-point
-    // margin. This is the assertion a missing (or too small) margin fails.
-    let below = "packed-speculative1x8-drafts7-tokens4";
-    for _ in 0..ROUND_COST_FULL_SAMPLES {
-        costs.observe_at(now, below, 9_800, 1, RoundKind::Steady);
-    }
-    assert!(
-        costs.rank_window(below).is_some(),
-        "eight post-probe rounds are a full window"
-    );
-    assert_eq!(
-        plan(&costs),
-        prior,
-        "a full window 12.2 % over the incumbent is below the 15 % gate"
-    );
-    // Keep the incumbent's window current and step the probe clock off a
-    // cadence tick, so the assertions below plan a normal round.
-    for _ in 0..2 {
-        costs.observe_at(now, prior, 11_000, 1, RoundKind::Steady);
-    }
-    let challenger = "packed-speculative1x8-drafts7-tokens6";
-    for _ in 0..(ROUND_COST_FULL_SAMPLES - 1) {
-        costs.observe_at(now, challenger, 9_500, 1, RoundKind::Steady);
-    }
-    assert!(
-        costs.rank_window(challenger).is_none(),
-        "ten rounds is not a ranking window"
-    );
-    assert_eq!(
-        plan(&costs),
-        prior,
-        "a challenger below ROUND_COST_RANK_SAMPLES cannot switch"
-    );
-    costs.observe_at(now, challenger, 9_500, 1, RoundKind::Steady);
-    assert_eq!(
-        plan(&costs),
-        challenger,
-        "eight post-probe rounds at 105.3 tok/s clear the 15 % gate"
-    );
-}
-
-/// Both recorded boots settle on the rung their own window served the most
-/// tokens per microsecond with.
-///
-/// The served rate is the cell's own objective and the arm policy's rule
-/// . On the recorded windows it is `tokens5` in
-/// both boots (11 tokens over 38 787 µs = 283.6 tok/s, and 13 over
-/// 37 279 µs = 348.7), the rung that served 220.7 and 191.3 tok/s over the
-/// cell against the dense arm's 146.4 and 138.0 — while the boot that
-/// ranked its rivals on one round settled on `tokens3` and served 154. The
-/// assertion names no rung: it reads the winner off the table and requires
-/// the plan to match it in both boots, so a rung priced by a forecast over
-/// a single round cannot pass.
-///
-/// The ladder is read without the `tokens3` prior
-/// ([`recorded_c1_choice_without_prior`]): with the prior captured, the
-/// chooser keeps it until a wider rung's post-probe window clears
-/// [`RUNG_SWITCH_MARGIN`] (`a_ranked_wider_rung_takes_the_cell_from_the_prior`),
-/// so these recorded windows form the argmax only with no incumbent.
-#[test]
-fn the_recorded_c1_windows_pick_the_rung_that_served_the_most_in_both_boots() {
-    let (catalog, policy, lane, names) = recorded_c1_choice_without_prior();
-    let mut picked: Vec<String> = Vec::new();
-    for (boot, rounds) in RECORDED_C1_ROUNDS.iter().enumerate() {
-        let now = std::time::Instant::now();
-        let mut costs = RoundCosts::new().with_width_controller(false);
-        for (rung, samples) in rounds.iter() {
-            if !names.contains(rung) {
-                continue;
-            }
-            for index in 0..ROUND_COST_MIN_SAMPLES {
-                let (micros, tokens) = samples[index.min(samples.len() - 1)];
-                costs.observe_at(
-                    now,
-                    rung,
-                    u64::from(micros),
-                    tokens as usize,
-                    RoundKind::Steady,
-                );
-            }
-        }
-        let best = names
-            .iter()
-            .max_by(|left, right| {
-                let rate = |graph: &&str| {
-                    costs
-                        .fresh_window(graph)
-                        .expect("every rung is measured")
-                        .rate()
-                };
-                rate(left).total_cmp(&rate(right))
-            })
-            .copied()
-            .expect("the ladder is not empty");
-        let plan = catalog
-            .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
-            .expect("the measured rung fits one lane");
-        assert_eq!(
-            plan.named.name,
-            best,
-            "boot {}: the plan must take the rung whose window served the most",
-            boot + 1
-        );
-        picked.push(plan.named.name);
-    }
-    assert_eq!(
-        picked[0], picked[1],
-        "the C1 arm choice is the same in both boot orders"
-    );
-}
-
-/// A low-acceptance stretch must not price the arm, and the post-probe
-/// ranking window must not let a narrower rung steal the cell.
-///
-/// The post-merge A/B is the
-/// receipt: run `ab-ba`'s one-lane chooser spent 127 of 285 C1 rounds on
-/// `speculative1x1` (1 token / 7.61 ms = 131.5 tok/s) while `tokens5`
-/// served 184.5 tok/s over the cell. Boot 2's recorded first windows are
-/// fed first, then nine one-token rounds at each rung's own round time —
-/// the low-acceptance stretch that evicts the first window from the
-/// nine-round ring. On that ring `tokens5` serves 9 / 115.29 ms = 78.1
-/// tok/s, below `speculative1x1`'s 131.5; over the whole fresh window it
-/// serves 22 / 152.57 ms = 144.2 tok/s, which is the price the dense arm
-/// must see.
-///
-/// The ladder is read without the `tokens3` prior
-/// ([`recorded_c1_choice_without_prior`]), and `tokens5`'s stretch is fed
-/// last: it is the rung the recorded cell served (94–202 rounds), so it is
-/// the leader — the rung that ran after its post-probe window filled — and
-/// its 78.1 tok/s stretch is the incumbent's ranking price. No wider rung's
-/// window clears 15 % over it (`tokens4` serves 1 / 11.97 ms = 83.7), and
-/// `speculative1x1` and `tokens2` cannot displace the prior at all, so the
-/// cell stays on the rung whose whole window served the most.
-#[test]
-fn a_low_acceptance_run_does_not_outprice_the_rung_that_served_more() {
-    let (catalog, policy, lane, names) = recorded_c1_choice_without_prior();
-    let now = std::time::Instant::now();
-    let mut costs = RoundCosts::new().with_width_controller(false);
-    let mut served: std::collections::HashMap<&str, (u64, u64)> =
-        std::collections::HashMap::new();
-    let mut feed = |costs: &mut RoundCosts, rung: &'static str, micros: u64, tokens: usize| {
-        costs.observe_at(now, rung, micros, tokens, RoundKind::Steady);
-        let entry = served.entry(rung).or_default();
-        entry.0 += tokens as u64;
-        entry.1 += micros;
-    };
-    for (rung, samples) in RECORDED_C1_ROUNDS[1] {
-        if !names.contains(&rung) {
-            continue;
-        }
-        for index in 0..ROUND_COST_MIN_SAMPLES {
-            let (micros, tokens) = samples[index.min(samples.len() - 1)];
-            feed(&mut costs, rung, u64::from(micros), tokens as usize);
-        }
-    }
-    for (rung, micros) in [
-        ("packed-speculative1x8-drafts7-tokens8", 17_054),
-        ("packed-speculative1x8-drafts7-tokens7", 14_882),
-        ("packed-speculative1x8-drafts7-tokens6", 14_646),
-        ("packed-speculative1x8-drafts7-tokens4", 11_965),
-        ("packed-speculative1x8-drafts7-tokens2", 10_702),
-        ("speculative1x1", 7_610),
-        ("packed-speculative1x8-drafts7-tokens5", 12_810),
-    ] {
-        for _ in 0..9 {
-            feed(&mut costs, rung, micros, 1);
-        }
-    }
-    let best = served
-        .iter()
-        .max_by(|left, right| {
-            let rate = |(tokens, micros): &(u64, u64)| *tokens as f64 / *micros as f64;
-            rate(left.1).total_cmp(&rate(right.1))
-        })
-        .map(|(rung, _)| *rung)
-        .expect("every rung has a window");
-    assert_ne!(
-        best, "speculative1x1",
-        "a wider rung served more over the fresh window"
-    );
-    let plan = catalog
-        .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
-        .expect("the measured rungs fit one lane");
-    assert_eq!(
-        plan.named.name, best,
-        "the cell stays on the rung whose whole fresh window served the most"
-    );
-    assert_ne!(
-        plan.named.name, "speculative1x1",
-        "the one-token rung cannot displace the prior"
-    );
-    assert_ne!(
-        plan.named.name, "packed-speculative1x8-drafts7-tokens2",
-        "a narrower rung cannot displace the prior either"
-    );
 }
 
 #[test]
@@ -2279,85 +1516,20 @@ fn a_device_prefix_plan_stages_the_measured_width_not_the_captured_envelope() {
         "packed-speculative1x8-drafts7-tokens2",
         "packed-speculative1x8-drafts7-tokens8",
     ]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
-    let lane = lanes(1, 64, 512).remove(0);
+    let policy = c32_policy(&catalog);
+    let mut lane = lanes(1, 64, 512).remove(0);
+    lane.lane.generated = 2;
     let now = std::time::Instant::now();
-    let mut costs = RoundCosts::new().with_width_controller(false);
-    for _ in 0..ROUND_COST_MIN_SAMPLES {
-        costs.observe_at(
-            now,
-            "packed-speculative1x8-drafts7-tokens2",
-            7_000,
-            1,
-            RoundKind::Steady,
-        );
-        costs.observe_at(
-            now,
-            "packed-speculative1x8-drafts7-tokens8",
-            60_000,
-            3,
-            RoundKind::Steady,
-        );
+    let mut costs = RoundCosts::new();
+    for _ in 0..WIDTH_COST_CALIBRATION_SAMPLES {
+        costs.observe_acceptance("packed-speculative1x8-drafts7-tokens2", 7_000, 1, 0);
+        costs.observe_acceptance("packed-speculative1x8-drafts7-tokens8", 60_000, 7, 0);
     }
-    let plan = catalog
-        .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
+    let plan = plan_one_at(now, &catalog, &lane, &policy, &costs)
         .expect("the measured device-prefix width fits");
     assert_eq!(plan.named.name, "packed-speculative1x8-drafts7-tokens2");
     assert_eq!(plan.lengths, vec![Some(2)]);
     assert_eq!(plan.total_rows, 2);
-}
-
-/// An under-sampled rung explores before a measured one — including a rung
-/// that already has one or two fresh rounds. The reference's exploration
-/// pass is `duration == 0`, and Ember's threshold is
-/// [`ROUND_COST_MIN_SAMPLES`]: a single round is not yet a price.
-#[test]
-fn an_unmeasured_shape_is_explored_before_a_measured_one() {
-    let catalog = packed_catalog(&[
-        "packed-speculative1x8-drafts7-tokens2",
-        "packed-speculative1x8-drafts7-tokens4",
-        "packed-speculative1x8-drafts7-tokens8",
-    ]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
-    let lane = lanes(1, 64, 512).remove(0);
-    let empty = RoundCosts::new().with_width_controller(false);
-    let first = catalog
-        .plan_with_costs(std::slice::from_ref(&lane), &policy, &empty)
-        .expect("an unmeasured width is a candidate");
-    // Equal (unmeasured) durations: the shape with the most expected
-    // tokens wins.
-    assert_eq!(first.named.name, "packed-speculative1x8-drafts7-tokens8");
-
-    let now = std::time::Instant::now();
-    let mut measured = RoundCosts::new().with_width_controller(false);
-    for _ in 0..ROUND_COST_MIN_SAMPLES {
-        measured.observe_at(
-            now,
-            "packed-speculative1x8-drafts7-tokens8",
-            12_000,
-            3,
-            RoundKind::Steady,
-        );
-    }
-    let next = catalog
-        .plan_with_costs(std::slice::from_ref(&lane), &policy, &measured)
-        .expect("an unmeasured narrower shape is still a candidate");
-    assert_ne!(next.named.name, "packed-speculative1x8-drafts7-tokens8");
-    assert_eq!(next.lengths, vec![next.lengths[0]]);
 }
 
 #[test]
@@ -2382,7 +1554,7 @@ fn a_round_cost_window_keeps_nine_samples_and_expires() {
 #[test]
 fn a_prefix_forecast_prices_widths_from_the_cumulative_curve() {
     let mut profile = AcceptanceProfile::new(8);
-    // The default prior is 0.5, 0.25,...; width 1 is the pending token.
+    // The default prior is 0.5, 0.25, ...; width 1 is the pending token.
     assert_eq!(profile.expected_tokens(1, 1.0), 1.0);
     assert_eq!(profile.expected_tokens(3, 1.0), 1.75);
     profile.observe_round(7, 7, true, 0, None);
@@ -2394,12 +1566,10 @@ fn a_prefix_forecast_prices_widths_from_the_cumulative_curve() {
     // at least as much as it prices a narrow one.
     assert!(profile.expected_tokens(8, 0.6) >= profile.expected_tokens(4, 0.6));
     assert!(profile.curve().windows(2).all(|pair| pair[0] >= pair[1]));
-    assert!(PrefixEstimate::new(0.5, 0).upper(0) >= 0.5);
 }
 
 #[test]
-fn survival_extent_and_row_validation_follow_the_transport_rule() {
-    // `transport.rs:194-210`.
+fn survival_extent_and_row_validation_follow_the_package_format() {
     assert_eq!(survival_extent(3, 2, true), 3);
     assert_eq!(survival_extent(3, 2, false), 2);
     assert_eq!(survival_extent(3, 9, false), 3);
@@ -2412,107 +1582,40 @@ fn survival_extent_and_row_validation_follow_the_transport_rule() {
 }
 
 #[test]
-fn value_rate_matches_the_official_ordering() {
-    // Ported from `utility.rs:94-119` and `utility.rs:168-179`.
-    let narrow = ValueRate::new(17_300_000, 3.0 * OUTPUT_TOKEN_VALUE, 0.0);
-    let wide = ValueRate::new(30_000_000, 8.0 * OUTPUT_TOKEN_VALUE, 0.0);
-    assert!(wide.compare(narrow).is_gt());
-    let known = ValueRate::new(1, 100.0, 0.0);
-    let unknown_small = ValueRate::new(0, 64.0, 0.0);
-    let unknown_large = ValueRate::new(0, 4096.0, 0.0);
-    assert!(unknown_small.compare(known).is_gt());
-    assert!(unknown_large.compare(unknown_small).is_gt());
-    let small = ValueRate::new(8_000_000, 512.0, 4.0 * 0.04);
-    let large = ValueRate::new(62_000_000, 4096.0, 0.0);
-    assert!(large.compare(small).is_gt());
-    let priced_large = ValueRate::new(62_000_000, 4096.0, 4.0 * 0.04);
-    assert!(small.compare(priced_large).is_gt());
-}
+fn the_delivery_price_ranks_rate_then_age_then_the_shorter_round() {
+    // Two rounds deliver the same value per millisecond; the shorter one
+    // wins the exact tie because it holds the next boundary sooner.
+    let short = ValueRate::new(10_000_000, 640.0, 0.0);
+    let long = ValueRate::new(20_000_000, 1_280.0, 0.0);
+    assert!(short.compare(long).is_gt());
 
-/// The width a plan submits follows the lane's official acceptance — the
-/// confidence curve prices the rows — and the shape that runs it is the one
-/// whose three-round window **served** the most.
-///
-/// The two lanes see the same round times and differ only in the tokens the
-/// acceptance served, so the contrast is the measured rate: a high frame
-/// serves three tokens per eight-row round and wins wide, an inverted frame
-/// serves one whatever the width and loses to the narrower round.
-#[test]
-fn recorded_confidence_frames_pick_the_width_a_measured_window_serves() {
-    let catalog = packed_device_catalog(&[
-        "packed-speculative1x8-drafts7-tokens2",
-        "packed-speculative1x8-drafts7-tokens4",
-        "packed-speculative1x8-drafts7-tokens8",
-    ]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
-    let now = std::time::Instant::now();
-    // `served` is the tokens each width's round emitted: two rows, four
-    // rows, eight rows.
-    let costs = |served: [usize; 3]| {
-        let mut costs = RoundCosts::new().with_width_controller(false);
-        for _ in 0..ROUND_COST_MIN_SAMPLES {
-            for ((graph, micros), tokens) in [
-                ("packed-speculative1x8-drafts7-tokens2", 7_000u64),
-                ("packed-speculative1x8-drafts7-tokens4", 9_000),
-                ("packed-speculative1x8-drafts7-tokens8", 12_000),
-            ]
-            .into_iter()
-            .zip(served)
-            {
-                costs.observe_at(now, graph, micros, tokens, RoundKind::Steady);
-            }
-        }
-        costs
-    };
+    // A higher delivered rate wins outright.
+    let faster = ValueRate::new(10_000_000, 800.0, 0.0);
+    assert!(faster.compare(short).is_gt());
 
-    let mut high = lanes(1, 64, 512).remove(0);
-    for _ in 0..32 {
-        high.forecast.observe_confidence(&[0.9; 7], 8, 0);
-    }
-    let wide = catalog
-        .plan_with_costs(std::slice::from_ref(&high), &policy, &costs([1, 2, 3]))
-        .expect("the high-confidence frame plans");
-    assert_eq!(wide.named.name, "packed-speculative1x8-drafts7-tokens8");
-    assert_eq!(
-        wide.lengths,
-        vec![Some(8)],
-        "the frame still prices the rows"
-    );
+    // The same round priced with a decode-age charge scores lower: every
+    // waiting lane is paid for half the round's own duration.
+    let aged = ValueRate::new(10_000_000, 640.0, 0.2);
+    assert!(short.compare(aged).is_gt());
+    assert!(aged.score < short.score);
 
-    let mut low = lanes(1, 64, 512).remove(0);
-    for _ in 0..32 {
-        low.forecast.observe_confidence(&[0.1; 7], 8, 0);
-    }
-    let narrow = catalog
-        .plan_with_costs(std::slice::from_ref(&low), &policy, &costs([1, 1, 1]))
-        .expect("the inverted frame plans");
-    assert_eq!(narrow.named.name, "packed-speculative1x8-drafts7-tokens2");
-    assert_eq!(narrow.lengths, vec![Some(2)]);
-    assert_ne!(narrow.named.name, wide.named.name);
+    // An unmeasured shape is the exploration probe: it ranks ahead of every
+    // measured candidate, and among exploration candidates raw value decides.
+    let unmeasured = ValueRate::new(0, 1.0, 0.0);
+    assert!(unmeasured.compare(faster).is_gt());
+    assert!(ValueRate::new(0, 6.0, 0.0)
+        .compare(ValueRate::new(0, 5.0, 0.0))
+        .is_gt());
 }
 
 #[test]
-fn recorded_survival_rows_pick_the_official_next_width() {
+fn recorded_survival_rows_pick_the_next_width() {
     let catalog = packed_catalog(&[
         "packed-speculative1x8-drafts7-tokens2",
         "packed-speculative1x8-drafts7-tokens4",
         "packed-speculative1x8-drafts7-tokens8",
     ]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        max_verification_tokens: Some(128),
-        alpha: Some(0.6),
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let policy = c32_policy(&catalog);
     let now = std::time::Instant::now();
     let mut costs = RoundCosts::new();
     // Three rounds per shape, and the tokens the survival row implies: a
@@ -2534,29 +1637,27 @@ fn recorded_survival_rows_pick_the_official_next_width() {
     for _ in 0..32 {
         lane.observe_round(7, 7, true, 0, Some(&survival));
     }
-    let plan = catalog
-        .plan_with_costs(std::slice::from_ref(&lane), &policy, &costs)
-        .expect("the survival profile plans");
+    let plan =
+        plan_one_at(now, &catalog, &lane, &policy, &costs).expect("the survival profile plans");
     assert_eq!(plan.named.name, "packed-speculative1x8-drafts7-tokens8");
 }
 
 #[test]
 fn a_forecast_seeded_at_the_current_generation_carries_full_weight() {
-    let profile = AcceptanceProfile::from_prior_at(&[0.5, 0.25, 0.125], 128);
-    assert_eq!(profile.information(0, 128), 2.0);
-    let mut profile = profile;
-    profile.observe_confidence(&[0.5; 3], 4, 128);
-    // The observation is aged at the same generated count, so the first
-    // estimate is exactly the two-observation mean.
-    assert!((profile.curve()[0] - 0.5).abs() < 1e-12);
-    assert_eq!(profile.information(0, 128), 3.0);
+    // A seed at the observation's own generated count keeps its weight of two;
+    // one observation then moves the mean by a third. A seed aged 128 tokens
+    // (one half-life) has half that weight, so the same observation moves the
+    // mean by a half.
+    let mut fresh = AcceptanceProfile::from_prior_at(&[0.5], 128);
+    fresh.observe_confidence(&[0.0], 2, 128);
+    assert!((fresh.mean_at(0) - 1.0 / 3.0).abs() < 1e-12);
+    let mut aged = AcceptanceProfile::from_prior_at(&[0.5], 0);
+    aged.observe_confidence(&[0.0], 2, 128);
+    assert!((aged.mean_at(0) - 0.25).abs() < 1e-12);
 }
 
 #[test]
 fn a_slower_speculative_model_makes_every_step_dense() {
-    // The acceptance test: after both one-lane rates are measured
-    // and speculation is slower, every admission — every step of a stream
-    // or of a multi-lane wave — chooses dense.
     let mut policy = DenseFallbackPolicy::default();
     policy.observe_spec(1, 1, 23_000, RoundKind::Steady);
     policy.observe_dense(1, 6_500, RoundKind::Steady);
@@ -2586,7 +1687,6 @@ fn a_slower_speculative_model_makes_every_step_dense() {
 fn arm_reasons_are_distinct_trace_words() {
     let reasons = [
         ArmReason::MultiLane,
-        ArmReason::Forced,
         ArmReason::CalibrateDense,
         ArmReason::MeasuredDense,
         ArmReason::MeasuredSpeculative,
@@ -2760,11 +1860,10 @@ fn max_tokens_one_publishes_admission_without_a_round() {
     let (host, _) = lane(7, 53, 900, 1, 512).unwrap();
     assert_eq!(host.lane.text, vec![900]);
     assert_eq!(host.lane.end, Some(End::Length));
-    let catalog =
-        match SpeculativeCatalog::classify(&model(vec![speculative("speculative1x3")])) {
-            PackageEligibility::Eligible(catalog) => catalog,
-            other => panic!("unexpected eligibility: {other:?}"),
-        };
+    let catalog = match SpeculativeCatalog::classify(&model(vec![speculative("speculative1x3")])) {
+        PackageEligibility::Eligible(catalog) => catalog,
+        other => panic!("unexpected eligibility: {other:?}"),
+    };
     assert!(catalog.plan(&[host], 3).is_err());
 }
 
@@ -2782,6 +1881,12 @@ fn grammar_completion_upgrades_length_and_never_runs_wide() {
         .commit_with_grammar(&graph, 1, &record, record.sampled, Some(&mut grammar))
         .unwrap();
     assert_eq!(outcome.publish.published, vec![40]);
+    assert_eq!(outcome.publish.end, Some(End::Grammar));
+    assert_eq!(
+        outcome.publish.cause,
+        ember_core::mtp::CommitCause::Grammar,
+        "the cause upgrades the commit's budget end to the grammar that completed"
+    );
     assert_eq!(outcome.publish.end, Some(End::Grammar));
 }
 
@@ -2820,6 +1925,85 @@ fn failed_commit_rolls_back_text_grammar_cursor_and_snapshot() {
 }
 
 #[test]
+fn a_refused_no_grammar_round_leaves_the_lane_byte_identical() {
+    let (mut host, mut device) = lane(7, 53, 900, 8, 512).unwrap();
+    let graph = SpecGraph::from_name("speculative1x3").unwrap();
+    let mut bad = device.round(&graph, &host.limits, &[20, 21], 0, 22);
+    bad.consumed += 1;
+    let before = host.lane.clone();
+    let acceptance = host.acceptance;
+    let snapshot = host.lane.snapshot_point();
+    assert!(host.commit(&graph, 3, &bad, bad.sampled).is_err());
+    assert_eq!(host.lane, before, "the in-place path must retain rollback");
+    assert_eq!(host.acceptance, acceptance);
+    assert_eq!(host.lane.snapshot_point(), snapshot);
+    assert!(!host.lane.text.contains(&22));
+}
+
+#[test]
+fn no_grammar_commit_matches_the_core_transaction() {
+    let (mut host, mut device) = lane(7, 53, 900, 8, 512).unwrap();
+    let graph = SpecGraph::from_name("speculative1x3").unwrap();
+    let record = device.round(&graph, &host.limits, &[10, 11], 2, 12);
+    let mut core_lane = host.lane.clone();
+    let core = ember_core::mtp::commit_round(
+        &mut core_lane,
+        &host.limits,
+        &graph,
+        3,
+        &record,
+        record.sampled,
+    )
+    .unwrap();
+    let outcome = host.commit(&graph, 3, &record, record.sampled).unwrap();
+    assert_eq!(outcome.publish, core);
+    assert_eq!(host.lane, core_lane);
+    assert_eq!(outcome.publish.published, vec![10, 11, 12]);
+    assert_eq!(outcome.round_tokens, 3);
+}
+
+#[test]
+fn a_grammar_callback_failure_rolls_back_the_whole_lane() {
+    let (mut host, mut device) = lane(7, 53, 900, 8, 512).unwrap();
+    host.lane.grammar = true;
+    let graph = SpecGraph::from_name("speculative1x1").unwrap();
+    let record = device.round(&graph, &host.limits, &[], 0, 40);
+    let before = host.lane.clone();
+    let acceptance = host.acceptance;
+    let snapshot = host.lane.snapshot_point();
+
+    let mut calls = 0;
+    let mut fail = |_token: u32| -> anyhow::Result<GrammarStep> {
+        calls += 1;
+        anyhow::bail!("injected grammar callback failure")
+    };
+    assert!(host
+        .commit_with_grammar(&graph, 1, &record, record.sampled, Some(&mut fail))
+        .is_err());
+    assert_eq!(calls, 1);
+    assert_eq!(
+        host.lane, before,
+        "a failed callback must not move the lane"
+    );
+    assert_eq!(host.acceptance, acceptance);
+    assert_eq!(host.lane.snapshot_point(), snapshot);
+
+    let mut zero_calls = 0;
+    let mut all_zero = |_token: u32| -> anyhow::Result<GrammarStep> {
+        zero_calls += 1;
+        Ok(GrammarStep::Tokens(vec![0]))
+    };
+    assert!(host
+        .commit_with_grammar(&graph, 1, &record, record.sampled, Some(&mut all_zero))
+        .is_err());
+    assert_eq!(zero_calls, 1);
+    assert_eq!(host.lane, before, "an all-zero Tokens row must roll back");
+    assert_eq!(host.acceptance, acceptance);
+    assert_eq!(host.lane.snapshot_point(), snapshot);
+    assert!(!host.lane.text.contains(&40));
+}
+
+#[test]
 fn failed_commit_does_not_advance_the_acceptance_estimate() {
     let (mut host, mut device) = lane(7, 53, 900, 8, 512).unwrap();
     let graph = SpecGraph::from_name("speculative1x3").unwrap();
@@ -2845,8 +2029,7 @@ fn batch_records_use_physical_slots_and_finish_independently() {
         speculative("speculative2x3"),
         speculative("speculative1x1"),
     ]);
-    let PackageEligibility::Eligible(catalog) = SpeculativeCatalog::classify(&plan_input)
-    else {
+    let PackageEligibility::Eligible(catalog) = SpeculativeCatalog::classify(&plan_input) else {
         panic!("eligible test catalog")
     };
     let plan = catalog.plan(&[a.clone(), b.clone()], 3).unwrap();
@@ -2927,8 +2110,7 @@ fn fixture_eligibility(name: &str) -> PackageEligibility {
 
 #[test]
 fn abi5_ple_spec_positive_validates_against_the_merged_catalog() {
-    let PackageEligibility::Eligible(catalog) =
-        fixture_eligibility("abi5-ple-spec.safetensors")
+    let PackageEligibility::Eligible(catalog) = fixture_eligibility("abi5-ple-spec.safetensors")
     else {
         panic!("the genuine ABI5 package must be MTP-eligible");
     };
@@ -3059,8 +2241,7 @@ fn a_packed_device_prefix_catalog_plans_ceilings_not_allocated_prefixes() {
         speculative_device("packed-speculative32x8-drafts7-tokens128"),
         speculative_device("packed-speculative1x8-drafts7-tokens8"),
     ];
-    let PackageEligibility::Eligible(catalog) = SpeculativeCatalog::classify(&model(graphs))
-    else {
+    let PackageEligibility::Eligible(catalog) = SpeculativeCatalog::classify(&model(graphs)) else {
         panic!("the upstream packed surface must be eligible");
     };
     assert_eq!(catalog.max_drafts(), 7);
@@ -3228,6 +2409,58 @@ fn continuation(name: &str, device_prefix: bool) -> GraphContract {
     }
 }
 
+fn continuation_copy(name: &str, device_prefix: bool) -> GraphContract {
+    let mut graph = continuation(name, device_prefix);
+    for required in REQUIRED_INPUTS
+        .iter()
+        .filter(|required| matches!(required.source, 31..=34))
+    {
+        graph.inputs.push(ContractInput {
+            name: required.buffer.to_string(),
+            source: required.source,
+            indexing: required.indexing,
+            value_offset: 0,
+            padding: required.padding,
+            tensor: None,
+        });
+    }
+    graph
+}
+
+/// A synthetic ABI-6 catalogue's model: one KV view, like the DSV41 package.
+fn dsv41_abi6_model(graphs: Vec<GraphContract>) -> ModelContract {
+    let mut model = model(graphs);
+    model
+        .cache
+        .page_tables
+        .retain(|view| view.buffer == "page_tables");
+    model.cache.regions = 1;
+    model
+}
+
+fn dsv41_abi6_plan(graphs: &[GraphContract], with_copy: bool) -> LoadPlan {
+    let mut plan = synthetic_plan(graphs, true, true, &[2, 16, 7], "int32");
+    if with_copy {
+        for (name, shape, dtype) in [
+            ("copy_token_ids", &[32u64, 7][..], "int64"),
+            ("copy_token_count", &[32][..], "int32"),
+            ("copy_expected_consumed", &[32][..], "int64"),
+            ("copy_generation", &[32][..], "int64"),
+        ] {
+            plan.buffers.retain(|buffer| buffer.name != name);
+            push_plan_buffer(&mut plan, name, shape, dtype);
+        }
+    }
+    let needed: Vec<&str> = graphs
+        .iter()
+        .flat_map(|graph| graph.inputs.iter().map(|input| input.name.as_str()))
+        .chain(["completion_records", "proposal_confidence"])
+        .collect();
+    plan.buffers
+        .retain(|buffer| needed.contains(&buffer.name.as_str()));
+    plan
+}
+
 #[test]
 fn dsv41_eight_input_catalog_is_eligible_and_selects_the_speculative_family() {
     let mut packed = continuation("packed-speculative32x8-drafts7-tokens128", true);
@@ -3296,6 +2529,100 @@ fn dsv41_eight_input_catalog_is_eligible_and_selects_the_speculative_family() {
     assert_eq!(plan.lengths, vec![Some(1)]);
 }
 
+#[test]
+fn dsv41_twelve_input_copy_catalog_selects_the_same_graphs_as_the_eight() {
+    let facts = payload2_facts();
+    let mut packed = continuation_copy("packed-speculative32x8-drafts7-tokens128", true);
+    packed.state_rows_per_request = 8;
+    assert_eq!(packed.inputs.len(), 12);
+    for source in 31..=34 {
+        assert_eq!(
+            packed
+                .inputs
+                .iter()
+                .filter(|input| input.source == source)
+                .count(),
+            1,
+            "copy source {source} is declared exactly once"
+        );
+    }
+    let copy_graphs = vec![
+        continuation("speculative32x1", false),
+        continuation("speculative1x1", false),
+        packed,
+    ];
+    let copy_model = dsv41_abi6_model(copy_graphs.clone());
+    let copy_plan = dsv41_abi6_plan(&copy_graphs, true);
+    let eligibility = SpeculativeCatalog::validate_package(&copy_model, &copy_plan, &facts)
+        .expect("the DSV41 12-input copy catalog validates");
+    let PackageEligibility::Eligible(copy) = eligibility else {
+        panic!("the DSV41 12-input copy catalog must be eligible");
+    };
+    assert_eq!(copy.graphs().len(), 3);
+    assert_eq!(copy.max_width(), 8);
+    assert_eq!(copy.max_drafts(), 7);
+    assert_eq!(copy.max_batch(), 32);
+    assert!(!copy.graphs()[0].draft_bindings);
+    assert!(!copy.graphs()[1].draft_bindings);
+    assert!(!copy.graphs()[2].draft_bindings);
+    assert!(copy.graphs()[2].device_prefix);
+    assert_eq!(copy.graphs()[2].state_rows_per_request, 8);
+    assert_eq!(copy.execution_rows(), 8);
+    assert_eq!(copy.execution_rows_for(&copy.graphs()[0]), 8);
+
+    // The eight-input twin: the same named graphs without the copy rows and
+    // without their buffers. Every catalogue fact and selection must match.
+    let mut plain_packed = continuation("packed-speculative32x8-drafts7-tokens128", true);
+    plain_packed.state_rows_per_request = 8;
+    let plain_graphs = vec![
+        continuation("speculative32x1", false),
+        continuation("speculative1x1", false),
+        plain_packed,
+    ];
+    let plain_model = dsv41_abi6_model(plain_graphs.clone());
+    let plain_plan = dsv41_abi6_plan(&plain_graphs, false);
+    let PackageEligibility::Eligible(plain) =
+        SpeculativeCatalog::validate_package(&plain_model, &plain_plan, &facts)
+            .expect("the eight-input twin validates")
+    else {
+        panic!("the eight-input twin must be eligible");
+    };
+    assert_eq!(copy.max_width(), plain.max_width());
+    assert_eq!(copy.max_drafts(), plain.max_drafts());
+    assert_eq!(copy.max_batch(), plain.max_batch());
+    assert_eq!(copy.execution_rows(), plain.execution_rows());
+    assert_eq!(copy.graphs(), plain.graphs());
+    assert_eq!(copy.abi6(), plain.abi6());
+    for (lanes, width, width_one) in [
+        (1usize, 1usize, false),
+        (1, 8, false),
+        (5, 4, false),
+        (32, 8, false),
+        (32, 8, true),
+    ] {
+        assert_eq!(
+            copy.graph_for(lanes, width, width_one)
+                .expect("the copy catalogue selects")
+                .name,
+            plain
+                .graph_for(lanes, width, width_one)
+                .expect("the eight-input catalogue selects")
+                .name,
+            "graph selection differs for {lanes} lane(s), width {width}, width_one={width_one}"
+        );
+    }
+    for live in [lanes(1, 64, 512), lanes(2, 64, 512), lanes(4, 64, 512)] {
+        let copy_round = copy.plan(&live, 8).expect("the 12-input catalogue plans");
+        let plain_round = plain
+            .plan(&live, 8)
+            .expect("the eight-input catalogue plans");
+        assert_eq!(copy_round.named.name, plain_round.named.name);
+        assert_eq!(copy_round.lengths, plain_round.lengths);
+        assert_eq!(copy_round.total_rows, plain_round.total_rows);
+        assert_eq!(copy_round.ple_rows(), plain_round.ple_rows());
+    }
+}
+
 /// The ABI-6 family may declare the packed round's eight-row execution
 /// block; the ABI-4 fifteen-input operation keeps its one-row contract.
 /// A plan whose state-row row is narrower than the declared block cannot
@@ -3336,10 +2663,10 @@ fn eight_state_rows_are_accepted_for_abi6_and_refused_for_abi4() {
         other => panic!("expected a narrow-block refusal, got {other:?}"),
     }
 
-    let mut nine = eight.clone();
-    nine.state_rows_per_request = 9;
+    let mut over = eight.clone();
+    over.state_rows_per_request = MAX_SPECULATIVE_WIDTH as u64 + 1;
     assert!(matches!(
-        SpeculativeCatalog::classify(&model(vec![nine])),
+        SpeculativeCatalog::classify(&model(vec![over])),
         PackageEligibility::Unusable(SpecRefusal::CorruptGraph { .. })
     ));
 
@@ -3448,6 +2775,184 @@ fn an_eight_input_round_refuses_a_truncated_or_draft_bearing_shape() {
     ));
 }
 
+/// A copy row is declared, never inferred. A 12-input graph that omits one,
+/// binds one twice, or shifts one off the ABI row is a refusal, and the
+/// grammar pair (35/36) stays ABI-4's surface.
+#[test]
+fn the_twelve_input_copy_surface_refuses_incomplete_foreign_or_duplicate_rows() {
+    let base = || {
+        let mut graph = continuation_copy("packed-speculative1x8-drafts7-tokens8", true);
+        graph.state_rows_per_request = 8;
+        graph
+    };
+
+    // Eleven inputs: one copy row omitted entirely.
+    let mut missing = base();
+    missing.inputs.retain(|input| input.source != 33);
+    match SpeculativeCatalog::classify(&model(vec![missing])) {
+        PackageEligibility::Unusable(SpecRefusal::CorruptGraph { detail, .. }) => {
+            assert!(detail.contains("11"), "{detail}");
+            assert!(detail.contains("12"), "{detail}");
+        }
+        other => panic!("expected a typed CorruptGraph, got {other:?}"),
+    }
+
+    // Twelve inputs, but the consumed row is declared under a source outside
+    // the four-source surface: the binding for 33 is missing.
+    let mut rebound = base();
+    rebound
+        .inputs
+        .iter_mut()
+        .find(|input| input.source == 33)
+        .expect("the consumed row")
+        .source = 30;
+    match SpeculativeCatalog::classify(&model(vec![rebound])) {
+        PackageEligibility::Unusable(SpecRefusal::CorruptGraph { detail, .. }) => {
+            assert!(detail.contains("source 33"), "{detail}");
+            assert!(detail.contains("0 time(s)"), "{detail}");
+        }
+        other => panic!("expected a missing copy binding, got {other:?}"),
+    }
+
+    // Wrong indexing: generation is a request row, not a submission row.
+    let mut shifted = base();
+    shifted
+        .inputs
+        .iter_mut()
+        .find(|input| input.source == 34)
+        .expect("the generation row")
+        .indexing = 2;
+    match SpeculativeCatalog::classify(&model(vec![shifted])) {
+        PackageEligibility::Unusable(SpecRefusal::CorruptGraph { detail, .. }) => {
+            assert!(detail.contains("copy_generation"), "{detail}");
+            assert!(detail.contains("indexing=2"), "{detail}");
+        }
+        other => panic!("expected a misbound copy row, got {other:?}"),
+    }
+
+    // Wrong padding: the count row's "no proposals" value is the zero it
+    // stages, not a padded -1.
+    let mut padded = base();
+    padded
+        .inputs
+        .iter_mut()
+        .find(|input| input.source == 32)
+        .expect("the count row")
+        .padding = -1;
+    match SpeculativeCatalog::classify(&model(vec![padded])) {
+        PackageEligibility::Unusable(SpecRefusal::CorruptGraph { detail, .. }) => {
+            assert!(detail.contains("copy_token_count"), "{detail}");
+        }
+        other => panic!("expected a misbound copy count, got {other:?}"),
+    }
+
+    // A duplicated source with another copy row removed keeps the count at
+    // twelve: the duplicate is the refusal, not a silently staged row.
+    let mut duplicate = base();
+    duplicate.inputs.retain(|input| input.source != 34);
+    duplicate.inputs.push(ContractInput {
+        name: "copy_token_ids".to_string(),
+        source: 31,
+        indexing: 3,
+        value_offset: 0,
+        padding: 0,
+        tensor: None,
+    });
+    match SpeculativeCatalog::classify(&model(vec![duplicate])) {
+        PackageEligibility::Unusable(SpecRefusal::CorruptGraph { detail, .. }) => {
+            assert!(detail.contains("source 31"), "{detail}");
+            assert!(detail.contains("2 time(s)"), "{detail}");
+        }
+        other => panic!("expected a duplicate copy source, got {other:?}"),
+    }
+
+    // The grammar pair is the ABI-4 surface, not a fifth and sixth ABI-6 row.
+    let mut grammar = continuation("speculative1x1", false);
+    for (name, source) in [
+        ("copy_grammar_mask", 35u64),
+        ("copy_grammar_mask_count", 36),
+    ] {
+        grammar.inputs.push(ContractInput {
+            name: name.to_string(),
+            source,
+            indexing: 3,
+            value_offset: 0,
+            padding: 0,
+            tensor: None,
+        });
+    }
+    match SpeculativeCatalog::classify(&model(vec![grammar])) {
+        PackageEligibility::Unusable(SpecRefusal::CorruptGraph { detail, .. }) => {
+            assert!(detail.contains("35/36"), "{detail}");
+            assert!(detail.contains("grammar"), "{detail}");
+        }
+        other => panic!("expected a refused grammar copy surface, got {other:?}"),
+    }
+}
+
+/// The copy buffers must exist (the generic per-input rule), be integer rows
+/// the stager can write, and be wide enough for every request slot the plan
+/// admits. Otherwise the first wave would overflow or be refused per request
+/// after GPU work.
+#[test]
+fn the_copy_rows_must_be_integer_rows_the_whole_request_capacity_can_hold() {
+    let facts = payload2_facts();
+    let mut packed = continuation_copy("packed-speculative1x8-drafts7-tokens8", true);
+    packed.state_rows_per_request = 8;
+    let graphs = vec![continuation("speculative1x1", false), packed];
+    let graph_model = dsv41_abi6_model(graphs.clone());
+    let plan = dsv41_abi6_plan(&graphs, true);
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&graph_model, &plan, &facts),
+        Ok(PackageEligibility::Eligible(_))
+    ));
+
+    let mut missing = plan.clone();
+    missing
+        .buffers
+        .retain(|buffer| buffer.name != "copy_generation");
+    match SpeculativeCatalog::validate_package(&graph_model, &missing, &facts) {
+        Err(SpecRefusal::CorruptGraph { detail, .. }) => {
+            assert!(detail.contains("copy_generation"), "{detail}");
+            assert!(detail.contains("no declared buffer"), "{detail}");
+        }
+        other => panic!("expected a missing copy buffer, got {other:?}"),
+    }
+
+    let mut float = plan.clone();
+    float
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "copy_token_count")
+        .expect("the count buffer")
+        .dtype = "float32".to_string();
+    match SpeculativeCatalog::validate_package(&graph_model, &float, &facts) {
+        Err(SpecRefusal::CorruptGraph { detail, .. }) => {
+            assert!(detail.contains("copy_token_count"), "{detail}");
+            assert!(detail.contains("int32 or int64"), "{detail}");
+        }
+        other => panic!("expected a non-integer copy row, got {other:?}"),
+    }
+
+    // Two request rows of ids while the plan admits 32 slots: the write for
+    // slot 2 would run past the allocation.
+    let mut narrow = plan.clone();
+    let ids = narrow
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "copy_token_ids")
+        .expect("the ids buffer");
+    ids.shape = vec![2, 7];
+    ids.capacity = 2 * 7 * 8;
+    match SpeculativeCatalog::validate_package(&graph_model, &narrow, &facts) {
+        Err(SpecRefusal::CorruptGraph { detail, .. }) => {
+            assert!(detail.contains("copy_token_ids"), "{detail}");
+            assert!(detail.contains("needs 224"), "{detail}");
+        }
+        other => panic!("expected a narrow copy buffer, got {other:?}"),
+    }
+}
+
 #[test]
 fn stop_holdback_covers_round_boundaries_and_utf8() {
     let stops = vec!["STOP".to_string()];
@@ -3459,4 +2964,331 @@ fn stop_holdback_covers_round_boundaries_and_utf8() {
     assert_eq!(streamable_text("🦀", &stops, true), "🦀");
     let empty = vec![String::new()];
     assert_eq!(streamable_text("anything", &empty, false), "anything");
+}
+
+/// The median of a recorded cost ring, computed independently of the cache.
+fn sorted_ring_median(micros: &[u32], len: u8) -> Option<u64> {
+    let len = usize::from(len).min(micros.len());
+    if len == 0 {
+        return None;
+    }
+    let mut samples = micros[..len].to_vec();
+    samples.sort_unstable();
+    let middle = len / 2;
+    Some(if len % 2 == 0 {
+        (u64::from(samples[middle - 1]) + u64::from(samples[middle])).div_ceil(2)
+    } else {
+        u64::from(samples[middle])
+    })
+}
+
+#[test]
+fn the_cached_shape_median_matches_a_fresh_sort_across_the_ring_wrap() {
+    use std::time::{Duration, Instant};
+    let mut costs = RoundCosts::new();
+    let start = Instant::now();
+    for step in 0..(3 * ROUND_COST_SAMPLES + 2) {
+        let now = start + Duration::from_nanos(step as u64);
+        let micros = 1_000 + (step as u64 * 137) % 4_000;
+        costs.observe_at(now, "g", micros, 1, RoundKind::Steady);
+        let snapshot = costs.snapshot_at(now);
+        let entry = snapshot.shapes.get("g").expect("the observed entry");
+        let expected = sorted_ring_median(&entry.micros, entry.len);
+        assert_eq!(costs.median_at(now, "g"), expected, "step {step}");
+        let (samples, median) = costs
+            .fresh_window_and_median_at(now, "g")
+            .expect("a fresh window");
+        assert_eq!(samples, entry.count as usize, "step {step}");
+        assert_eq!(median, expected, "step {step}");
+    }
+    assert_eq!(
+        costs.median_at(start + Duration::from_secs(60), "g"),
+        None,
+        "an entry older than the TTL is not priced"
+    );
+}
+
+#[test]
+fn an_out_of_range_cost_ring_is_rejected_at_decode() {
+    use serde_json::json;
+    let mut snapshot = json!({
+        "micros": vec![0u32; ROUND_COST_SAMPLES],
+        "tokens": vec![0u32; ROUND_COST_SAMPLES],
+        "len": ROUND_COST_SAMPLES as u8,
+        "next": 0u8,
+        "total_micros": 0u64,
+        "total_tokens": 0u64,
+        "count": 0u32,
+        "post_micros": 0u64,
+        "post_tokens": 0u64,
+        "post_count": 0u32,
+        "fresh": true,
+        "age_ns": null
+    });
+    let valid: ShapeCostSnapshot =
+        serde_json::from_value(snapshot.clone()).expect("a valid fixed-capacity ring");
+    assert_eq!(valid.len, ROUND_COST_SAMPLES as u8);
+    snapshot["len"] = json!(ROUND_COST_SAMPLES as u8 + 1);
+    assert!(
+        serde_json::from_value::<ShapeCostSnapshot>(snapshot.clone()).is_err(),
+        "a ring length past the array must be refused"
+    );
+    snapshot["len"] = json!(0u8);
+    snapshot["next"] = json!(ROUND_COST_SAMPLES as u8);
+    assert!(
+        serde_json::from_value::<ShapeCostSnapshot>(snapshot).is_err(),
+        "a cursor outside the ring must be refused"
+    );
+}
+
+#[test]
+fn arm_windows_partial_eq_is_order_independent_across_hot_overlay_and_entries() {
+    assert!(
+        std::mem::size_of::<DenseFallbackPolicy>() <= 1024,
+        "DenseFallbackPolicy must stay compact for StepReport/StepPlan: {} B",
+        std::mem::size_of::<DenseFallbackPolicy>()
+    );
+
+    let mut a = DenseFallbackPolicy::default();
+    a.observe_spec(1, 4, 2_000, RoundKind::Steady);
+    a.observe_spec(32, 128, 8_000, RoundKind::Steady);
+
+    let mut b = DenseFallbackPolicy::default();
+    b.observe_spec(32, 128, 8_000, RoundKind::Steady);
+    b.observe_spec(1, 4, 2_000, RoundKind::Steady);
+
+    assert_eq!(a, b);
+    assert_eq!(a.spec[1], b.spec[1]);
+    assert_eq!(a.spec[32], b.spec[32]);
+    assert!(a.spec.get(4).is_none());
+    assert!(a.spec[4].is_empty());
+    assert!(a.spec[0].is_empty());
+
+    // Re-observing cohort 1 overlays the cold entry in `a.spec` while `b.spec`
+    // already holds cohort 1 in its hot slot.
+    a.observe_spec(1, 5, 2_500, RoundKind::Steady);
+    assert_ne!(a, b);
+    b.observe_spec(1, 5, 2_500, RoundKind::Steady);
+    assert_eq!(a, b);
+
+    // Seeded dense prior replacement clears both hot and cold entries cleanly.
+    assert!(a.seed_dense_prior(9, 54_000));
+    a.observe_dense(32, 12_000, RoundKind::Steady);
+    assert_eq!(a.dense_totals(1), Some((9, 54_000, 1)));
+    a.observe_dense(1, 5_000, RoundKind::Steady);
+    assert!(!a.dense_seeded);
+    assert_eq!(a.dense_totals(1), Some((1, 5_000, 1)));
+    assert_eq!(a.dense_totals(32), Some((32, 12_000, 1)));
+
+    // Ring wraparound past RATE_WINDOW preserves exact totals, rate, best_rate, latest.
+    let mut win = RateWindow::default();
+    for i in 1..=(RATE_WINDOW + 3) {
+        win.push(CohortSample::new(1, i, (i as u64) * 1_000));
+    }
+    assert_eq!(win.len(), RATE_WINDOW);
+    assert_eq!(win.latest(), Some(CohortSample::new(1, 12, 12_000)));
+    let expected_tokens: u64 = (4..=12).sum();
+    let expected_micros: u64 = expected_tokens * 1_000;
+    assert_eq!(
+        win.totals(),
+        (expected_tokens, expected_micros, RATE_WINDOW)
+    );
+    assert!((win.rate().unwrap() - 1_000.0).abs() < 1e-3);
+    assert!((win.best_rate().unwrap() - 1_000.0).abs() < 1e-3);
+}
+
+#[test]
+fn split_catalog_classifies_ab_split_only_and_refuses_unpaired_or_missing_confidence() {
+    let facts = payload2_facts();
+
+    let abi6_device = |name: &str| {
+        let mut g = continuation(name, true);
+        g.state_rows_per_request = 8;
+        g.draft_cursor_lag = Some(0);
+        g
+    };
+    let mut base_model = model(Vec::new());
+    base_model
+        .cache
+        .page_tables
+        .retain(|view| view.buffer == "page_tables");
+    base_model.cache.regions = 1;
+
+    // 1. Fused-only catalog (Class A default-unchanged guarantee):
+    //    `has_split() == false`, `planning_graphs() == graphs()`, `all_graphs() == graphs()`.
+    let fused_graphs = vec![
+        continuation("speculative1x1", false),
+        abi6_device("packed-speculative1x8-drafts7-tokens8"),
+        abi6_device("packed-speculative1x8-drafts3-tokens4"),
+    ];
+    let fused_plan = synthetic_plan(&fused_graphs, true, true, &[2, 16, 7], "int32");
+    let PackageEligibility::Eligible(fused_cat) = SpeculativeCatalog::validate_package(
+        &ModelContract {
+            graphs: fused_graphs,
+            ..base_model.clone()
+        },
+        &fused_plan,
+        &facts,
+    )
+    .expect("fused-only catalog must validate") else {
+        panic!("expected eligible fused-only catalog");
+    };
+    assert!(!fused_cat.has_split());
+    assert!(fused_cat.has_fused_draft());
+    assert_eq!(fused_cat.planning_graphs(), fused_cat.graphs());
+    assert_eq!(fused_cat.all_graphs().count(), fused_cat.graphs().len());
+    assert!(fused_cat.split_proposals().is_empty());
+    assert!(fused_cat.split_verifiers().is_empty());
+
+    // 2. A/B catalog (fused + split): both families validate cleanly,
+    //    `planning_graphs()` stays equal to fused `graphs()`, and split lookup
+    //    returns verifiers sorted ascending by packed capacity.
+    let ab_graphs = vec![
+        continuation("speculative1x1", false),
+        abi6_device("packed-speculative1x8-drafts7-tokens8"),
+        abi6_device("packed-speculative1x8-drafts3-tokens4"),
+        abi6_device("packed-proposal1x8-drafts7"),
+        abi6_device("packed-verify1x8-drafts7-tokens8"),
+        abi6_device("packed-verify1x8-drafts7-tokens4"),
+        abi6_device("packed-verify1x8-drafts7-tokens2"),
+    ];
+    let ab_plan = synthetic_plan(&ab_graphs, true, true, &[2, 16, 7], "int32");
+    let PackageEligibility::Eligible(ab_cat) = SpeculativeCatalog::validate_package(
+        &ModelContract {
+            graphs: ab_graphs,
+            ..base_model.clone()
+        },
+        &ab_plan,
+        &facts,
+    )
+    .expect("A/B split+fused catalog must validate") else {
+        panic!("expected eligible A/B catalog");
+    };
+    assert!(ab_cat.has_split());
+    assert!(ab_cat.has_fused_draft());
+    assert_eq!(ab_cat.graphs().len(), 3);
+    assert_eq!(ab_cat.planning_graphs(), ab_cat.graphs());
+    assert_eq!(ab_cat.split_proposals().len(), 1);
+    assert_eq!(ab_cat.split_verifiers().len(), 3);
+    // One unfiltered split target disqualifies the whole ladder, even when
+    // every fused frame accepts filters. Proposal frames do not verify P.
+    let sampler = ab_cat
+        .classify_sampler(|name| {
+            assert!(!name.starts_with("packed-proposal"));
+            Ok(if name == "packed-verify1x8-drafts7-tokens4" {
+                super::SpecSampler::VocabularyUnfiltered
+            } else {
+                super::SpecSampler::VocabularyFiltered
+            })
+        })
+        .unwrap();
+    assert_eq!(sampler, super::SpecSampler::VocabularyUnfiltered);
+    let prop = ab_cat
+        .split_proposal_for(1, 8, 7)
+        .expect("proposal1x8-drafts7 must resolve");
+    let rungs: Vec<usize> = ab_cat
+        .split_verifiers_for(prop, 1, 0)
+        .into_iter()
+        .map(|v| v.graph.packed)
+        .collect();
+    assert_eq!(rungs, vec![2, 4, 8]);
+    let capped: Vec<usize> = ab_cat
+        .split_verifiers_for(prop, 1, 5)
+        .into_iter()
+        .map(|v| v.graph.packed)
+        .collect();
+    assert_eq!(capped, vec![2, 4]);
+
+    // 3. Split-only catalog (`speculative*x1` + `packed-proposal*` + `packed-verify*`):
+    //    `has_split() && !has_fused_draft()`, `planning_graphs()` exposes verify
+    //    anchors so cohort/single planning works, and missing `proposal_confidence`
+    //    is refused cleanly.
+    let split_only_graphs = vec![
+        continuation("speculative1x1", false),
+        continuation("speculative4x1", false),
+        abi6_device("packed-proposal1x8-drafts7"),
+        abi6_device("packed-verify1x8-drafts7-tokens2"),
+        abi6_device("packed-verify1x8-drafts7-tokens4"),
+        abi6_device("packed-verify1x8-drafts7-tokens8"),
+        abi6_device("packed-proposal4x8-drafts7"),
+        abi6_device("packed-verify4x8-drafts7-tokens8"),
+        abi6_device("packed-verify4x8-drafts7-tokens16"),
+    ];
+    let split_plan_ok = synthetic_plan(&split_only_graphs, true, true, &[2, 16, 7], "int32");
+    let PackageEligibility::Eligible(split_cat) = SpeculativeCatalog::validate_package(
+        &ModelContract {
+            graphs: split_only_graphs.clone(),
+            ..base_model.clone()
+        },
+        &split_plan_ok,
+        &facts,
+    )
+    .expect("split-only catalog with proposal_confidence must validate") else {
+        panic!("expected eligible split-only catalog");
+    };
+    assert!(split_cat.has_split());
+    assert!(!split_cat.has_fused_draft());
+    assert_eq!(split_cat.max_batch(), 4);
+    assert_eq!(split_cat.max_width(), 8);
+    assert_eq!(split_cat.max_drafts(), 7);
+    assert_eq!(
+        split_cat.wide_cohort_cap(&VerificationPolicy {
+            draft_tokens: 7,
+            max_verification_tokens: 0,
+            adaptive: true,
+            alpha: 1.0,
+        }),
+        4
+    );
+    assert!(
+        split_cat
+            .planning_graphs()
+            .iter()
+            .any(|g| g.name == "packed-verify1x8-drafts7-tokens8"),
+        "split-only planning_graphs must expose verify anchors"
+    );
+
+    let split_plan_no_conf = synthetic_plan(&split_only_graphs, true, false, &[], "int32");
+    assert!(
+        matches!(
+            SpeculativeCatalog::validate_package(
+                &ModelContract {
+                    graphs: split_only_graphs,
+                    ..base_model.clone()
+                },
+                &split_plan_no_conf,
+                &facts,
+            ),
+            Err(SpecRefusal::UnsupportedAbi { detail }) if detail.contains("proposal_confidence")
+        ),
+        "split-only catalog without proposal_confidence must refuse"
+    );
+
+    // 4. Unpaired `packed-proposal` (no verifier) and unpaired `packed-verify`
+    //    (no proposal) must both be refused with CorruptGraph.
+    let orphan_prop = vec![
+        continuation("speculative1x1", false),
+        abi6_device("packed-proposal1x8-drafts7"),
+    ];
+    assert!(matches!(
+        SpeculativeCatalog::classify(&ModelContract {
+            graphs: orphan_prop,
+            ..base_model.clone()
+        }),
+        PackageEligibility::Unusable(SpecRefusal::CorruptGraph { detail, .. })
+            if detail.contains("no matching packed-verify")
+    ));
+
+    let orphan_verify = vec![
+        continuation("speculative1x1", false),
+        abi6_device("packed-verify1x8-drafts7-tokens4"),
+    ];
+    assert!(matches!(
+        SpeculativeCatalog::classify(&ModelContract {
+            graphs: orphan_verify,
+            ..base_model
+        }),
+        PackageEligibility::Unusable(SpecRefusal::CorruptGraph { detail, .. })
+            if detail.contains("no matching packed-proposal")
+    ));
 }

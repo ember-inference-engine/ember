@@ -205,6 +205,18 @@ pub(crate) struct LaneSink {
     /// buffered lane and before `start_batch_streams` attaches it.
     out: Option<StreamOut>,
     holds: LaneHolds,
+    /// The lane's last committed round has not been streamed yet. The serving
+    /// loop settles it after the next launch (or at the first seam that could
+    /// write anything else to this lane); no final or terminal reply may
+    /// overtake it.
+    owed: bool,
+    /// While set, this lane's publication is rendered into `staged` for the
+    /// round's batch instead of its writer.
+    staging: bool,
+    staged: Vec<Vec<u8>>,
+    /// Frames of this lane are in a batch the publication thread may not have
+    /// delivered yet. A direct write waits for `RoundPublisher::drain` first.
+    in_flight: bool,
 }
 
 impl LaneSink {
@@ -213,7 +225,86 @@ impl LaneSink {
             conn,
             out: None,
             holds: LaneHolds::default(),
+            owed: false,
+            staging: false,
+            staged: Vec::new(),
+            in_flight: false,
         }
+    }
+
+    /// The lane's committed round is published later, by
+    /// `Serving::settle_owed_publication`.
+    pub(crate) fn owe_publication(&mut self) {
+        self.owed = true;
+    }
+
+    /// Whether a deferred publication is owed, clearing the mark.
+    pub(crate) fn take_owed(&mut self) -> bool {
+        std::mem::replace(&mut self.owed, false)
+    }
+
+    /// Whether a deferred publication is owed.
+    pub(crate) fn owes_publication(&self) -> bool {
+        self.owed
+    }
+
+    /// Render the lane's next publication for the round's batch: until
+    /// [`Self::end_staging`], every frame a committed writer would queue is
+    /// kept here instead. A lane with no writer writes to its socket as usual.
+    pub(crate) fn begin_staging(&mut self) {
+        self.staging = self.out.is_some();
+    }
+
+    /// Move the staged frames into the round's batch, in order.
+    pub(crate) fn end_staging(&mut self, publisher: &mut super::round_publisher::RoundPublisher) {
+        self.staging = false;
+        if self.staged.is_empty() {
+            return;
+        }
+        // `stage_frame` refused every frame of a closed writer, so a staged
+        // frame always has a queue.
+        let Some(queue) = self.out.as_ref().and_then(StreamOut::queue) else {
+            self.staged.clear();
+            return;
+        };
+        if self.staged.len() == 1 {
+            let frame = self.staged.pop().expect("single staged frame");
+            publisher.stage(queue, frame);
+        } else {
+            let last = self.staged.len() - 1;
+            let mut queue = Some(queue);
+            for (idx, frame) in self.staged.drain(..).enumerate() {
+                let q = if idx == last {
+                    queue.take().expect("final staged queue")
+                } else {
+                    queue.as_ref().expect("staged queue").clone()
+                };
+                publisher.stage(q, frame);
+            }
+        }
+        self.in_flight = true;
+    }
+
+    /// Whether a batch may still hold this lane's frames, clearing the mark.
+    pub(crate) fn take_in_flight(&mut self) -> bool {
+        std::mem::replace(&mut self.in_flight, false)
+    }
+
+    /// Keep a frame for the round's batch. A writer that already failed or
+    /// closed refuses it, as its queue would.
+    fn stage_frame(&mut self, frame: Vec<u8>) -> std::io::Result<()> {
+        let open = self
+            .out
+            .as_ref()
+            .is_some_and(|out| !out.failed() && out.is_open());
+        if !open {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the stream writer already failed",
+            ));
+        }
+        self.staged.push(frame);
+        Ok(())
     }
 
     /// Name the lane in the fact-drop tripwire's report.
@@ -292,6 +383,12 @@ impl LaneSink {
         self.conn.sse
     }
 
+    /// The name of the token that authenticated this lane's request; the
+    /// finalizer attributes the lane's usage to it. `None` on an open boot.
+    pub(crate) fn token(&self) -> Option<&std::sync::Arc<str>> {
+        self.conn.token.as_ref()
+    }
+
     /// Whether a bounded writer is already attached.
     pub(crate) fn has_writer(&self) -> bool {
         self.out.is_some()
@@ -323,15 +420,30 @@ impl LaneSink {
         self.conn.deferred.is_some()
     }
 
+    /// End a close-delimited response whose last bytes are queued: drain the
+    /// writer, then half-close the socket so the client (or the world front,
+    /// which publishes a lane at every rank's EOF) sees the end now rather
+    /// than when the lane drops. A held, deferred or kept-alive connection is
+    /// left to its usual end; the lane's later drop closes this one as before.
+    pub(crate) fn end_response(&mut self) {
+        if self.is_held() || self.conn.deferred.is_some() || self.conn.keep_alive {
+            return;
+        }
+        let shutdown_handed_off = self.out.take().is_some_and(StreamOut::finish_and_shutdown);
+        if !shutdown_handed_off {
+            let _ = self.conn.stream.shutdown(std::net::Shutdown::Write);
+        }
+    }
+
     /// Attach the bounded writer over a socket clone. A failed clone is the
     /// client leaving, never a wave failure.
     pub(crate) fn start_writer(&mut self, keepalive: Duration) -> bool {
         if self.out.is_some() {
             return true;
         }
-        match self.conn.stream.try_clone() {
+        match self.conn.clone_writer() {
             Ok(socket) => {
-                self.out = Some(StreamOut::spawn(socket, keepalive));
+                self.out = Some(StreamOut::spawn_socket(socket, keepalive));
                 true
             }
             Err(e) => {
@@ -349,23 +461,52 @@ impl LaneSink {
     /// Give the socket back for a re-queued admission. The writer is taken out
     /// before the connection, so its clone cannot outlive the retry.
     pub(crate) fn into_stream(mut self) -> TcpStream {
-        drop(self.out.take());
+        if let Some(out) = self.out.take() {
+            out.drain_blocking();
+        }
         self.conn.into_stream()
     }
 
     pub(crate) fn peer_closed(&self) -> bool {
-        super::peer_closed(&self.conn.stream)
+        let closed = super::peer_closed(&self.conn.stream);
+        if closed {
+            if let Some(trace) = &self.conn.direct {
+                trace.cut();
+            }
+        }
+        closed
     }
 
     /// **The publication choke point.**
     ///
     /// Every lane byte is written here. While any [`LaneFact`] is held the
-    /// frame is dropped and `Ok()` is returned: the caller's publication was
+    /// frame is dropped and `Ok(())` is returned: the caller's publication was
     /// not an error, it is simply not this lane's to make yet. The plan that
     /// carries the fact releases it.
     pub(crate) fn send(&mut self, route: LaneReplyRoute, frame: &[u8]) -> std::io::Result<()> {
-        let _ = route;
+        debug_assert!(
+            !self.owed
+                || matches!(
+                    route,
+                    LaneReplyRoute::ChatDelta
+                        | LaneReplyRoute::CompletionDelta
+                        | LaneReplyRoute::ProtocolDelta
+                ),
+            "lane {}: a {route:?} write would overtake its deferred publication",
+            self.holds.slot
+        );
+        self.assert_ordered(route);
         self.write_gated(frame)
+    }
+
+    /// No direct write may overtake a frame the publication thread has not
+    /// delivered: every seam drains first (`Serving::settle_owed_publication`).
+    fn assert_ordered(&self, route: LaneReplyRoute) {
+        debug_assert!(
+            self.staging || !self.in_flight,
+            "lane {}: a {route:?} write would overtake a batched frame",
+            self.holds.slot
+        );
     }
 
     /// An empty frame buffer for this lane's next publication. A committed
@@ -394,12 +535,15 @@ impl LaneSink {
         route: LaneReplyRoute,
         frame: Vec<u8>,
     ) -> std::io::Result<()> {
-        let _ = route;
+        self.assert_ordered(route);
         if self.is_held() {
             if let Some(out) = self.out.as_mut() {
                 out.recycle_frame(frame);
             }
             return Ok(());
+        }
+        if self.staging {
+            return self.stage_frame(frame);
         }
         match self.out.as_mut() {
             Some(out) => out.send_frame(frame),
@@ -414,6 +558,9 @@ impl LaneSink {
     fn write_gated(&mut self, frame: &[u8]) -> std::io::Result<()> {
         if self.is_held() {
             return Ok(());
+        }
+        if self.staging {
+            return self.stage_frame(frame.to_vec());
         }
         let started = super::host_trace::armed().then(std::time::Instant::now);
         let written = match self.out.as_mut() {
@@ -431,6 +578,11 @@ impl LaneSink {
 
     /// Write one complete buffered response through the gate.
     pub(crate) fn reply(&mut self, route: LaneReplyRoute, status: &str, body: &str) {
+        debug_assert!(
+            !self.owed,
+            "lane {}: a final reply would overtake its deferred publication",
+            self.holds.slot
+        );
         if self.is_held() {
             return;
         }
@@ -478,6 +630,11 @@ impl LaneSink {
         context_dead: &mut bool,
         metrics: &mut Metrics,
     ) -> bool {
+        debug_assert!(
+            !self.owed,
+            "lane {}: a terminal would overtake its deferred publication",
+            self.holds.slot
+        );
         if self.is_held() {
             return false;
         }
@@ -535,6 +692,7 @@ impl LaneSink {
 mod tests {
     use super::super::NetConn;
     use super::{LaneFact, LaneReplyRoute, LaneSink};
+    use crate::serve::tests::{assert_no_bytes, read_reply};
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
@@ -545,30 +703,9 @@ mod tests {
         let client = TcpStream::connect(addr).expect("connect");
         let (server, _) = listener.accept().expect("accept");
         client
-            .set_read_timeout(Some(Duration::from_millis(50)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("read timeout");
         (NetConn::new(server), client)
-    }
-
-    fn read_or_empty(client: &mut TcpStream) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match client.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    break;
-                }
-                Err(error) => panic!("read: {error}"),
-            }
-        }
-        bytes
     }
 
     /// Every registered route is a gated seam: a released lane sends it, a
@@ -577,13 +714,14 @@ mod tests {
     #[test]
     fn every_registered_route_is_gated_by_the_choke_point() {
         for route in LaneReplyRoute::ALL {
-            let (conn, mut client) = pair();
+            let (conn, client) = pair();
             let mut sink = LaneSink::new(conn);
             sink.send(route, b"published")
                 .expect("released lane writes");
+            drop(sink);
             assert_eq!(
-                read_or_empty(&mut client),
-                b"published",
+                read_reply(client),
+                "published",
                 "{}: a released lane publishes",
                 route.as_str()
             );
@@ -593,22 +731,54 @@ mod tests {
             assert!(sink.hold(LaneFact::RestoreRefused), "first hold counts");
             sink.send(route, b"refused")
                 .expect("a held lane is not an error");
-            assert_eq!(
-                read_or_empty(&mut client),
-                b"",
-                "{}: a held lane publishes nothing",
-                route.as_str()
-            );
+            assert_no_bytes(&mut client);
             sink.release(LaneFact::RestoreRefused);
             sink.send(route, b"after-plan")
                 .expect("the plan released it");
+            drop(sink);
             assert_eq!(
-                read_or_empty(&mut client),
-                b"after-plan",
+                read_reply(client),
+                "after-plan",
                 "{}: the plan releases the lane",
                 route.as_str()
             );
         }
+    }
+
+    /// `end_response` delivers every queued frame and then the end of a
+    /// close-delimited response while the lane still owns its socket (the
+    /// reply snapshot runs after it); a kept-alive connection stays open.
+    #[test]
+    fn end_response_ends_a_close_delimited_stream_before_the_lane_drops() {
+        let (conn, mut client) = pair();
+        let mut sink = LaneSink::new(conn);
+        assert!(sink.start_writer(Duration::from_secs(60)));
+        sink.send(LaneReplyRoute::ALL[0], b"data: [DONE]\n\n")
+            .expect("queued");
+        sink.end_response();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut bytes = Vec::new();
+        client.read_to_end(&mut bytes).expect("EOF, not a timeout");
+        assert_eq!(bytes, b"data: [DONE]\n\n");
+        drop(sink);
+
+        let (mut conn, mut client) = pair();
+        conn.keep_alive = true;
+        let mut sink = LaneSink::new(conn);
+        sink.send(LaneReplyRoute::ALL[0], b"{}").expect("written");
+        sink.end_response();
+        let mut body = [0u8; 2];
+        client.read_exact(&mut body).expect("the reply");
+        assert_eq!(&body, b"{}");
+        sink.send(LaneReplyRoute::ALL[0], b"next")
+            .expect("write after end_response");
+        let mut next = [0u8; 4];
+        client
+            .read_exact(&mut next)
+            .expect("the connection is still open");
+        assert_eq!(&next, b"next");
     }
 
     /// The registry has one entry per route: a variant cannot be forgotten
@@ -642,11 +812,7 @@ mod tests {
         sink.hold(LaneFact::RestoreRefused);
         sink.begin_sse().expect("a held header is not an error");
         assert!(!sink.started(), "the 200 was not committed");
-        let mut early = [0u8; 64];
-        assert!(
-            client.read(&mut early).is_err(),
-            "a held lane put its header on the wire"
-        );
+        assert_no_bytes(&mut client);
         sink.release(LaneFact::RestoreRefused);
         sink.begin_sse().expect("the release commits the header");
         assert!(sink.started());
@@ -678,14 +844,15 @@ mod tests {
             &mut dead,
             &mut metrics,
         ));
-        assert_eq!(read_or_empty(&mut client), b"");
+        assert_no_bytes(&mut client);
         assert_eq!(metrics.errors, 0, "a held lane is not counted as failed");
 
         sink.release(LaneFact::CheckpointRefused);
         sink.reply(LaneReplyRoute::ChatFinal, "200 OK", "{\"ok\":true}");
-        let bytes = read_or_empty(&mut client);
-        assert!(String::from_utf8_lossy(&bytes).contains("{\"ok\":true}"));
-        assert!(String::from_utf8_lossy(&bytes).starts_with("HTTP/1.1 200 OK"));
+        drop(sink);
+        let reply = read_reply(client);
+        assert!(reply.contains("{\"ok\":true}"));
+        assert!(reply.starts_with("HTTP/1.1 200 OK"));
     }
 
     /// The fact-holding state is a tripwire: a lane that still holds a fact

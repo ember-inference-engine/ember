@@ -12,8 +12,8 @@
 //!
 //! - `rejected` is the sum of each round's `drafted - accepted`;
 //! - *histogram*: bucket `i` counts rounds with exactly `i` accepted drafts.
-//!   ABI-4 caps `W` at 8 and offered drafts at `W - 1`, so accepted drafts are
-//!   `0..=7` and the eight buckets are exhaustive;
+//!   ABI-6 caps `W` at `MAX_RECORD_TOKENS` (128) and offered drafts at `W - 1`,
+//!   so accepted drafts are `0..=127` and the 128 buckets are exhaustive;
 //! - *mean accept width* = `accepted / rounds`;
 //! - *acceptance rate* = `accepted / drafted`.
 //!
@@ -28,7 +28,7 @@
 //!
 //! ```text
 //! {"rounds":N,"drafted":N,"accepted":N,"rejected":N,"acceptance_rate":R,
-//!  "mean_accept_width":M,"accepted_per_round":[N,N,N,N,N,N,N,N]}
+//!  "mean_accept_width":M,"accepted_per_round":[N,...]}
 //! ```
 //!
 //! (shown wrapped above for readability; the real output is one line). `R` and
@@ -46,22 +46,28 @@ use std::fmt::Write as _;
 
 /// Number of exact histogram buckets: one per accepted-draft count in
 /// `0..=MAX_ACCEPTED_DRAFTS`.
-pub const HISTOGRAM_BUCKETS: usize = 8;
+pub const HISTOGRAM_BUCKETS: usize = super::MAX_RECORD_TOKENS;
 
 /// Largest accepted-draft count a committed round can report.
 ///
-/// ABI-4 allows `W` in `1..=8` and offered drafts in `0..=W-1`, so accepted
-/// drafts never exceed 7.
-pub const MAX_ACCEPTED_DRAFTS: u64 = 7;
+/// ABI-6 allows `W` in `1..=128` and offered drafts in `0..=W-1`, so accepted
+/// drafts never exceed 127.
+pub const MAX_ACCEPTED_DRAFTS: u64 = (HISTOGRAM_BUCKETS - 1) as u64;
 
 /// Cumulative acceptance counters over committed speculative rounds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metrics {
     rounds: u64,
     drafted: u64,
     accepted: u64,
     rejected: u64,
     accepted_per_round: [u64; HISTOGRAM_BUCKETS],
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Metrics {
@@ -164,7 +170,7 @@ impl Metrics {
     /// equal counter state always produces identical bytes.
     #[must_use]
     pub fn snapshot(&self) -> String {
-        let mut out = String::with_capacity(192);
+        let mut out = String::with_capacity(512);
         let ok = "a String cannot fail to format";
         write!(
             out,
@@ -292,10 +298,16 @@ mod tests {
         for accepted in 0..=MAX_ACCEPTED_DRAFTS {
             metrics.record_round(MAX_ACCEPTED_DRAFTS, accepted);
         }
-        assert_eq!(metrics.rounds(), 8);
-        assert_eq!(metrics.drafted(), 56);
-        assert_eq!(metrics.accepted(), 28);
-        assert_eq!(metrics.histogram(), [1, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(metrics.rounds(), HISTOGRAM_BUCKETS as u64);
+        assert_eq!(
+            metrics.drafted(),
+            HISTOGRAM_BUCKETS as u64 * MAX_ACCEPTED_DRAFTS
+        );
+        assert_eq!(
+            metrics.accepted(),
+            MAX_ACCEPTED_DRAFTS * (MAX_ACCEPTED_DRAFTS + 1) / 2
+        );
+        assert_eq!(metrics.histogram(), [1; HISTOGRAM_BUCKETS]);
         assert_eq!(metrics.histogram().iter().sum::<u64>(), metrics.rounds());
     }
 
@@ -362,12 +374,13 @@ mod tests {
         metrics.record_round(1, 1);
 
         let snapshot = metrics.snapshot();
-        assert_eq!(
-            snapshot,
-            "{\"rounds\":2,\"drafted\":4,\"accepted\":3,\"rejected\":1,\
+        let tail = ",0".repeat(HISTOGRAM_BUCKETS - 3);
+        let expected_snapshot = format!(
+            "{{\"rounds\":2,\"drafted\":4,\"accepted\":3,\"rejected\":1,\
              \"acceptance_rate\":0.750000,\"mean_accept_width\":1.500000,\
-             \"accepted_per_round\":[0,1,1,0,0,0,0,0]}"
+             \"accepted_per_round\":[0,1,1{tail}]}}"
         );
+        assert_eq!(snapshot, expected_snapshot);
 
         let json = parse(&metrics);
         assert_eq!(json["rounds"].as_u64(), Some(metrics.rounds()));
@@ -376,6 +389,9 @@ mod tests {
         assert_eq!(json["rejected"].as_u64(), Some(metrics.rejected()));
         assert!((json["acceptance_rate"].as_f64().unwrap() - 0.75).abs() < 1e-9);
         assert!((json["mean_accept_width"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        let mut expected_buckets = vec![Some(0); HISTOGRAM_BUCKETS];
+        expected_buckets[1] = Some(1);
+        expected_buckets[2] = Some(1);
         assert_eq!(
             json["accepted_per_round"]
                 .as_array()
@@ -383,17 +399,26 @@ mod tests {
                 .iter()
                 .map(serde_json::Value::as_u64)
                 .collect::<Vec<_>>(),
-            vec![
-                Some(0),
-                Some(1),
-                Some(1),
-                Some(0),
-                Some(0),
-                Some(0),
-                Some(0),
-                Some(0)
-            ]
+            expected_buckets
         );
+    }
+
+    #[test]
+    fn wide_rounds_up_to_max_accepted_drafts_record_without_panicking() {
+        let mut metrics = Metrics::new();
+        metrics.record_round(31, 31);
+        metrics.record_round(63, 40);
+        metrics.record_round(MAX_ACCEPTED_DRAFTS, MAX_ACCEPTED_DRAFTS);
+
+        assert_eq!(metrics.rounds(), 3);
+        assert_eq!(metrics.drafted(), 31 + 63 + MAX_ACCEPTED_DRAFTS);
+        assert_eq!(metrics.accepted(), 31 + 40 + MAX_ACCEPTED_DRAFTS);
+        assert_eq!(metrics.rejected(), 63 - 40);
+        let h = metrics.histogram();
+        assert_eq!(h[31], 1);
+        assert_eq!(h[40], 1);
+        assert_eq!(h[MAX_ACCEPTED_DRAFTS as usize], 1);
+        assert_eq!(h.iter().sum::<u64>(), 3);
     }
 
     #[test]

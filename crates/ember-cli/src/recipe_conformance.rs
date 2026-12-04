@@ -574,3 +574,17 @@ fn streaming_events_match_the_recipe_fixture() {
     );
     assert!(checked >= 4 * 18, "only {checked} stream checks");
 }
+
+#[test]
+fn indented_text_tokenizes_as_the_publisher_does() {
+    let ids = tokenizer()
+        .encode("def f():\n    return  x\n  log  -d   publisher\n\t\tend  12 中文abc")
+        .unwrap();
+    assert_eq!(
+        ids,
+        [
+            3465, 285, 15536, 361, 1354, 223, 1527, 201, 223, 2912, 223, 565, 70, 262, 30799, 201,
+            200, 55655, 262, 736, 223, 21134, 32372
+        ]
+    );
+}

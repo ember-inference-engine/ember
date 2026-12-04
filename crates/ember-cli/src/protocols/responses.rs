@@ -37,6 +37,10 @@ pub enum ResponsesInputItem {
         call_id: String,
         output: Vec<ResponsesContent>,
     },
+    CustomToolOutput {
+        call_id: String,
+        output: Vec<ResponsesContent>,
+    },
     Reasoning {
         text: Vec<String>,
     },
@@ -54,8 +58,8 @@ pub enum ResponsesToolChoice {
 
 /// Parsed/validated state of one stateless Responses request.
 ///
-/// `tools` and `text_format` are retained verbatim: tool execution and
-/// structured-output masks are another lane. Everything else is validated.
+/// `tools` retains the flat wire declarations for response echoing. Admission
+/// translates supported functions to chat and checks the package capabilities.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResponsesRequest {
     pub instructions: Option<String>,
@@ -270,12 +274,29 @@ fn parse_responses_input(value: Option<&Value>) -> Result<Vec<ResponsesInputItem
 }
 
 fn parse_responses_item(item: &Value) -> Result<ResponsesInputItem, ProtocolError> {
-    let kind = item
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("message");
+    let kind = match item.get("type") {
+        None => "message",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| ProtocolError::bad_request("input item type must be a string"))?,
+    };
+    if !matches!(kind, "function_call" | "custom_tool_call")
+        && item.get("namespace").is_some_and(|v| !v.is_null())
+    {
+        return Err(ProtocolError::bad_request(
+            "tool namespaces are not supported",
+        ));
+    }
     match kind {
         "message" => {
+            if ["tool_calls", "function_call", "tool_call_id"]
+                .iter()
+                .any(|key| item.get(*key).is_some_and(|v| !v.is_null()))
+            {
+                return Err(ProtocolError::bad_request(
+                    "use function_call and function_call_output items for Responses tool history",
+                ));
+            }
             let role = item
                 .get("role")
                 .and_then(Value::as_str)
@@ -287,8 +308,8 @@ fn parse_responses_item(item: &Value) -> Result<ResponsesInputItem, ProtocolErro
             })
         }
         "function_call" => {
-            let call_id = required_string(item, "call_id")?;
-            let name = required_string(item, "name")?;
+            let call_id = nonempty_item_string(item, "call_id")?;
+            let name = nonempty_item_string(item, "name")?;
             let arguments = parse_tool_arguments(item.get("arguments").unwrap_or(&Value::Null))?;
             Ok(ResponsesInputItem::FunctionCall {
                 call_id,
@@ -303,10 +324,19 @@ fn parse_responses_item(item: &Value) -> Result<ResponsesInputItem, ProtocolErro
             namespace: optional_string(item, "namespace")?,
             input: required_string(item, "input")?,
         }),
-        "function_call_output" | "custom_tool_call_output" => Ok(ResponsesInputItem::ToolOutput {
+        "custom_tool_call_output" => Ok(ResponsesInputItem::CustomToolOutput {
             call_id: required_string(item, "call_id")?,
             output: parse_responses_parts(item.get("output").unwrap_or(&Value::Null))?,
         }),
+        "function_call_output" => {
+            let output = item.get("output").filter(|v| !v.is_null()).ok_or_else(|| {
+                ProtocolError::bad_request("function_call_output requires output")
+            })?;
+            Ok(ResponsesInputItem::ToolOutput {
+                call_id: nonempty_item_string(item, "call_id")?,
+                output: parse_responses_parts(output)?,
+            })
+        }
         "reasoning" => {
             let source = item
                 .get("content")
@@ -337,6 +367,16 @@ fn parse_responses_item(item: &Value) -> Result<ResponsesInputItem, ProtocolErro
             "unsupported Responses input item {other}"
         ))),
     }
+}
+
+fn nonempty_item_string(item: &Value, field: &str) -> Result<String, ProtocolError> {
+    let value = required_string(item, field)?;
+    if value.is_empty() {
+        return Err(ProtocolError::bad_request(format!(
+            "{field} must be nonempty"
+        )));
+    }
+    Ok(value)
 }
 
 fn parse_responses_parts(value: &Value) -> Result<Vec<ResponsesContent>, ProtocolError> {
@@ -398,22 +438,40 @@ fn parse_responses_tool_choice(
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(ResponsesToolChoice::Auto);
     };
-    if value == "auto" || value.get("type").and_then(Value::as_str) == Some("auto") {
-        Ok(ResponsesToolChoice::Auto)
-    } else if value == "none" || value.get("type").and_then(Value::as_str) == Some("none") {
-        Ok(ResponsesToolChoice::None)
-    } else if value == "required" {
-        Ok(ResponsesToolChoice::Required)
-    } else if value.get("type").and_then(Value::as_str) == Some("function") {
-        Ok(ResponsesToolChoice::Function(required_string(
-            value, "name",
-        )?))
-    } else if value.get("type").and_then(Value::as_str) == Some("custom") {
-        Ok(ResponsesToolChoice::Custom(required_string(value, "name")?))
-    } else {
-        Err(ProtocolError::bad_request(
-            "tool_choice supports auto, none, required (Anthropic any), or a named tool",
-        ))
+    let kind = value.as_str().or_else(|| value.get("type")?.as_str());
+    // Refuse unsupported kinds by name, not by an incidental member (e.g.
+    // `name` on a custom tool, or `tools` on an allowed-tools filter).
+    if let Some(kind) = kind {
+        if !matches!(kind, "auto" | "none" | "required" | "function" | "custom") {
+            return Err(ProtocolError::bad_request(format!(
+                "unsupported tool_choice type {kind:?}; only function tools are served"
+            )));
+        }
+    }
+    if let Some(object) = value.as_object() {
+        if let Some(key) = object.keys().find(|key| {
+            key.as_str() != "type"
+                && key.as_str() != "disable_parallel_tool_use"
+                && !(matches!(kind, Some("function" | "custom")) && key.as_str() == "name")
+        }) {
+            return Err(ProtocolError::bad_request(format!(
+                "unsupported tool_choice field {key:?}"
+            )));
+        }
+    }
+    match kind {
+        Some("auto") => Ok(ResponsesToolChoice::Auto),
+        Some("none") => Ok(ResponsesToolChoice::None),
+        Some("required") if value.is_string() => Ok(ResponsesToolChoice::Required),
+        Some("function") if value.is_object() => Ok(ResponsesToolChoice::Function(
+            nonempty_item_string(value, "name")?,
+        )),
+        Some("custom") if value.is_object() => Ok(ResponsesToolChoice::Custom(
+            nonempty_item_string(value, "name")?,
+        )),
+        _ => Err(ProtocolError::bad_request(
+            "tool_choice supports auto, none, required, or a named function",
+        )),
     }
 }
 
@@ -430,14 +488,14 @@ fn disable_parallel_tool_use(value: Option<&Value>) -> Result<bool, ProtocolErro
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct DeclaredTool {
+struct DeclaredTool<'a> {
     /// Namespace-qualified name: `namespace__name`, matching `Tool::native_name`.
-    name: String,
+    name: std::borrow::Cow<'a, str>,
     custom: bool,
 }
 
-fn declared_tools(tools: &[Value]) -> Vec<DeclaredTool> {
-    fn collect(tools: &[Value], namespace: Option<&str>, out: &mut Vec<DeclaredTool>) {
+fn declared_tools(tools: &[Value]) -> Vec<DeclaredTool<'_>> {
+    fn collect<'a>(tools: &'a [Value], namespace: Option<&str>, out: &mut Vec<DeclaredTool<'a>>) {
         for tool in tools {
             if tool.get("type").and_then(Value::as_str) == Some("namespace") {
                 let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
@@ -448,8 +506,8 @@ fn declared_tools(tools: &[Value]) -> Vec<DeclaredTool> {
                 let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
                 out.push(DeclaredTool {
                     name: match namespace {
-                        Some(namespace) => format!("{namespace}__{name}"),
-                        None => name.to_string(),
+                        Some(namespace) => format!("{namespace}__{name}").into(),
+                        None => name.into(),
                     },
                     custom: tool.get("type").and_then(Value::as_str) == Some("custom"),
                 });
@@ -471,16 +529,15 @@ fn validate_responses_tools(value: Option<&Value>) -> Result<Vec<Value>, Protoco
     let tools = value
         .as_array()
         .ok_or_else(|| ProtocolError::bad_request("tools must be an array"))?;
+    if tools.len() > crate::grammar_serve::MAX_TOOLS {
+        return Err(ProtocolError::bad_request(format!(
+            "tools declares {} entries; at most {} are accepted",
+            tools.len(),
+            crate::grammar_serve::MAX_TOOLS
+        )));
+    }
     for tool in tools {
         validate_responses_tool(tool, true)?;
-    }
-    let mut names = HashSet::new();
-    for tool in declared_tools(tools) {
-        if tool.name.is_empty() || !names.insert(tool.name) {
-            return Err(ProtocolError::bad_request(
-                "tool names must be nonempty and unambiguous, with object schemas",
-            ));
-        }
     }
     Ok(tools.clone())
 }
@@ -489,7 +546,8 @@ fn validate_responses_tool(tool: &Value, allow_namespace: bool) -> Result<(), Pr
     let kind = tool.get("type").and_then(Value::as_str);
     // The reference never checks `strict` on a namespace wrapper, only on the
     // function/custom definitions it contains.
-    if kind != Some("namespace") && flag(tool.get("strict"), "strict")? {
+    if kind != Some("namespace") && flag(tool.get("strict"), "strict")? && kind != Some("function")
+    {
         return Err(ProtocolError::bad_request(
             "strict tool schemas require constrained tool generation",
         ));
@@ -564,6 +622,14 @@ fn validate_responses_tool_choice(
     tools: &[Value],
 ) -> Result<(), ProtocolError> {
     let declared = declared_tools(tools);
+    let mut names = HashSet::with_capacity(declared.len());
+    for tool in &declared {
+        if !names.insert(tool.name.as_ref()) {
+            return Err(ProtocolError::bad_request(
+                "tool names must be nonempty and unambiguous, with object schemas",
+            ));
+        }
+    }
     if choice == &ResponsesToolChoice::Required && declared.is_empty() {
         return Err(ProtocolError::bad_request(
             "required tool choice needs at least one tool",
@@ -644,7 +710,14 @@ pub fn responses_output_item(
     status: ResponsesItemStatus,
     kind: &ResponsesOutputKind,
 ) -> Value {
-    let item_id = format!("item_{response_id}_{index}");
+    output_item_with_id(&format!("item_{response_id}_{index}"), status, kind)
+}
+
+fn output_item_with_id(
+    item_id: &str,
+    status: ResponsesItemStatus,
+    kind: &ResponsesOutputKind,
+) -> Value {
     let complete = status != ResponsesItemStatus::InProgress;
     let status = status.as_str();
     match kind {
@@ -764,6 +837,7 @@ pub fn responses_response(
     metadata: &Value,
     parallel_tool_calls: bool,
     tool_choice: &ResponsesToolChoice,
+    tools: &[Value],
     error: Option<&Value>,
 ) -> Value {
     let incomplete = status == ResponsesStatus::Incomplete;
@@ -794,7 +868,7 @@ pub fn responses_response(
         "metadata": metadata,
         "parallel_tool_calls": parallel_tool_calls,
         "tool_choice": tool_choice,
-        "tools": [],
+        "tools": tools,
         "text": {"format": {"type": "text"}},
     })
 }
@@ -810,25 +884,63 @@ pub fn responses_terminal_event(sequence: u64, response: Value) -> SseFrame {
     responses_event(name, sequence, json!({"response": response}))
 }
 
-/// The buffered and streamed Responses lifecycle for one text output item.
-///
-/// This mirrors the reference encoder's `start`/`change`/`finish` path
-/// (`helios/src/server/protocol/encode.rs:201-208`, `:243-296`, `:330-430`,
-/// `:578-587`): two opening events, one message item, text deltas, the done
-/// events, then exactly one terminal event. It produces frames only; the
-/// serving layer owns the socket and the timestamps.
+/// Items are announced in first-publication order. A native call ordinal is
+/// not its output index: a message can precede or separate two calls.
 #[derive(Clone, Debug)]
 pub struct ResponsesStream {
     id: String,
+    items: Vec<StreamItem>,
+    text_index: Option<usize>,
     created_at: u64,
     model: String,
     metadata: Value,
     parallel_tool_calls: bool,
     tool_choice: ResponsesToolChoice,
+    tools: Option<std::sync::Arc<[Value]>>,
     sequence: u64,
     started: bool,
-    item_started: bool,
-    text: String,
+    finished: bool,
+    // The serving layer can set the buffered answer before announcing a message.
+    pending_text: String,
+}
+
+#[derive(Clone, Debug)]
+enum StreamItem {
+    Open {
+        id: String,
+        kind: ResponsesOutputKind,
+    },
+    // Keep exactly the item sent in output_item.done for the terminal response.
+    Done(Value),
+}
+
+/// Shared wire shape of an answer-text or function-arguments delta. In the
+/// latter case there is no content part (and thus no content_index).
+#[derive(serde::Serialize)]
+struct ItemDelta<'a> {
+    item_id: &'a str,
+    output_index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_index: Option<u8>,
+    delta: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sequence_number: u64,
+}
+
+impl ItemDelta<'_> {
+    fn frame(&self) -> SseFrame {
+        SseFrame::named(self.kind, json!(self))
+    }
+
+    fn write_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(self.kind.as_bytes());
+        out.extend_from_slice(b"\ndata: ");
+        serde_json::to_writer(&mut *out, self)
+            .expect("a Responses delta serialises into a byte buffer");
+        out.extend_from_slice(b"\n\n");
+    }
 }
 
 impl ResponsesStream {
@@ -840,18 +952,27 @@ impl ResponsesStream {
         parallel_tool_calls: bool,
         tool_choice: ResponsesToolChoice,
     ) -> Self {
+        let id = id.into();
         Self {
-            id: id.into(),
+            id,
+            items: Vec::new(),
+            text_index: None,
             created_at,
             model: model.into(),
             metadata,
             parallel_tool_calls,
             tool_choice,
+            tools: None,
             sequence: 0,
             started: false,
-            item_started: false,
-            text: String::new(),
+            finished: false,
+            pending_text: String::new(),
         }
+    }
+
+    pub fn with_tools(mut self, tools: std::sync::Arc<[Value]>) -> Self {
+        self.tools = Some(tools);
+        self
     }
 
     pub fn response(
@@ -870,6 +991,7 @@ impl ResponsesStream {
             &self.metadata,
             self.parallel_tool_calls,
             &self.tool_choice,
+            self.tools.as_deref().unwrap_or_default(),
             None,
         )
     }
@@ -881,7 +1003,17 @@ impl ResponsesStream {
     /// response all agree with the buffered text even when the deltas were
     /// trimmed or rewritten while streaming.
     pub fn set_text(&mut self, text: impl Into<String>) {
-        self.text = text.into();
+        if let Some(index) = self.text_index {
+            if let StreamItem::Open {
+                kind: ResponsesOutputKind::Text { text: current, .. },
+                ..
+            } = &mut self.items[index]
+            {
+                *current = text.into();
+            }
+        } else {
+            self.pending_text = text.into();
+        }
     }
 
     fn next(&mut self, name: &str, data: Value) -> SseFrame {
@@ -907,130 +1039,205 @@ impl ResponsesStream {
         ]
     }
 
-    /// One text delta. The first delta also announces the message item and its
-    /// output-text content part, so a stream that produces no text still has a
-    /// well-formed item before its terminal event.
-    pub fn delta(&mut self, delta: &str) -> Vec<SseFrame> {
-        let mut frames = self.start();
-        let item_id = format!("item_{}_0", self.id);
-        if !self.item_started {
-            self.item_started = true;
-            let item = responses_output_item(
-                &self.id,
-                0,
-                ResponsesItemStatus::InProgress,
-                &ResponsesOutputKind::Text {
-                    text: String::new(),
-                    logprobs: None,
-                },
-            );
-            frames.push(self.next(
-                "response.output_item.added",
-                json!({"output_index": 0, "item": item}),
-            ));
-            frames.push(self.next(
-                "response.content_part.added",
-                json!({
-                    "item_id": item_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "part": {"type": "output_text", "text": "", "annotations": []},
-                }),
-            ));
-        }
-        self.text.push_str(delta);
+    fn open_item(&mut self, kind: ResponsesOutputKind, frames: &mut Vec<SseFrame>) -> usize {
+        let index = self.items.len();
+        let id = format!("item_{}_{index}", self.id);
+        let item = output_item_with_id(&id, ResponsesItemStatus::InProgress, &kind);
         frames.push(self.next(
-            "response.output_text.delta",
-            json!({
-                "item_id": item_id,
-                "output_index": 0,
-                "content_index": 0,
-                "delta": delta,
-            }),
+            "response.output_item.added",
+            json!({"output_index": index, "item": item}),
         ));
+        self.items.push(StreamItem::Open { id, kind });
+        index
+    }
+
+    fn open_text(&mut self) -> Vec<SseFrame> {
+        let mut frames = self.start();
+        if self.text_index.is_none() {
+            let kind = ResponsesOutputKind::Text {
+                text: std::mem::take(&mut self.pending_text),
+                logprobs: None,
+            };
+            let index = self.open_item(kind, &mut frames);
+            self.text_index = Some(index);
+            let StreamItem::Open { id, .. } = &self.items[index] else {
+                unreachable!("a new message is open");
+            };
+            let data = json!({
+                "item_id": id,
+                "output_index": index,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": []},
+            });
+            frames.push(self.next("response.content_part.added", data));
+        }
         frames
     }
 
-    /// Finish the item, then the response. `status` must be `Completed`,
-    /// `Incomplete`, or `Failed`; `error` is carried only when failed.
+    fn item_delta<'a>(&'a mut self, index: usize, delta: &'a str) -> ItemDelta<'a> {
+        let StreamItem::Open { id, kind } = &mut self.items[index] else {
+            unreachable!("deltas precede the parser's end event");
+        };
+        let (buffer, content_index, kind) = match kind {
+            ResponsesOutputKind::Text { text, .. } => (text, Some(0), "response.output_text.delta"),
+            ResponsesOutputKind::FunctionCall { arguments, .. } => {
+                (arguments, None, "response.function_call_arguments.delta")
+            }
+            _ => unreachable!("only text and function items accept deltas"),
+        };
+        buffer.push_str(delta);
+        let sequence_number = self.sequence;
+        self.sequence += 1;
+        ItemDelta {
+            item_id: id,
+            output_index: index,
+            content_index,
+            delta,
+            kind,
+            sequence_number,
+        }
+    }
+
+    pub fn delta(&mut self, delta: &str) -> Vec<SseFrame> {
+        let mut frames = self.open_text();
+        let index = self.text_index.expect("message opened");
+        frames.push(self.item_delta(index, delta).frame());
+        frames
+    }
+
+    /// Steady-state deltas serialize directly into the caller's byte buffer.
+    pub fn write_delta_into(&mut self, delta: &str, out: &mut Vec<u8>) {
+        if self.text_index.is_none() {
+            for frame in self.open_text() {
+                frame.render_into(out);
+            }
+        }
+        let index = self.text_index.expect("message opened");
+        self.item_delta(index, delta).write_into(out);
+    }
+
+    pub fn begin_function(&mut self, call_id: &str, name: &str) -> Vec<SseFrame> {
+        let mut frames = self.start();
+        self.open_item(
+            ResponsesOutputKind::FunctionCall {
+                call_id: call_id.to_owned(),
+                name: name.to_owned(),
+                namespace: None,
+                arguments: String::new(),
+            },
+            &mut frames,
+        );
+        frames
+    }
+
+    fn function_index(&self, call_index: usize) -> usize {
+        call_index + usize::from(self.text_index.is_some_and(|text| text <= call_index))
+    }
+
+    pub fn function_delta(&mut self, call_index: usize, delta: &str) -> Vec<SseFrame> {
+        let index = self.function_index(call_index);
+        vec![self.item_delta(index, delta).frame()]
+    }
+
+    pub fn write_function_delta_into(&mut self, call_index: usize, delta: &str, out: &mut Vec<u8>) {
+        let index = self.function_index(call_index);
+        self.item_delta(index, delta).write_into(out);
+    }
+
+    /// Close a complete call as soon as the parser recognizes its boundary.
+    pub fn end_function(&mut self, call_index: usize) -> Vec<SseFrame> {
+        let mut frames = Vec::with_capacity(2);
+        self.close_item(
+            self.function_index(call_index),
+            ResponsesItemStatus::Completed,
+            &mut frames,
+        );
+        frames
+    }
+
+    fn close_item(
+        &mut self,
+        index: usize,
+        status: ResponsesItemStatus,
+        frames: &mut Vec<SseFrame>,
+    ) {
+        let StreamItem::Open { id, kind } = &self.items[index] else {
+            return;
+        };
+        let item = output_item_with_id(id, status, kind);
+        let (event, data) = match kind {
+            ResponsesOutputKind::Text { text, .. } => (
+                "response.output_text.done",
+                json!({"item_id": id, "output_index": index, "content_index": 0, "text": text}),
+            ),
+            ResponsesOutputKind::FunctionCall {
+                name, arguments, ..
+            } => (
+                "response.function_call_arguments.done",
+                json!({"item_id": id, "output_index": index, "name": name, "arguments": arguments}),
+            ),
+            _ => unreachable!("only text and function items are opened"),
+        };
+        frames.push(self.next(event, data));
+        if self.text_index == Some(index) {
+            frames.push(self.next(
+                "response.content_part.done",
+                json!({
+                    "item_id": item["id"],
+                    "output_index": index,
+                    "content_index": 0,
+                    "part": item["content"][0],
+                }),
+            ));
+        }
+        frames.push(self.next(
+            "response.output_item.done",
+            json!({"output_index": index, "item": item}),
+        ));
+        self.items[index] = StreamItem::Done(item);
+    }
+
+    /// A capped or failed turn does not turn an open function into an
+    /// executable call. Already completed items retain their status.
     pub fn finish(
         &mut self,
         status: ResponsesStatus,
         usage: Option<&Value>,
         error: Option<Value>,
     ) -> Vec<SseFrame> {
-        let mut frames = self.start();
-        let item_id = format!("item_{}_0", self.id);
-        if !self.item_started {
-            self.item_started = true;
-            frames.extend(self.empty_item());
+        if self.finished {
+            return Vec::new();
         }
-        let item_status = match status {
-            ResponsesStatus::Incomplete => ResponsesItemStatus::Incomplete,
-            _ => ResponsesItemStatus::Completed,
-        };
-        let item_kind = ResponsesOutputKind::Text {
-            text: self.text.clone(),
-            logprobs: None,
-        };
-        let item = responses_output_item(&self.id, 0, item_status, &item_kind);
-        frames.push(self.next(
-            "response.output_text.done",
-            json!({
-                "item_id": item_id,
-                "output_index": 0,
-                "content_index": 0,
-                "text": self.text,
-            }),
-        ));
-        frames.push(self.next(
-            "response.content_part.done",
-            json!({
-                "item_id": item_id,
-                "output_index": 0,
-                "content_index": 0,
-                "part": item["content"][0],
-            }),
-        ));
-        frames.push(self.next(
-            "response.output_item.done",
-            json!({"output_index": 0, "item": item}),
-        ));
-        let output = [item];
-        let mut response = self.response(status, &output, usage);
+        let mut frames = self.start();
+        if self.items.is_empty() || !self.pending_text.is_empty() {
+            frames.extend(self.open_text());
+        }
+        for index in 0..self.items.len() {
+            let item_status = match status {
+                ResponsesStatus::Incomplete => ResponsesItemStatus::Incomplete,
+                ResponsesStatus::Failed if self.text_index != Some(index) => {
+                    ResponsesItemStatus::Incomplete
+                }
+                _ => ResponsesItemStatus::Completed,
+            };
+            self.close_item(index, item_status, &mut frames);
+        }
+        let output = self
+            .items
+            .drain(..)
+            .map(|item| match item {
+                StreamItem::Done(value) => value,
+                StreamItem::Open { .. } => unreachable!("all items have finished"),
+            })
+            .collect();
+        let mut response = self.response(status, &[], usage);
+        response["output"] = Value::Array(output);
         if let Some(error) = error {
             response["error"] = error;
         }
         frames.push(responses_terminal_event(self.sequence, response));
         self.sequence += 1;
+        self.finished = true;
         frames
-    }
-
-    fn empty_item(&mut self) -> Vec<SseFrame> {
-        let item_id = format!("item_{}_0", self.id);
-        let item = responses_output_item(
-            &self.id,
-            0,
-            ResponsesItemStatus::InProgress,
-            &ResponsesOutputKind::Text {
-                text: String::new(),
-                logprobs: None,
-            },
-        );
-        vec![
-            self.next(
-                "response.output_item.added",
-                json!({"output_index": 0, "item": item}),
-            ),
-            self.next(
-                "response.content_part.added",
-                json!({
-                    "item_id": item_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "part": {"type": "output_text", "text": "", "annotations": []},
-                }),
-            ),
-        ]
     }
 }

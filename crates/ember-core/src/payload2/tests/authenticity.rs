@@ -1003,3 +1003,275 @@ fn a_truncated_executable_resource_is_refused_by_name() {
     );
     assert!(!p2.synthetic_path().with_extension("partial").exists());
 }
+
+#[test]
+fn witness_ring_matches_direct_windows_across_sizes_and_splits() {
+    let w = crate::content::WITNESS_BYTES as usize;
+    let sizes = [0usize, 1, 7, w - 1, w, w + 1, 2 * w - 1, 2 * w, 2 * w + 1, 65_536 + 17];
+    let splits = [1usize, 13, 512, w - 1, w, w + 1, 16_384];
+    for size in sizes {
+        let data: Vec<u8> = (0..size)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 3) ^ 0x5a) & 0xff) as u8)
+            .collect();
+        let digest = sha256(&data);
+        let win = size.min(w);
+        let expected_prefix = sha256(&data[..win]);
+        let expected_suffix = sha256(&data[size - win..]);
+        for split in splits {
+            let mut ring = WitnessRing::new();
+            for chunk in data.chunks(split) {
+                ring.update(chunk);
+            }
+            let (prefix, suffix) = ring.finish_with_digest(digest);
+            assert_eq!(
+                prefix, expected_prefix,
+                "prefix mismatch for size={size} split={split}"
+            );
+            assert_eq!(
+                suffix, expected_suffix,
+                "suffix mismatch for size={size} split={split}"
+            );
+        }
+    }
+}
+
+#[test]
+fn v21_parallel_storage_slices_match_sequential_and_preserve_error_precedence() {
+    // 24 independent 2 KiB slices (>= 16 triggers parallel witness workers and
+    // exercises the <= WITNESS_BYTES single-read deduplication).
+    let built = fixture(&Opts {
+        weight_payloads: 24,
+        weights_bytes: 2048,
+        ..Opts::good()
+    });
+    let bytes = declare_v21(&built.bytes);
+    let (dir, path) = write(&bytes);
+    let key = builder_publisher_key();
+
+    // Exact parity between 1 worker and 4 workers in both full (table=None)
+    // and table+witness (table=Some) modes.
+    let pkg_seq = crate::Package::open(&path).unwrap();
+    let p2_seq = pkg_seq.payload2_shared().unwrap();
+    let decl = p2_seq.content_identity().unwrap();
+    p2_seq.set_payload_hash_workers(1);
+    let mut s_seq = p2_seq.new_sources().unwrap();
+    let (full_seq, mut recs_seq) = p2_seq.content_id_v21_over_sources(&mut s_seq, None).unwrap();
+    let (tbl_seq, mut tbl_recs_seq) = p2_seq
+        .content_id_v21_over_sources(&mut s_seq, Some(&decl.items))
+        .unwrap();
+
+    let pkg_par = crate::Package::open(&path).unwrap();
+    let p2_par = pkg_par.payload2_shared().unwrap();
+    p2_par.set_payload_hash_workers(4);
+    let mut s_par = p2_par.new_sources().unwrap();
+    let (full_par, mut recs_par) = p2_par.content_id_v21_over_sources(&mut s_par, None).unwrap();
+    let (tbl_par, mut tbl_recs_par) = p2_par
+        .content_id_v21_over_sources(&mut s_par, Some(&decl.items))
+        .unwrap();
+
+    crate::content::sort_identity_items(&mut recs_seq);
+    crate::content::sort_identity_items(&mut recs_par);
+    crate::content::sort_identity_items(&mut tbl_recs_seq);
+    crate::content::sort_identity_items(&mut tbl_recs_par);
+    assert_eq!(full_seq, full_par);
+    assert_eq!(recs_seq, recs_par);
+    assert_eq!(tbl_seq, tbl_par);
+    assert_eq!(tbl_recs_seq, tbl_recs_par);
+    assert_eq!(full_par, decl.digest);
+    assert_eq!(tbl_par, decl.digest);
+
+    // Small <= 4 KiB slices are read once (not twice) during readonly admission.
+    let pkg_admit = crate::Package::open(&path).unwrap();
+    pkg_admit.payload2_shared().unwrap().set_payload_hash_workers(4);
+    let report = pkg_admit
+        .admit_payload2(&key, AdmissionOptions::readonly(None))
+        .unwrap();
+    assert!(report.bytes_hashed > 0);
+    assert!(
+        report.bytes_hashed < 24 * 2048 + 4096,
+        "24 x 2 KiB slices must not be read twice: read {} B",
+        report.bytes_hashed
+    );
+
+    // Full authenticate caches witnesses in PayloadDigests so step 6 does not
+    // re-read any whole-payload witness from disk.
+    let pkg_auth = crate::Package::open(&path).unwrap();
+    let p2_auth = pkg_auth.payload2_shared().unwrap();
+    p2_auth.set_payload_hash_workers(4);
+    pkg_auth.authenticate_payload2(&key).unwrap();
+    let s_auth = p2_auth.new_sources().unwrap();
+    let rank0_descs = &p2_auth.rank_views()[0].descriptors;
+    let whole_slices: Vec<&PayloadSlice> = p2_auth
+        .rank_views()[0]
+        .steps
+        .iter()
+        .filter_map(|step| match &step.op {
+            MaterializeOp::Slice(src)
+                if src.slice.offset == 0
+                    && rank0_descs.get(&src.slice.payload_id) == Some(&src.slice.nbytes) =>
+            {
+                Some(&src.slice)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        whole_slices.len() >= 24,
+        "expected >= 24 whole-payload slices, got {}",
+        whole_slices.len()
+    );
+    assert_eq!(
+        s_auth.uncached_v21_slice_count(whole_slices, rank0_descs),
+        0,
+        "authenticate must populate cached witnesses for every whole-payload slice"
+    );
+
+    // Lowest-index error precedence when two distinct storage slices fail in
+    // parallel: choose two slices with distinct error tags and backing tensors.
+    let rank0 = &p2_seq.rank_views()[0];
+    let storage_steps: Vec<(&str, &PayloadSlice)> = rank0
+        .steps
+        .iter()
+        .filter_map(|step| match &step.op {
+            MaterializeOp::Slice(src) => Some((step.file.as_str(), &src.slice)),
+            _ => None,
+        })
+        .collect();
+    let tag_of = |name: &str, slice: &PayloadSlice| {
+        format!(
+            "storage/{name} ({}..{})",
+            slice.offset,
+            slice.offset + slice.nbytes
+        )
+    };
+    let (high_name, high_slice) = *storage_steps.last().unwrap();
+    let high_tag = tag_of(high_name, high_slice);
+    let (low_name, low_slice) = storage_steps
+        .iter()
+        .copied()
+        .find(|&(name, slice)| {
+            slice.payload_id != high_slice.payload_id && tag_of(name, slice) != high_tag
+        })
+        .expect("fixture has two distinguishable storage slices");
+    let low_tag = tag_of(low_name, low_slice);
+    let low_tensor = p2_seq
+        .locations
+        .iter()
+        .find(|l| l.id == low_slice.payload_id)
+        .unwrap()
+        .tensor
+        .clone();
+    let high_tensor = p2_seq
+        .locations
+        .iter()
+        .find(|l| l.id == high_slice.payload_id)
+        .unwrap()
+        .tensor
+        .clone();
+    let low_off = usize::try_from(low_slice.offset).unwrap();
+    let high_off = usize::try_from(high_slice.offset).unwrap();
+    let mutant = mutate_tensor(
+        tensors(&mutate_tensor(tensors(&bytes), &low_tensor, |d| {
+            d[low_off] ^= 1;
+        })),
+        &high_tensor,
+        |d| d[high_off] ^= 1,
+    );
+    let (mdir, mpath) = write(&mutant);
+    let mpkg_seq = crate::Package::open(&mpath).unwrap();
+    mpkg_seq.payload2_shared().unwrap().set_payload_hash_workers(1);
+    let err_seq = mpkg_seq
+        .admit_payload2(&key, AdmissionOptions::readonly(None))
+        .unwrap_err()
+        .to_string();
+    let mpkg_par = crate::Package::open(&mpath).unwrap();
+    mpkg_par.payload2_shared().unwrap().set_payload_hash_workers(4);
+    let err_par = mpkg_par
+        .admit_payload2(&key, AdmissionOptions::readonly(None))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err_par, err_seq, "parallel error must match sequential");
+    assert!(
+        err_par.contains(&low_tag) && !err_par.contains(&high_tag),
+        "parallel v2.1 witness must report lowest failing slice {low_tag}, not {high_tag}: {err_par}"
+    );
+    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(mdir).ok();
+}
+
+#[test]
+fn v21_large_resources_above_4mib_match_sequential_and_preserve_error_precedence() {
+    // 3 x 5 MiB decoded modules exceed the old 4 MiB parallel cliff and exercise
+    // the 16 MiB / 64 MiB pipelined parallel resource window.
+    let built = fixture(&Opts {
+        shared_module_spans: 3,
+        module_bytes: 5 * 1024 * 1024,
+        ..Opts::good()
+    });
+    let bytes = declare_v21(&built.bytes);
+    let (dir, path) = write(&bytes);
+
+    let pkg_seq = crate::Package::open(&path).unwrap();
+    let p2_seq = pkg_seq.payload2_shared().unwrap();
+    let decl = p2_seq.content_identity().unwrap();
+    p2_seq.set_payload_hash_workers(1);
+    let mut s_seq = p2_seq.new_sources().unwrap();
+    let (d_seq, _) = p2_seq
+        .content_id_v21_over_sources(&mut s_seq, Some(&decl.items))
+        .unwrap();
+
+    let pkg_par = crate::Package::open(&path).unwrap();
+    let p2_par = pkg_par.payload2_shared().unwrap();
+    p2_par.set_payload_hash_workers(3);
+    let mut s_par = p2_par.new_sources().unwrap();
+    let (d_par, _) = p2_par
+        .content_id_v21_over_sources(&mut s_par, Some(&decl.items))
+        .unwrap();
+    assert_eq!(d_seq, d_par);
+    assert_eq!(d_par, decl.digest);
+
+    // Corrupt two different compressed module spans in the shared kernel tensor
+    // and assert the pipelined parallel decoder reports the lower-index module.
+    let rank0 = &p2_seq.rank_views()[0];
+    let mut modules: Vec<(&str, &Resource)> = rank0
+        .body
+        .modules
+        .iter()
+        .map(|m| (m.name.as_str(), &rank0.body.resources[m.cubin as usize]))
+        .collect();
+    modules.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let low_res = modules[0].1;
+    let high_res = modules[2].1;
+    assert_eq!(low_res.stored.payload_id, high_res.stored.payload_id);
+    let tensor_name = p2_seq
+        .locations
+        .iter()
+        .find(|l| l.id == low_res.stored.payload_id)
+        .unwrap()
+        .tensor
+        .clone();
+    let low_off = usize::try_from(low_res.stored.offset).unwrap();
+    let high_off = usize::try_from(high_res.stored.offset).unwrap();
+    let low_id = low_res.resource_id;
+    let high_id = high_res.resource_id;
+    let mutant = mutate_tensor(tensors(&bytes), &tensor_name, |d| {
+        d[low_off] ^= 0xff;
+        d[high_off] ^= 0xff;
+    });
+    let (mdir, mpath) = write(&mutant);
+    let mpkg = crate::Package::open(&mpath).unwrap();
+    let mp2 = mpkg.payload2_shared().unwrap();
+    mp2.set_payload_hash_workers(3);
+    let mut ms = mp2.new_sources().unwrap();
+    let err = mp2
+        .content_id_v21_over_sources(&mut ms, Some(&decl.items))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!("executable resource {low_id}"))
+            && !err.contains(&format!("executable resource {high_id}")),
+        "pipelined window must report lower-index resource {low_id}, not {high_id}: {err}"
+    );
+    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(mdir).ok();
+}

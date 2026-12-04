@@ -1,7 +1,8 @@
 use super::{
     bulk_row_tokens, check_completion_table_capacity, feedback_frame_byte_offset,
-    pending_row_offset, record_header, record_header_bytes, record_tokens_from_words,
-    RecordLayout, RECORD_DUMP_ROWS,
+    feedback_uses_mapped_host, landed_or_unsampled, pending_row_offset, pending_slot_words,
+    record_header, record_header_bytes, record_tokens_from_words, FeedbackSource, RecordLayout,
+    StagingIndex, PENDING_UNLANDED,
 };
 
 /// pkg31's own declaration: `[2, 16, 24]` int64, 6,144 B. The three strides every
@@ -134,28 +135,6 @@ fn a_completion_table_shorter_than_its_declared_shape_is_refused() {
 
 /// A narrow row publishes no status or error word; the header reader must return
 /// zeros there, not the next row's values and not a panic.
-/// The diagnostic samples a bounded number of the schedule table's rows: the
-/// bound is the reference package's lane count, so a wide table does not turn one
-/// trace into pages.
-#[test]
-fn the_dump_samples_a_bounded_number_of_rows() {
-    assert_eq!(RECORD_DUMP_ROWS, 16);
-    assert_eq!(
-        RecordLayout::from_shape(&[2, 32, 24])
-            .unwrap()
-            .lanes()
-            .min(RECORD_DUMP_ROWS),
-        16
-    );
-    assert_eq!(
-        RecordLayout::from_shape(&[2, 4, 24])
-            .unwrap()
-            .lanes()
-            .min(RECORD_DUMP_ROWS),
-        4
-    );
-}
-
 #[test]
 fn a_narrow_header_pads_with_zero_instead_of_the_next_row() {
     assert_eq!(
@@ -178,6 +157,22 @@ fn the_pending_token_row_is_the_slot() {
     assert_eq!(pending_row_offset(&[1], 0), Some(0));
     assert_eq!(pending_row_offset(&[1], 1), None);
     assert_eq!(pending_row_offset(&[], 0), None);
+}
+
+/// A pinned page copy answers each lane its own slot's word. A word the copy
+/// has not landed still reads the sentinel, so the wave's settle predicate can
+/// copy again instead of committing it as a sample; a slot past the page reads
+/// `-1`, never a neighbour's word.
+#[test]
+fn a_pinned_page_answers_each_slot_and_keeps_an_unlanded_word_visible() {
+    let page: Vec<u8> = [11i64, PENDING_UNLANDED, 248_044]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let words = pending_slot_words(&page, &[2, 1, 0, 3, -1]);
+    assert_eq!(words, vec![248_044, PENDING_UNLANDED, 11, -1, -1]);
+    assert_eq!(landed_or_unsampled(words[1]), -1);
+    assert_eq!(landed_or_unsampled(words[0]), 248_044);
 }
 
 /// The bulk reader's row rule is the per-lane pair's: a valid ABI3 row
@@ -245,4 +240,79 @@ fn a_bulk_header_only_row_publishes_field_four_unless_it_failed() {
         .flat_map(|w| w.to_le_bytes())
         .collect();
     assert_eq!(bulk_row_tokens(&failed, &layout, 0, 0), (Vec::new(), 1));
+}
+
+#[test]
+fn feedback_uses_mapped_host_covers_pipelined_c1_side_ahead_and_preserves_device_paths() {
+    let mut arena: Option<ember_cuda::Pinned> = None;
+    let ahead1 = super::readback::Ahead::for_test(super::readback::Site::FeedbackFrame, 0x1000, 64);
+    let ahead2 = super::readback::Ahead::for_test(super::readback::Site::FeedbackFrame, 0x1000, 64);
+
+    // Mapped-host buffers take direct host readback for both Ahead(None) and
+    // SideAhead { side: Some(readback_stream), ahead: None } (C=1 pipelined).
+    assert!(feedback_uses_mapped_host(&FeedbackSource::Ahead(None), true));
+    assert!(feedback_uses_mapped_host(
+        &FeedbackSource::SideAhead {
+            side: None,
+            ahead: None,
+        },
+        true
+    ));
+    assert!(feedback_uses_mapped_host(
+        &FeedbackSource::SideAhead {
+            side: Some(0xdead_beef),
+            ahead: None,
+        },
+        true
+    ));
+
+    // When an ahead copy is present, or the buffer is device memory, or Side(stream)
+    // is explicitly requested, direct mapped-host readback is not used.
+    assert!(!feedback_uses_mapped_host(
+        &FeedbackSource::SideAhead {
+            side: Some(0xdead_beef),
+            ahead: None,
+        },
+        false
+    ));
+    assert!(!feedback_uses_mapped_host(
+        &FeedbackSource::Ahead(Some((ahead1, &mut arena))),
+        true
+    ));
+    assert!(!feedback_uses_mapped_host(
+        &FeedbackSource::SideAhead {
+            side: Some(0xdead_beef),
+            ahead: Some((ahead2, &mut arena)),
+        },
+        true
+    ));
+    assert!(!feedback_uses_mapped_host(
+        &FeedbackSource::Side(Some(0xdead_beef)),
+        true
+    ));
+}
+
+#[test]
+fn cached_pending_page_and_completion_table_match_map_lookups() {
+    let dir = super::staging_test_directory();
+    let plan = ember_core::LoadPlan::build(&dir).unwrap();
+    let index = StagingIndex::new(&plan, &dir);
+
+    for slot in -2i64..=128 {
+        let via_cache = index.pending_page.and_then(|(va, bytes)| {
+            let off = u64::try_from(slot).ok()?.checked_mul(8)?;
+            (off < bytes as u64).then_some(va + off)
+        });
+        let via_maps = index
+            .plan_buffers
+            .get("request_pending_token")
+            .and_then(|b| pending_row_offset(&b.shape, slot))
+            .and_then(|at| Some(index.buffer_va("request_pending_token")? + at));
+        assert_eq!(via_cache, via_maps, "slot={slot}");
+    }
+
+    if let Some((layout, va)) = index.completion_table {
+        assert_eq!(index.record_layout, Some(layout));
+        assert_eq!(index.scheduler_va("completion_records").unwrap(), va);
+    }
 }

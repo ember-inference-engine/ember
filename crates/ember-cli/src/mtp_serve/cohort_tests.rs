@@ -13,13 +13,10 @@ fn a_measured_multi_lane_wave_submits_the_cohort_mask() {
         "packed-speculative2x8-drafts7-tokens16",
         "packed-speculative4x8-drafts7-tokens32",
     ]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        ..VerificationRequest::default()
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let policy = VerificationPolicy {
+        max_verification_tokens: 0,
+        ..VerificationPolicy::for_catalog(&catalog)
+    };
     let mut lanes = lanes(4, 64, 512);
     for (index, lane) in lanes.iter_mut().enumerate() {
         if index < 2 {
@@ -29,16 +26,19 @@ fn a_measured_multi_lane_wave_submits_the_cohort_mask() {
         }
     }
     let mut costs = RoundCosts::new();
+    let now = std::time::Instant::now();
     // Three fresh rounds clear the same sample gate the one-lane path
     // applies; below it both shapes are exploration candidates.
     for _ in 0..ROUND_COST_MIN_SAMPLES {
-        costs.observe(
+        costs.observe_at(
+            now,
             "packed-speculative2x8-drafts7-tokens16",
             10_000,
             6,
             RoundKind::Steady,
         );
-        costs.observe(
+        costs.observe_at(
+            now,
             "packed-speculative4x8-drafts7-tokens32",
             30_000,
             9,
@@ -46,7 +46,7 @@ fn a_measured_multi_lane_wave_submits_the_cohort_mask() {
         );
     }
     let (plan, expected, duration) = catalog
-        .plan_with_costs_priced(&lanes, &policy, &costs)
+        .plan_with_costs_priced_at(&lanes, &policy, &costs, now)
         .expect("a measured cohort plans");
     assert_eq!(
         plan.named.name, "packed-speculative2x8-drafts7-tokens16",
@@ -63,6 +63,7 @@ fn a_measured_multi_lane_wave_submits_the_cohort_mask() {
     assert_eq!(plan.total_rows, 16);
     assert!(expected > 0.0);
     assert_eq!(duration, Some(10_000));
+    assert!(!plan.probe, "a measured shape is not an exploration probe");
 
     // The fixed-width compatibility entry point has no measured table to
     // price a mask, so it keeps the full cohort.
@@ -71,6 +72,32 @@ fn a_measured_multi_lane_wave_submits_the_cohort_mask() {
         .expect("the compatibility plan");
     assert_eq!(whole.named.name, "packed-speculative4x8-drafts7-tokens32");
     assert_eq!(whole.submitted.len(), 4);
+    assert!(
+        !whole.probe,
+        "a route with no measured table did not explore a probe"
+    );
+}
+
+#[test]
+fn equal_price_shapes_keep_the_name_tie_break_and_original_lane_indices() {
+    let catalog = packed_device_catalog(&[
+        "packed-speculative2x8-drafts7-tokens8",
+        "packed-speculative2x8-drafts7-tokens16",
+    ]);
+    let mut wave = lanes(2, 3, 512);
+    wave.insert(1, lanes(1, 1, 512).pop().unwrap()); // finished at admission
+    let (plan, _, duration) = catalog
+        .plan_with_costs_priced(
+            &wave,
+            &VerificationPolicy::for_catalog(&catalog),
+            &RoundCosts::new(),
+        )
+        .unwrap();
+    assert_eq!(plan.named.name, "packed-speculative2x8-drafts7-tokens16");
+    assert_eq!(plan.submitted, [0, 2]);
+    assert_eq!(plan.lengths, [Some(2), None, Some(2)]);
+    assert_eq!(plan.total_rows, 4);
+    assert!(plan.probe && duration.is_none());
 }
 
 /// Under the mask every MTP-eligible admission prefills a sidecar, including
@@ -129,44 +156,32 @@ fn fixed_and_draft_free_boots_keep_the_cohort_mask_off() {
             ..VerificationPolicy::default()
         };
         assert_eq!(
-            seeded_dense_fallback(&verification).cohort_mask_limit,
+            seeded_dense_fallback(&verification, None)
+                .0
+                .cohort_mask_limit,
             0,
             "ineligible boot: {verification:?}"
         );
     }
 }
 
-/// Exercise boot-time environment resolution without racing sibling tests.
 #[test]
-fn adaptive_boot_caps_both_unset_and_explicit_on() {
-    const TEST: &str = "mtp_serve::cohort_tests::adaptive_boot_caps_both_unset_and_explicit_on";
-    const CHILD: &str = "EMBER_TEST_EXPECT_MASK";
-    if let Ok(mode) = std::env::var(CHILD) {
-        let policy = seeded_dense_fallback(&VerificationPolicy {
+fn an_adaptive_boot_without_a_wide_catalogue_masks_only_through_four() {
+    let (policy, _) = seeded_dense_fallback(
+        &VerificationPolicy {
             adaptive: true,
             draft_tokens: 7,
             ..VerificationPolicy::default()
-        });
-        for width in [2, 3, 4, 5, 8, 16] {
-            let expected = if mode == "on" && width <= 4 {
-                SpecArm::Speculative
-            } else {
-                SpecArm::Dense
-            };
-            assert_eq!(policy.arm(width, None).0, expected, "C{width}");
-        }
-        return;
-    }
-    for setting in [None, Some("1"), Some("0")] {
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", TEST, "--nocapture"])
-            .env_remove("EMBER_MTP_DENSE_FALLBACK")
-            .env_remove("EMBER_MTP_COHORT_MASK")
-            .env(CHILD, if setting == Some("0") { "off" } else { "on" });
-        if let Some(value) = setting {
-            cmd.env("EMBER_MTP_COHORT_MASK", value);
-        }
-        assert!(cmd.status().unwrap().success(), "mask setting {setting:?}");
+        },
+        None,
+    );
+    for width in [2, 3, 4, 5, 8, 16] {
+        let expected = if width <= 4 {
+            SpecArm::Speculative
+        } else {
+            SpecArm::Dense
+        };
+        assert_eq!(policy.arm(width, None).0, expected, "C{width}");
     }
 }
 
@@ -187,7 +202,7 @@ fn a_measured_win_above_the_cap_does_not_enable_a_probe() {
 
 #[test]
 fn a_multi_lane_cohort_never_speculates_without_the_mask() {
-    // With `EMBER_MTP_COHORT_MASK` off, a cohort of two or more lanes is
+    // With a zero mask cap, a cohort of two or more lanes is
     // dense before any table is read: even a cost model where the
     // speculative arm is 4x faster cannot move it. The masked arm is
     // `a_masked_multi_lane_cohort_never_prefills_dense`.
@@ -252,29 +267,30 @@ fn a_two_lane_wave_does_not_take_the_four_row_graph() {
         "packed-speculative2x8-drafts7-tokens16",
         "packed-speculative4x8-drafts7-tokens32",
     ]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        ..VerificationRequest::default()
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let policy = VerificationPolicy {
+        max_verification_tokens: 0,
+        ..VerificationPolicy::for_catalog(&catalog)
+    };
     let lanes = lanes(2, 64, 512);
     let mut costs = RoundCosts::new();
+    let now = std::time::Instant::now();
     for _ in 0..ROUND_COST_MIN_SAMPLES {
-        costs.observe(
+        costs.observe_at(
+            now,
             "packed-speculative1x8-drafts7-tokens8",
             30_000,
             3,
             RoundKind::Steady,
         );
-        costs.observe(
+        costs.observe_at(
+            now,
             "packed-speculative2x8-drafts7-tokens16",
             30_000,
             6,
             RoundKind::Steady,
         );
-        costs.observe(
+        costs.observe_at(
+            now,
             "packed-speculative4x8-drafts7-tokens32",
             5_000,
             12,
@@ -282,7 +298,7 @@ fn a_two_lane_wave_does_not_take_the_four_row_graph() {
         );
     }
     let (plan, _, _) = catalog
-        .plan_with_costs_priced(&lanes, &policy, &costs)
+        .plan_with_costs_priced_at(&lanes, &policy, &costs, now)
         .expect("the two-lane share plans");
     assert_eq!(
         plan.named.graph.batch, 2,
@@ -297,20 +313,19 @@ fn a_two_lane_wave_does_not_take_the_four_row_graph() {
 #[test]
 fn a_wait_bound_lane_refuses_a_shape_too_narrow_to_hold_it() {
     let catalog = packed_device_catalog(&["packed-speculative1x8-drafts7-tokens8"]);
-    let policy = VerificationRequest {
-        draft_tokens: Some(7),
-        adaptive: Some(true),
-        ..VerificationRequest::default()
-    }
-    .resolve(&catalog)
-    .unwrap();
+    let policy = VerificationPolicy {
+        max_verification_tokens: 0,
+        ..VerificationPolicy::for_catalog(&catalog)
+    };
     let mut lanes = lanes(2, 64, 512);
     for lane in &mut lanes {
         lane.skipped = crate::mtp_cohort::MAX_COHORT_SKIP_ROUNDS;
     }
     let mut costs = RoundCosts::new();
+    let now = std::time::Instant::now();
     for _ in 0..ROUND_COST_MIN_SAMPLES {
-        costs.observe(
+        costs.observe_at(
+            now,
             "packed-speculative1x8-drafts7-tokens8",
             10_000,
             4,
@@ -318,7 +333,7 @@ fn a_wait_bound_lane_refuses_a_shape_too_narrow_to_hold_it() {
         );
     }
     let error = catalog
-        .plan_with_costs_priced(&lanes, &policy, &costs)
+        .plan_with_costs_priced_at(&lanes, &policy, &costs, now)
         .expect_err("a one-row graph cannot hold two forced lanes");
     assert!(
         error.downcast_ref::<PolicyRefusal>().is_some(),

@@ -1,5 +1,162 @@
 //! The dense/speculative arm policy and the per-request verification surface.
 use super::*;
+use std::ops::Index;
+use std::sync::Arc;
+
+static EMPTY_RATE_WINDOW: RateWindow = RateWindow::empty();
+
+/// Sparse copy-on-write table of per-cohort [`RateWindow`]s (`1..=MAX_COHORT_LANES`).
+///
+/// Most boots observe only a handful of cohort widths out of 64. Keeping the
+/// active widths in a shared `Arc<Vec<(u8, RateWindow)>>` with a single-slot
+/// inline `hot` overlay shrinks [`DenseFallbackPolicy`] from ~38.5 KiB to
+/// ~540 bytes while keeping steady-width updates zero-allocation and clones
+/// across `StepReport`/`StepPlan` O(1).
+#[derive(Clone, Debug, Default)]
+pub struct ArmWindows {
+    entries: Option<Arc<Vec<(u8, RateWindow)>>>,
+    hot: Option<(u8, RateWindow)>,
+}
+
+impl ArmWindows {
+    /// Look up the measured window for `lanes`, or `None` when absent or empty.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, lanes: usize) -> Option<&RateWindow> {
+        if lanes == 0 || lanes > MAX_COHORT_LANES {
+            return None;
+        }
+        let key = lanes as u8;
+        if let Some((hot_key, window)) = &self.hot {
+            if *hot_key == key {
+                return (!window.is_empty()).then_some(window);
+            }
+        }
+        let entries = self.entries.as_ref()?;
+        let idx = entries.binary_search_by_key(&key, |(k, _)| *k).ok()?;
+        let window = &entries[idx].1;
+        (!window.is_empty()).then_some(window)
+    }
+
+    /// Record one sample at `lanes` (`1..=MAX_COHORT_LANES`), updating the inline
+    /// `hot` slot in place when the cohort width is unchanged.
+    pub(crate) fn push_at(&mut self, lanes: usize, sample: CohortSample) {
+        if lanes == 0 || lanes > MAX_COHORT_LANES {
+            return;
+        }
+        let key = lanes as u8;
+        if let Some((hot_key, window)) = &mut self.hot {
+            if *hot_key == key {
+                window.push(sample);
+                return;
+            }
+            let (old_key, old_window) = self.hot.take().expect("hot entry present");
+            if !old_window.is_empty() {
+                let entries = Arc::make_mut(self.entries.get_or_insert_with(Arc::default));
+                match entries.binary_search_by_key(&old_key, |(k, _)| *k) {
+                    Ok(idx) => entries[idx].1 = old_window,
+                    Err(idx) => entries.insert(idx, (old_key, old_window)),
+                }
+            }
+        }
+        let mut window = self
+            .entries
+            .as_ref()
+            .and_then(|entries| {
+                entries
+                    .binary_search_by_key(&key, |(k, _)| *k)
+                    .ok()
+                    .map(|idx| entries[idx].1)
+            })
+            .unwrap_or_else(RateWindow::empty);
+        window.push(sample);
+        self.hot = Some((key, window));
+    }
+
+    /// Reset the measured window at `lanes` to empty.
+    pub(crate) fn clear_at(&mut self, lanes: usize) {
+        if lanes == 0 || lanes > MAX_COHORT_LANES {
+            return;
+        }
+        let key = lanes as u8;
+        if self
+            .hot
+            .as_ref()
+            .is_some_and(|(hot_key, _)| *hot_key == key)
+        {
+            self.hot = None;
+        }
+        if let Some(entries_arc) = self.entries.as_mut() {
+            if let Ok(idx) = entries_arc.binary_search_by_key(&key, |(k, _)| *k) {
+                let entries = Arc::make_mut(entries_arc);
+                entries.remove(idx);
+                if entries.is_empty() {
+                    self.entries = None;
+                }
+            }
+        }
+    }
+
+    fn non_empty_count(&self) -> usize {
+        let hot_key = self.hot.as_ref().map(|(k, _)| *k);
+        let mut count = usize::from(self.hot.as_ref().is_some_and(|(_, w)| !w.is_empty()));
+        if let Some(entries) = &self.entries {
+            for (k, w) in entries.iter() {
+                if hot_key != Some(*k) && !w.is_empty() {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+}
+
+impl Index<usize> for ArmWindows {
+    type Output = RateWindow;
+
+    #[inline]
+    fn index(&self, lanes: usize) -> &Self::Output {
+        assert!(
+            lanes <= MAX_COHORT_LANES,
+            "cohort width {lanes} exceeds MAX_COHORT_LANES ({MAX_COHORT_LANES})"
+        );
+        self.get(lanes).unwrap_or(&EMPTY_RATE_WINDOW)
+    }
+}
+
+impl PartialEq for ArmWindows {
+    fn eq(&self, other: &Self) -> bool {
+        if self.hot == other.hot {
+            match (&self.entries, &other.entries) {
+                (None, None) => return true,
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return true,
+                _ => {}
+            }
+        }
+        if self.non_empty_count() != other.non_empty_count() {
+            return false;
+        }
+        if let Some((k, w)) = &self.hot {
+            if !w.is_empty() && other.get(usize::from(*k)) != Some(w) {
+                return false;
+            }
+        }
+        if let Some(entries) = &self.entries {
+            let hot_key = self.hot.as_ref().map(|(k, _)| *k);
+            for (k, w) in entries.iter() {
+                if hot_key == Some(*k) || w.is_empty() {
+                    continue;
+                }
+                if other.get(usize::from(*k)) != Some(w) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Eq for ArmWindows {}
 
 /// The measured dense-versus-speculative admission policy.
 ///
@@ -38,22 +195,14 @@ use super::*;
 /// validated page window. A launch outside that prefill/window pair has no
 /// valid state to read.
 ///
-/// `EMBER_MTP_SPEC_ROUND_US`, `EMBER_MTP_DENSE_STEP_US`,
-/// `EMBER_MTP_COST_LANES` and `EMBER_MTP_SPEC_TOKENS` seed one sample per arm
-/// from a receipt.
-///
 /// The policy is always active for a `--mtp` boot: there is no environment
-/// switch that can leave speculation unmeasured. `EMBER_MTP_DENSE_FALLBACK=1`
-/// forces every cohort dense (the receipt's control arm); it can only make the
-/// service use less speculation.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// switch that can leave speculation unmeasured.
+#[derive(Clone, Debug, PartialEq)]
 pub struct DenseFallbackPolicy {
-    /// Force every cohort onto the dense graphs.
-    pub force_dense: bool,
     /// Recent speculative round rates, indexed by cohort width.
-    pub spec: [RateWindow; MAX_COHORT_LANES + 1],
+    pub spec: ArmWindows,
     /// Recent dense step rates, indexed by cohort width.
-    pub dense: [RateWindow; MAX_COHORT_LANES + 1],
+    pub dense: ArmWindows,
     /// The one-lane dense window was carried from the previous boot; the first
     /// real one-lane dense step replaces it ([`Self::observe_dense`]).
     pub dense_seeded: bool,
@@ -65,8 +214,8 @@ pub struct DenseFallbackPolicy {
     /// it contains no calibration, sweep or other-width round.
     pub measured_spec_rate: Option<f32>,
     /// [`Self::measured_spec_rate`] is the only rate the dense arm may price.
-    /// Set by [`Self::with_width_model`]; policy tables built by a test or a
-    /// receipt seed keep their `spec[lanes]` window.
+    /// Set by [`Self::with_width_model`]; policy tables built by a test keep
+    /// their `spec[lanes]` window.
     pub require_arm_window: bool,
     /// One-lane requests between real-request samples of the losing arm.
     pub probe_interval: u32,
@@ -76,12 +225,22 @@ pub struct DenseFallbackPolicy {
     /// probe was issued, at most [`DENSE_PROBE_SKIP_LIMIT`].
     pub dense_skips: u32,
     /// Largest live cohort eligible for sidecar prefill and masked decode.
-    /// Zero selects the dense multi-lane control. The board compares the
-    /// boot limit across ranks before applying it to the agreed decode set.
+    /// Zero selects the dense multi-lane control. The four-lane default is
+    /// raised by the wide catalogue/verifier gate, bounded by the eligible
+    /// draft-bearing batch (up to 64). The board compares the boot limit
+    /// across ranks before applying it to the agreed decode set.
     pub cohort_mask_limit: usize,
-    /// Occupancies priced by the opt-in wide profile. An unpriced occupancy
-    /// outside the legacy cap keeps the ordinary dense admission rule.
-    pub mask_widths: u64,
+    /// The package-gated wide family: price one full-wave packed launch of the
+    /// tightest captured draft-bearing batch that covers every live lane
+    /// against the actual dense cover. False keeps the historical complete
+    /// partition planner. True only when the resolved wide mode and a verified
+    /// catalogue raised [`Self::cohort_mask_limit`] above four.
+    pub wide_cohort: bool,
+    /// Admit exactly four lawful speculative lanes with the measured verifier
+    /// and B4/W8/P8 capture. Device-prefix pricing chooses among legal rungs.
+    /// Without confidence data (and for the trace baseline), the capacity
+    /// rule prefers the smallest legal rung with four spare rows.
+    pub c4_policy: bool,
 }
 
 /// Rounds the post-calibration speculative window needs before the dense arm
@@ -100,29 +259,17 @@ pub const ARM_SPEC_MIN_ROUNDS: usize = 64;
 /// guard above the measured throughput.
 pub const DEFAULT_SPECULATION_MARGIN: f32 = 1.10;
 
-/// Probe the losing arm after this many one-lane requests. Eight requests is
-/// long enough to observe a new steady state and short enough that a changed
-/// package or prompt distribution is re-priced while the cell runs.
 pub const DEFAULT_PROBE_INTERVAL: u32 = 8;
 
 /// A dense probe is skipped at most this many scheduled probes in a row.
 ///
-/// [`RateWindow::best_rate`] bounds the samples a dense window *holds*, not the
-/// sample a future request would add: one fast dense step can lift the
-/// aggregate over the margin. At C1 the only producers of a width-1 dense
-/// sample are the boot calibration and dense waves, and a skipped probe steers
-/// no request dense, so without a floor a sustained dense improvement could go
-/// unmeasured for the life of the cell. Three keeps three of every four
-/// scheduled probes skipped and re-measures dense at least every four
-/// intervals (32 one-lane requests at the default 8).
 pub const DENSE_PROBE_SKIP_LIMIT: u32 = 3;
 
 impl Default for DenseFallbackPolicy {
     fn default() -> Self {
         Self {
-            force_dense: false,
-            spec: [RateWindow::default(); MAX_COHORT_LANES + 1],
-            dense: [RateWindow::default(); MAX_COHORT_LANES + 1],
+            spec: ArmWindows::default(),
+            dense: ArmWindows::default(),
             dense_seeded: false,
             margin: DEFAULT_SPECULATION_MARGIN,
             measured_spec_rate: None,
@@ -131,7 +278,8 @@ impl Default for DenseFallbackPolicy {
             requests_since_probe: 0,
             dense_skips: 0,
             cohort_mask_limit: 0,
-            mask_widths: 0,
+            wide_cohort: false,
+            c4_policy: false,
         }
     }
 }
@@ -149,8 +297,6 @@ pub enum SpecArm {
 pub enum ArmReason {
     /// No cohort, or a multi-lane cohort outside the enabled mask range.
     MultiLane,
-    /// `EMBER_MTP_DENSE_FALLBACK=1` forced the dense graphs.
-    Forced,
     /// The one-lane dense sample is still missing; measure it first.
     CalibrateDense,
     /// Both rates were measured and the spec arm lost.
@@ -190,11 +336,8 @@ pub enum ArmReason {
     /// state. The cohort shrank after admission (a wave whose siblings left),
     /// so the arm table alone might have chosen speculative.
     DenseCheckpoint,
-    /// This rank is part of a world but the request has no step plan (the
-    /// single-request path). The arm is forced dense so no rank-local timing
-    /// table can choose a different speculative graph before the request is
-    /// planned.
     WorldUnplanned,
+    SpeculativeOnly,
 }
 
 impl ArmReason {
@@ -202,7 +345,6 @@ impl ArmReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::MultiLane => "multi-lane",
-            Self::Forced => "forced",
             Self::CalibrateDense => "calibration-dense",
             Self::MeasuredDense => "measured-dense",
             Self::MeasuredSpeculative => "measured-speculative",
@@ -215,6 +357,7 @@ impl ArmReason {
             Self::Prefilled => "prefilled",
             Self::DenseCheckpoint => "dense-checkpoint",
             Self::WorldUnplanned => "world-unplanned",
+            Self::SpeculativeOnly => "speculative-only",
         }
     }
 }
@@ -222,12 +365,11 @@ impl ArmReason {
 impl DenseFallbackPolicy {
     #[must_use]
     pub fn mask_includes(&self, cohort: usize) -> bool {
-        cohort >= 1
-            && (cohort <= self.cohort_mask_limit
-                || (cohort < 64 && self.mask_widths & (1u64 << cohort) != 0))
+        (1..=self.cohort_mask_limit).contains(&cohort)
     }
 
-    /// Seed one cohort width from measured receipt values.
+    /// Seed one cohort width from measured values; test-only helper.
+    #[cfg(test)]
     #[must_use]
     pub fn seeded(lanes: usize, spec_micros: u64, spec_tokens: usize, dense_micros: u64) -> Self {
         let mut policy = Self::default();
@@ -246,7 +388,8 @@ impl DenseFallbackPolicy {
             return;
         }
         if (1..=MAX_COHORT_LANES).contains(&lanes) && micros > 0 {
-            self.spec[lanes].push(CohortSample::new(lanes, tokens, micros));
+            self.spec
+                .push_at(lanes, CohortSample::new(lanes, tokens, micros));
         }
     }
 
@@ -259,8 +402,8 @@ impl DenseFallbackPolicy {
     /// [`Self::require_arm_window`] is set, only a one-lane cohort uses
     /// [`Self::measured_spec_rate`]; if it is absent, the one-lane arm stays
     /// put. A multi-lane cohort uses its own `spec[lanes]` window, which the
-    /// one-lane controller's chosen width says nothing about. A test or receipt
-    /// seed falls back to its own `spec[lanes]` window.
+    /// one-lane controller's chosen width says nothing about. A test seed
+    /// falls back to its own `spec[lanes]` window.
     ///
     /// `expected_tokens` only gates the decision (a cohort with no acceptance
     /// estimate abstains); it does not replace either measured rate. No samples
@@ -299,16 +442,8 @@ impl DenseFallbackPolicy {
 
     /// Price the arm from the width controller's post-calibration window.
     ///
-    /// [`RoundCosts::arm_spec_rate_at`] is the served rate at the controller's
-    /// chosen width after that width's cost calibration. When it is `None` —
-    /// fewer than [`ARM_SPEC_MIN_ROUNDS`] rounds, or the window is older than
-    /// [`ROUND_COST_TTL`] — the arm has no measured speculative rate and
-    /// [`Self::arm`] serves the next one-lane request speculatively. The
-    /// aggregate `spec[1]` window is deliberately not a fallback: it holds the
-    /// sweep's rounds, and pricing it sent boot B of `SPLIT WAVE 0 GPU` dense
-    /// .
     #[must_use]
-    pub fn with_width_model(self, round_costs: &RoundCosts) -> Self {
+    pub fn with_width_model(&self, round_costs: &RoundCosts) -> Self {
         self.with_width_model_at(std::time::Instant::now(), round_costs)
     }
 
@@ -316,13 +451,14 @@ impl DenseFallbackPolicy {
     /// receipts that need the window's TTL boundary.
     #[must_use]
     pub(crate) fn with_width_model_at(
-        mut self,
+        &self,
         now: std::time::Instant,
         round_costs: &RoundCosts,
     ) -> Self {
-        self.measured_spec_rate = round_costs.arm_spec_rate_at(now);
-        self.require_arm_window = true;
-        self
+        let mut priced = self.clone();
+        priced.measured_spec_rate = round_costs.arm_spec_rate_at(now);
+        priced.require_arm_window = true;
+        priced
     }
 
     /// Choose the decode arm for one admission.
@@ -357,15 +493,12 @@ impl DenseFallbackPolicy {
     /// `expected_tokens` prices the round from the last committed acceptance
     /// (or the prior before the first round). Under the mask it only names the
     /// reason: an unpriceable round is [`ArmReason::ProbeSpeculative`], never
-    /// dense. With the switch off, `None` keeps the dense arm: an unpriceable
+    /// dense. Without the mask, `None` keeps the dense arm: an unpriceable
     /// round is never taken. After both windows exist, [`Self::prefer_dense`]
     /// prices the spec arm by [`Self::measured_spec_rate`] on one lane and by
     /// `spec[cohort]` above one lane.
     #[must_use]
     pub fn arm(&self, cohort: usize, expected_tokens: Option<f32>) -> (SpecArm, ArmReason) {
-        if self.force_dense {
-            return (SpecArm::Dense, ArmReason::Forced);
-        }
         if cohort == 0 {
             return (SpecArm::Dense, ArmReason::MultiLane);
         }
@@ -428,19 +561,9 @@ impl DenseFallbackPolicy {
     /// Within the mask limit the boundary guard, not a whole-request dense
     /// probe, samples the alternative.
     ///
-    /// A **dense** probe is skipped while the speculative rate clears the dense
-    /// window's best sample ([`RateWindow::best_rate`]) by
-    /// [`DenseFallbackPolicy::margin`]: that window cannot win the decision as
-    /// it stands, so the probe would spend a whole request on the arm it is
-    /// about to reject (at C1 a 365-token turn at 150.1 tok/s instead of 400,
-    /// the agent replay's p95 turn,. The bound covers
-    /// the samples the window holds, not the sample a future request would add,
-    /// so the skip is capped at [`DENSE_PROBE_SKIP_LIMIT`] scheduled probes in
-    /// a row: a sustained dense improvement is still measured, and a dense
-    /// sample that could win reopens the cadence on the next interval.
     #[must_use]
     pub fn take_probe(&mut self, cohort: usize, active: SpecArm) -> Option<SpecArm> {
-        if self.force_dense || cohort == 0 || cohort > MAX_COHORT_LANES {
+        if cohort == 0 || cohort > MAX_COHORT_LANES {
             return None;
         }
         if self.mask_includes(cohort) {
@@ -532,26 +655,13 @@ impl DenseFallbackPolicy {
     }
 }
 
-/// `EMBER_MTP_DENSE_FALLBACK=1` (also `on`, `true`, `yes`) forces every
-/// MTP-eligible cohort onto the dense graphs. Unset leaves the measured
-/// one-lane policy in charge.
+/// Resolve cohort admission and its boot diagnostic from the same verified
+/// catalogue and verification policy. No package identity selects the cap.
 #[must_use]
-pub fn force_dense_requested() -> bool {
-    std::env::var("EMBER_MTP_DENSE_FALLBACK").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        )
-    })
-}
-
-/// The boot policy: the force-dense switch, the margin and any receipt-seeded
-/// samples.
-///
-/// Seeding is deliberately all-or-nothing for one cohort width: a partial seed
-/// (a speculative cost without a dense cost) still calibrates.
-#[must_use]
-pub fn seeded_dense_fallback(verification: &VerificationPolicy) -> DenseFallbackPolicy {
+pub fn seeded_dense_fallback(
+    verification: &VerificationPolicy,
+    catalogue: Option<&SpeculativeCatalog>,
+) -> (DenseFallbackPolicy, super::cohort_defaults::CohortReason) {
     let margin = std::env::var("EMBER_MTP_SPEC_MARGIN")
         .ok()
         .and_then(|value| value.trim().parse::<f32>().ok())
@@ -562,145 +672,24 @@ pub fn seeded_dense_fallback(verification: &VerificationPolicy) -> DenseFallback
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_PROBE_INTERVAL);
-    let mut policy = DenseFallbackPolicy {
-        force_dense: force_dense_requested(),
-        margin,
-        probe_interval,
-        // A fixed or draft-free boot cannot execute the priced cohort round.
-        cohort_mask_limit: if verification.adaptive
-            && verification.draft_tokens != 0
-            && crate::mtp_cohort::cohort_mask_enabled()
-        {
-            crate::mtp_cohort::DEFAULT_COHORT_MASK_LIMIT
-        } else {
-            0
+    let (cohort_mask_limit, c4_policy, reason) =
+        super::cohort_defaults::resolve(verification, catalogue);
+    (
+        DenseFallbackPolicy {
+            margin,
+            probe_interval,
+            cohort_mask_limit,
+            wide_cohort: cohort_mask_limit > crate::mtp_cohort::DEFAULT_COHORT_MASK_LIMIT,
+            c4_policy,
+            ..DenseFallbackPolicy::default()
         },
-        ..DenseFallbackPolicy::default()
-    };
-    let read = |name: &str| -> Option<u64> {
-        std::env::var(name)
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-    };
-    let (Some(lanes), Some(spec_micros), Some(dense_micros)) = (
-        read("EMBER_MTP_COST_LANES"),
-        read("EMBER_MTP_SPEC_ROUND_US"),
-        read("EMBER_MTP_DENSE_STEP_US"),
-    ) else {
-        return policy;
-    };
-    let lanes = lanes as usize;
-    if !(1..=MAX_COHORT_LANES).contains(&lanes) {
-        return policy;
-    }
-    let tokens = read("EMBER_MTP_SPEC_TOKENS").unwrap_or(lanes as u64).max(1) as usize;
-    let sampled = DenseFallbackPolicy::seeded(lanes, spec_micros, tokens, dense_micros);
-    policy.spec = sampled.spec;
-    policy.dense = sampled.dense;
-    policy
-}
-
-/// The requested DSpark policy flags, before the catalog supplies defaults.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct VerificationRequest {
-    pub draft_tokens: Option<usize>,
-    pub adaptive: Option<bool>,
-    pub max_verification_tokens: Option<usize>,
-    pub alpha: Option<f32>,
-}
-
-impl VerificationRequest {
-    /// Reject flag combinations that cannot describe a servable policy. This
-    /// runs before `--mtp` reads a package, so a typo is a typed refusal
-    /// rather than a silently ignored flag.
-    pub fn validate(&self, mtp: bool) -> std::result::Result<(), PolicyRefusal> {
-        if !mtp {
-            if self.draft_tokens.is_some()
-                || self.adaptive.is_some()
-                || self.max_verification_tokens.is_some()
-                || self.alpha.is_some()
-            {
-                return Err(PolicyRefusal::MtpFlagsRequireMtp);
-            }
-            return Ok(());
-        }
-        if let Some(drafts) = self.draft_tokens {
-            if drafts > MAX_SPECULATIVE_DRAFTS {
-                return Err(PolicyRefusal::DraftTokensOutOfRange {
-                    requested: drafts,
-                    max: MAX_SPECULATIVE_DRAFTS,
-                });
-            }
-            if drafts == 0
-                && (self.adaptive == Some(true)
-                    || self.max_verification_tokens.unwrap_or(0) != 0
-                    || self.alpha.is_some())
-            {
-                return Err(PolicyRefusal::ZeroDepthConflict);
-            }
-        }
-        if let Some(alpha) = self.alpha {
-            if !alpha.is_finite() || alpha <= 0.0 {
-                return Err(PolicyRefusal::AlphaInvalid { alpha });
-            }
-        }
-        if self.adaptive == Some(false) {
-            if self.max_verification_tokens.unwrap_or(0) != 0 {
-                return Err(PolicyRefusal::BudgetRequiresAdaptive {
-                    budget: self.max_verification_tokens.unwrap_or(0),
-                });
-            }
-            if self.alpha.is_some() {
-                return Err(PolicyRefusal::AlphaRequiresAdaptive);
-            }
-        }
-        Ok(())
-    }
-
-    /// `--mtp-draft-tokens 0` selects the package's ordinary graphs; the draft
-    /// weights stay loaded but no speculative round runs.
-    #[must_use]
-    pub fn is_dense(&self) -> bool {
-        self.draft_tokens == Some(0)
-    }
-
-    /// Resolve catalog defaults: captured draft depth, and adaptive mode only
-    /// for a packed catalog. A fixed-width request is the compatibility arm
-    /// for rectangular packages; an adaptive budget is valid only when
-    /// adaptive verification is on.
-    pub fn resolve(
-        &self,
-        catalog: &SpeculativeCatalog,
-    ) -> std::result::Result<VerificationPolicy, PolicyRefusal> {
-        let max_drafts = catalog.max_drafts();
-        let draft_tokens = self.draft_tokens.unwrap_or(max_drafts).min(max_drafts);
-        let adaptive = self.adaptive.unwrap_or(catalog.is_packed());
-        let max_verification_tokens = self.max_verification_tokens.unwrap_or(0);
-        let alpha = self.alpha.unwrap_or(1.0);
-        if !adaptive {
-            if max_verification_tokens != 0 {
-                return Err(PolicyRefusal::BudgetRequiresAdaptive {
-                    budget: max_verification_tokens,
-                });
-            }
-            if self.alpha.is_some() {
-                return Err(PolicyRefusal::AlphaRequiresAdaptive);
-            }
-        }
-        let policy = VerificationPolicy {
-            draft_tokens,
-            adaptive,
-            max_verification_tokens,
-            alpha,
-        };
-        policy.validate()?;
-        Ok(policy)
-    }
+        reason,
+    )
 }
 
 pub(crate) const MAX_SPECULATIVE_DRAFTS: usize = MAX_SPECULATIVE_WIDTH - 1;
 
-/// One concrete serving policy after [`VerificationRequest::resolve`].
+/// Serving geometry derived from the verified graph catalog.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VerificationPolicy {
     /// Maximum draft tokens per round, including the zero-draft width-one
@@ -727,6 +716,25 @@ impl Default for VerificationPolicy {
 }
 
 impl VerificationPolicy {
+    pub fn for_catalog(catalog: &SpeculativeCatalog) -> Self {
+        let packed = catalog.is_packed();
+        Self {
+            draft_tokens: catalog.max_drafts().min(MAX_SPECULATIVE_DRAFTS),
+            adaptive: packed,
+            max_verification_tokens: if packed {
+                catalog
+                    .graphs()
+                    .iter()
+                    .map(|g| g.graph.packed)
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            },
+            alpha: 1.0,
+        }
+    }
+
     pub fn validate(&self) -> std::result::Result<(), PolicyRefusal> {
         if self.draft_tokens > MAX_SPECULATIVE_DRAFTS {
             return Err(PolicyRefusal::DraftTokensOutOfRange {
@@ -749,12 +757,10 @@ impl VerificationPolicy {
     }
 }
 
-/// A typed refusal for a CLI policy or a wave the captured catalog cannot
+/// A typed refusal for a verification policy or a wave the captured catalog cannot
 /// serve. These are boot/plan errors; no dense fallback is invented.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PolicyRefusal {
-    MtpFlagsRequireMtp,
-    ZeroDepthConflict,
     DraftTokensOutOfRange {
         requested: usize,
         max: usize,
@@ -781,33 +787,25 @@ pub enum PolicyRefusal {
 impl std::fmt::Display for PolicyRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PolicyRefusal::MtpFlagsRequireMtp => write!(
-                f,
-                "MTP verification policy flags require the speculative boot; --no-mtp disables it"
-            ),
-            PolicyRefusal::ZeroDepthConflict => write!(
-                f,
-                "--mtp-draft-tokens 0 selects the ordinary graphs and cannot be combined with adaptive verification, a verification budget or an alpha"
-            ),
             PolicyRefusal::DraftTokensOutOfRange { requested, max } => write!(
                 f,
-                "--mtp-draft-tokens {requested} is outside the ABI's 0..={max} captured draft depth"
+                "draft depth {requested} is outside the ABI's captured range 0..={max}"
             ),
             PolicyRefusal::AlphaInvalid { alpha } => write!(
                 f,
-                "--mtp-adaptive-verification-alpha must be finite and greater than zero, not {alpha}"
+                "verification alpha must be finite and greater than zero, not {alpha}"
             ),
             PolicyRefusal::BudgetRequiresAdaptive { budget } => write!(
                 f,
-                "--mtp-max-verification-token-budget {budget} requires --mtp-adaptive-verification; fixed width verifies the captured graph's full capacity"
+                "row budget {budget} requires adaptive verification; fixed width uses the full captured graph"
             ),
             PolicyRefusal::AlphaRequiresAdaptive => write!(
                 f,
-                "--mtp-adaptive-verification-alpha requires --mtp-adaptive-verification"
+                "a non-unit verification alpha requires adaptive verification"
             ),
             PolicyRefusal::BudgetTooSmall { budget, lanes } => write!(
                 f,
-                "--mtp-max-verification-token-budget {budget} cannot cover {lanes} live lane(s); every lane needs at least its pending input row"
+                "verification row budget {budget} cannot cover {lanes} live lane(s); every lane needs at least its pending input row"
             ),
             PolicyRefusal::NoCapturedGraph {
                 lanes,
@@ -830,7 +828,7 @@ impl std::fmt::Display for PolicyRefusal {
 impl std::error::Error for PolicyRefusal {}
 
 /// One selected graph and the exact per-lane lengths the host reserves.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct RoundPlan {
     pub named: NamedSpecGraph,
     /// The length reserved for each lane, `None` for a finished lane or a live
@@ -848,7 +846,37 @@ pub struct RoundPlan {
     /// plan the ceilings may sum above `P`; the captured program allocates
     /// within `P`.
     pub total_rows: usize,
+    /// Why the one-lane width controller chose this graph, `None` when it did
+    /// not choose it. A receipt field, not part of the round's identity: a
+    /// fresh plan that names the same graph and lengths as a staged one is the
+    /// same round whatever the reason.
+    pub width_reason: Option<crate::mtp_width::WidthReason>,
+    /// The selector chose this round as an exploration/probe: it priced an
+    /// unmeasured candidate or the width controller was starting, calibrating,
+    /// or rechecking a censored depth. A measurement field,
+    /// not part of the round's identity: [`PartialEq`] deliberately ignores
+    /// it, and an identical plan selected after the probe stays the same round.
+    /// The always-on summary counts a probe round from this bit, never by
+    /// re-reading a cost table after the launch.
+    pub probe: bool,
+    /// The planner-ledger decision that priced this round. Carried so the
+    /// executor stamps the exact decision even when an identical graph and
+    /// mask recur or a shadow supersedes it before launch. Not part of the
+    /// round's identity: [`PartialEq`] deliberately ignores it, and it is
+    /// `None` whenever planning is untraced.
+    pub ledger_decision: Option<u64>,
 }
+
+impl PartialEq for RoundPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.named == other.named
+            && self.lengths == other.lengths
+            && self.submitted == other.submitted
+            && self.total_rows == other.total_rows
+    }
+}
+
+impl Eq for RoundPlan {}
 
 impl RoundPlan {
     /// Rows the PLE mailbox must carry. Both forms read one row per packed
@@ -863,5 +891,11 @@ impl RoundPlan {
         } else {
             self.total_rows
         }
+    }
+
+    /// The step-profile name of [`Self::width_reason`].
+    #[must_use]
+    pub fn width_reason_name(&self) -> Option<&'static str> {
+        self.width_reason.map(crate::mtp_width::WidthReason::as_str)
     }
 }

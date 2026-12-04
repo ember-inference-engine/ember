@@ -1,8 +1,5 @@
 //! World-front unit tests, split by subject.
 //!
-//! Each subject file owns its own fixtures; the hub re-exports the hub items and
-//! every subject's helpers, so one `use super::*;` gives a test the same scope
-//! the single inline test module had.
 pub(super) use super::*;
 /// The `[ front ]` line is a new observable only when `EMBER_TRACE_WAVE`
 /// is on: the default boot must not gain a line. The child is the crate's
@@ -54,6 +51,60 @@ pub(super) fn the_front_hold_trace_is_silent_without_the_switch() {
         ),
         "the traced path did not emit the front line: {text}"
     );
+}
+
+#[test]
+pub(super) fn inflight_budget_wakes_immediately_on_release() {
+    let budget = Arc::new(InflightBudget::new());
+    budget.add(4);
+    let bg = Arc::clone(&budget);
+    let (parked, parking) = std::sync::mpsc::channel();
+    let (done, result) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        BUDGET_PARKED.set(Some(parked));
+        while !bg.wait_below(4, Duration::from_secs(3600)) {}
+        done.send(()).unwrap();
+    });
+    assert_eq!(parking.recv_timeout(Duration::from_secs(10)).unwrap(), 4);
+    budget.release(1);
+    result
+        .recv_timeout(Duration::from_secs(10))
+        .expect("release wakes the waiter");
+    waiter.join().unwrap();
+    assert_eq!(budget.load(), 3);
+}
+
+#[test]
+pub(super) fn world_admission_wait_drain_clear_wakes_on_clear_and_abort() {
+    let adm = Arc::new(crate::continuous::WorldAdmission::new(2));
+    for abort in [false, true] {
+        adm.set_deferred(0, true);
+        adm.set_deferred(1, true);
+        assert!(adm.drain_waiting());
+        let bg = Arc::clone(&adm);
+        let (done, result) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || loop {
+            let cleared = bg.wait_drain_clear(Duration::from_secs(3600));
+            if cleared || bg.aborted_reason().is_some() {
+                done.send(cleared).unwrap();
+                break;
+            }
+        });
+        adm.wait_for_live_waiter();
+        if abort {
+            adm.abort("test abort");
+        } else {
+            adm.set_deferred(0, false);
+        }
+        assert_eq!(
+            result
+                .recv_timeout(Duration::from_secs(10))
+                .expect("drain waiter woke"),
+            !abort
+        );
+        waiter.join().unwrap();
+        assert_eq!(adm.drain_waiting(), abort);
+    }
 }
 
 #[rustfmt::skip]

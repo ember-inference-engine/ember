@@ -154,7 +154,7 @@ use super::*;
                 "only client function and text custom tools are supported",
             ),
             (
-                json!({"tools": [{"type": "function", "name": "f", "strict": true}]}),
+                json!({"tools": [{"type": "custom", "name": "custom", "strict": true}]}),
                 "strict tool schemas require constrained tool generation",
             ),
         ] {
@@ -197,6 +197,14 @@ use super::*;
                 json!({"input": [{"type": "function_call", "call_id": "c",
                                   "name": "f", "arguments": "[1]"}]}),
                 "tool arguments must be a JSON object",
+            ),
+            (
+                json!({"input": [{"type": "function_call_output", "call_id": "c"}]}),
+                "function_call_output requires output",
+            ),
+            (
+                json!({"input": [{"type": "function_call_output", "call_id": "", "output": ""}]}),
+                "call_id must be nonempty",
             ),
             (
                 json!({"input": [{"type": "reasoning",
@@ -304,6 +312,7 @@ use super::*;
             &json!({"trace": "t"}),
             false,
             &ResponsesToolChoice::Custom("patch".into()),
+            &[json!({"type": "custom", "name": "patch"})],
             None,
         );
         assert_eq!(response["object"], "response");
@@ -313,7 +322,7 @@ use super::*;
             json!({"reason": "max_output_tokens"})
         );
         assert_eq!(response["store"], false);
-        assert_eq!(response["tools"], json!([]));
+        assert_eq!(response["tools"], json!([{"type": "custom", "name": "patch"}]));
         assert_eq!(response["text"]["format"]["type"], "text");
         assert_eq!(
             response["tool_choice"],
@@ -332,6 +341,7 @@ use super::*;
             &json!({}),
             true,
             &ResponsesToolChoice::Auto,
+            &[],
             Some(&json!({"code": "server_error", "message": "boom"})),
         );
         assert_eq!(failed["status"], "failed");
@@ -455,6 +465,118 @@ use super::*;
             all.last().unwrap().data["response"]["incomplete_details"],
             json!({"reason": "max_output_tokens"})
         );
+    }
+
+    #[test]
+    fn responses_stream_tracks_interleaved_message_and_calls() {
+        let tools = vec![
+            json!({"type": "function", "name": "read", "strict": true}),
+            json!({"type": "function", "name": "list"}),
+        ];
+        let mut state = ResponsesStream::new(
+            "r",
+            1,
+            "m",
+            json!({}),
+            true,
+            ResponsesToolChoice::Auto,
+        )
+        .with_tools(tools.clone().into());
+
+        let mut frames = state.begin_function("call-a", "read");
+        assert_eq!(frames[0].data["response"]["tools"], json!(tools));
+        assert_eq!(frames[1].data["response"]["tools"], json!(tools));
+        assert_eq!(frames[2].data["item"], json!({
+            "id": "item_r_0", "type": "function_call", "status": "in_progress",
+            "call_id": "call-a", "name": "read", "arguments": ""
+        }));
+        frames.extend(state.function_delta(0, r#"{ "path" : "#));
+        frames.extend(state.delta("Between calls"));
+        frames.extend(state.begin_function("call-b", "list"));
+        for (index, piece) in [(1, "{}"), (0, r#""a\n\u2603" }"#)] {
+            let mut direct = state.clone();
+            let mut bytes = Vec::new();
+            direct.write_function_delta_into(index, piece, &mut bytes);
+            let delta = state.function_delta(index, piece);
+            assert_eq!(bytes, delta[0].render().as_bytes());
+            assert_eq!(delta[0].data["delta"], piece);
+            assert!(delta[0].data.get("content_index").is_none());
+            frames.extend(delta);
+        }
+        let second = state.end_function(1);
+        assert_eq!(second[0].data["item_id"], "item_r_2");
+        assert_eq!(second[0].data["arguments"], "{}");
+        assert_eq!(second[1].data["output_index"], 2);
+        let second_item = second[1].data["item"].clone();
+        frames.extend(second);
+        let first = state.end_function(0);
+        let exact = r#"{ "path" : "a\n\u2603" }"#;
+        assert_eq!(first[0].data["item_id"], "item_r_0");
+        assert_eq!(first[0].data["name"], "read");
+        assert_eq!(first[0].data["arguments"], exact);
+        assert_eq!(first[1].data["item"]["arguments"], exact);
+        let first_item = first[1].data["item"].clone();
+        frames.extend(first);
+        let finish = state.finish(ResponsesStatus::Completed, None, None);
+        assert_eq!(finish[0].data["output_index"], 1);
+        let message = &finish[2].data["item"];
+        assert_eq!(message["id"], "item_r_1");
+        assert_eq!(message["content"][0]["text"], "Between calls");
+        assert_eq!(finish[3].data["response"]["output"], json!([first_item, message, second_item]));
+        assert_eq!(finish[3].data["response"]["tools"], json!(tools));
+        frames.extend(finish);
+        assert_eq!(
+            frames.iter().map(|frame| frame.event.as_deref().unwrap()).collect::<Vec<_>>(),
+            [
+                "response.created", "response.in_progress", "response.output_item.added",
+                "response.function_call_arguments.delta", "response.output_item.added",
+                "response.content_part.added", "response.output_text.delta",
+                "response.output_item.added", "response.function_call_arguments.delta",
+                "response.function_call_arguments.delta", "response.function_call_arguments.done",
+                "response.output_item.done", "response.function_call_arguments.done",
+                "response.output_item.done", "response.output_text.done",
+                "response.content_part.done", "response.output_item.done", "response.completed",
+            ],
+        );
+        for (sequence, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.data["sequence_number"], sequence);
+            assert_eq!(frame.data["type"].as_str(), frame.event.as_deref());
+            assert!(!frame.done);
+        }
+        assert!(state.finish(ResponsesStatus::Completed, None, None).is_empty());
+    }
+
+    #[test]
+    fn partial_function_arguments_survive_failure_and_token_cap() {
+        for (status, terminal) in [
+            (ResponsesStatus::Failed, "response.failed"),
+            (ResponsesStatus::Incomplete, "response.incomplete"),
+        ] {
+            let mut state =
+                ResponsesStream::new("r", 0, "m", json!({}), true, ResponsesToolChoice::Auto);
+            let mut before = state.begin_function("call-0", "first");
+            before.extend(state.function_delta(0, "{}"));
+            before.extend(state.end_function(0));
+            before.extend(state.begin_function("call-1", "second"));
+            before.extend(state.function_delta(1, "{\"x\":"));
+            let error = (status == ResponsesStatus::Failed)
+                .then(|| json!({"code": "server_error", "message": "boom"}));
+            let frames = state.finish(status, None, error.clone());
+            assert_eq!(frames.len(), 3);
+            assert_eq!(frames[0].data["sequence_number"], before.len());
+            assert_eq!(frames[0].event.as_deref(), Some("response.function_call_arguments.done"));
+            assert_eq!(frames[0].data["arguments"], "{\"x\":");
+            assert_eq!(frames[0].data["item_id"], "item_r_1");
+            let partial = &frames[1].data["item"];
+            assert_eq!(partial["status"], "incomplete");
+            assert_eq!(partial["arguments"], "{\"x\":");
+            assert_eq!(frames[2].event.as_deref(), Some(terminal));
+            let response = &frames[2].data["response"];
+            assert_eq!(response["output"].as_array().unwrap().len(), 2);
+            assert_eq!(response["output"][0]["status"], "completed");
+            assert_eq!(&response["output"][1], partial);
+            assert_eq!(response["error"], error.unwrap_or(Value::Null));
+        }
     }
 
     #[test]
@@ -723,6 +845,30 @@ use super::*;
                 "{body}"
             );
         }
+
+        // Both strict spellings make it into the package's tool plan.
+        let request = parse_responses(&json!({
+            "input": "x",
+            "tools": [
+                {"type": "function", "name": "lookup", "parameters": {"type": "object"}, "strict": true},
+                {"type": "function", "name": "save", "strict": false},
+            ],
+            "tool_choice": {"type": "function", "name": "lookup"},
+        }))
+        .unwrap();
+        assert_eq!(
+            request.tool_choice,
+            ResponsesToolChoice::Function("lookup".into())
+        );
+
+        assert_eq!(request.tools[0]["strict"], true);
+        assert_eq!(request.tools[1]["strict"], false);
+        assert!(request.tools[1].get("parameters").is_none());
+
+        let tools: Vec<_> = (0..=crate::grammar_serve::MAX_TOOLS)
+            .map(|i| json!({"type": "function", "name": format!("f{i}")}))
+            .collect();
+        assert!(parse_responses(&json!({"input": "x", "tools": tools})).unwrap_err().message.contains("at most"));
 
         // Matching function and custom declarations pass.
         let request = parse_responses(&json!({

@@ -347,3 +347,110 @@ fn a_thousand_insert_evict_cycles_keep_the_accounting_exact() {
     );
     assert_eq!(d.evictions(), CYCLES as u64);
 }
+
+#[test]
+fn indexed_sound_table_preserves_lru_touch_pins_and_admit_precedence() {
+    let (mut table, mut sim) = fixture(3);
+    sim.prefill(0, 8);
+    let p_a = text(129, 1);
+    let p_b = text(129, 2);
+    let p_c = text(129, 3);
+    assert_eq!(record_at(&mut table, &mut sim, 2, 1, &p_a), StoreOutcome::Stored);
+    assert_eq!(record_at(&mut table, &mut sim, 3, 2, &p_b), StoreOutcome::Stored);
+    assert_eq!(record_at(&mut table, &mut sim, 4, 3, &p_c), StoreOutcome::Stored);
+
+    // Pinning slot 2 makes slot 3 the LRU victim and counts pinned_avoided.
+    table.pin(2).unwrap();
+    assert_eq!(table.select_victim(), Some(3));
+    assert_eq!(table.metrics().pinned_avoided, 1);
+    // Unpinning slot 2 returns it to unpinned_lru; once pending victim 3 is
+    // evicted, slot 2 becomes the next LRU victim.
+    assert_eq!(
+        table.commit_eviction(EvictionReason::Capacity).unwrap().slot,
+        3
+    );
+    table.unpin(2);
+    // Touching slot 2 via a hit bumps its last_used past slot 4.
+    let hit_a = table
+        .admit(
+            &p_a,
+            8,
+            Path::Single,
+            Request::default(),
+            &Capabilities::default(),
+            &sim,
+        )
+        .expect("slot 2 hits");
+    assert_eq!(hit_a.prefix_slot, 2);
+    assert_eq!(table.select_victim(), Some(4));
+
+    // Mode > Arm > Identity refusal precedence in admit_inner even with
+    // pre-filtering before `continues(prompt)`.
+    let mut mode_table = SoundTable::new(2, 10, RowAliasing::PerSlot);
+    let mut mode_sim = Sim::new(PAGE, Some(32));
+    mode_sim.prefill(0, 8);
+    let long_p = text(257, 9);
+    mode_sim.snapshot(2, 256, 1);
+    assert_eq!(
+        mode_table.record(
+            &long_p,
+            2,
+            1,
+            Endpoint::Split { consumed: 256 },
+            Request {
+                mode: ContinuationMode::Ordinary,
+                resumed: false,
+            },
+            crate::prefix_cache::StateArm::Dense,
+            &Capabilities::default(),
+            &mode_sim,
+        ),
+        StoreOutcome::Stored
+    );
+    let short_p = text(129, 9);
+    mode_sim.snapshot(3, 128, 2);
+    assert_eq!(
+        mode_table.record(
+            &short_p,
+            3,
+            2,
+            Endpoint::Split { consumed: 128 },
+            Request {
+                mode: ContinuationMode::Mtp,
+                resumed: false,
+            },
+            crate::prefix_cache::StateArm::Dense,
+            &Capabilities::default(),
+            &mode_sim,
+        ),
+        StoreOutcome::Stored
+    );
+    let mtp_req = Request {
+        mode: ContinuationMode::Mtp,
+        resumed: false,
+    };
+    assert_eq!(
+        mode_table.admit(
+            &long_p,
+            8,
+            Path::Single,
+            mtp_req,
+            &Capabilities::default(),
+            &mode_sim,
+        ),
+        Err(Refusal::Mode)
+    );
+    // Remove the Ordinary entry -> remaining Mtp+Dense entry triggers Refusal::Arm.
+    mode_table.forget(2);
+    assert_eq!(
+        mode_table.admit(
+            &long_p,
+            8,
+            Path::Single,
+            mtp_req,
+            &Capabilities::default(),
+            &mode_sim,
+        ),
+        Err(Refusal::Arm)
+    );
+}

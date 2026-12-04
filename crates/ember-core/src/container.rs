@@ -15,7 +15,8 @@
 use crate::{Error, Result};
 use serde::de::{self, MapAccess, Visitor};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -51,17 +52,28 @@ impl<'de> Deserialize<'de> for Header {
             where
                 A: MapAccess<'de>,
             {
-                let mut seen = BTreeSet::new();
+                let mut saw_metadata = false;
                 let mut metadata = BTreeMap::new();
                 let mut tensors = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
-                    if !seen.insert(key.clone()) {
-                        return Err(de::Error::custom(format!("duplicate header key {key:?}")));
-                    }
                     if key == "__metadata__" {
+                        if saw_metadata {
+                            return Err(de::Error::custom(format!("duplicate header key {key:?}")));
+                        }
+                        saw_metadata = true;
                         metadata = map.next_value()?;
                     } else {
-                        tensors.insert(key, map.next_value::<TensorEntry>()?);
+                        match tensors.entry(key) {
+                            Entry::Occupied(occupied) => {
+                                return Err(de::Error::custom(format!(
+                                    "duplicate header key {:?}",
+                                    occupied.key()
+                                )));
+                            }
+                            Entry::Vacant(vacant) => {
+                                vacant.insert(map.next_value::<TensorEntry>()?);
+                            }
+                        }
                     }
                 }
                 Ok(Header {

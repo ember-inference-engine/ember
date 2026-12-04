@@ -7,9 +7,8 @@
 #   tools/dsv41-phase4/prefill-batch-ptx.sh
 #   OUT=/tmp/x.ptx tools/dsv41-phase4/prefill-batch-ptx.sh
 #
-# The image must contain `dsv41_fp8_gemv_batched_kernel`; the script refuses a
-# PTX that does not. nvcc 13.4, -arch=sm_120 is the cell's toolchain and the
-# device the kernel was measured on.
+# The image must export `dsv41_fp8_gemv_batched_kernel`.
+# The shipped image was built with nvcc 13.4 for sm_120.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")/../.." && pwd)

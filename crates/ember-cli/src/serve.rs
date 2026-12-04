@@ -45,16 +45,17 @@ use crate::protocols::{
     ResponsesToolChoice, WireProtocol,
 };
 use crate::session::{
-    cached_slot, map_cache_and_patch, read_bytes, read_i64, read_i64s, read_pending,
-    read_record_full, staging_va, BackedPages, Declared,
+    cached_slot, map_cache_and_patch, read_i64, read_pending, read_record_full, BackedPages,
+    Declared,
 };
 use crate::{build_graphs, Session};
 
 pub(crate) use crate::decode_batch::DecodeStep;
-pub(crate) use crate::decode_state::DecodeStateBase;
 pub(crate) use crate::prefill_batch::PrefillBatch;
 pub(crate) use crate::prefill_policy::PrefillPolicy;
 
+// The accepted bearer tokens: one plain key and/or per-host SHA-256 digests.
+pub(crate) mod api_keys;
 // The bounded poll(2) front that replaces one reader thread per connection.
 mod front;
 // The Anthropic Files API store: upload, delete and document resolution.
@@ -66,8 +67,12 @@ use self::front::old_read_http;
 mod kv_boot;
 // The one bounded, typed SIGINT drain shared by every rank and the world front.
 pub(crate) mod shutdown;
+// SIGTERM / admin drain: refuse new requests, finish admitted ones, then stop.
+pub(crate) mod drain;
 // The one publication choke point for a batch lane's client-visible bytes.
 mod lane_sink;
+// One hand-off per round from the round thread to the stream writers.
+mod round_publisher;
 // The SSE and completions response writers.
 mod wire;
 // SIM4: the four-rank CPU replay simulator (tests only).
@@ -85,6 +90,7 @@ pub(crate) use self::request::*;
 // The prefix cache: prefix types, selection, lineage and the page-clear helpers.
 mod cache;
 mod cache_admit;
+mod cache_events;
 mod cache_glue;
 mod plan;
 mod prefill;
@@ -95,14 +101,20 @@ mod config;
 pub(crate) use self::config::*;
 mod waves;
 pub(crate) use self::waves::*;
+mod digest;
+pub(crate) mod journal;
 mod metrics;
+pub(crate) use self::digest::DigestBoot;
 pub(crate) use self::metrics::*;
+// The boot self-test driver, gate and window state.
+pub(crate) mod self_test;
+// NUMA placement of a `--gpus` world (`EMBER_NUMA_PLACEMENT`).
+pub(crate) mod placement;
 // Opt-in host-side round timing (`EMBER_TRACE_HOST=1`).
 mod host_trace;
 pub(crate) use self::host_trace::*;
 mod answer;
 pub(crate) use self::answer::*;
-mod checkpoint;
 mod pages;
 mod warm;
 pub(crate) use self::pages::*;
@@ -114,8 +126,6 @@ pub(crate) use self::mtp::{CohortKind, CohortPlan, LegacyKind, LegacyRound};
 mod engram;
 mod net;
 pub(crate) use self::net::*;
-mod wide_profile;
-pub(crate) use self::wide_profile::*;
 mod failure;
 pub(crate) use self::failure::*;
 mod admission;
@@ -137,6 +147,7 @@ mod test_requests;
 pub(crate) use self::test_requests::*;
 mod admit;
 mod handle;
+mod host_stop;
 mod run;
 pub(crate) use self::run::*;
 mod lanes;
@@ -150,18 +161,48 @@ pub(crate) use self::render::*;
 mod responses;
 pub(crate) use self::responses::*;
 mod stream;
+#[cfg(target_os = "linux")]
+mod stream_mux;
 pub(crate) use self::stream::*;
 mod wave_plan;
 pub(crate) use self::wave_plan::*;
+mod census;
+pub(crate) use self::census::{RoundCensus, RoundSplit};
+pub(crate) mod round_account;
+pub(crate) use self::round_account::RoundSpan;
+mod planner_summary;
+pub(crate) use self::planner_summary::PlannerSummary;
+mod device_perf;
+pub(crate) use self::device_perf::{
+    write_shape_metric, DevicePerf, DevicePerfSummary, PendingPerf, PerfRow, Shape, ShapeKey,
+    TimelineEventPool,
+};
 mod round_trace;
-pub(crate) use self::round_trace::{DenseLaunchTrace, WorldRoundTrace};
+pub(crate) use self::round_trace::{DenseLaunchTrace, RoundArm, WorldRoundTrace};
+mod round_journal;
+pub(crate) use self::round_journal::RoundJournal;
 mod continuous;
 mod decode_agreement;
 mod dense;
+mod gate_skew;
+mod host_tier;
 mod launch;
 mod publication;
 mod queued;
+pub(crate) use self::queued::QueueRefusal;
+mod reply_continue;
+mod snapshot_overflow;
+#[cfg(test)]
+pub(crate) use self::snapshot_overflow::RowCopyProbe;
+pub(crate) use self::snapshot_overflow::{
+    boot_host_overflow_rows, overflow_rows, snapshot_overflow_rows, RowAt, SnapshotOverflow,
+    DEFAULT_HOST_OVERFLOW_ROWS, TRANSFER_ROWS,
+};
+mod speculative_only;
+pub(crate) use self::speculative_only::Speculation;
+pub(crate) mod stall;
 mod step_plan;
+mod tuning;
 pub(crate) use self::step_plan::PreparedStepPlan;
 
 /// C13 single-lane staging.
@@ -205,6 +246,7 @@ mod staging {
     /// block order on the one stream, so same-address writes keep their FIFO
     /// order. A rejected copy still joins the stream before returning: earlier
     /// sources must not be dropped while CUDA may still read them.
+    #[cfg(test)]
     pub(super) fn stage_async_copies<F, G>(
         staged: &[(u64, Vec<u8>, String)],
         mut copy: F,
@@ -227,13 +269,40 @@ mod staging {
         Ok(counts)
     }
 
+    /// Borrowed staging payload for one launch write, avoiding per-launch
+    /// `Vec<u8>` and `String` clones while keeping every host source alive
+    /// until `sync()` completes.
+    enum StagedPayload<'a> {
+        Borrowed(&'a [u8]),
+        Pending8([u8; 8]),
+        Pending4([u8; 4]),
+        Zero(usize),
+    }
+
+    impl<'a> StagedPayload<'a> {
+        #[inline]
+        fn as_slice<'b>(&'b self, zero: &'b [u8]) -> &'b [u8]
+        where
+            'a: 'b,
+        {
+            match self {
+                Self::Borrowed(bytes) => bytes,
+                Self::Pending8(bytes) => bytes.as_slice(),
+                Self::Pending4(bytes) => bytes.as_slice(),
+                Self::Zero(len) => &zero[..*len],
+            }
+        }
+    }
+
     /// Assemble one launch's host writes and stage them through
-    /// [`stage_async_copies`].
+    /// `copy` + `sync` without cloning each write's `Vec<u8>` payload or
+    /// buffer-name `String`.
     ///
     /// This is the C13 seam the production ladder calls: the pending-token
     /// substitution, the zero-filled fallback for a length-only capture, the
     /// restore probe and the single join all live here. `resolve` maps a frame
     /// write to its device VA; `copy` and `sync` drive the one copy stream.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn stage_launch_block<F, G, H>(
         block: &[&ember_core::frame::FrameWrite],
@@ -242,53 +311,201 @@ mod staging {
         last_sample: i64,
         trace_resume: bool,
         mut resolve: F,
-        copy: G,
-        sync: H,
+        mut copy: G,
+        mut sync: H,
     ) -> anyhow::Result<StagedCounts>
     where
         F: FnMut(&ember_core::frame::FrameWrite) -> anyhow::Result<u64>,
         G: FnMut(u64, &[u8], &str) -> anyhow::Result<()>,
         H: FnMut() -> anyhow::Result<()>,
     {
-        let mut staged = Vec::with_capacity(block.len());
+        let mut staged: Vec<(u64, StagedPayload<'_>, &str)> = Vec::with_capacity(block.len());
+        let mut max_zero = 0usize;
         for w in block {
             let va = resolve(w)?;
             // The decode ladder stages a placeholder token; the token the
             // previous launch sampled is what the graph must consume.
-            let data = if w.buffer == "pending_token_ids" && last_sample >= 0 {
+            let payload = if w.buffer == "pending_token_ids" && last_sample >= 0 {
                 if w.len == 8 {
-                    last_sample.to_le_bytes().to_vec()
+                    StagedPayload::Pending8(last_sample.to_le_bytes())
                 } else {
-                    (last_sample as i32).to_le_bytes().to_vec()
+                    StagedPayload::Pending4((last_sample as i32).to_le_bytes())
                 }
+            } else if let Some(data) = w.data.as_deref() {
+                StagedPayload::Borrowed(data)
             } else {
-                w.data.clone().unwrap_or_else(|| vec![0u8; w.len])
+                max_zero = max_zero.max(w.len);
+                StagedPayload::Zero(w.len)
             };
-            // The probe the packager asked for: on the restore launch, the rows
-            // it reads, the row it writes into, and the consumption it expects.
-            // A restore whose staging looks right here and answers wrongly is
-            // the state it found; one with the wrong row is this code.
-            if trace_resume
-                && matches!(
-                    w.buffer.as_str(),
+            staged.push((va, payload, w.buffer.as_str()));
+        }
+        let zero = if max_zero > 0 {
+            vec![0u8; max_zero]
+        } else {
+            Vec::new()
+        };
+        if trace_resume {
+            for (_, payload, buffer) in &staged {
+                if matches!(
+                    *buffer,
                     "state_source_slots"
                         | "state_destination_slots"
                         | "state_expected_consumed"
                         | "state_operation"
                         | "request_state_rows"
-                )
-            {
-                let words: Vec<i64> = data
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|c| i64::from_le_bytes(*c))
-                    .collect();
-                serve_err!("[ resume ] {launch} {graph:<18} {} = {words:?}", w.buffer);
+                ) {
+                    let data = payload.as_slice(&zero);
+                    let words: Vec<i64> = data
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| i64::from_le_bytes(*c))
+                        .collect();
+                    serve_err!("[ resume ] {launch} {graph:<18} {buffer} = {words:?}");
+                }
             }
-            staged.push((va, data, w.buffer.clone()));
         }
-        stage_async_copies(&staged, copy, sync)
+        let mut counts = StagedCounts::default();
+        for (va, payload, label) in &staged {
+            let data = payload.as_slice(&zero);
+            if let Err(error) = copy(*va, data, label) {
+                let _ = sync();
+                return Err(error);
+            }
+            counts.calls += 1;
+            counts.bytes += data.len() as u64;
+        }
+        sync()?;
+        Ok(counts)
+    }
+
+    /// [`stage_launch_block`] backed by a reusable [`PrefillStage`] (locked
+    /// pinned [`crate::session::RoundUploadArena`] + persistent zero fill),
+    /// eliminating per-launch zero allocations and CUDA driver pageable-buffer
+    /// staging stalls in `run_contract`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stage_launch_block_pinned<F, G, H>(
+        stage: &mut PrefillStage,
+        block: &[&ember_core::frame::FrameWrite],
+        launch: usize,
+        graph: &str,
+        last_sample: i64,
+        trace_resume: bool,
+        mut resolve: F,
+        mut copy: G,
+        mut sync: H,
+    ) -> anyhow::Result<StagedCounts>
+    where
+        F: FnMut(&ember_core::frame::FrameWrite) -> anyhow::Result<u64>,
+        G: FnMut(u64, &[u8], &str) -> anyhow::Result<()>,
+        H: FnMut() -> anyhow::Result<()>,
+    {
+        if block.is_empty() {
+            sync()?;
+            return Ok(StagedCounts::default());
+        }
+        if stage.arena.is_none() && !stage.lock_failed {
+            match crate::session::RoundUploadArena::new(PREFILL_STAGE_BYTES) {
+                Ok(arena) => stage.arena = Some(arena),
+                Err(_) => stage.lock_failed = true,
+            }
+        }
+        let mut staged: Vec<(u64, StagedPayload<'_>, &str)> = Vec::with_capacity(block.len());
+        let mut total = 0usize;
+        let mut max_zero = 0usize;
+        for w in block {
+            let va = resolve(w)?;
+            let payload = if w.buffer == "pending_token_ids" && last_sample >= 0 {
+                if w.len == 8 {
+                    StagedPayload::Pending8(last_sample.to_le_bytes())
+                } else {
+                    StagedPayload::Pending4((last_sample as i32).to_le_bytes())
+                }
+            } else if let Some(data) = w.data.as_deref() {
+                StagedPayload::Borrowed(data)
+            } else {
+                max_zero = max_zero.max(w.len);
+                StagedPayload::Zero(w.len)
+            };
+            let len = match &payload {
+                StagedPayload::Borrowed(bytes) => bytes.len(),
+                StagedPayload::Pending8(_) => 8,
+                StagedPayload::Pending4(_) => 4,
+                StagedPayload::Zero(len) => *len,
+            };
+            total = total
+                .checked_add(len)
+                .ok_or_else(|| anyhow::anyhow!("contract staging bytes overflow usize"))?;
+            staged.push((va, payload, w.buffer.as_str()));
+        }
+        if stage.zero.len() < max_zero {
+            stage.zero.resize(max_zero, 0);
+        }
+        if trace_resume {
+            for (_, payload, buffer) in &staged {
+                if matches!(
+                    *buffer,
+                    "state_source_slots"
+                        | "state_destination_slots"
+                        | "state_expected_consumed"
+                        | "state_operation"
+                        | "request_state_rows"
+                ) {
+                    let data = payload.as_slice(&stage.zero);
+                    let words: Vec<i64> = data
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| i64::from_le_bytes(*c))
+                        .collect();
+                    serve_err!("[ resume ] {launch} {graph:<18} {buffer} = {words:?}");
+                }
+            }
+        }
+        let mut counts = StagedCounts::default();
+        match stage.arena.as_mut() {
+            Some(arena) => {
+                arena.begin_round(total)?;
+                let mut copies = Vec::with_capacity(staged.len());
+                for (va, payload, label) in &staged {
+                    let (offset, len) = match payload {
+                        StagedPayload::Zero(len) => (arena.put_filled(*len, 0)?, *len),
+                        _ => {
+                            let data = payload.as_slice(&stage.zero);
+                            (arena.put(data)?, data.len())
+                        }
+                    };
+                    copies.push((*va, offset, len, *label));
+                }
+                for (va, offset, len, label) in copies {
+                    if let Err(error) = copy(va, arena.get(offset, len), label) {
+                        if sync().is_err() {
+                            std::mem::forget(stage.arena.take());
+                        }
+                        return Err(error);
+                    }
+                    counts.calls += 1;
+                    counts.bytes += len as u64;
+                }
+                if let Err(error) = sync() {
+                    std::mem::forget(stage.arena.take());
+                    return Err(error);
+                }
+            }
+            None => {
+                for (va, payload, label) in &staged {
+                    let data = payload.as_slice(&stage.zero);
+                    if let Err(error) = copy(*va, data, label) {
+                        let _ = sync();
+                        return Err(error);
+                    }
+                    counts.calls += 1;
+                    counts.bytes += data.len() as u64;
+                }
+                sync()?;
+            }
+        }
+        Ok(counts)
     }
 
     /// One prefill ladder's locked staging for a rung's frame writes.
@@ -307,10 +524,11 @@ mod staging {
         /// Whether the arena lock has already failed, so a boot without locked
         /// memory does not retry a driver allocation on every rung.
         lock_failed: bool,
+        /// Cached O(W + L) launch index over the ladder's frame writes so each
+        /// rung fetches its own block in O(block) time instead of O(W).
+        pub(super) launch_index: Option<ember_core::frame::LaunchIndex>,
     }
 
-    /// Bytes the first arena lock asks for. The in-tree gb202 rung stages
-    /// 179,436 B; the arena grows if a package stages more.
     const PREFILL_STAGE_BYTES: usize = 256 << 10;
 
     /// Stage one prefill rung's frame writes from the ladder's locked arena.
@@ -405,6 +623,32 @@ mod staging {
         Ok(counts)
     }
 
+    impl PrefillStage {
+        /// Leak any locked arena on SIGINT/stop teardown so `cuMemFreeHost` is
+        /// never invoked against a dead or busy CUDA context.
+        pub(super) fn forget_for_stop(&mut self) {
+            if let Some(arena) = self.arena.take() {
+                std::mem::forget(arena);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl PrefillStage {
+        /// A ladder whose arena lock already failed, so a test drives the
+        /// pageable fallback even when it runs with CUDA available.
+        pub(super) fn pageable() -> Self {
+            Self {
+                lock_failed: true,
+                ..Self::default()
+            }
+        }
+
+        pub(super) fn has_arena(&self) -> bool {
+            self.arena.is_some()
+        }
+    }
+
     /// A write's bytes, or the shared zero fill for a length-only capture.
     fn prefill_write_bytes<'a>(
         zero: &'a [u8],
@@ -447,8 +691,14 @@ struct ScriptedRun {
     stage_prefill: bool,
     /// State-transfer completion rows `prefill_launch`'s CPU replay reads in
     /// place of the device, keyed by `(launch index, physical slot)`. A test
-    /// that leaves a launch out gets the good row its facts imply.
+    /// that leaves a launch out gets the good row its facts imply. A key
+    /// listed more than once scripts that row's successive copies (the MTP
+    /// rung read takes them in order and repeats the last), so a test can
+    /// hand the settle loop a stale first copy.
     prefill_rows: Vec<(usize, i64, ember_core::completion::RecordHeader)>,
+    /// The `(launch index, physical slot)` row reads the MTP rung replay has
+    /// answered, in order; it picks the next scripted copy.
+    prefill_row_reads: std::cell::RefCell<Vec<(usize, i64)>>,
     /// Sampling publications the CPU replay hands to `prefill_publish`, keyed
     /// by `(launch index, physical slot)`: the tokens the launch published and
     /// the pending page it left. A launch the test leaves out publishes
@@ -459,6 +709,31 @@ struct ScriptedRun {
     /// slot)`. A test injects a device-side rung error after a refused state
     /// transfer to drive the mid-wave failure branch.
     prefill_errors: Vec<(usize, i64)>,
+}
+
+#[cfg(test)]
+impl ScriptedRun {
+    /// The next scripted copy of row `(launch, slot)`: the n-th read answers
+    /// the n-th row listed for the key, and the last one answers every later
+    /// read. `None` when the test scripted no row for the key.
+    fn next_prefill_row(
+        &self,
+        launch: usize,
+        slot: i64,
+    ) -> Option<ember_core::completion::RecordHeader> {
+        let copies: Vec<_> = self
+            .prefill_rows
+            .iter()
+            .filter(|(k, row_slot, _)| *k == launch && *row_slot == slot)
+            .map(|(_, _, row)| *row)
+            .collect();
+        let mut reads = self.prefill_row_reads.borrow_mut();
+        let taken = reads.iter().filter(|read| **read == (launch, slot)).count();
+        reads.push((launch, slot));
+        copies
+            .get(taken.min(copies.len().saturating_sub(1)))
+            .copied()
+    }
 }
 
 /// How many finished lanes' token witnesses are retained. The world front
@@ -596,6 +871,7 @@ fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+
 /// One loaded package, ready to answer requests.
 ///
 /// This is the state a server keeps between requests: the CUDA context, the
@@ -605,7 +881,16 @@ pub(crate) struct Serving {
     /// Dropped before the session: the workers, pinned staging planes and
     /// CUDA events need the context `Session` owns.
     engram_delivery: Option<crate::engram_delivery::MailboxDelivery>,
+    /// The rank's one device scratch for a gated lookahead drain's
+    /// `request_pending_token` snapshot. The drain copies the page into it
+    /// before staging the successor; the next drain overwrites it only after
+    /// the previous read (or with no reader) in serving-stream order. Declared
+    /// before the session so its allocation is freed while the context lives.
+    pending_page_scratch: Option<PendingPageScratch>,
     s: SessionSlot,
+    /// The opt-in replayable request-body capture (`--capture-dir`). `None` on
+    /// the default boot: the two serving seams' capture call is one `if let`.
+    capture: Option<crate::request_capture::RequestCapture>,
     /// The package's declared generation-logprob geometry. `None` means absent
     /// (or malformed/unproven and therefore unusable), never an implicit top-K
     /// guess.
@@ -614,9 +899,6 @@ pub(crate) struct Serving {
     /// from `None` so a request gets the named package defect instead of the
     /// generic `logprobs_unavailable`.
     logprob_surface_error: Option<crate::logprobs_claim::SurfaceError>,
-    /// The scored-prefill (prompt logprob) declaration PR emits. Detected
-    /// separately so a request can name the surface and the producer gap
-    /// rather than answer the generic generation-only refusal.
     prompt_logprob_surface: PromptLogprobSurface,
     /// The opt-in raw-logit window for GPU acceptance (`EMBER_SERVE_LOGITS_DUMP`).
     logits_dump: Option<crate::logprobs_live::LogitsDump>,
@@ -643,13 +925,11 @@ pub(crate) struct Serving {
     /// declared window (see [`crate::session::page_table_reach`], whose `1` is
     /// a real row width even when the buffer is absent).
     page_table_reach: u64,
-    /// The committed-header keep-alive interval (`--sse-keepalive`); zero
-    /// disables it. See [`SSE_KEEPALIVE_DEFAULT_SECS`].
+    /// The committed-header keep-alive interval; zero disables it. See
+    /// [`SSE_KEEPALIVE_DEFAULT_SECS`].
     sse_keepalive: std::time::Duration,
     /// The prefill chunk the boot selected; advertised on the model card.
     prefill_chunk: u64,
-    /// Prefill attention policy for 512-wide full-attention layers.
-    prefill_attn: PrefillAttn,
     /// Cohort prefill policy. The signed execution table is the only source of a
     /// graph's width; a `batch_capacity: 1` prefill graph is never staged with
     /// more than one lane's rows.
@@ -657,7 +937,7 @@ pub(crate) struct Serving {
     /// The package's signed prefill graphs with `batch_capacity > 1`, smallest
     /// token bucket first. Empty on every package measured so far: the DSV41
     /// catalogue declares `batch_capacity: 1` for all twenty prefill graphs
-    /// so the serial ladder is the correct path.
+    ///, so the serial ladder is the correct path.
     prefill_batches: Vec<BatchGraph>,
     /// Whether the cohort gate has printed its one boot-time decision. The
     /// gate is a property of the package, not of a wave; repeating the refusal
@@ -671,11 +951,6 @@ pub(crate) struct Serving {
     /// all-or-nothing selection validates every node; `package` is the default
     /// and leaves the signed graph untouched.
     decode_step: DecodeStep,
-    /// Dense decode state-base policy. `shift` moves every
-    /// `UnifiedDecodeKernel` state base by one row stride so compact row `r`
-    /// reads state row `r + 1`, matching the one-based concat writer;
-    /// `package` keeps the signed arguments (the default).
-    decode_state_base: DecodeStateBase,
     /// Dense wave scheduler (`--decode-wave`). `per-lane` decomposes a wide
     /// wave into one `decode1` launch per lane; `batched` keeps the multi-row
     /// `decodeN` launch; `serial` keeps the one-request wave.
@@ -693,14 +968,8 @@ pub(crate) struct Serving {
     image_bounds: (u64, u64),
     image_geometry: Option<crate::contract_stage::ImageFrontend>,
     /// AC-coupled RMS floor for the audio no-speech gate. `0.0` disables the
-    /// gate; the default is `--audio-silence-rms`.
+    /// gate; the default is the compiled no-speech floor.
     audio_silence_rms: f32,
-    /// Vision feature slots leased by in-flight image requests. One request owns
-    /// one slot for all of its images; a text request owns none. The pool has one
-    /// slot: only arena slot 0 has been measured as a publish destination, so a
-    /// second slot would replace a clear refusal with a silent wrong answer until
-    /// a package is measured publishing there
-    /// .
     feature_slots: FeatureSlotPool,
     defaults: Defaults,
     /// Cached prefixes, most recent first. Each owns the snapshot row its closing
@@ -736,12 +1005,31 @@ pub(crate) struct Serving {
     prefix_boot: Option<PrefixBoot>,
     /// PX2's serving lifecycle: tickets and the truthful counters they move.
     prefix_hook: ServingPrefixHook,
-    /// Monotonic insertion sequence for the LRU tie-break.
+    /// Default-on residency ledger: the cache decision, the store result and
+    /// every eviction/park/restore this rank measured, batched into the
+    /// private journal at request completion. Disabled only where no journal
+    /// exists (fixtures and follower ranks).
+    pub(crate) cache_events: cache_events::CacheEvents,
     prefix_seq: u64,
     /// Epoch the cache's activity window measures against. A checkpoint
     /// touched less than `CACHE_ACTIVE_WINDOW_MS` ago is not evicted while an
     /// older checkpoint is resident.
     cache_epoch: std::time::Instant,
+    /// Ring rows the boot has handed out (store destinations, reply rows,
+    /// live-lane reservations): the age clock of the row-eviction account
+    /// (`ChainLink::stored_alloc`). A row
+    /// allocation bumps it before the row is reserved.
+    ring_alloc_clock: u64,
+    /// Finished speculative turns: the second age clock of the row-eviction
+    /// account (`ChainLink::stored_turns`). `publish_lane_reply` bumps it once
+    /// per finished lane it looks at.
+    turn_clock: u64,
+    /// Exact or head rows with at least one hit that a reply-driven path
+    /// released: the invariant "a reply row never displaces a prefix row that
+    /// has been hit". Every enforcement
+    /// makes this impossible; the counter exists so the replay can assert the
+    /// invariant per window instead of trusting the review.
+    reply_row_displacements: u64,
     /// Test-only cache clock override (milliseconds since `cache_epoch`), so a
     /// CPU schedule can age checkpoints without sleeping.
     #[cfg(test)]
@@ -758,17 +1046,47 @@ pub(crate) struct Serving {
     /// request controls. Off by default, so a client cannot suppress the
     /// package's stop ids on a normal deployment.
     allow_ignore_eos: bool,
+    /// The automatic exact-end chain: checkpoint a page-aligned
+    /// prompt's exact end and serve a request whose whole prompt is resident
+    /// with `restore` + `resume` instead of prefilling its last page. Enabled
+    /// only where the paged session cache and the signed restore/resume graphs
+    /// exist; read through [`Serving::full_hit_allowed`].
+    exact_resume: bool,
+    /// Turn-level exact continuation: restore at the
+    /// exact prompt end, even inside a page, so the next turn prefills only
+    /// new tokens. Requires exact resume and the renderer's `continues_marker`
+    /// evidence. See [`Serving::continue_allowed`] and [`Serving::prefix_exact`].
+    exact_continue: bool,
+    /// Reply continuation: keep the decode-end
+    /// reply row and normalise replayed replies. Requires the exact-continue
+    /// arm and a speculative boot; read through
+    /// [`Serving::reply_continue_allowed`].
+    reply_continue: bool,
+    /// The automatic Ember-owned overflow tier beside the package's ring
+    ///: exact checkpoints a full ring would evict are demoted into
+    /// it and reply leaves are stored into it, both on virtual rows
+    /// (`serve/snapshot_overflow.rs`). `None` when this boot cannot keep reply
+    /// rows or has no row to carve.
+    overflow: Option<snapshot_overflow::SnapshotOverflow>,
+    /// The budgeted host tier for checkpoints a pressure eviction takes
+    /// (`serve/host_tier.rs`): images are parked only in proven policy
+    /// eviction paths and rehydrated as fresh device placements. Empty until
+    /// the first pressure event resolves host memory.
+    host_tier: host_tier::HostTier,
     /// `--allow-test-requests`: accept the per-request `ember_test` object
     /// (`session_cache`, `mtp`, `greedy`). Off by default, so a deployment
     /// refuses the namespace unless the operator opted in; an accepted request
-    /// changes only itself.
+    /// changes only itself (`serve/test_requests.rs`).
     allow_test_requests: bool,
     /// Ember-only test switch: stage `top_k = 1` on every request so the
     /// sampler is argmax. Off by default; not conformance, not implied by
     /// `temperature: 0`, and not part of the official contract.
     greedy: bool,
-    /// Optional bearer token: when set, every request must present it.
-    api_key: Option<String>,
+    /// The boot's accepted bearer tokens (`--token-hashes`): when set, every
+    /// request must present one of them except the open routes, and the
+    /// matched name attributes the per-token `/metrics` series. `None` leaves
+    /// every route open.
+    api_keys: Option<std::sync::Arc<api_keys::ApiKeys>>,
     /// Browser origins this boot answers CORS for (`--cors-origin`). Empty by
     /// default: an agent client is not a browser, and no origin is trusted
     /// until the operator names it.
@@ -776,13 +1094,14 @@ pub(crate) struct Serving {
     /// The Anthropic Files API's bounded uploads (`POST /v1/files`), scoped to
     /// the credential that sent each file. Empty until a client uploads.
     files: files::FileStore,
-    /// Continue a cached prefix instead of prefilling every request. Off by
-    /// default. This single-entry path is only byte-verified; `--session-cache
-    /// on` selects the block-chain variant, whose GPU record found cached
-    /// answers identical to cold.
+    /// Continue a cached prefix instead of prefilling every request. This
+    /// selects the legacy single-entry path; the default boot uses the
+    /// block-chain session cache, whose GPU record found cached answers
+    /// identical to cold.
     prefix_cache: bool,
-    /// `--session-cache on`: use the block-chain index to choose the longest
-    /// resident span. Always false unless the resident path above is enabled.
+    /// Use the block-chain index to choose the longest resident span. Enabled
+    /// with the automatic session cache; false for the legacy single-entry
+    /// path and the deterministic diagnostic boot.
     session_cache: bool,
     /// Build the publisher's own ladder (two-chunk prefill, then speculative steps)
     /// instead of one prefill and `decode1` steps.
@@ -798,13 +1117,6 @@ pub(crate) struct Serving {
     /// and force-dense override. Above the limit multi-lane admissions use
     /// the control arm, even if a smaller cohort previously kept sidecars.
     mtp_costs: crate::mtp_serve::DenseFallbackPolicy,
-    /// The opt-in v1 measured-wide template profile, loaded only on a
-    /// mask-enabled adaptive MTP boot. Its complete decision covers five to
-    /// thirty-two live lanes with an explicit price at 8-32; an unpriced width
-    /// or an infeasible template selects ordinary dense, never the legacy
-    /// partial mask or an optimistic exploration candidate. `None` keeps the
-    /// shipped mask/dense behavior byte for byte.
-    mtp_wide_profile: Option<crate::serve::ActiveWideProfile>,
     /// Acceptance observed by the most recent committed speculative round,
     /// shared with admissions that have no sidecar history of their own.
     mtp_acceptance: crate::mtp_serve::AcceptanceEstimate,
@@ -822,44 +1134,27 @@ pub(crate) struct Serving {
     /// probe instead of a dense calibration request. `None` when the boot has
     /// no receipt path.
     mtp_calibration: Option<crate::mtp_calibration::Store>,
-    /// The leader's live round table: the samples it has observed since the
-    /// last board broadcast. Only rank 0 feeds it (`record_serial_spec_round`)
-    /// and only rank 0's step report carries it. A launch decision must never
-    /// read it directly — that table is ahead of the world between two boards,
-    /// which is the wave-2 launch-gate identity mismatch; read
-    /// [`Self::mtp_round_costs`] instead, or take the round the step plan
-    /// names.
     measured_round_costs: crate::mtp_serve::RoundCosts,
-    /// Only the leader samples or prices; peers execute its voted round.
-    online_wide: Option<crate::mtp_cohort::round::online::OnlineWide>,
     /// The speculative round the world plan names for the next boundary. The
     /// leader chose the graph, width and lengths from its own live table; the
     /// plan carries the decision, so every rank stages exactly that round
     /// instead of re-deriving a rung from a rank-local table. `None` keeps the
     /// post-sync order for the step.
     spec_round: Option<crate::mtp_serve::RoundPlan>,
-    /// The complete wide-boundary partition (>=[`crate::serve::mtp::COHORT_PLAN_MIN_LANES`]
-    /// live lanes) the world plan named for the next decode step. Every rank executes this
-    /// carried decision verbatim; the field is consumed by one decode step
-    /// (and cleared on a wave change), so no second step re-runs a round
-    /// priced for an earlier boundary state.
+    /// The complete wide-boundary partition (at or above the boot's
+    /// wide-planning floor: [`crate::serve::mtp::COHORT_PLAN_MIN_LANES`] under
+    /// the default cap, or
+    /// [`crate::serve::mtp::WIDE_COHORT_PLAN_MIN_LANES`] when
+    /// the verified wide graph family raised it) the world plan named for the next
+    /// decode step. Every rank executes this carried decision verbatim; the
+    /// field is consumed by one decode step (and cleared on a wave change), so
+    /// no second step re-runs a round priced for an earlier boundary state.
     wide_round: Option<std::sync::Arc<CohortPlan>>,
-    /// The world-voted `< 8`-lane historical round, carried verbatim and
-    /// executed in place with every live lane. Separate from `wide_round` so
-    /// the `priced` marker keeps its meaning.
     legacy_round: Option<std::sync::Arc<crate::serve::LegacyRound>>,
     /// This boundary's plan asked for one fallback plan round after its
     /// joiners/retirements. The flag is a world plan fact; every rank enters
     /// the round at the same board key.
     fallback_round: bool,
-    /// The boundary's decode-step ordinal, reset when a boundary plan is
-    /// submitted. It selects the fallback round for a stretch boundary's later
-    /// steps; it is not a rank-local live-set sample.
-    stretch_step: u64,
-    /// The boundary plan's decode-step count, kept independently of
-    /// `current_plan` because a fallback round installs its own (one-step)
-    /// plan for the actual lanes without ending the outer stretch.
-    stretch_steps: u64,
     /// Leader-only CPU projection for (generation, step); never authorizes a launch.
     projected_wide: Option<(u64, u64, std::sync::Arc<CohortPlan>)>,
     /// Counts the graphs `ensure_built` has actually built or instantiated.
@@ -879,11 +1174,72 @@ pub(crate) struct Serving {
     /// output. When true, a committed round updates the lane forecast from it;
     /// otherwise the forecast learns from offered/accepted.
     mtp_confidence: bool,
-    /// The last speculative round's host phase split, for the round trace. The
-    /// serving loop is single-threaded; these are reset by every launch.
+    /// Whether two-phase split depth-by-confidence (`packed-proposal` ->
+    /// `proposal_confidence` -> `packed-verify`) is active for this boot.
+    /// Automatically enabled on packages declaring a verified split family and
+    /// `proposal_confidence`, unless disabled via `EMBER_MTP_SPLIT=0`. Always
+    /// false on fused-only packages.
+    mtp_split_enabled: bool,
+    /// Online causal Dinkelbach depth controller choosing each split round's
+    /// `packed-verify` width `P_t` from round `t`'s own draft confidence.
+    mtp_split_depth: crate::mtp_serve::split_depth::SplitDepthController,
+    /// Per-round split timing and selection metadata captured during
+    /// `stage_split_spec_wave` and folded back on commit.
+    last_split_round: Option<mtp::split_stage::SplitRoundTelemetry>,
+    crowded_pricing: Option<Box<crate::mtp_serve::crowded::Pricing>>,
+    /// The last speculative round's host phase split, for the round trace and
+    /// the step profile. The serving loop is single-threaded; these are reset
+    /// by every launch. `spec_launch_us` and `spec_gate_us` are the launch
+    /// submission and the world launch-gate wait inside it; `spec_build_us` is
+    /// the graph lookup/build, timed separately from `spec_stage_us` (the
+    /// grouped arm subtracts it out; the staged arm measures it after the
+    /// frame).
     spec_stage_us: u64,
     spec_sync_us: u64,
     spec_read_us: u64,
+    spec_build_us: u64,
+    spec_launch_us: u64,
+    spec_gate_us: u64,
+    /// The grouped/wide round's H2D enqueue span inside `spec_stage_us`: the
+    /// pinned pack and its merged copies, or the pageable fallback.
+    spec_upload_us: u64,
+    /// The grouped/wide round's H2D staging counts from the same span: the
+    /// arena's merged copies and resident skips, or the pageable copies.
+    spec_upload_counts: mtp::wave_upload::UploadCounts,
+    /// The grouped/wide wave's pinned H2D staging: one locked batch per round,
+    /// its merged copies enqueued once, reused only after a proved stream
+    /// sync. Lazily locked; `None` keeps the pageable copies.
+    wave_upload: mtp::wave_upload::WaveUpload,
+    /// The MTP prefill and reply-snapshot path's persistent pinned H2D staging
+    /// arena: allocated once per boot and reused across turns once the launch's
+    /// serving-stream drain proves the copies consumed.
+    prefill_upload: mtp::wave_upload::WaveUpload,
+    /// Device-resident shadow of whitelisted host-written-only speculative
+    /// wave control buffers (`sampling_grammar_mask`, `page_tables`, copy
+    /// no-proposal rows, etc.). Invalidated before every non-wave staging
+    /// write or error.
+    wave_resident: mtp::wave_upload::WaveResident,
+    /// The host's reaction lag on the device clock (`end` -> wake) for the
+    /// last speculative round, when its event pair was armed and readable.
+    spec_wake_us: Option<u64>,
+    /// The last step-plan rendezvous's split, in microseconds: submission to
+    /// the last rank's arrival, and that arrival to this rank's wake. Zero on
+    /// a single-rank boot. The next speculative round's step record reports it.
+    plan_board_wait_us: u64,
+    plan_board_wake_us: u64,
+    /// The last boundary `submit_step_plan` wall, in microseconds, when the
+    /// step log is on (zero otherwise). The next speculative round's step
+    /// record reports it as `boundary_plan_us`.
+    boundary_plan_us: u64,
+    /// The wall of the window board that decided the installed plan; zero
+    /// when the boundary board decided it.
+    window_plan_us: u64,
+    /// Window boards that agreed nothing usable and were discarded, on this
+    /// rank; every rank counts the same discards.
+    window_discards: u64,
+    /// The wide wave's window-built successor frame and its batch probe
+    /// verdicts.
+    wide_stage: crate::serve::mtp::wide_successor::WideStage,
     /// The last speculative round's observed device end. The next round
     /// measures the idle window it inherited from it (`idle_us`), the same way
     /// a dense step's gap is priced. `None` before a wave's first round, after
@@ -892,9 +1248,30 @@ pub(crate) struct Serving {
     /// The last launched round's idle split, for the round trace. The serving
     /// loop is single-threaded; every launch overwrites it.
     spec_idle: IdleWindow,
+    /// The publication thread that fans a round's batch out to the lanes'
+    /// writers. It starts with the first batch.
+    round_publisher: round_publisher::RoundPublisher,
     /// The per-world-round line's state (`EMBER_TRACE_ROUND`, or
     /// `EMBER_TRACE_BATCH`). `None` keeps every round seam at one `if let`.
     round_trace: Option<WorldRoundTrace>,
+    /// The default-on per-round generation journal (`serve/journal.rs` kind
+    /// `round`): one buffered row per committed lane-round plus one launch
+    /// sample per measured graph. Inert without a journal handle.
+    round_journal: RoundJournal,
+    /// The untraced per-minute census (`EMBER_CENSUS`, on by default on rank
+    /// 0). Separate from the trace: the trace formats every round, this
+    /// accumulates one small bucket per launch and prints once a minute.
+    census: Option<RoundCensus>,
+    /// The open world round's split inputs: live lanes at the start, whether
+    /// any of them runs speculatively, and the one-lane frame decision
+    /// (`queued`, serial reason) noted at the launch seam.
+    round_lanes: usize,
+    round_spec: bool,
+    round_prepared: Option<(bool, Option<QueueRefusal>)>,
+    /// The always-on `ember_planner_*` summary (rank 0 only). It uses the same
+    /// round and launch seams as the census but is not gated by
+    /// `EMBER_CENSUS`; a follower is `None` and emits no planner series.
+    planner_summary: Option<PlannerSummary>,
     /// A dense launch's graph, real rows and padded rows by its submission
     /// sequence, for the round trace only. A prefetched successor commits one
     /// step after it launched, so the drain reads the launch it actually
@@ -926,6 +1303,13 @@ pub(crate) struct Serving {
     /// The round launched behind `spec_inflight_round`, the second executables
     /// it alternates onto, and what its read needs.
     spec_queue: queued::QueuedSpec,
+    /// The pinned copy of the `request_pending_token` page every speculative
+    /// commit reads its pending words from (`session::read_pending_words`).
+    /// Allocated on the first read and kept for the process.
+    pending_page: Option<ember_cuda::Pinned>,
+    /// The grouped wave's readbacks, enqueued behind its launch before the
+    /// wait (`mtp::WaveAhead`). Its arenas are kept for the process.
+    wave_ahead: mtp::WaveAhead,
     /// Scratch stream for the successor's H2D copies, gated on the current
     /// round's completion event so the copies cannot race its reads. Created
     /// lazily and kept for the process (the context frees it).
@@ -975,13 +1359,6 @@ pub(crate) struct Serving {
     /// Diagnostic `--diagnostic-forced-decode`: `/v1/completions` may run a
     /// fixed token sequence and return its per-step top-k. Off by default.
     diagnostic_forced_decode: bool,
-    /// Rows one request owns in the state pool, and the stride between lanes:
-    /// `state_slot = 1 + slot * state_block_rows`. One on the dense and ABI-4
-    /// paths; Flare's catalogue-wide `execution_rows` on an ABI-6 boot (eight
-    /// for DSV41's packed family), both with `--mtp` and under the
-    /// `EMBER_STATE_BLOCK_ROWS=1` experiment. Every lane of such a boot —
-    /// speculative or dense — uses this one numbering, so a dense joiner can
-    /// never land inside a live speculative lane's block.
     state_block_rows: i64,
     /// Opt-in per-step timeline (`EMBER_PROFILE_STEPS`): plan / staging / build
     /// / launch / drain / readback for each decode step, one JSON line per rank.
@@ -1004,6 +1381,50 @@ pub(crate) struct Serving {
     /// sample can read the device idle gap; replaced at every drain, and never
     /// set when the timeline is off.
     retired_timeline_end: Option<DenseEvent>,
+    /// Reusable begin/end handles for the always-on speculative launch
+    /// bracket. `None` until the first arm on a device boot; a completed
+    /// speculative round returns both freed handles here, so only the first
+    /// two rounds create timing events.
+    spec_timeline_event_pool: Option<Rc<TimelineEventPool>>,
+    /// The always-on per-shape device/wall account (`device_perf`). Kept on
+    /// `Serving`, not `Metrics`, because a continuous step moves the metrics
+    /// out and the round closes inside that window.
+    perf: DevicePerf,
+    /// The speculative launch whose device window is read but whose host
+    /// round span is priced at the commit.
+    pending_perf: Option<PendingPerf>,
+    /// Reusable CUDA timeline events (capped at 8) for prefill and dense
+    /// timing brackets (distinct from the speculative decode bracket).
+    event_pool: Vec<DenseEvent>,
+    /// Reusable pinned upload arenas (capped at 2: current + prefetched launch)
+    /// for batched dense decode HtoD staging.
+    dense_upload_arenas: Vec<crate::session::RoundUploadArena>,
+    /// Whether locking a dense upload arena failed, avoiding per-step retries.
+    dense_upload_arena_failed: bool,
+    /// Resident device-buffer shadow + scratch buffers for batched dense decode
+    /// HtoD staging (elides unchanged whitelisted control & grammar rows and
+    /// coalesces contiguous VA runs).
+    dense_resident: dense::DenseResident,
+    /// Shared zero fill for dense decode length-only writes, grown on demand.
+    dense_zero_buf: Vec<u8>,
+    /// Single cached all-ones (`0xFF`) unconstrained grammar mask row reused
+    /// across all unconstrained dense lanes (eliminates up to 517 KiB/step of
+    /// per-lane `Vec<u8>` allocations at C32).
+    dense_disabled_grammar_mask: Vec<u8>,
+    /// Persistent locked upload arena reused across direct `run_mtp` requests.
+    mtp_upload_arena: Option<crate::session::RoundUploadArena>,
+    /// Whether locking `mtp_upload_arena` failed.
+    mtp_upload_arena_failed: bool,
+    /// Persistent pinned staging state reused across `run_contract` launches.
+    contract_stage: staging::PrefillStage,
+    /// Cached boot-time environment flags so hot decode rounds never invoke
+    /// `std::env::var`.
+    trace_tokens: bool,
+    trace_batch: bool,
+    /// Dense launches whose completed rows have not been drained yet, with the
+    /// host instant their round began. Bounded like the in-flight set (at most
+    /// a current step and its prefetched successor).
+    dense_launch_started: Vec<(i64, std::time::Instant)>,
     /// The graph a decode step runs, resolved once from the ladder: a batch stages
     /// `decode_graph` for every live lane.
     decode_graph: Option<String>,
@@ -1029,7 +1450,7 @@ pub(crate) struct Serving {
     /// Whether this rank is returning from the SIGINT stop branch, so
     /// [`Drop for Serving`] must not run any device teardown.
     ///
-    /// After `[ STOP ] Rank.` the only work left in the rank thread is the
+    /// After `[  STOP  ] Rank.` the only work left in the rank thread is the
     /// field drops. `Drop for Cuda` is `cuCtxDestroy_v2` over a context that
     /// holds the package's whole virtual mapping, every module and every built
     /// graph exec; `Drop for MailboxDelivery` joins its mailbox workers and
@@ -1075,6 +1496,18 @@ pub(crate) struct Serving {
     /// belongs to. `begin_wave` records it; the admission plan keys its lane
     /// report by it.
     generation: u64,
+    /// The armed fault-injection skew ([`gate_skew`]); `None` on every boot
+    /// without `EMBER_DEBUG_GATE_SKEW` in a `fault-injection` build.
+    gate_skew: Option<gate_skew::GateSkew>,
+    /// Test seam: refuse this rank's next cohort admission with this typed
+    /// cause before touching a page window or snapshot row. Armed one wave at
+    /// a time by `serve/tests/survive_wave.rs`; `None` on every production and
+    /// ordinary test boot.
+    #[cfg(test)]
+    forced_admission_refusal: Option<ForcedAdmissionRefusal>,
+    /// Gated entries of the current wave, counted only while `gate_skew` is
+    /// armed. `begin_wave` resets it.
+    gate_entries: std::cell::Cell<u64>,
     /// This rank's index in the world (0 outside one).
     rank: usize,
     /// Whether this boot is one rank of a same-process world. Set at boot from
@@ -1090,7 +1523,7 @@ pub(crate) struct Serving {
     /// boot.
     #[cfg(test)]
     test_world: Option<Arc<crate::rank_group::RankWorld>>,
-    /// `[ warn ]` Prefix lines this serving wrote for a suppressed
+    /// `[  warn  ]` Prefix lines this serving wrote for a suppressed
     /// checkpoint. Production writes the process stderr; a test needs the text.
     #[cfg(test)]
     prefix_refusal_log: Vec<String>,
@@ -1147,13 +1580,41 @@ pub(crate) struct Serving {
     /// Whether a continuous join is pending or prefilling right now. A
     /// prefetched dense step stages the same inputs a joining lane's prefill
     /// stages, so the lookahead is refused on those boundaries.
+    ///
+    /// Rank-local: sampled before the blocking boundary from this rank's
+    /// `joining` and the front's live counter. It may gate only a decision
+    /// that is safe without agreement or that a world vote ANDs; a decision
+    /// the decode-stage vote compares reads [`Self::world_join_pending`].
     admission_join_active: bool,
+    /// The world's join fact for this boundary: an adopted joiner is still
+    /// prefilling, or the admission decision saw an announced join it has not
+    /// settled (`continuous::Decision::joins_pending`). Every rank derives it
+    /// from the same decision, so the lone-lane pipelining and successor
+    /// pre-fund cannot split on it. Wave mode carries the local flag.
+    world_join_pending: bool,
+    /// The last collective boundary said a peer is decoding. A returning
+    /// session's host image may then be promoted through the paced ticket:
+    /// host_restore_begin here, one bounded slice per decode round, and the
+    /// all-ready step plan before publication. When no peer decodes, the
+    /// admission keeps the synchronous restore so C1 and a drained world are
+    /// unchanged.
+    host_pacing_armed: bool,
+    /// Set only around one continuous join admission attempt. The prefix
+    /// admission may begin the rank's one deferred host return; every other
+    /// caller (wave start, single request, demotion, post-plan re-admission)
+    /// keeps the synchronous/miss paths.
+    host_restore_defer: bool,
+    /// Set only around the post-plan re-admission of a promoted host return.
+    /// The resident entry just published must be the hit; the admission must
+    /// not scan the parked tier again and start a second synchronous restore.
+    suppress_host_candidate: bool,
     /// Whether the package's decode graph binds a sampling or budget input that one
     /// decode launch stages once for every lane. Such a package cannot honor
     /// per-lane temperature or max_tokens in a batch, so the admission seam refuses
     /// a request that disagrees with the lanes already admitted
-    /// .
+    ///
     decode_shared_sampling: bool,
+    dense_decode: bool,
     /// `submission_sequence`, which the runtime requires positive and monotonic. A
     /// batch keeps its own counter so two lanes' launches never share a number.
     submission: i64,
@@ -1174,11 +1635,6 @@ pub(crate) struct Serving {
     /// identity a same-package/same-binary boot must present. `None` on every
     /// default boot and on a multi-rank one.
     warm_restart: Option<WarmRestartState>,
-    /// Opt-in persistent checkpoint tier (`--checkpoint-dir`): the bounded
-    /// write-behind worker and the file lookup a memory miss reads. `None` on a
-    /// default boot, an external `--rank`/`--peer` world and a boot without
-    /// `--session-cache`; each rank of a same-process `--gpus` world owns one.
-    checkpoint_store: Option<crate::checkpoint_store::Store>,
     /// Pages cleared before a later owner's first use. The pooled path also
     /// reports this through `PagePoolStats`.
     pages_cleared_on_reuse: u64,
@@ -1197,6 +1653,14 @@ pub(crate) struct Serving {
     /// non-conformant no-Engram image.
     engram_mode: crate::engram_delivery::EngramMode,
     metrics: Metrics,
+    /// This boot's self-test state, shared by every rank, both fronts and the
+    /// driver. `None` on `--self-test off` and on unit fixtures.
+    self_test: Option<std::sync::Arc<self_test::SelfTest>>,
+    /// This rank's boot-self-test window: the snapshot restored when the
+    /// driver has every answer, and the phase that keeps one rank from
+    /// snapshotting or restoring twice. `Off` on a `--self-test off` boot and
+    /// on every unit fixture.
+    self_test_window: self_test::Window,
     /// The front's `/metrics` cache. `None` in a unit-test fixture; production
     /// shares one `Arc` between this serving and its poll front, so a scrape is
     /// answered without entering the dispatch loop.
@@ -1213,10 +1677,9 @@ pub(crate) struct Serving {
     /// `Arc` because a handler clones it before borrowing the session mutably.
     tokenizer: std::sync::Arc<ember_core::Tokenizer>,
     /// The last few renders' ids, so a turn re-tokenizes only its suffix
-    /// .
-    /// Interior mutability because `chat_input` is handed `&Serving` and the
-    /// serving loop is single-threaded; a borrow lives for one call only.
-    prompt_tokens: std::cell::RefCell<crate::prompt_token_cache::PromptTokenCache>,
+    /// (`prompt_token_cache.rs`).
+    /// Shared across ranks on `RankWorld` when a multi-rank world is installed.
+    prompt_tokens: std::sync::Arc<std::sync::Mutex<crate::prompt_token_cache::PromptTokenCache>>,
     /// The committed-token witness of recently finished front-stamped lanes.
     /// A continuous `Join` has no point-in-time completion-table read, so the
     /// world front compares these per-lane records instead.
@@ -1259,9 +1722,13 @@ pub(crate) struct Serving {
     /// native Jinja template, with the package's native parser. An unrecognised
     /// or absent declaration is refused by this value, never rendered ImStart.
     chat: crate::chat_frontend::ChatFrontend,
-    /// Ordinal of the next profiled request; 0 when
+    /// Ordinal of the next profiled request (`EMBER_PROFILE`); 0 when
     /// profiling is off and never read then.
     profile_seq: u64,
+    /// A CPU test's stand-in for the device scratch: the page the drain would
+    /// read and the event whose wait it would count. Absent in production.
+    #[cfg(test)]
+    pending_snapshot_probe: Option<(DenseEvent, Vec<i64>)>,
     /// A CPU replay substitutes these publications for the CUDA ladder. It is
     /// absent in production and in every GPU test.
     #[cfg(test)]
@@ -1275,6 +1742,11 @@ pub(crate) struct Serving {
     /// production and in every GPU test.
     #[cfg(test)]
     clear_probe: Option<Rc<dyn crate::session::KvClearDevice>>,
+    /// A CPU test's host model of the state pool and the overflow tier's
+    /// buffer: it sees every `overflow_copy`, so the battery can check the
+    /// bytes a demotion moves and a restore stages. Absent in production.
+    #[cfg(test)]
+    row_copy_probe: Option<Rc<dyn snapshot_overflow::RowCopyProbe>>,
 }
 
 impl Drop for Serving {
@@ -1293,28 +1765,22 @@ impl Drop for Serving {
     /// H2D may still read `MailboxTable.staging` and its mapped flag. A
     /// delivery that reports itself [`staging_unproven`] is therefore taken and
     /// leaked — the pinned planes and the consumer events are never freed
-    ///  — but its worker threads are joined first
+    /// — but its worker threads are joined first
     /// (`MailboxDelivery::join_at_stop`): a live mailbox thread outlives
     /// `_exit(0)`, and `exit_group` waits for a gather inside an
     /// uninterruptible read with no bound the drain can see.
     ///
-    /// A SIGINT stop goes further and leaks both device owners whole
-    /// . After `[ STOP ] Rank.` the rank's remaining work is the
-    /// field drops, and the two that touch the driver have no timeout: `Drop
-    /// for Cuda` is `cuCtxDestroy_v2` over the package's whole virtual
-    /// mapping, every module and every built graph exec, and `Drop for
-    /// MailboxDelivery` frees pinned planes and destroys events. A rank inside
-    /// `cuCtxDestroy_v2` also keeps the watchdog's `_exit(130)` from
-    /// completing (`exit_group` waits for the driver call), which is why the
-    /// receipt's SIGINT→exit is 17–32 s while the FAIL line names 10 s. The
-    /// process is exiting, so the session, the delivery and the timeline event
-    /// are reclaimed by the process exit instead of dropped. The worker
-    /// threads are still joined: leaking a thread is not a terminal
-    /// disposition, because the kernel waits for it after the clean exit.
-    ///
     /// [`staging_unproven`]: crate::engram_delivery::MailboxDelivery::staging_unproven
     fn drop(&mut self) {
+        // A clean shutdown flushes the maintenance ops no request finalizer
+        // owned before the journal's writer is dropped.
+        self.flush_cache_maintenance();
+        // Round rows are moved to the journal writer before anything device
+        // owning is torn down; an explicit stop path already flushed, and this
+        // covers a fixture or early return.
+        self.flush_round_journal();
         let stopping = self.stop_disposition || shutdown::requested();
+        self.host_tier.release_staging(stopping);
         // A staged successor owns host bytes an asynchronous H2D on the staging
         // stream may still read, and an in-flight round owns its own. Prove
         // both streams complete before freeing them, except at a stop, where
@@ -1346,11 +1812,10 @@ impl Drop for Serving {
                 }
                 drop(staged);
             }
-            // Same rule for the armed successor: prove its staging event, then
+            // Same rule for the staged successor: prove its staging event, then
             // free. `abandon_staged_spec_round` would retain the bytes for a
             // later boundary that this drop will never run.
             if let Some(mut staged) = self.spec_staged.take() {
-                drop(staged.engram.take());
                 drop(staged.ticket.take());
                 if let Some(event) = staged.upload_event {
                     if self.s.session.is_some() {
@@ -1377,6 +1842,9 @@ impl Drop for Serving {
         // published (a wave error the stop produced), takes the leak. The
         // record list is forgotten below either way.
         if self.stop_disposition || shutdown::requested() {
+            if let Some(scratch) = self.pending_page_scratch.take() {
+                std::mem::forget(scratch);
+            }
             // Cancel the workers, clear the ledger without a stream wait, and
             // join the workers. The join cannot outlive the bound: a worker's
             // row gather stops at its next 4 MiB chunk (`RowSource::stage_until`)
@@ -1392,6 +1860,17 @@ impl Drop for Serving {
             if let Some(event) = self.retired_timeline_end.take() {
                 std::mem::forget(event);
             }
+            for ev in std::mem::take(&mut self.event_pool) {
+                std::mem::forget(ev);
+            }
+            for arena in std::mem::take(&mut self.dense_upload_arenas) {
+                std::mem::forget(arena);
+            }
+            if let Some(arena) = self.mtp_upload_arena.take() {
+                std::mem::forget(arena);
+            }
+            self.contract_stage.forget_for_stop();
+            self.wave_ahead.leak_if_inflight();
             if let Some(delivery) = self.engram_delivery.take() {
                 std::mem::forget(delivery);
             }
@@ -1507,6 +1986,23 @@ impl RequestStamp {
         format!("{prefix}-ember-{}", self.mint().1)
     }
 
+    /// The legacy JSON grammar emits exactly one call per response.
+    fn grammar_call_id(&self) -> String {
+        let direct;
+        let token = match &self.fixed {
+            Some((_, token)) => token,
+            None => {
+                direct = direct_mint().1;
+                &direct
+            }
+        };
+        if token.len() <= native::MAX_TOOL_CALL_ID_LEN - "call-ember-".len() {
+            format!("call-ember-{token}")
+        } else {
+            native::compact_tool_call_id(token, 0)
+        }
+    }
+
     /// The id plus the discovery second, minted together so every chunk agrees.
     fn request_id(&self, prefix: &str) -> (String, u64) {
         let (created, token) = self.mint();
@@ -1535,11 +2031,18 @@ impl RequestStamp {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIRECT_MINT_TIME: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
 /// The historical direct-client mint: this process's clock now.
 fn direct_mint() -> (u64, String) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
+    #[cfg(test)]
+    let now = DIRECT_MINT_TIME.get().unwrap_or(now);
     (now.as_secs(), format!("{:x}", now.as_nanos()))
 }
 
@@ -1602,7 +2105,7 @@ impl Serving {
         if live.pages.is_empty() {
             anyhow::bail!("an MTP batch lane was admitted without a page window");
         }
-        let host_stop = !stop_strings(&live.req).is_empty();
+        let host_stop = !host_stop::lane_host_stops(live).is_empty();
         // The publisher's prefill is the MTP lane's whole ladder. Publish it
         // as progress like a dense rung: a peer at the next boundary must not
         // read this lane's long prefill as a dead rank.
@@ -1615,8 +2118,12 @@ impl Serving {
             live.state_slot =
                 crate::contract_stage::speculative_state_slot(live.slot, catalog.execution_rows());
         }
-        let store_boundary =
-            self.mtp_store_boundary(live.ids.len(), live.session_boundary, resume.prefix_len);
+        let store_boundary = self.mtp_store_boundary(
+            live.ids.len(),
+            live.session_boundary,
+            resume.prefix_len,
+            self.prefix_exact(live.exact_end_ok),
+        );
         let state = self.stage_mtp_lane(
             &live.ids,
             live.budget.max(1),
@@ -1704,10 +2211,35 @@ impl Serving {
         })
     }
 
-    /// Print the one boot-time cohort decision, and (under
-    /// `EMBER_COHORT_DRYRUN=1`) stage the first packed frame without launching
-    /// it. The dry run is how a wide-package boot can be checked before the
-    /// executor is enabled; it is off by default.
+    /// Acquire a reusable CUDA timeline event from `event_pool`, or create one.
+    pub(crate) fn acquire_event(&mut self) -> Option<DenseEvent> {
+        self.event_pool
+            .pop()
+            .or_else(|| DenseEvent::new(self.s.cuda.clone()).ok())
+    }
+
+    /// Acquire a pair of reusable CUDA timeline events, retiring the first if
+    /// creating the second fails.
+    pub(crate) fn acquire_event_pair(&mut self) -> Option<(DenseEvent, DenseEvent)> {
+        let begin = self.acquire_event()?;
+        match self.acquire_event() {
+            Some(end) => Some((begin, end)),
+            None => {
+                self.retire_event(begin);
+                None
+            }
+        }
+    }
+
+    /// Return a proven-completed CUDA event to `event_pool` (capped at 8);
+    /// probe or excess events are dropped normally.
+    pub(crate) fn retire_event(&mut self, ev: DenseEvent) {
+        if ev.is_cuda_reusable() && self.event_pool.len() < 8 {
+            self.event_pool.push(ev);
+        }
+    }
+
+    /// Print the one boot-time cohort decision.
     fn note_cohort(&mut self, lives: &[Live]) {
         if self.cohort_logged || self.prefill_batch == PrefillBatch::Off {
             return;
@@ -1723,61 +2255,346 @@ impl Serving {
                     plan.chunk,
                     plan.tokens
                 );
-                if std::env::var_os("EMBER_COHORT_DRYRUN").is_some() {
-                    self.cohort_dryrun(lives, &plan);
-                }
             }
             Err(refusal) => serve_err!("[  warn  ] Prefill batch.  {}", refusal.reason()),
         }
     }
+}
 
-    /// Stage one packed cohort frame and report it, without a launch. The frame
-    /// is dropped; the serial ladder still runs. This exercises the stager's
-    /// capacity checks against a real package before any device change.
-    fn cohort_dryrun(&self, lives: &[Live], plan: &Plan) {
-        let mut lanes = Vec::with_capacity(lives.len());
-        let mut sample = Vec::with_capacity(lives.len());
-        for live in lives {
-            let start = live.resume.prefix_len.min(live.ids.len());
-            let end = start.saturating_add(plan.chunk).min(live.ids.len());
-            sample.push(end == live.ids.len());
-            lanes.push(crate::contract_stage::BatchLane {
-                slot: live.slot,
-                state_slot: live.state_slot,
-                generation: live.resume.generation,
-                consumed: start as i64,
-                pending: -1,
-                tokens: live.ids[start..end].to_vec(),
-                pages: live.pages.clone(),
-                sampling: live.sampling.clone(),
-                budget: live.budget,
-            });
-        }
-        match crate::contract_stage::prefill_batch(
-            &self.contracts,
-            &self.s.plan,
-            &plan.graph.name,
-            &lanes,
-            &sample,
-            self.submission + 1,
-        ) {
-            Ok((frame, report)) => serve_out!(
-                "[ batch ] cohort dry-run {}: {} write(s), {} B, prompt {}..{}; not launched",
-                plan.graph.name,
-                frame.writes.len(),
-                report.bytes,
-                report.prompt_start,
-                report.prompt_end
-            ),
-            Err(e) => serve_err!(
-                "[  warn  ] Prefill batch dry-run {}: {e:#}",
-                plan.graph.name
-            ),
-        }
-    }
+/// Cached process-lifetime check for `EMBER_PROFILE_PREFILL`.
+#[inline]
+pub(super) fn profile_prefill_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("EMBER_PROFILE_PREFILL").is_ok())
+}
+
+/// Cached process-lifetime check for `EMBER_TRACE_PLAN`.
+#[inline]
+pub(super) fn trace_plan_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("EMBER_TRACE_PLAN").is_ok())
+}
+
+/// Cached process-lifetime check for `EMBER_TRACE_LADDER`.
+#[inline]
+pub(super) fn trace_ladder_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("EMBER_TRACE_LADDER").is_ok())
+}
+
+/// Cached process-lifetime check for `EMBER_TRACE_PLE`.
+#[inline]
+pub(super) fn trace_ple_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("EMBER_TRACE_PLE").is_ok())
+}
+
+/// Cached process-lifetime check for `EMBER_STATE_WRITE`.
+#[inline]
+pub(super) fn state_write_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("EMBER_STATE_WRITE").is_some())
+}
+
+/// Reset/query the executor's segment-scoped identity map for the fleet
+/// recorder without exposing the serving module tree.
+pub(crate) fn reset_planner_identity_state() {
+    mtp::executor_ledger::reset_segment_state();
+}
+
+pub(crate) fn pending_planner_identity_count() -> usize {
+    mtp::executor_ledger::pending_identity_count()
+}
+
+/// One close-time line for the fleet recorder. Operators need to distinguish
+/// "no wave was sampled" from "every sample was discarded" without per-wave
+/// logging.
+pub(crate) fn log_planner_fleet_stats(
+    rank: usize,
+    stats: crate::planner_ledger::fleet::FleetStats,
+) {
+    serve_out!(
+        "[    OK    ] Planner fleet.  rank {rank} considered={} sampled={} sealed={} published={} complete_segments={} skipped_cap={} dropped_oversize={} dropped_io={} dropped_incomplete={} ignored_untagged={} bytes={}",
+        stats.considered,
+        stats.sampled,
+        stats.sealed,
+        stats.published,
+        stats.complete_segments,
+        stats.skipped_cap,
+        stats.dropped_oversize,
+        stats.dropped_io,
+        stats.dropped_incomplete,
+        stats.ignored_untagged,
+        stats.bytes_on_disk
+    );
 }
 
 #[cfg(test)]
 mod cache_plan_bench;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::run_isolated_test;
+
+#[cfg(test)]
+mod io_parity_tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_stage_launch_block_preserves_pending_zero_and_fail_closed_va() {
+        let writes = [
+            ember_core::FrameWrite {
+                launch: 0,
+                buffer: "weights_idx".to_string(),
+                offset: 0,
+                alloc: None,
+                data: Some(vec![1, 2, 3, 4]),
+                len: 4,
+                addr: 0x1000,
+                synchronous: false,
+                stream: None,
+            },
+            ember_core::FrameWrite {
+                launch: 0,
+                buffer: "pending_token_ids".to_string(),
+                offset: 0,
+                alloc: None,
+                data: Some(0i64.to_le_bytes().to_vec()),
+                len: 8,
+                addr: 0x2000,
+                synchronous: false,
+                stream: None,
+            },
+            ember_core::FrameWrite {
+                launch: 0,
+                buffer: "pending_token_ids".to_string(),
+                offset: 8,
+                alloc: None,
+                data: Some(0i32.to_le_bytes().to_vec()),
+                len: 4,
+                addr: 0x2008,
+                synchronous: false,
+                stream: None,
+            },
+            ember_core::FrameWrite {
+                launch: 0,
+                buffer: "length_only_zero".to_string(),
+                offset: 0,
+                alloc: None,
+                data: None,
+                len: 16,
+                addr: 0x3000,
+                synchronous: false,
+                stream: None,
+            },
+        ];
+        let refs: Vec<&ember_core::FrameWrite> = writes.iter().collect();
+        let mut seen: Vec<(u64, Vec<u8>, String)> = Vec::new();
+        let mut synced = 0usize;
+        let counts = staging::stage_launch_block(
+            &refs,
+            0,
+            "decode1",
+            42,
+            false,
+            |w| Ok(w.addr),
+            |va, data, label| {
+                seen.push((va, data.to_vec(), label.to_string()));
+                Ok(())
+            },
+            || {
+                synced += 1;
+                Ok(())
+            },
+        )
+        .expect("stage ok");
+        assert_eq!(synced, 1);
+        assert_eq!(counts.calls(), 4);
+        assert_eq!(counts.bytes(), 4 + 8 + 4 + 16);
+        assert_eq!(seen[0], (0x1000, vec![1, 2, 3, 4], "weights_idx".into()));
+        assert_eq!(
+            seen[1],
+            (
+                0x2000,
+                42i64.to_le_bytes().to_vec(),
+                "pending_token_ids".into()
+            )
+        );
+        assert_eq!(
+            seen[2],
+            (
+                0x2008,
+                42i32.to_le_bytes().to_vec(),
+                "pending_token_ids".into()
+            )
+        );
+        assert_eq!(seen[3], (0x3000, vec![0u8; 16], "length_only_zero".into()));
+
+        // A failing VA resolution on the last write must issue zero copies.
+        let mut copied = 0usize;
+        let err = staging::stage_launch_block(
+            &refs,
+            0,
+            "decode1",
+            42,
+            false,
+            |w| {
+                if w.buffer == "length_only_zero" {
+                    anyhow::bail!("bad va")
+                } else {
+                    Ok(w.addr)
+                }
+            },
+            |_, _, _| {
+                copied += 1;
+                Ok(())
+            },
+            || Ok(()),
+        );
+        assert!(err.is_err());
+        assert_eq!(copied, 0);
+    }
+
+    #[test]
+    fn vectored_http_writer_and_streaming_request_reader_parity() {
+        // 1. write_http_with_retry under partial write_vectored + EINTR must
+        //    emit byte-for-byte identical output to http_response_bytes.
+        struct PartialWriter {
+            out: Vec<u8>,
+            step: usize,
+            flushed: usize,
+        }
+        impl std::io::Write for PartialWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.step += 1;
+                if self.step.is_multiple_of(5) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                let n = buf.len().min(7);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+                self.step += 1;
+                if self.step.is_multiple_of(4) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                let mut budget = 13usize;
+                let mut written = 0usize;
+                for slice in bufs {
+                    if budget == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(budget);
+                    self.out.extend_from_slice(&slice[..take]);
+                    written += take;
+                    budget -= take;
+                }
+                Ok(written)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushed += 1;
+                Ok(())
+            }
+        }
+        for &(keep_alive, head, req_id, retry, cors) in &[
+            (
+                true,
+                false,
+                Some("rid-1"),
+                Some(5u64),
+                "Access-Control-Allow-Origin: *\r\n",
+            ),
+            (false, true, None, None, ""),
+            (true, false, None, Some(0), ""),
+        ] {
+            let body = "{\"ok\":true,\"payload\":\"0123456789abcdef\"}";
+            let expected =
+                net::http_response_bytes("200 OK", body, keep_alive, head, req_id, retry, cors);
+            let mut writer = PartialWriter {
+                out: Vec::new(),
+                step: 0,
+                flushed: 0,
+            };
+            net::write_http_with_retry(
+                &mut writer,
+                "200 OK",
+                body,
+                keep_alive,
+                head,
+                req_id,
+                retry,
+                cors,
+            )
+            .expect("write ok");
+            assert_eq!(writer.out, expected);
+            assert_eq!(writer.flushed, 1);
+        }
+
+        // 2. RequestReader pipelined Content-Length + compacted >64 KiB chunked
+        //    must preserve exact bodies, trailing pipelined requests, and wave_tag.
+        let body1 = vec![b'A'; 128 * 1024 + 17];
+        let body2 = b"{\"second\":2}".to_vec();
+        let mut wire = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nX-Ember-Wave-Id: 9\r\n\
+             X-Ember-Wave-Lane: 3\r\nX-Ember-Wave-Lanes: 4\r\nContent-Length: {}\r\n\r\n",
+            body1.len()
+        )
+        .into_bytes();
+        wire.extend_from_slice(&body1);
+        wire.extend_from_slice(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                body2.len()
+            )
+            .as_bytes(),
+        );
+        wire.extend_from_slice(&body2);
+
+        let mut reader = front::RequestReader::new();
+        let mut first = None;
+        for chunk in wire.chunks(32 * 1024) {
+            if let front::Progress::Complete(req) = reader.feed(chunk).unwrap() {
+                first = req;
+                // Keep feeding any remaining bytes for the pipelined second request.
+            } else if first.is_none() {
+                let tag = reader.wave_tag();
+                assert!(tag.is_some(), "wave tag must stay visible mid-body");
+            }
+        }
+        let (_, _, got1, _) = first.expect("first pipelined request");
+        assert_eq!(got1, body1);
+        let (_, _, got2, _) = reader
+            .next_buffered()
+            .unwrap()
+            .expect("second pipelined request");
+        assert_eq!(got2, body2);
+
+        // Compacted >64 KiB chunked request followed by a pipelined GET.
+        let piece = vec![b'Z'; 20_000];
+        let mut chunked_wire =
+            b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..8 {
+            chunked_wire.extend_from_slice(b"4e20\r\n");
+            chunked_wire.extend_from_slice(&piece);
+            chunked_wire.extend_from_slice(b"\r\n");
+        }
+        chunked_wire.extend_from_slice(b"0\r\n\r\nGET /health HTTP/1.1\r\n\r\n");
+        let mut creader = front::RequestReader::new();
+        let mut cfirst = None;
+        for chunk in chunked_wire.chunks(7_777) {
+            if let front::Progress::Complete(req) = creader.feed(chunk).unwrap() {
+                cfirst = req;
+            }
+        }
+        let (_, _, cbody, _) = cfirst.expect("compacted chunked body");
+        assert_eq!(cbody.len(), 8 * 20_000);
+        assert!(cbody.iter().all(|&b| b == b'Z'));
+        let (method2, path2, _, _) = creader
+            .next_buffered()
+            .unwrap()
+            .expect("pipelined GET after compacted chunked");
+        assert_eq!(method2, "GET");
+        assert_eq!(path2, "/health");
+    }
+}

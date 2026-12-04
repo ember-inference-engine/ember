@@ -108,6 +108,8 @@ pub enum ActorFault {
 #[derive(Debug, Default)]
 pub struct ActorLog {
     seen: Mutex<Vec<Message>>,
+    #[cfg(test)]
+    seen_changed: std::sync::Condvar,
     replies: Mutex<Vec<Message>>,
 }
 
@@ -117,6 +119,8 @@ impl ActorLog {
             .lock()
             .expect("actor log mutex")
             .push(message.clone());
+        #[cfg(test)]
+        self.seen_changed.notify_all();
     }
 
     fn record_reply(&self, message: &Message) {
@@ -820,6 +824,8 @@ pub struct ThreadTransport {
     receiver: Receiver<Message>,
     pending: BTreeMap<RankId, VecDeque<Message>>,
     kind: LinkKind,
+    #[cfg(test)]
+    expire_next_recv_from: Option<RankId>,
 }
 
 impl ThreadTransport {
@@ -852,6 +858,8 @@ impl ThreadTransport {
             receiver,
             pending: BTreeMap::new(),
             kind: LinkKind::SameProcess,
+            #[cfg(test)]
+            expire_next_recv_from: None,
         })
     }
 }
@@ -873,6 +881,13 @@ impl Transport for ThreadTransport {
                 return Ok(message);
             }
         }
+        #[cfg(test)]
+        let timeout = if self.expire_next_recv_from == Some(rank) {
+            self.expire_next_recv_from = None;
+            Duration::ZERO
+        } else {
+            timeout
+        };
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1208,6 +1223,8 @@ mod tests {
     use super::*;
     use crate::rank::Topology;
 
+    const WATCHDOG: Duration = Duration::from_secs(30);
+
     fn layout() -> LayoutDigest {
         synthetic_layout(4)
     }
@@ -1247,21 +1264,11 @@ mod tests {
         link: LinkKind,
         faults: Vec<ActorFault>,
     ) -> LaunchConfig {
-        config_with_timeout(topology, placements, link, faults, Duration::from_secs(2))
-    }
-
-    fn config_with_timeout(
-        topology: Topology,
-        placements: RankPlacements,
-        link: LinkKind,
-        faults: Vec<ActorFault>,
-        timeout: Duration,
-    ) -> LaunchConfig {
         LaunchConfig::new(
             topology,
             placements.clone(),
             layout(),
-            timeout,
+            WATCHDOG,
             actors(&placements, link, faults),
         )
         .unwrap()
@@ -1291,15 +1298,17 @@ mod tests {
         (coordinator, logs, last)
     }
 
-    fn wait_for(log: &ActorLog, what: &str, predicate: impl Fn(&[Message]) -> bool) {
-        for _ in 0..200 {
-            let seen = log.seen();
-            if predicate(&seen) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        panic!("timed out waiting for {what}; saw {:?}", log.seen());
+    fn wait_for_abort(log: &ActorLog) {
+        let saw_abort = |seen: &[Message]| seen.iter().any(|m| matches!(m, Message::Abort { .. }));
+        let seen = log.seen.lock().expect("actor log mutex");
+        let (seen, _) = log
+            .seen_changed
+            .wait_timeout_while(seen, WATCHDOG, |seen| !saw_abort(seen))
+            .expect("actor log mutex");
+        assert!(
+            saw_abort(&seen),
+            "timed out waiting for abort; saw {seen:?}"
+        );
     }
 
     #[test]
@@ -1387,7 +1396,7 @@ mod tests {
     #[test]
     fn partial_ready_failure_is_lowest_rank_and_sends_no_commit() {
         let placements = placements_same(3);
-        let config = config_with_timeout(
+        let config = config(
             Topology::SameProcessTp,
             placements,
             LinkKind::SameProcess,
@@ -1399,31 +1408,46 @@ mod tests {
                     reason: "rank 2 refused staging".into(),
                 },
             ],
-            Duration::from_millis(100),
         );
         let logs = config.logs();
         let mut coordinator = spawn(&config).unwrap();
         coordinator.hello().unwrap();
+        // Expire only the silent rank's READY receive. The other ranks still
+        // run normally, and their real receive deadlines are hang watchdogs.
+        let HarnessTransport::Thread(transport) = coordinator.transport_mut() else {
+            panic!("expected thread transport");
+        };
+        transport.expire_next_recv_from = Some(0);
         let error = coordinator
             .step(1, 10, "decode1", staging_for(LinkKind::SameProcess))
             .unwrap_err();
         match error {
-            LaunchError::PartialRank { rank, .. } => assert_eq!(rank, 0),
+            LaunchError::PartialRank { rank, reason, .. } => {
+                assert_eq!(rank, 0);
+                assert_eq!(reason, "timeout");
+            }
             other => panic!("expected PartialRank, got {other:?}"),
         }
         assert_eq!(coordinator.phase(), crate::rank_transport::Phase::Refused);
         assert_eq!(coordinator.world().poisoned_by().unwrap().0, 0);
         for (rank, log) in logs.iter().enumerate() {
-            wait_for(log, "abort", |seen| {
-                seen.iter()
-                    .any(|message| matches!(message, Message::Abort { .. }))
-            });
+            wait_for_abort(log);
             assert_eq!(
                 log.count_seen(|message| matches!(message, Message::Commit { .. })),
                 0,
                 "rank {rank} must not receive COMMIT after a failed READY"
             );
         }
+        // ABORT is processed after PREPARE on each actor's FIFO, so silence
+        // here cannot just be a READY reply that hasn't run yet.
+        assert_eq!(
+            logs[0].count_seen(|m| matches!(m, Message::Prepare { .. })),
+            1
+        );
+        assert!(matches!(
+            logs[0].replies().as_slice(),
+            [Message::HelloAck { .. }]
+        ));
         assert!(coordinator.drain().is_err());
     }
 
@@ -1450,18 +1474,16 @@ mod tests {
             .step(1, 10, "decode1", staging_for(LinkKind::MultiHost))
             .unwrap_err();
         match error {
-            LaunchError::PartialRank { rank, step, .. } => {
+            LaunchError::PartialRank { rank, step, reason } => {
                 assert_eq!((rank, step), (1, 1));
+                assert_eq!(reason, "rank 1 launch refused");
             }
             other => panic!("expected PartialRank, got {other:?}"),
         }
         assert_eq!(coordinator.phase(), crate::rank_transport::Phase::Refused);
         assert_eq!(coordinator.world().poisoned_by().unwrap().0, 1);
         for log in &logs {
-            wait_for(log, "abort", |seen| {
-                seen.iter()
-                    .any(|message| matches!(message, Message::Abort { .. }))
-            });
+            wait_for_abort(log);
         }
     }
 
@@ -1491,10 +1513,7 @@ mod tests {
             other => panic!("expected RankDisagreement, got {other:?}"),
         }
         for log in &logs {
-            wait_for(log, "abort", |seen| {
-                seen.iter()
-                    .any(|message| matches!(message, Message::Abort { .. }))
-            });
+            wait_for_abort(log);
         }
     }
 
@@ -1899,22 +1918,25 @@ mod tests {
             };
             let frame = encode_frame(&message).unwrap();
             assert!(split_at < frame.len());
-            let writer = std::thread::spawn(move || {
-                let mut stream = TcpStream::connect(address).unwrap();
-                stream.write_all(&frame[..split_at]).unwrap();
-                stream.flush().unwrap();
-                std::thread::sleep(Duration::from_millis(50));
-                stream.write_all(&frame[split_at..]).unwrap();
-                stream.flush().unwrap();
-            });
+            let mut writer = TcpStream::connect(address).unwrap();
             let (stream, _peer) = listener.accept().unwrap();
             let mut state = WireState::new(stream);
-            match state.read_frame(Duration::from_millis(10)) {
-                Err(TransportError::Timeout) => {}
-                other => panic!("expected a timeout after a partial frame, got {other:?}"),
+            writer.write_all(&frame[..split_at]).unwrap();
+            // TCP may segment the prefix. Wait for at least one actual byte,
+            // then let the real reader consume all available bytes: with the
+            // suffix withheld, WouldBlock maps to the transport's Timeout.
+            while state.frame.len() < split_at {
+                state.stream.set_read_timeout(Some(WATCHDOG)).unwrap();
+                assert_eq!(state.stream.peek(&mut [0]).unwrap(), 1);
+                state.stream.set_nonblocking(true).unwrap();
+                let before = state.frame.len();
+                assert_eq!(state.read_frame(WATCHDOG), Err(TransportError::Timeout));
+                assert!(state.frame.len() > before, "reader lost buffered bytes");
+                state.stream.set_nonblocking(false).unwrap();
             }
-            assert_eq!(state.read_frame(Duration::from_secs(2)).unwrap(), message);
-            writer.join().unwrap();
+            assert_eq!(state.frame, frame[..split_at]);
+            writer.write_all(&frame[split_at..]).unwrap();
+            assert_eq!(state.read_frame(WATCHDOG).unwrap(), message);
         }
         one_fragment(2);
         one_fragment(6);

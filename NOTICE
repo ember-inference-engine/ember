@@ -21,12 +21,15 @@ minijinja 2.24.0
   Apache License, Version 2.0
   Inventory: vendor/minijinja/**
   Inventory: !vendor/minijinja/EMBER-FORK.md
-  vendor/minijinja/ is a fork of the crate; the changes are the operator
-  bounds and doc-comment whitespace recorded in EMBER-FORK.md, which is
-  Ember-authored. It vendors a pruned subset of self_cell at
-  src/vendor/self_cell/: Copyright Lukas Bergdoll (Voultapher) and the
-  self_cell contributors, Apache License, Version 2.0. The subset's LICENSE is
-  beside it and names no holder, so the attribution above is recorded here.
+  Ember maintains a bounded variant of the template engine. EMBER-FORK.md
+  records the changes. The nested self_cell subset is attributed separately.
+  Inventory: !vendor/minijinja/src/vendor/self_cell/**
+
+self_cell (vendored within minijinja)
+  Copyright Lukas Bergdoll (Voultapher) and the self_cell contributors
+  Apache License, Version 2.0
+  Inventory: vendor/minijinja/src/vendor/self_cell/**
+  The subset's LICENSE is beside its source.
 
 DeepSeek V4.1 Flash prompt encoder
   Copyright (c) 2023 DeepSeek
@@ -45,98 +48,117 @@ deepseek-recipe conformance fixtures
   Inventory: !fixtures/deepseek/recipe/SHA256SUMS
   fixtures/deepseek/recipe/ carries frozen output of
   deepseek-ai/deepseek-recipe at 935817c6 (2026-10-20); its data files are
-  pinned by SHA256SUMS, which with README.md is Ember-authored. Its tokenizer
-  is a modified copy of deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/tokenizer.json
-  at revision 6821d6ad; that repository's LICENSE is the MIT text,
-  Copyright (c) 2023 DeepSeek (also in TOKENIZER-LICENSE).
+  pinned by SHA256SUMS, which with README.md is Ember-authored.
+  Inventory: !fixtures/deepseek/recipe/tokenizer.json.zst
+  Inventory: !fixtures/deepseek/recipe/TOKENIZER-LICENSE
+
+DeepSeek tokenizer
+  Copyright (c) 2023 DeepSeek
+  MIT License
+  Inventory: fixtures/deepseek/recipe/tokenizer.json.zst
+  Inventory: fixtures/deepseek/recipe/TOKENIZER-LICENSE
+  The recipe tokenizer is a modified copy of the tokenizer from
+  deepseek-ai/DeepSeek-V4-Flash-Vision-Exp at revision 6821d6ad.
 
 Ported, derived and format-compatible source
 --------------------------------------------
 
 Ember's port of the DeepSeek prompt encoder
   Derived from encoding.py, Copyright (c) 2023 DeepSeek
+  Copyright (c) 2026 DeepSeek (production recipe conventions)
   MIT License
   Inventory: crates/ember-core/src/dsml.rs
+  Inventory: crates/ember-core/src/chat.rs
   Inventory: crates/ember-core/tests/chat_goldens/dsv41/**
   Inventory: fixtures/deepseek/encoder/**
   Inventory: !vendor/deepseek-encoder/encoding.py
   crates/ember-core/src/dsml.rs ports vendor/deepseek-encoder/encoding.py and
-  is golden-tested against its official vectors.
+  is golden-tested against its official vectors. In serving mode the
+  encoder and chat image placeholder follow deepseek-ai/deepseek-recipe's
+  production spellings and conversation format at 935817c6.
   crates/ember-core/tests/chat_goldens/dsv41/ is regenerated from that
   encoder; fixtures/deepseek/encoder/ carries its committed encoder
   descriptors (schema, tool-tag separator and reference hash).
 
 NVIDIA hyperflare-inference (Apache License 2.0)
-  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  Copyright 2026 Flare community contributors
   Apache License, Version 2.0
-  Inventory: crates/ember-core/src/vision.rs
-  Inventory: crates/ember-core/src/tool_parser.rs
-  Inventory: crates/ember-core/src/sampling.rs
+  Inventory: crates/ember-core/src/vision/facts.rs
+  Inventory: crates/ember-core/src/tool_parser/facts.rs
+  Inventory: crates/ember-core/src/payload2/facts.rs
   Inventory: crates/ember-core/src/manifest.rs
-  Inventory: crates/ember-core/src/format6.rs
-  Inventory: crates/ember-core/src/payload2/parse.rs
-  Inventory: crates/ember-core/src/payload2/validate.rs
-  Inventory: crates/ember-cli/src/http_body.rs
-  Inventory: crates/ember-cli/src/protocols/mod.rs
-  Inventory: crates/ember-cli/src/serve/answer.rs
-  Inventory: crates/ember-cli/src/mtp_serve/planner.rs
-  Inventory: crates/ember-cli/src/mtp_serve/acceptance_tests.rs
-  Inventory: crates/ember-cli/src/mtp_serve/tests.rs
-  Inventory: crates/ember-cli/src/mtp_cohort.rs
-  Ember's runtime was written against hyperflare-inference's helios runtime at
-  commit 18b16e17 as its reference implementation. The files above carry code
-  ported or translated from that source; each marks its ported portions with a
-  header. vision.rs carries the Pillow/PyTorch antialiased bicubic resize and
-  the row-major image preprocessing; tool_parser.rs the schema-guided ChatML
-  parameter coercion; sampling.rs the SplitMix64 continuation seed; manifest.rs
-  the sampling range structs and validation; format6.rs and payload2/parse.rs,
-  payload2/validate.rs the publisher, location and stored-byte rules;
-  http_body.rs the Content-Encoding table and decoded-size bound;
-  protocols/mod.rs the wire error envelopes and bearer comparison;
-  serve/answer.rs the token-stop hold-back;
-  mtp_serve/planner.rs the PrefixEstimate and AcceptanceProfile formulas and
-  constants; mtp_serve/acceptance_tests.rs and mtp_serve/tests.rs their ported
-  unit tests; mtp_cohort.rs the ValueRate price. The PyTorch and Pillow terms
-  those resize files carried are reproduced under "Licence texts".
+  Inventory: crates/ember-core/src/format6/wire.rs
+  Inventory: crates/ember-core/src/payload2/schema.rs
+  The image geometry, native tool-call grammars and signed package layouts
+  follow NVIDIA/hyperflare-inference at 18b16e17. The image processors use
+  the resize conventions of PyTorch and Pillow; their notices and terms
+  are reproduced below. The manifest, envelope and payload schema tables
+  reproduce the published field numbers and wire types, not the decoder.
+  The DSML frame grammar also follows deepseek-ai/deepseek-recipe
+  (Copyright (c) 2026 DeepSeek, MIT License).
 
-b12x operation registry
+FlashInfer/b12x and hyperflare-recipes layout and interface references
   Copyright 2025 the b12x authors
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  Copyright 2026 Flare community contributors
   Apache License, Version 2.0
-  Inventory: crates/ember-ir/src/op.rs
-  crates/ember-ir/src/op.rs mirrors the operation names of
-  flashinfer/experimental/b12x/_api.py (lukealonso/b12x at 6627d342).
-
-b12x algorithms cited by ember-core
-  Copyright 2025 the b12x authors
-  Apache License, Version 2.0
-  Inventory: crates/ember-core/src/audio.rs
-  Inventory: crates/ember-core/src/ple.rs
   Inventory: crates/ember-core/src/stage.rs
-  crates/ember-core/src/audio.rs is pinned to b12x's
-  harness/gemma4/audio/host_mel.cpp, and crates/ember-core/src/ple.rs follows
-  its ple_hash_ids_reference and ple_multipliers. crates/ember-core/src/stage.rs
-  cites b12x's partial-prefix candidate 0004 and the upstream helios request
-  and packing layouts (Apache-2.0, recorded under the Flare entries below).
-  Those files cite the upstream paths in their module comments and carry no
-  copied b12x header.
+  Inventory: crates/ember-core/src/deterministic/fence.rs
+  Inventory: crates/ember-cli/src/deterministic.rs
+  Inventory: crates/ember-core/src/engram/mod.rs
+  The request-frame builder references the b12x partial-prefix layout and
+  the hyperflare request and packing layouts. The departure fence and its
+  tests identify the FlashInfer/b12x collective entry points by name; no
+  collective kernel is included. The Engram head-partition test follows
+  the rank layout defined by hyperflare-recipes' embedding partitioner.
+  The example Engram dimensions in the catalog module are configuration
+  facts from DeepSeek-V4.1-Flash-1017 (Copyright (c) 2023 DeepSeek, MIT).
 
-Flare stage-dump writer
-  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
-  Copyright (c) 2026 Flare community contributors
+hyperflare-inference and hyperflare-recipes serving conventions
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  Copyright 2026 Flare community contributors
   Apache License, Version 2.0
-  Inventory: crates/ember-cli/src/stage_dump.rs
-  crates/ember-cli/src/stage_dump.rs writes the official runtime's
-  FLARE_DUMP_STAGE format so an Ember dump and an upstream dump can be compared
-  byte for byte. Its header records the retained upstream implementation, its
-  commit and NVIDIA's copyright.
+  Inventory: crates/ember-cli/src/mtp_cohort.rs
+  Inventory: crates/ember-cli/src/mtp_cohort/round.rs
+  Inventory: crates/ember-cli/src/mtp_serve/planner.rs
+  Inventory: crates/ember-cli/src/mtp_serve/depth_history.rs
+  Inventory: crates/ember-cli/src/serve/mtp.rs
+  Inventory: crates/ember-cli/src/serve/mtp/spec_wave.rs
+  Inventory: crates/ember-cli/src/serve/mtp/spec_stage.rs
+  Inventory: crates/ember-cli/src/serve/mtp/wave_read.rs
+  Inventory: crates/ember-cli/src/serve/mtp/width_one_cover.rs
+  Ember's speculative planner uses the reference scheduler's per-lane
+  ceilings, marginal-survival prefix allocation and policy parameters,
+  including the per-depth acceptance prior and its half-life.
+  The serving path follows its physical-slot feedback, mailbox staging,
+  transport readback and width-one fallback conventions. These are
+  compatibility references, not a claim that the scheduler or transport
+  implementation is distributed here.
 
 DeepSeek V4.1 Engram n-gram hash
   Copyright (c) 2023 DeepSeek
   MIT License
-  Inventory: crates/ember-core/src/engram/**
-  crates/ember-core/src/engram/ ports inference/engram.py from
-  deepseek-ai/DeepSeek-V4.1-Flash-1017 at revision 08c8657f. That repository's
-  LICENSE is the MIT text, and it covers inference/engram.py.
+  Inventory: crates/ember-core/src/engram/facts.rs
+  Inventory: crates/ember-core/src/engram/golden.rs
+  The hash arithmetic ports inference/engram.py from
+  deepseek-ai/DeepSeek-V4.1-Flash-1017 at revision 08c8657f. That release's
+  root LICENSE covers the inference source. The golden rows record the
+  outputs of that arithmetic, not copies of the checkpoint's weights.
+
+DeepSeek V4.1 quantization and FP8 tensor layouts
+  Copyright (c) 2023 DeepSeek
+  MIT License
+  Inventory: crates/ember-cli/src/decode_batch.ptx
+  Inventory: crates/ember-cli/src/prefill_batch.ptx
+  Inventory: tools/dsv41-kernels/dsv41_fp8_gemv.cu
+  Inventory: tools/dsv41-kernels/dsv41_fp8_gemv_phase3.cu
+  Inventory: tools/dsv41-kernels/dsv41_fp8_gemv_phase4.cu
+  The GEMV sources and their two compiled modules use the FP8 matrix and
+  scale layouts of the checkpoint's inference/kernel.py at revision
+  08c8657f. The phase4 source and the decode module include Ember's
+  translation of the activation quantizer's block and scale rules. The
+  remaining kernel implementations and launch schedules are Ember's.
 
 Data and fixtures
 ----------------------------
@@ -149,15 +171,6 @@ NVIDIA hyperflare-inference prompt golden
   NVIDIA/hyperflare-inference at 18b16e17, produced with the DeepSeek V4.1
   tokenizer. No upstream source is copied.
 
-Publisher key profile
-  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
-  Copyright (c) 2025 the b12x authors
-  Apache License, Version 2.0
-  Inventory: fixtures/packages/publisher.json
-  This file is the public key profile extracted from a published package.
-  The package states no separate licence for this metadata; the exporter and
-  kernel attributions above are recorded here.
-
 Synthetic and Ember-generated fixtures
   Ember-authored; Apache License, Version 2.0.
   Inventory: fixtures/packages/abi5-*.safetensors
@@ -166,20 +179,25 @@ Synthetic and Ember-generated fixtures
   Inventory: fixtures/packages/tp2-mutants/**
   Inventory: fixtures/packages/m21/**
   Inventory: fixtures/packages/publisher-abi5-fixture.json
-  Inventory: fixtures/packages/abi5-publisher-foreign.json
   Inventory: fixtures/api/**
   Inventory: !fixtures/api/README.md
   Inventory: !fixtures/api/MANIFEST.json
   Inventory: fixtures/deepseek/prompt-golden/requests.json
   Inventory: fixtures/deepseek/prompt-golden/client-controls.json
   Inventory: fixtures/template/**
-  The signed packages under fixtures/packages/ declare the model ids
-  `abi5-fixture/model` and `abi5-ple-spec/model` and the Apache-2.0 licence in
-  their own manifests; their weight tensors are placeholders, not model
-  weights.
+  The package fixtures contain test tensors rather than model weights.
+  The ABI5 controls declare Apache-2.0 in their manifests; malformed
+  examples are mutations of synthetic controls.
 
 Licence texts
 -------------
+
+Cargo dependency notices
+  Ember-authored; compilation of third-party licence texts and notices.
+  Inventory: CARGO-NOTICES.txt
+  For the locked crates.io dependencies and their bundled native code,
+  distribute CARGO-NOTICES.txt with binary redistributions. Each component
+  retains the terms and attribution recorded there.
 
 Apache License, Version 2.0
   Inventory: LICENSE
@@ -209,8 +227,7 @@ MIT License
   SOFTWARE.
 
 PyTorch
-  The resize coefficient generator and uint8 antialiased convolution in
-  crates/ember-core/src/vision.rs follow hyperflare's adaptation of PyTorch's
+  The reference image processor's uint8 antialiased resize follows PyTorch's
   UpSampleKernel.cpp. The original copyright notices and BSD-style terms are:
 
   From PyTorch:
@@ -299,9 +316,8 @@ PyTorch
   POSSIBILITY OF SUCH DAMAGE.
 
 Pillow (HPND/MIT-CMU License)
-  The antialiased bicubic coefficient generation in
-  crates/ember-core/src/vision.rs follows Pillow's resize semantics. The
-  original copyright notice and MIT-CMU terms are:
+  The reference image processor uses Pillow's antialiased bicubic resize
+  semantics. The original copyright notice and MIT-CMU terms are:
 
   The Python Imaging Library (PIL) is
 

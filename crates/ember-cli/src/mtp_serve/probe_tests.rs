@@ -1,19 +1,9 @@
 //! The arm probe cadence's tests.
-//!
-//! Split out of `mtp_serve`'s `tests` module because that file sits at its
-//! 8,925-line size ceiling (the file-size allowlist): the bound these
-//! tests pin would otherwise grow an allowlisted file past it. The move
-//! changes no assertion.
 
 use super::*;
 
 #[test]
 fn the_cadence_skips_the_dense_probe_when_speculation_wins() {
-    // 3 tokens / 6 ms = 500 tok/s against dense 1 / 6.5 ms = 153.8. The
-    // dense window's only sample cannot reach 500 / 1.10, so the arm is
-    // speculative and a whole-request dense probe is skipped. The C1 agent
-    // p95 turn has this shape: 365 tokens at 150.1 tok/s against the
-    // cell's 404.8.
     let mut policy = DenseFallbackPolicy::seeded(1, 6_000, 3, 6_500);
     policy.probe_interval = 1;
     let expected =

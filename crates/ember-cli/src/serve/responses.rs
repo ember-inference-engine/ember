@@ -25,6 +25,7 @@ pub(crate) fn messages_answer(
 }
 
 /// A validated `/v1/messages` request and the identity its response carries.
+#[derive(Clone)]
 pub(crate) struct MessagesPlan {
     pub(crate) id: String,
     pub(crate) request: protocols::MessagesRequest,
@@ -138,18 +139,11 @@ pub(crate) fn responses_body_control_errors(body: &serde_json::Value) -> Result<
 /// route's schema; the serving layer refuses them before an SSE header so a client
 /// never receives a successful-looking answer that ignored its request.
 pub(crate) fn responses_serving_errors(request: &ResponsesRequest) -> Result<(), ProtocolError> {
-    if !request.tools.is_empty() {
-        return Err(ProtocolError::bad_request(
-            "tools are not supported: this server does not execute tool calls",
-        ));
-    }
-    if !matches!(
-        request.tool_choice,
-        ResponsesToolChoice::Auto | ResponsesToolChoice::None
-    ) {
-        return Err(ProtocolError::bad_request(
-            "tool_choice requires tools, which this server does not execute",
-        ));
+    if let Some(tool) = request.tools.iter().find(|tool| tool["type"] != "function") {
+        return Err(ProtocolError::bad_request(format!(
+            "{} is not supported on /v1/responses; only client function tools are supported",
+            tool["type"]
+        )));
     }
     if let Some(format) = request.text_format.as_ref() {
         if format.get("type").and_then(|v| v.as_str()) != Some("text") {
@@ -188,13 +182,28 @@ pub(crate) fn responses_serving_errors(request: &ResponsesRequest) -> Result<(),
         match item {
             ResponsesInputItem::Message { role, .. } if role == "tool" => {
                 return Err(ProtocolError::bad_request(
-                    "tool history is not supported: this server does not execute tools",
+                    "use function_call_output with a call_id for Responses tool history",
                 ));
             }
-            ResponsesInputItem::Message { .. } => {}
-            _ => {
+            ResponsesInputItem::FunctionCall {
+                namespace: Some(_), ..
+            } => {
                 return Err(ProtocolError::bad_request(
-                    "tool calls, tool outputs and reasoning history are not supported",
+                    "tool namespaces are not supported",
+                ));
+            }
+            ResponsesInputItem::CustomToolCall { .. }
+            | ResponsesInputItem::CustomToolOutput { .. } => {
+                return Err(ProtocolError::bad_request(
+                    "custom tool history is not supported",
+                ));
+            }
+            ResponsesInputItem::Message { .. }
+            | ResponsesInputItem::FunctionCall { .. }
+            | ResponsesInputItem::ToolOutput { .. } => {}
+            ResponsesInputItem::Reasoning { .. } => {
+                return Err(ProtocolError::bad_request(
+                    "reasoning history is not supported",
                 ));
             }
         }
@@ -226,102 +235,170 @@ pub(crate) fn responses_image_error(
 /// An image reference the serving path can read. The reference layer keeps image
 /// URLs opaque; this runtime decodes data URLs and local paths, so a remote URL is
 /// refused instead of being mistaken for a filename.
-pub(crate) fn responses_image_source(url: &str) -> Result<String, ProtocolError> {
+fn responses_image_source(url: String) -> Result<String, ProtocolError> {
     if url.starts_with("http://") || url.starts_with("https://") {
         return Err(ProtocolError::bad_request(
             "remote image URLs are not fetched; send a data URL or a local path",
         ));
     }
-    Ok(url.to_string())
+    Ok(url)
+}
+
+fn responses_content_text(
+    content: Vec<ResponsesContent>,
+    role: &str,
+    images: &mut Vec<serde_json::Value>,
+) -> Result<String, ProtocolError> {
+    let mut text = String::new();
+    for part in content {
+        match part {
+            ResponsesContent::Text(value) if text.is_empty() => text = value,
+            ResponsesContent::Text(value) => text.push_str(&value),
+            ResponsesContent::ImageUrl(url) if role == "user" => {
+                text.push_str(&ember_core::chat::image_placeholder(images.len()));
+                images.push(serde_json::Value::String(responses_image_source(url)?));
+            }
+            ResponsesContent::ImageUrl(_) => {
+                return Err(ProtocolError::bad_request(
+                    "images are only supported in user messages",
+                ));
+            }
+        }
+    }
+    Ok(text)
 }
 
 /// Turn the stateless Responses input items into the chat request the existing
 /// staging ladder already knows. Text is rendered through the package template;
 /// images use the same data-URL/path decoder as chat requests.
 pub(crate) fn responses_chat_body(
-    request: &ResponsesRequest,
+    request: ResponsesRequest,
     original: &serde_json::Value,
-) -> Result<serde_json::Value, ProtocolError> {
-    let mut turns: Vec<(String, String)> = Vec::new();
-    let mut images: Vec<serde_json::Value> = Vec::new();
-    let mut saw_turn = false;
-    for item in &request.input {
-        let ResponsesInputItem::Message { role, content } = item else {
-            return Err(ProtocolError::bad_request(
-                "tool calls, tool outputs and reasoning history are not supported",
-            ));
-        };
-        // `developer` is OpenAI's system role. The template has one system slot,
-        // so map it before the leading-system merge below.
-        let role: &str = if role == "developer" {
-            "system"
-        } else {
-            role.as_str()
-        };
-        let mut text = String::new();
-        for part in content {
-            match part {
-                ResponsesContent::Text(value) => text.push_str(value),
-                ResponsesContent::ImageUrl(url) => {
-                    if role != "user" {
+    stamp: &RequestStamp,
+) -> Result<(serde_json::Value, ResponsesPlan), ProtocolError> {
+    use serde_json::{json, Value};
+
+    let mut messages: Vec<Value> = Vec::with_capacity(request.input.len());
+    let mut images = Vec::new();
+    let mut system = request.instructions.unwrap_or_default();
+    let mut items = request.input.into_iter().peekable();
+    while let Some(item) = items.next() {
+        match item {
+            ResponsesInputItem::Message { role, content } => {
+                let text = responses_content_text(content, &role, &mut images)?;
+                if text.is_empty() {
+                    continue;
+                }
+                if matches!(role.as_str(), "system" | "developer") {
+                    if !messages.is_empty() {
                         return Err(ProtocolError::bad_request(
-                            "images are only supported in user messages",
+                            "system and developer messages must come before other input messages",
                         ));
                     }
-                    // Keep the image at the position its part occupied: the
-                    // placeholder survives rendering, then becomes the family's
-                    // image span before token capture.
-                    let index = images.len();
-                    images.push(serde_json::Value::String(responses_image_source(url)?));
-                    text.push_str(&ember_core::chat::image_placeholder(index));
+                    if system.is_empty() {
+                        system = text;
+                    } else {
+                        system.push_str("\n\n");
+                        system.push_str(&text);
+                    }
+                } else {
+                    let mut turn = Value::Object(serde_json::Map::new());
+                    turn["role"] = Value::String(role);
+                    turn["content"] = Value::String(text);
+                    messages.push(turn);
                 }
             }
+            call @ ResponsesInputItem::FunctionCall { .. } => {
+                // Responses has one item per call. The native templates expect
+                // one assistant turn for the whole parallel batch, followed
+                // by tool result turns carrying their original call IDs.
+                let mut calls = Vec::new();
+                let mut next = Some(call);
+                while let Some(ResponsesInputItem::FunctionCall {
+                    call_id,
+                    name,
+                    arguments,
+                    ..
+                }) = next
+                {
+                    let mut call = json!({"type": "function"});
+                    call["id"] = Value::String(call_id);
+                    call["function"]["name"] = Value::String(name);
+                    call["function"]["arguments"] = arguments;
+                    calls.push(call);
+                    next = items
+                        .next_if(|item| matches!(item, ResponsesInputItem::FunctionCall { .. }));
+                }
+                if let Some(previous) = messages
+                    .last_mut()
+                    .filter(|m| m["role"] == "assistant" && m.get("tool_calls").is_none())
+                {
+                    previous["tool_calls"] = Value::Array(calls);
+                } else {
+                    let mut turn = json!({"role": "assistant", "content": null});
+                    turn["tool_calls"] = Value::Array(calls);
+                    messages.push(turn);
+                }
+            }
+            ResponsesInputItem::ToolOutput { call_id, output } => {
+                let text = responses_content_text(output, "tool", &mut images)?;
+                let mut turn = json!({"role": "tool"});
+                turn["tool_call_id"] = Value::String(call_id);
+                turn["content"] = Value::String(text);
+                messages.push(turn);
+            }
+            ResponsesInputItem::CustomToolCall { .. }
+            | ResponsesInputItem::CustomToolOutput { .. } => {
+                return Err(ProtocolError::bad_request(
+                    "custom tool history is not supported",
+                ));
+            }
+            ResponsesInputItem::Reasoning { .. } => {
+                return Err(ProtocolError::bad_request(
+                    "reasoning history is not supported",
+                ));
+            }
         }
-        if text.is_empty() {
-            continue;
-        }
-        if role == "system" && turns.iter().any(|(seen, _)| seen != "system") {
-            return Err(ProtocolError::bad_request(
-                "system and developer messages must come before other input messages",
-            ));
-        }
-        if role != "system" {
-            saw_turn = true;
-        }
-        turns.push((role.to_string(), text));
     }
-    // `instructions` is a prefix, not the input: an instructions-only request
-    // still has no turn for the model to answer.
-    if !saw_turn {
+    if messages.is_empty() {
         return Err(ProtocolError::bad_request(
-            "input must contain at least one text message",
+            "input must contain at least one text message or function tool item",
         ));
     }
-    // The default ImStart renderer accepts exactly one leading system turn. Fold
-    // instructions and every leading system/developer turn into that one turn.
-    let mut leading: Vec<String> = Vec::new();
-    let mut rest: Vec<(String, String)> = Vec::new();
-    for (role, text) in turns {
-        if role == "system" && rest.is_empty() {
-            leading.push(text);
-        } else {
-            rest.push((role, text));
-        }
+    if !system.is_empty() {
+        let mut turn = json!({"role": "system"});
+        turn["content"] = Value::String(system);
+        messages.insert(0, turn);
     }
-    if let Some(instructions) = request.instructions.as_ref().filter(|s| !s.is_empty()) {
-        leading.insert(0, instructions.to_string());
+    let mut body = json!({"stream": request.stream});
+    body["messages"] = Value::Array(messages);
+    if original.get("tools").is_some_and(|tools| !tools.is_null()) {
+        // Preserve every function member (including unknown keys, which
+        // chat's admission rejects), not just the subset the prompt renders.
+        let tools = request
+            .tools
+            .iter()
+            .map(|tool| {
+                let mut function = tool.as_object().expect("validated function tool").clone();
+                let kind = function.remove("type").expect("validated tool type");
+                Value::Object(serde_json::Map::from_iter([
+                    ("type".into(), kind),
+                    ("function".into(), Value::Object(function)),
+                ]))
+            })
+            .collect();
+        body["tools"] = Value::Array(tools);
     }
-    let mut messages: Vec<serde_json::Value> = Vec::new();
-    if !leading.is_empty() {
-        messages.push(serde_json::json!({
-            "role": "system",
-            "content": leading.join("\n\n")
-        }));
+    // Omission allows the legacy one-call grammar and the native parallel
+    // default, as on chat. An explicit true/false or folded opt-out must
+    // reach admission and the parser.
+    if !request.parallel_tool_calls
+        || original
+            .get("parallel_tool_calls")
+            .is_some_and(Value::is_boolean)
+    {
+        body["parallel_tool_calls"] = Value::Bool(request.parallel_tool_calls);
     }
-    for (role, text) in rest {
-        messages.push(serde_json::json!({"role": role, "content": text}));
-    }
-    let mut body = serde_json::json!({"messages": messages, "stream": request.stream});
     if let Some(limit) = request.max_output_tokens {
         body["max_tokens"] = serde_json::json!(limit);
     }
@@ -346,7 +423,7 @@ pub(crate) fn responses_chat_body(
             continue;
         };
         // `seed: null` is a 400 on the OpenAI-shaped surfaces (the official
-        // `integer()` does not filter null; every float control treats null
+        // `integer()` does not filter null); every float control treats null
         // as absent. Keep the null so the chat gate can name it.
         if key != "seed" && value.is_null() {
             continue;
@@ -370,8 +447,35 @@ pub(crate) fn responses_chat_body(
             value.clone()
         };
     }
+    // Preserve omitted/null choices as absent in request shape records.
+    if original
+        .get("tool_choice")
+        .is_some_and(|value| !value.is_null())
+    {
+        body["tool_choice"] = match &request.tool_choice {
+            ResponsesToolChoice::Auto => json!("auto"),
+            ResponsesToolChoice::None => json!("none"),
+            ResponsesToolChoice::Required => json!("required"),
+            ResponsesToolChoice::Function(name) => {
+                json!({"type": "function", "function": {"name": name}})
+            }
+            ResponsesToolChoice::Custom(_) => {
+                return Err(ProtocolError::bad_request(
+                    "custom tool choices are not supported",
+                ));
+            }
+        };
+    }
     TestControls::carry(original, &mut body);
-    Ok(body)
+    let plan = ResponsesPlan {
+        id: new_responses_id(stamp),
+        created_at: responses_now(stamp),
+        metadata: request.metadata,
+        tools: (!request.tools.is_empty()).then(|| request.tools.into()),
+        parallel_tool_calls: request.parallel_tool_calls,
+        tool_choice: request.tool_choice,
+    };
+    Ok((body, plan))
 }
 
 pub(crate) fn new_responses_id(stamp: &RequestStamp) -> String {
@@ -394,30 +498,36 @@ pub(crate) fn responses_input(
     responses_body_control_errors(body)?;
     let request = protocols::parse_responses(body)?;
     responses_serving_errors(&request)?;
-    let chat = responses_chat_body(&request, body)?;
+    let (chat, plan) = responses_chat_body(request, body, stamp)?;
     let input = chat_input(serving, tokenizer, &chat, "/v1/responses").map_err(|error| {
+        if let Some(refusal) = error.downcast_ref::<crate::grammar_serve::GrammarRefusal>() {
+            return ProtocolError::bad_request_code(refusal.code(), refusal.message());
+        }
         protocol_input_refusal(&error)
             .unwrap_or_else(|| ProtocolError::bad_request(safe_request_message(&error)))
     })?;
-    let plan = ResponsesPlan {
-        id: new_responses_id(stamp),
-        created_at: responses_now(stamp),
-        metadata: request.metadata,
-        parallel_tool_calls: request.parallel_tool_calls,
-        tool_choice: request.tool_choice,
-    };
     // The canonical chat body leaves with the input: a batch lane reads its
     // `stop` list from the same document its prompt was rendered through.
     Ok((chat, input, plan))
 }
 
 /// The close markers that live in the visible text. Gemma's channel markers are
-/// special tokens instead; `split_answer` handles those from the ids.
+/// special tokens instead; `split_answer` handles those from the ids. The
+/// reasoning boundary is [`ember_core::reasoning::reasoning_close`]; this list
+/// remains the *stripping* set for the thinking-disabled projection, where
+/// every control marker is removed wherever it stands (`text_markers_removed`,
+/// `MarkerStripper`).
 pub(crate) const RESPONSES_TEXT_MARKERS: [&str; 2] = ["</think>", "<｜end▁of▁thinking｜>"];
 
 /// The earliest complete close marker in `text`, as `(byte index, length)`.
 /// Choosing by position, not by array order, keeps the projection a function of
 /// the prefix: whichever marker completes first is the one that closed.
+///
+/// This is the spelling used by the marker *stripper* (thinking off) and by the
+/// hold-back prefix search. The reasoning boundary uses the shared
+/// [`ember_core::reasoning::reasoning_close`], which also rejects a backtick
+/// citation and a closed-fence example and, when ids are available, a marker
+/// spelled by ordinary tokens.
 pub(crate) fn earliest_text_marker(text: &str) -> Option<(usize, usize)> {
     RESPONSES_TEXT_MARKERS
         .iter()
@@ -456,14 +566,62 @@ pub(crate) fn text_markers_removed(text: &str) -> String {
     out
 }
 
+/// Compute the visible reasoning close for `visible` against `ids`, skipping
+/// `added_close_offsets` when no close marker appears in `visible` and only
+/// decoding token byte lengths up to the last added close token in `ids`.
+fn responses_text_close(
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+    visible: &str,
+) -> Option<ember_core::reasoning::ReasoningClose> {
+    earliest_text_marker(visible)?;
+    let mut close_ids = [0u32; 4];
+    let mut close_len = 0usize;
+    for added in tokenizer.added_tokens() {
+        if !added.special && ember_core::reasoning::is_close_marker(&added.content) {
+            if close_len < close_ids.len() {
+                close_ids[close_len] = added.id;
+                close_len += 1;
+            } else {
+                let offsets = ember_core::reasoning::added_close_offsets(tokenizer, ids);
+                return ember_core::reasoning::reasoning_close_with_tokens(
+                    visible,
+                    offsets.as_deref(),
+                );
+            }
+        }
+    }
+    if close_len == 0 {
+        return ember_core::reasoning::reasoning_close_with_tokens(visible, None);
+    }
+    let active = &close_ids[..close_len];
+    let last_close = ids.iter().rposition(|id| active.contains(id));
+    let tail_start = last_close.map_or(0, |pos| pos + 1);
+    let tail_valid = ids[tail_start..]
+        .iter()
+        .all(|&id| tokenizer.token(id).is_some() || tokenizer.is_special(id));
+    if !tail_valid {
+        return ember_core::reasoning::reasoning_close_with_tokens(visible, None);
+    }
+    match last_close {
+        None => ember_core::reasoning::reasoning_close_with_tokens(visible, Some(&[])),
+        Some(pos) => {
+            let offsets = ember_core::reasoning::added_close_offsets(tokenizer, &ids[..=pos]);
+            ember_core::reasoning::reasoning_close_with_tokens(visible, offsets.as_deref())
+        }
+    }
+}
+
 /// Whether any close event has arrived: a text marker, or a `<channel|>` paired
 /// with a preceding `<|channel>`.
+#[cfg(test)]
 pub(crate) fn responses_close_seen(
     tokenizer: &ember_core::Tokenizer,
     ids: &[u32],
     visible: &str,
 ) -> bool {
-    earliest_text_marker(visible).is_some() || channel_close_index(tokenizer, ids).is_some()
+    responses_text_close(tokenizer, ids, visible).is_some()
+        || channel_close_index(tokenizer, ids).is_some()
 }
 
 /// The Responses answer for a token sequence, shared by the buffered reply and
@@ -493,52 +651,120 @@ pub(crate) fn responses_answer_text(
     responses_answer_from_visible(tokenizer, ids, &visible, reasoning_expected)
 }
 
+fn responses_answer_and_close_from_visible(
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+    visible: &str,
+    reasoning_expected: bool,
+    hold_before_close: bool,
+) -> Result<(String, bool)> {
+    if !reasoning_expected {
+        return Ok((text_markers_removed(visible), true));
+    }
+    let channel_open = tokenizer.special_id("<|channel>");
+    if let Some(open) = channel_open {
+        if let Some(open_at) = ids.iter().position(|id| *id == open) {
+            if let Some(close_rel) = tokenizer
+                .special_id("<channel|>")
+                .and_then(|close| ids[open_at + 1..].iter().position(|id| *id == close))
+            {
+                let close_at = open_at + 1 + close_rel;
+                // A text marker that completed before the channel close is the earlier
+                // event; otherwise the channel close is, and later markers are text.
+                if earliest_text_marker(visible).is_some() {
+                    let before = tokenizer.decode_visible(&ids[..close_at])?;
+                    if let Some(close) = responses_text_close(tokenizer, &ids[..close_at], &before)
+                    {
+                        return Ok((answer_after_marker(visible, close.at, close.len), true));
+                    }
+                }
+                return Ok((tokenizer.decode_visible(&ids[close_at + 1..])?, true));
+            }
+            if let Some(close) = responses_text_close(tokenizer, ids, visible) {
+                return Ok((answer_after_marker(visible, close.at, close.len), true));
+            }
+            return Ok((String::new(), false));
+        }
+    }
+    if let Some(close) = responses_text_close(tokenizer, ids, visible) {
+        return Ok((answer_after_marker(visible, close.at, close.len), true));
+    }
+    if hold_before_close {
+        return Ok((String::new(), false));
+    }
+    Ok((visible.to_string(), false))
+}
+
 pub(crate) fn responses_answer_from_visible(
     tokenizer: &ember_core::Tokenizer,
     ids: &[u32],
     visible: &str,
     reasoning_expected: bool,
 ) -> Result<String> {
-    if !reasoning_expected {
-        return Ok(text_markers_removed(visible));
-    }
-    if let Some(close_at) = channel_close_index(tokenizer, ids) {
-        // A text marker that completed before the channel close is the earlier
-        // event; otherwise the channel close is, and later markers are text.
-        let before = tokenizer.decode_visible(&ids[..close_at])?;
-        if let Some((at, len)) = earliest_text_marker(&before) {
-            return Ok(answer_after_marker(visible, at, len));
-        }
-        return Ok(tokenizer.decode_visible(&ids[close_at + 1..])?);
-    }
-    if let Some((at, len)) = earliest_text_marker(visible) {
-        return Ok(answer_after_marker(visible, at, len));
-    }
-    let channel_open = tokenizer.special_id("<|channel>");
-    if channel_open.is_some_and(|open| ids.contains(&open)) {
-        return Ok(String::new());
-    }
-    Ok(visible.to_string())
+    let (answer, _) = responses_answer_and_close_from_visible(
+        tokenizer,
+        ids,
+        visible,
+        reasoning_expected,
+        false,
+    )?;
+    Ok(answer)
 }
+
+const fn max_str_len(items: &[&str]) -> usize {
+    let mut max = 0usize;
+    let mut i = 0usize;
+    while i < items.len() {
+        let len = items[i].len();
+        if len > max {
+            max = len;
+        }
+        i += 1;
+    }
+    max
+}
+
+const MAX_RESPONSES_MARKER_LEN: usize = max_str_len(&RESPONSES_TEXT_MARKERS);
+const MAX_NATIVE_PREAMBLE_LEN: usize = {
+    let a = MAX_RESPONSES_MARKER_LEN;
+    let b = max_str_len(&NATIVE_TOOL_MARKERS);
+    if a > b {
+        a
+    } else {
+        b
+    }
+};
 
 /// The start of a suffix that could still become a text close marker. Those
 /// bytes are withheld until the marker completes (or the stream finalises), so
 /// half a marker never appears in a delta that the buffered answer cannot
 /// reproduce.
 pub(crate) fn held_marker_prefix(text: &str) -> Option<usize> {
-    let longest = RESPONSES_TEXT_MARKERS.iter().map(|m| m.len()).max()?;
-    let mut start = text.len().saturating_sub(longest - 1);
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
+    if MAX_RESPONSES_MARKER_LEN <= 1 || text.is_empty() {
+        return None;
     }
-    (start..text.len())
-        .filter(|at| text.is_char_boundary(*at))
-        .find(|at| {
-            let suffix = &text[*at..];
-            RESPONSES_TEXT_MARKERS
-                .iter()
-                .any(|marker| suffix.len() < marker.len() && marker.starts_with(suffix))
-        })
+    debug_assert!(RESPONSES_TEXT_MARKERS
+        .iter()
+        .all(|m| m.as_bytes().first() == Some(&b'<')));
+    let bytes = text.as_bytes();
+    let start = bytes.len().saturating_sub(MAX_RESPONSES_MARKER_LEN - 1);
+    let tail = &bytes[start..];
+    // Every marker begins with ASCII `<` (`0x3c`), which is always a valid
+    // UTF-8 char boundary, so scanning only `<` positions skips char-boundary
+    // checks and `starts_with` comparisons on non-matching prose suffixes.
+    for (rel, &b) in tail.iter().enumerate() {
+        if b != b'<' {
+            continue;
+        }
+        let suffix = &tail[rel..];
+        if RESPONSES_TEXT_MARKERS
+            .iter()
+            .any(|marker| suffix.len() < marker.len() && marker.as_bytes().starts_with(suffix))
+        {
+            return Some(start + rel);
+        }
+    }
+    None
 }
 
 /// The bytes a live native preamble withholds: the longest suffix that is a
@@ -546,26 +772,30 @@ pub(crate) fn held_marker_prefix(text: &str) -> Option<usize> {
 /// publish either as reasoning: the first one to complete ends the region, and
 /// a tool marker must reach the parser intact.
 pub(crate) fn held_native_preamble(text: &str) -> usize {
-    let longest = RESPONSES_TEXT_MARKERS
+    if MAX_NATIVE_PREAMBLE_LEN <= 1 || text.is_empty() {
+        return 0;
+    }
+    debug_assert!(RESPONSES_TEXT_MARKERS
         .iter()
         .chain(NATIVE_TOOL_MARKERS.iter())
-        .map(|marker| marker.len())
-        .max()
-        .unwrap_or(0);
-    let mut start = text.len().saturating_sub(longest.saturating_sub(1));
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
+        .all(|m| m.as_bytes().first() == Some(&b'<')));
+    let bytes = text.as_bytes();
+    let start = bytes.len().saturating_sub(MAX_NATIVE_PREAMBLE_LEN - 1);
+    let tail = &bytes[start..];
+    for (rel, &b) in tail.iter().enumerate() {
+        if b != b'<' {
+            continue;
+        }
+        let suffix = &tail[rel..];
+        if RESPONSES_TEXT_MARKERS
+            .iter()
+            .chain(NATIVE_TOOL_MARKERS.iter())
+            .any(|marker| suffix.len() < marker.len() && marker.as_bytes().starts_with(suffix))
+        {
+            return tail.len() - rel;
+        }
     }
-    let hold = (start..text.len())
-        .filter(|at| text.is_char_boundary(*at))
-        .find(|at| {
-            let suffix = &text[*at..];
-            RESPONSES_TEXT_MARKERS
-                .iter()
-                .chain(NATIVE_TOOL_MARKERS.iter())
-                .any(|marker| suffix.len() < marker.len() && marker.starts_with(suffix))
-        });
-    hold.map_or(0, |at| text.len() - at)
+    0
 }
 
 /// The answer text and whether the output budget ended it. Mirrors `chat_reply`:
@@ -598,6 +828,7 @@ pub(crate) fn responses_answer(
 /// until the next update or finalisation. A split UTF-8 character is held until
 /// the next token completes it; only the final flush may publish a
 /// still-incomplete character, as the buffered reply does.
+#[cfg(test)]
 pub(crate) fn responses_stream_delta(
     tokenizer: &ember_core::Tokenizer,
     ids: &[u32],
@@ -608,14 +839,27 @@ pub(crate) fn responses_stream_delta(
 ) -> Result<String> {
     // An empty stop is not a cut on this route: the buffered answer and the
     // stream both ignore it, while the chat routes keep their base behaviour.
-    let stops: Vec<String> = stops
-        .iter()
-        .filter(|stop| !stop.is_empty())
-        .cloned()
-        .collect();
+    let stops: std::borrow::Cow<'_, [String]> = if stops.iter().any(String::is_empty) {
+        std::borrow::Cow::Owned(
+            stops
+                .iter()
+                .filter(|stop| !stop.is_empty())
+                .cloned()
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(stops)
+    };
     let visible = tokenizer.decode_visible(ids)?;
-    let mut answer = responses_answer_from_visible(tokenizer, ids, &visible, reasoning_expected)?;
-    if reasoning_expected && !finalizing && !responses_close_seen(tokenizer, ids, &visible) {
+    let hold_before_close = reasoning_expected && !finalizing;
+    let (mut answer, close_seen) = responses_answer_and_close_from_visible(
+        tokenizer,
+        ids,
+        &visible,
+        reasoning_expected,
+        hold_before_close,
+    )?;
+    if hold_before_close && !close_seen {
         // Thinking was expected but the close event has not arrived yet. The
         // whole visible text is reasoning, not answer content. At finalisation
         // without a close it is all answer, exactly like `split_reasoning`.
@@ -652,7 +896,7 @@ pub(crate) fn responses_stream_delta(
 
 /// A Responses failure after the SSE header is committed is a terminal
 /// `response.failed` event under the 200 stream, never a silent close
-/// . Returns whether every frame was written.
+///. Returns whether every frame was written.
 ///
 /// Callers must still return the error after emitting: `dispatch_outcome`
 /// counts the failed request once, and the serve loop's `Err` arm updates
@@ -739,42 +983,347 @@ pub(crate) fn responses_usage_for(
     )
 }
 
-pub(crate) fn responses_reply(
+/// Finalize a Responses turn on either serving path. Tool turns use the very
+/// same stop, reasoning, grammar and malformed-frame decisions as chat; the
+/// legacy text-only path keeps its own reasoning-marker projection.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_responses_turn(
+    serving: &Serving,
+    tokenizer: &ember_core::Tokenizer,
     plan: &ResponsesPlan,
-    model: &str,
-    answer: &str,
-    incomplete: bool,
-    usage: &serde_json::Value,
-) -> serde_json::Value {
-    let status = if incomplete {
-        ResponsesStatus::Incomplete
+    chunk: &ChunkMeta,
+    stamp: &RequestStamp,
+    req: &serde_json::Value,
+    ids: &[u32],
+    out: &[u32],
+    cached: u64,
+    stopped: bool,
+    reasoning_expected: bool,
+    grammar_tool: bool,
+    native_tool: bool,
+    stream: Option<&mut ResponsesStream>,
+) -> Result<LaneFinished> {
+    use serde_json::Value;
+    let (mut calls, mut text, incomplete, usage, layout, anomaly, stopped_by_string) =
+        if native_tool || grammar_tool {
+            let mut turn = project_chat_choice(
+                serving,
+                tokenizer,
+                req,
+                &chunk.id,
+                stamp,
+                out,
+                stopped,
+                None,
+                &[],
+                true,
+                &responses_stop_strings(req),
+            )?;
+            let calls = match turn.message.get_mut("tool_calls").map(Value::take) {
+                Some(Value::Array(calls)) => calls,
+                _ => Vec::new(),
+            };
+            let text = match turn.message.get_mut("content").map(Value::take) {
+                Some(Value::String(s)) => Some(s),
+                _ if calls.is_empty() => Some(String::new()),
+                _ => None,
+            };
+            (
+                calls,
+                text,
+                turn.finish == "length",
+                protocols::responses_usage(
+                    ids.len() as u64,
+                    out.len() as u64,
+                    cached,
+                    turn.reasoning_tokens,
+                ),
+                turn.layout,
+                turn.anomaly,
+                turn.stopped_by_string,
+            )
+        } else {
+            let (text, no_string_stop) =
+                responses_answer(tokenizer, req, out, false, reasoning_expected)?;
+            (
+                Vec::new(),
+                Some(text),
+                no_string_stop && !stopped,
+                responses_usage_for(tokenizer, ids, out, cached, reasoning_expected),
+                ToolItemLayout::default(),
+                None,
+                !no_string_stop,
+            )
+        };
+    let (status, item_status) = if incomplete {
+        (ResponsesStatus::Incomplete, ResponsesItemStatus::Incomplete)
     } else {
-        ResponsesStatus::Completed
+        (ResponsesStatus::Completed, ResponsesItemStatus::Completed)
     };
-    let item_status = if incomplete {
-        ResponsesItemStatus::Incomplete
+    let respond = |output: &[Value]| {
+        protocols::responses_response(
+            &plan.id,
+            plan.created_at,
+            &chunk.model,
+            status,
+            output,
+            Some(&usage),
+            &plan.metadata,
+            plan.parallel_tool_calls,
+            &plan.tool_choice,
+            plan.tools.as_deref().unwrap_or_default(),
+            None,
+        )
+    };
+    let text_item = |index, text| {
+        protocols::responses_output_item(
+            &plan.id,
+            index,
+            item_status,
+            &ResponsesOutputKind::Text {
+                text,
+                logprobs: None,
+            },
+        )
+    };
+    let (body, tail) = if let Some(state) = stream {
+        let mut frames = Vec::new();
+        if grammar_tool {
+            // The JSON grammar publishes nothing mid-document. Only a fully
+            // parsed call can open an executable item.
+            for (i, call) in calls.iter().enumerate() {
+                let function = &call["function"];
+                frames.extend(state.begin_function(
+                    call["id"].as_str().context("missing call id")?,
+                    function["name"].as_str().context("missing function name")?,
+                ));
+                frames.extend(
+                    state.function_delta(
+                        i,
+                        function["arguments"]
+                            .as_str()
+                            .context("missing arguments")?,
+                    ),
+                );
+                frames.extend(state.end_function(i));
+            }
+            if let Some(text) = text.as_deref().filter(|s| !s.is_empty()) {
+                frames.extend(state.delta(text));
+            }
+        } else if let Some(text) = text {
+            state.set_text(text);
+        }
+        frames.extend(state.finish(status, Some(&usage), None));
+        let body = frames.last().context("missing Responses terminal")?.data["response"].clone();
+        (body, Some(frames))
+    } else if calls.is_empty() {
+        // Plain text needs only a stack-sized output slice, never a call list.
+        (respond(&[text_item(0, text.unwrap_or_default())]), None)
     } else {
-        ResponsesItemStatus::Completed
+        let mut output = Vec::with_capacity(calls.len() + usize::from(text.is_some()));
+        for i in 0..=calls.len() {
+            if i == layout.content_index {
+                if let Some(text) = text.take() {
+                    output.push(text_item(output.len(), text));
+                }
+            }
+            if let Some(call) = calls.get_mut(i) {
+                let take_string = |v: &mut Value| match v.take() {
+                    Value::String(s) => Ok(s),
+                    _ => anyhow::bail!("invalid projected function call"),
+                };
+                let call_id = take_string(&mut call["id"])?;
+                let function = &mut call["function"];
+                let kind = ResponsesOutputKind::FunctionCall {
+                    call_id,
+                    name: take_string(&mut function["name"])?,
+                    namespace: None,
+                    arguments: take_string(&mut function["arguments"])?,
+                };
+                let status = if i < layout.completed_calls {
+                    ResponsesItemStatus::Completed
+                } else {
+                    ResponsesItemStatus::Incomplete
+                };
+                output.push(protocols::responses_output_item(
+                    &plan.id,
+                    output.len(),
+                    status,
+                    &kind,
+                ));
+            }
+        }
+        (respond(&output), None)
     };
-    let item = protocols::responses_output_item(
-        &plan.id,
-        0,
-        item_status,
-        &ResponsesOutputKind::Text {
-            text: answer.to_string(),
-            logprobs: None,
-        },
-    );
-    protocols::responses_response(
-        &plan.id,
-        plan.created_at,
-        model,
-        status,
-        &[item],
-        Some(usage),
-        &plan.metadata,
-        plan.parallel_tool_calls,
-        &plan.tool_choice,
-        None,
-    )
+    Ok(LaneFinished {
+        body,
+        finish: if incomplete { "length" } else { "stop" }.into(),
+        stopped_by_string,
+        tail,
+        anomaly,
+        deferred_prompt_token_ids: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_tokenizer() -> ember_core::Tokenizer {
+        let json = serde_json::json!({
+            "model": {
+                "vocab": {
+                    "plan": 1,
+                    "answer": 2,
+                    "STOP": 3,
+                    "</": 4,
+                    "think>": 5,
+                    "\n": 6
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 10, "content": "</think>", "special": false},
+                {"id": 11, "content": "<|channel>", "special": true},
+                {"id": 12, "content": "<channel|>", "special": true}
+            ]
+        });
+        ember_core::Tokenizer::from_json(&serde_json::to_vec(&json).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn responses_stream_delta_matches_answer_text_with_empty_stops_and_close_markers() {
+        let tok = test_tokenizer();
+
+        // 1. Added </think> closes reasoning; empty stops are ignored without cloning.
+        let ids = [1, 10, 6, 2, 3];
+        let stops = vec![String::new(), "STOP".to_string()];
+        let mut sent = 0;
+        let mut streamed = String::new();
+        for end in 1..=ids.len() {
+            streamed.push_str(
+                &responses_stream_delta(
+                    &tok,
+                    &ids[..end],
+                    &stops,
+                    true,
+                    end == ids.len(),
+                    &mut sent,
+                )
+                .unwrap(),
+            );
+        }
+        assert_eq!(streamed, "answer");
+
+        // 2. Ordinary-token spelling of </think> does NOT close reasoning when an
+        // added close token exists, so pre-final deltas stay empty and final flushes all.
+        let ordinary = [1, 4, 5, 6, 2];
+        let mut sent = 0;
+        for end in 1..ordinary.len() {
+            let delta = responses_stream_delta(&tok, &ordinary[..end], &[], true, false, &mut sent)
+                .unwrap();
+            assert!(delta.is_empty(), "ordinary tokens must not close reasoning");
+        }
+        let final_delta =
+            responses_stream_delta(&tok, &ordinary, &[], true, true, &mut sent).unwrap();
+        assert_eq!(final_delta, "plan</think>\nanswer");
+
+        // 3. Gemma-4 channel close without any text close marker skips pre-close decode
+        // and returns the suffix after <channel|>.
+        let channel = [11, 1, 12, 2];
+        assert!(responses_close_seen(
+            &tok,
+            &channel,
+            &tok.decode_visible(&channel).unwrap()
+        ));
+        assert_eq!(
+            responses_answer_text(&tok, &channel, true).unwrap(),
+            "answer"
+        );
+
+        // 4. Text close marker arriving before <channel|> wins over the channel close.
+        let both = [11, 1, 10, 6, 2, 12, 3];
+        assert_eq!(
+            responses_answer_text(&tok, &both, true).unwrap(),
+            "answerSTOP"
+        );
+    }
+
+    #[test]
+    fn fast_marker_prefix_scanners_match_reference_on_ascii_utf8_and_partial_markers() {
+        let ref_held_marker = |text: &str| -> Option<usize> {
+            let longest = RESPONSES_TEXT_MARKERS.iter().map(|m| m.len()).max()?;
+            let mut start = text.len().saturating_sub(longest - 1);
+            while start < text.len() && !text.is_char_boundary(start) {
+                start += 1;
+            }
+            (start..text.len())
+                .filter(|at| text.is_char_boundary(*at))
+                .find(|at| {
+                    let suffix = &text[*at..];
+                    RESPONSES_TEXT_MARKERS
+                        .iter()
+                        .any(|marker| suffix.len() < marker.len() && marker.starts_with(suffix))
+                })
+        };
+        let ref_held_native = |text: &str| -> usize {
+            let longest = RESPONSES_TEXT_MARKERS
+                .iter()
+                .chain(NATIVE_TOOL_MARKERS.iter())
+                .map(|m| m.len())
+                .max()
+                .unwrap_or(0);
+            let mut start = text.len().saturating_sub(longest.saturating_sub(1));
+            while start < text.len() && !text.is_char_boundary(start) {
+                start += 1;
+            }
+            (start..text.len())
+                .filter(|at| text.is_char_boundary(*at))
+                .find(|at| {
+                    let suffix = &text[*at..];
+                    RESPONSES_TEXT_MARKERS
+                        .iter()
+                        .chain(NATIVE_TOOL_MARKERS.iter())
+                        .any(|marker| suffix.len() < marker.len() && marker.starts_with(suffix))
+                })
+                .map_or(0, |at| text.len() - at)
+        };
+
+        let samples = [
+            "",
+            "plain ascii prose without angle brackets",
+            "multibyte 日本語🚀思考中 without markers",
+            "prefix <",
+            "prefix </thi",
+            "prefix </think>",
+            "日本語<｜end▁of",
+            "日本語<｜end▁of▁thinking｜>",
+            "check a < b && c < /think",
+            "nested <<</th",
+            "tool <tool_ca",
+            "tool <tool_call>",
+            "dsml <｜DSM",
+            "dsml <｜DSML｜",
+            "very long prefix with multibyte 漢字漢字漢字漢字漢字<｜end",
+        ];
+        for s in samples {
+            for end in 0..=s.len() {
+                if !s.is_char_boundary(end) {
+                    continue;
+                }
+                let sub = &s[..end];
+                assert_eq!(held_marker_prefix(sub), ref_held_marker(sub), "sub={sub:?}");
+                assert_eq!(
+                    held_native_preamble(sub),
+                    ref_held_native(sub),
+                    "sub={sub:?}"
+                );
+                assert_eq!(
+                    partial_marker_prefix_len(sub),
+                    ref_held_marker(sub).map_or(0, |at| sub.len() - at),
+                    "sub={sub:?}"
+                );
+            }
+        }
+    }
 }

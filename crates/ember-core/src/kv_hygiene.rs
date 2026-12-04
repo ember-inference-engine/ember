@@ -99,7 +99,14 @@ pub struct HygieneStats {
 pub struct PageHygiene {
     mode: KvHygiene,
     reserved: Option<u64>,
-    dirty: BTreeSet<u64>,
+    /// Dense bitset of dirty page ids `< dirty_capacity` (`Strict` mode only).
+    /// Empty for `Off` and `Boot`, which track no clear-on-reuse state.
+    dirty_bits: Vec<u64>,
+    dirty_capacity: usize,
+    /// Overflow set for any page id `>= dirty_capacity` (unreachable from a
+    /// bounded `PagePool`, kept so standalone `PageHygiene` calls accept any id).
+    dirty_overflow: BTreeSet<u64>,
+    dirty_count: usize,
     stats: HygieneStats,
 }
 
@@ -112,14 +119,67 @@ impl PageHygiene {
     #[must_use]
     pub fn new(mode: KvHygiene, capacity: usize) -> Self {
         let reserved = (mode.reserves_page_zero() && capacity > 0).then_some(0u64);
+        let (dirty_bits, dirty_capacity) = if mode.clears_on_reuse() {
+            (vec![0u64; capacity.div_ceil(64)], capacity)
+        } else {
+            (Vec::new(), 0)
+        };
         Self {
             mode,
             reserved,
-            dirty: BTreeSet::new(),
+            dirty_bits,
+            dirty_capacity,
+            dirty_overflow: BTreeSet::new(),
+            dirty_count: 0,
             stats: HygieneStats {
                 reserved_pages: u64::from(reserved.is_some()),
                 ..HygieneStats::default()
             },
+        }
+    }
+
+    #[inline]
+    fn contains_dirty(&self, id: u64) -> bool {
+        if id < self.dirty_capacity as u64 {
+            let idx = id as usize;
+            (self.dirty_bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+        } else {
+            self.dirty_overflow.contains(&id)
+        }
+    }
+
+    #[inline]
+    fn insert_dirty(&mut self, id: u64) {
+        if id < self.dirty_capacity as u64 {
+            let idx = id as usize;
+            let mask = 1u64 << (idx & 63);
+            let slot = &mut self.dirty_bits[idx >> 6];
+            if (*slot & mask) == 0 {
+                *slot |= mask;
+                self.dirty_count += 1;
+            }
+        } else if self.dirty_overflow.insert(id) {
+            self.dirty_count += 1;
+        }
+    }
+
+    #[inline]
+    fn remove_dirty(&mut self, id: u64) -> bool {
+        if id < self.dirty_capacity as u64 {
+            let idx = id as usize;
+            let mask = 1u64 << (idx & 63);
+            let slot = &mut self.dirty_bits[idx >> 6];
+            if (*slot & mask) != 0 {
+                *slot &= !mask;
+                self.dirty_count -= 1;
+                return true;
+            }
+            false
+        } else if self.dirty_overflow.remove(&id) {
+            self.dirty_count -= 1;
+            true
+        } else {
+            false
         }
     }
 
@@ -146,17 +206,26 @@ impl PageHygiene {
     /// before this lease can use them.
     #[must_use]
     pub fn lease(&self, ids: &[u64]) -> Vec<u64> {
-        ids.iter()
-            .copied()
-            .filter(|id| self.dirty.contains(id))
-            .collect()
+        if self.dirty_count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &id in ids {
+            if self.contains_dirty(id) {
+                out.push(id);
+            }
+        }
+        out
     }
 
     /// Record that `ids` were cleared. Only the pages that were dirty count as
     /// clear-on-reuse; a first-use page was never dirty and costs nothing.
     pub fn cleared(&mut self, ids: &[u64]) {
-        for id in ids {
-            if self.dirty.remove(id) {
+        if self.dirty_count == 0 {
+            return;
+        }
+        for &id in ids {
+            if self.remove_dirty(id) {
                 self.stats.pages_cleared_on_reuse =
                     self.stats.pages_cleared_on_reuse.saturating_add(1);
             }
@@ -169,7 +238,9 @@ impl PageHygiene {
         if !self.mode.clears_on_reuse() {
             return;
         }
-        self.dirty.extend(ids.iter().copied());
+        for &id in ids {
+            self.insert_dirty(id);
+        }
     }
 
     /// Release a snapshot alias over `ids`. `strict` returns the pages the
@@ -179,7 +250,9 @@ impl PageHygiene {
         if !self.mode.clears_on_reuse() || ids.is_empty() {
             return Vec::new();
         }
-        self.dirty.extend(ids.iter().copied());
+        for &id in ids {
+            self.insert_dirty(id);
+        }
         ids.to_vec()
     }
 
@@ -195,13 +268,23 @@ impl PageHygiene {
     /// Pages currently marked as holding a previous owner's bytes.
     #[must_use]
     pub fn dirty_pages(&self) -> usize {
-        self.dirty.len()
+        self.dirty_count
     }
 
     /// Current allocator counters.
     #[must_use]
     pub fn stats(&self) -> HygieneStats {
         self.stats
+    }
+
+    /// Restore the accounting window without changing which pages need clearing.
+    pub(crate) fn restore_clear_counts(
+        &mut self,
+        pages_cleared_on_reuse: u64,
+        alias_pages_cleared: u64,
+    ) {
+        self.stats.pages_cleared_on_reuse = pages_cleared_on_reuse;
+        self.stats.alias_pages_cleared = alias_pages_cleared;
     }
 }
 

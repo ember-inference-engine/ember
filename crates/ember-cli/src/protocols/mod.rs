@@ -1,20 +1,26 @@
-//! Portions derived from NVIDIA hyperflare-inference (Apache-2.0), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors; modified.
-//!
 //! Pure HTTP wire protocol for the client surface beyond chat/completions.
 //!
-//! Source of truth: `github.com/NVIDIA/flare-local-inference` at the pinned
-//! commit `bce032c014bae34502ba22d3304fa084d5b40afe`:
+//! The bodies here follow the public schemas of the surfaces Ember speaks:
+//! OpenAI's `/v1` error object and text-completion request/response schema,
+//! Anthropic's `/v1/messages` error and event schema, and Ollama's `/api/*`
+//! discovery and generation objects. The exact bytes Ember emits are pinned by
+//! the protocol fixtures in `fixtures/api/`.
+//! Frames use the Server-Sent Events format (an optional `event:` line, one
+//! `data:` line, then a blank line); only the OpenAI family uses the
+//! `data: [DONE]` sentinel.
 //!
-//! * — public route/schema prose;
-//! * `helios/src/server.rs` — router, `authorize`, `status`, `error_code`;
-//! * `helios/src/server/protocol/{mod,decode,encode}.rs` — wire adapters;
-//! * `helios/src/server/models.rs` — `/api/tags`, `/api/show`, model cards.
+//! Authentication is Ember's own decision: a boot lists the SHA-256 digests it
+//! accepts (`serve::api_keys`), and every comparison goes through the
+//! boot-owned constant-time scan rather than string equality here.
 //!
 //! This module only parses/validates requests and maps responses. It opens no
-//! sockets, performs no routing, and touches no device. The serving wire-up is a
-//! separate change; records the decision and
-//! non-goals.
-#![allow(dead_code)] // pure layer: exercised by tests now, wired by serving later
+//! sockets, performs no routing, and touches no device. The serving wire-up is
+//! a separate concern.
+//!
+//! The serving path wires the request parsers and the encoders it needs; the
+//! remaining pure parse/encode helpers are contract fixtures exercised by this
+//! module's tests, so the module keeps a dead-code allow.
+#![allow(dead_code)]
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -32,10 +38,10 @@ pub use messages::*;
 pub use ollama::*;
 pub use responses::*;
 
-/// Flare's default `max_body_bytes` (`helios/src/server/config.rs`).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-/// The largest alternative-token count any logprob control accepts.
+/// The largest alternative-token count the logprob controls accept; the
+/// OpenAI schema bounds `logprobs`/`top_logprobs` at 20 alternatives.
 pub const MAX_TOP_LOGPROBS: u8 = 20;
 
 /// A request-side protocol failure: an HTTP status plus the public message.
@@ -47,8 +53,8 @@ pub struct ProtocolError {
     pub status: u16,
     pub message: String,
     /// The public error `code` when the refusal has a named contract (for
-    /// example `logprobs_unavailable`). `None` keeps the old envelope where the
-    /// protocol supplies its generic code.
+    /// example `logprobs_unavailable`). `None` lets the protocol supply its
+    /// generic status-derived code.
     pub code: Option<&'static str>,
 }
 
@@ -86,24 +92,24 @@ pub enum WireProtocol {
     Messages,
     Responses,
     /// Ollama routes (`/api/tags`, `/api/show`, `/api/generate`, `/api/chat`);
-    /// errors are `{"error":...}`.
+    /// errors are `{"error": ...}`.
     Ollama,
 }
 
 impl WireProtocol {
-    /// Flare's `Protocol::from_path`, plus the Ollama discovery routes.
+    /// The wire family a request path selects.
     pub fn from_path(path: &str) -> Self {
-        // The query is not part of the route: `/v1/messages?trace=1` is the
-        // Messages protocol, and the same holds for the DeepSeek prefix.
+        // The query is not part of the route: `/v1/messages?trace=1` is still
+        // Messages, and the same holds for the DeepSeek prefix.
         let path = path.split('?').next().unwrap_or(path);
         match path {
             "/v1/messages"
             | "/v1/messages/count_tokens"
             | "/anthropic/v1/messages"
             | "/anthropic/v1/messages/count_tokens" => Self::Messages,
-            // The Files API errors use the Anthropic envelope chat-demo reads,
-            // on both spellings: a refusal written by the accept or world front
-            // sees only the raw path, before `canonical_route` runs.
+            // The Files routes answer with the Anthropic envelope on both
+            // spellings: an accept-level or world-front refusal sees only the
+            // raw path, before `canonical_route` runs.
             _ if path == "/v1/files"
                 || path.starts_with("/v1/files/")
                 || path == "/anthropic/v1/files"
@@ -118,9 +124,9 @@ impl WireProtocol {
         }
     }
 
-    /// The public error body. OpenAI routes carry `param`/`code`; Anthropic
-    /// routes wrap the error in `type: "error"`; Ollama discovery errors are
-    /// `{"error": "message"}`.
+    /// The public error body for this family: OpenAI's `error` object,
+    /// Anthropic's `{"type":"error","error":...}` wrapper, or Ollama's
+    /// `{"error": message}`.
     pub fn error(self, status: u16, message: impl fmt::Display) -> Value {
         match self {
             Self::Messages => anthropic_error(status, message),
@@ -129,7 +135,9 @@ impl WireProtocol {
         }
     }
 
-    /// The public failure body with Flare's typed `code` (generation routes).
+    /// The public failure body with a named `code` for the generation routes.
+    /// Anthropic's and Ollama's envelopes have no code slot, so the code is
+    /// dropped there; the status still selects the error name.
     pub fn failure(self, status: u16, code: &str, message: impl fmt::Display) -> Value {
         match self {
             Self::Messages => anthropic_error(status, message),
@@ -141,103 +149,182 @@ impl WireProtocol {
     }
 }
 
-/// OpenAI's error envelope. `type` and `code` come from the status
-/// (`helios/src/server/protocol/mod.rs::Protocol::error`).
-pub fn openai_error(status: u16, message: impl fmt::Display) -> Value {
-    let kind = openai_kind(status);
-    openai_failure(status, kind, message)
+// ---------------------------------------------------------------------------
+// Error envelopes
+// ---------------------------------------------------------------------------
+
+/// OpenAI's error document: one `error` object with exactly the four schema
+/// fields.
+#[derive(serde::Serialize)]
+struct OpenAiEnvelope {
+    error: OpenAiErrorObject,
 }
 
-/// OpenAI's error envelope with an explicit `code`.
-pub fn openai_failure(status: u16, code: &str, message: impl fmt::Display) -> Value {
-    json!({"error": {
-        "message": message.to_string(),
-        "type": openai_kind(status),
-        "param": Value::Null,
-        "code": code,
-    }})
+#[derive(serde::Serialize)]
+struct OpenAiErrorObject {
+    message: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// Always serialized, `null` unless the refusal names the offending field.
+    param: Option<&'static str>,
+    code: String,
 }
 
-fn openai_kind(status: u16) -> &'static str {
+/// Anthropic's error document: the outer `type` is the literal `error`; the
+/// inner object has only `type` and `message`.
+#[derive(serde::Serialize)]
+struct AnthropicEnvelope {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    error: AnthropicErrorObject,
+}
+
+#[derive(serde::Serialize)]
+struct AnthropicErrorObject {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    message: String,
+}
+
+/// Ollama's error document: one human-readable message under `error`.
+#[derive(serde::Serialize)]
+struct OllamaEnvelope {
+    error: String,
+}
+
+fn envelope<T: serde::Serialize>(body: T) -> Value {
+    serde_json::to_value(body).expect("an error envelope of strings is JSON")
+}
+
+/// The public error names for one status, as `(OpenAI, Anthropic)`. The 4xx
+/// names agree; a server failure is OpenAI's `server_error` and Anthropic's
+/// `api_error`, and every other status is a client-shape refusal.
+fn status_kinds(status: u16) -> (&'static str, &'static str) {
     match status {
-        401 => "authentication_error",
-        403 => "permission_error",
-        404 => "not_found_error",
-        413 => "request_too_large",
-        429 => "rate_limit_error",
-        500..=599 => "server_error",
-        _ => "invalid_request_error",
+        401 => ("authentication_error", "authentication_error"),
+        403 => ("permission_error", "permission_error"),
+        404 => ("not_found_error", "not_found_error"),
+        413 => ("request_too_large", "request_too_large"),
+        429 => ("rate_limit_error", "rate_limit_error"),
+        500..=599 => ("server_error", "api_error"),
+        _ => ("invalid_request_error", "invalid_request_error"),
     }
 }
 
-/// Anthropic's error envelope. Server failures are `api_error`; no
-/// `param`/`code` fields exist on this surface.
+fn openai_envelope(
+    kind: &'static str,
+    param: Option<&'static str>,
+    code: &str,
+    message: String,
+) -> Value {
+    envelope(OpenAiEnvelope {
+        error: OpenAiErrorObject {
+            message,
+            kind,
+            param,
+            code: code.to_string(),
+        },
+    })
+}
+
+/// OpenAI's error envelope. The status selects `type`, and `code` repeats it
+/// when the refusal has no more specific name.
+pub fn openai_error(status: u16, message: impl fmt::Display) -> Value {
+    let kind = status_kinds(status).0;
+    openai_envelope(kind, None, kind, message.to_string())
+}
+
+/// OpenAI's error envelope with an explicit `code`; `type` still comes from
+/// the status.
+pub fn openai_failure(status: u16, code: &str, message: impl fmt::Display) -> Value {
+    openai_envelope(status_kinds(status).0, None, code, message.to_string())
+}
+
+/// Anthropic's error envelope. The surface has no `param`/`code` fields, and
+/// a server failure is `api_error` rather than `server_error`.
 pub fn anthropic_error(status: u16, message: impl fmt::Display) -> Value {
-    let kind = match status {
-        401 => "authentication_error",
-        403 => "permission_error",
-        404 => "not_found_error",
-        413 => "request_too_large",
-        429 => "rate_limit_error",
-        500..=599 => "api_error",
-        _ => "invalid_request_error",
-    };
-    json!({"type": "error", "error": {"type": kind, "message": message.to_string()}})
+    envelope(AnthropicEnvelope {
+        kind: "error",
+        error: AnthropicErrorObject {
+            kind: status_kinds(status).1,
+            message: message.to_string(),
+        },
+    })
 }
 
 /// Ollama discovery's error body: one message under `error`.
 pub fn ollama_error(message: impl fmt::Display) -> Value {
-    json!({"error": message.to_string()})
+    envelope(OllamaEnvelope {
+        error: message.to_string(),
+    })
 }
 
-/// `GET /v1/models/{model}` for a name this server does not serve.
+/// `GET /v1/models/{model}` for a name this server does not serve. The OpenAI
+/// models API keeps `type: invalid_request_error` on this 404 and names the
+/// field (`param: "model"`) with `code: "model_not_found"`.
 pub fn model_not_found(model: &str) -> (u16, Value) {
     (
         404,
-        json!({"error": {
-            "message": format!("The model `{model}` does not exist."),
-            "type": "invalid_request_error",
-            "param": "model",
-            "code": "model_not_found",
-        }}),
+        openai_envelope(
+            "invalid_request_error",
+            Some("model"),
+            "model_not_found",
+            format!("The model `{model}` does not exist."),
+        ),
     )
 }
 
-/// Flare's bearer check (`helios/src/server.rs::authorize`), as a pure decision.
+/// Decide whether a request may use a key-guarded route.
 ///
-/// OpenAI routes require `Authorization: Bearer KEY`. Anthropic routes also
-/// accept a bare `x-api-key`; supplying both requires both to match. A
-/// non-Bearer `Authorization` header is invalid even if `x-api-key` matches.
+/// With no configured keys (`api_keys: None`) every route is open and nothing
+/// is attributed. Otherwise every route requires a credential:
 ///
-/// Returns the public 401 body when the key is configured and the request does
-/// not authenticate. `api_key: None` leaves the route open.
+/// * an OpenAI-shaped or Ollama route accepts only `Authorization: Bearer KEY`;
+///   a bare `x-api-key` is not a credential there;
+/// * `/v1/messages` also accepts Anthropic's native `x-api-key`; when a request
+///   supplies both headers, both must name a configured token;
+/// * an `Authorization` header that is not `Bearer …` is refused even beside a
+///   valid `x-api-key`, because the header is present and does not
+///   authenticate.
+///
+/// Every presented token goes through `ApiKeys::check`, the boot's
+/// constant-time digest scan; this function never compares token bytes itself.
+/// On success the value is the matched token's public name, so the serving
+/// seam can attribute usage in `/metrics` without re-checking. When both
+/// headers match, the Bearer token's name wins so attribution is stable.
+///
+/// A refusal is the route family's public 401 envelope with
+/// `missing or invalid API key`. Ollama keeps the OpenAI-shaped auth body
+/// discovery has always answered with, even though its own errors are
+/// `{"error": ...}`.
 pub fn authorize(
     protocol: WireProtocol,
-    api_key: Option<&str>,
+    api_keys: Option<&crate::serve::api_keys::ApiKeys>,
     authorization: Option<&str>,
     x_api_key: Option<&str>,
-) -> Result<(), Value> {
-    let Some(key) = api_key else {
-        return Ok(());
+) -> Result<Option<std::sync::Arc<str>>, Value> {
+    let Some(keys) = api_keys else {
+        return Ok(None);
     };
+    // Only the Bearer form is a credential. A present header in another form
+    // still counts as presented, so it can only make the request fail below.
     let bearer = authorization.and_then(|value| value.strip_prefix("Bearer "));
-    let anthropic = if protocol == WireProtocol::Messages {
+    // Anthropic's native header is honored on that surface only.
+    let native = if protocol == WireProtocol::Messages {
         x_api_key
     } else {
         None
     };
-    let selected = bearer.or(anthropic);
-    let valid = (authorization.is_none() || bearer.is_some())
-        && selected.is_some_and(|value| constant_time_eq(value.as_bytes(), key.as_bytes()))
-        && bearer
-            .into_iter()
-            .chain(anthropic)
-            .all(|value| constant_time_eq(value.as_bytes(), key.as_bytes()));
-    if valid {
-        Ok(())
+    let bearer_name = bearer.and_then(|value| keys.check(value));
+    let native_name = native.and_then(|value| keys.check(value));
+    let bearer_ok = authorization.is_none() || bearer_name.is_some();
+    let native_ok = native_name.is_some() == native.is_some();
+    let presented = bearer.is_some() || native.is_some();
+    if presented && bearer_ok && native_ok {
+        // A request that presents both spellings of one token matches one name
+        // either way; prefer the Bearer's so the choice is stable.
+        Ok(bearer_name.or(native_name))
     } else {
-        // Discovery routes keep OpenAI's auth envelope even though their own
-        // errors are `{"error":...}`.
         let body = match protocol {
             WireProtocol::Messages => anthropic_error(401, "missing or invalid API key"),
             _ => openai_error(401, "missing or invalid API key"),
@@ -246,24 +333,24 @@ pub fn authorize(
     }
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-            == 0
-}
+/// The OpenAI terminal sentinel. Anthropic and Responses streams end with
+/// their own named terminal event and never send this.
+const SSE_DONE: &[u8] = b"data: [DONE]\n\n";
 
-/// One SSE frame. `render` is protocol text only; the caller writes the bytes.
+/// One Server-Sent Events frame: an optional `event:` line, one `data:` line,
+/// then a blank line. The caller owns the transport and writes the bytes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SseFrame {
+    /// The `event:` name; `None` sends only the data line.
     pub event: Option<String>,
+    /// The JSON payload of the data line. Ignored when `done` is set.
     pub data: Value,
+    /// Send the OpenAI `[DONE]` sentinel instead of a JSON payload.
     pub done: bool,
 }
 
 impl SseFrame {
+    /// A data-only frame.
     pub fn data(data: Value) -> Self {
         Self {
             event: None,
@@ -272,6 +359,7 @@ impl SseFrame {
         }
     }
 
+    /// A named frame: one `event:` line and one data line.
     pub fn named(event: impl Into<String>, data: Value) -> Self {
         Self {
             event: Some(event.into()),
@@ -280,6 +368,8 @@ impl SseFrame {
         }
     }
 
+    /// The OpenAI terminal sentinel frame. Anthropic and Responses streams do
+    /// not use it.
     pub fn done() -> Self {
         Self {
             event: None,
@@ -288,41 +378,43 @@ impl SseFrame {
         }
     }
 
-    /// `event: NAME\ndata: {...}\n\n`, or `data: {...}\n\n`, or the chat/
-    /// completions `[DONE]` sentinel. Responses and Anthropic streams never use
-    /// `[DONE]`.
+    /// The frame as protocol text: `event: NAME\ndata: {json}\n\n`,
+    /// `data: {json}\n\n`, or `data: [DONE]\n\n`. The JSON is compact, and its
+    /// own encoding is the only place a newline can appear inside the data
+    /// line (as the two characters `\n`).
     pub fn render(&self) -> String {
-        let mut bytes = Vec::with_capacity(32);
+        let cap = if self.done { SSE_DONE.len() } else { 256 };
+        let mut bytes = Vec::with_capacity(cap);
         self.render_into(&mut bytes);
         String::from_utf8(bytes).expect("an SSE frame is UTF-8")
     }
 
-    /// [`Self::render`] into a caller-owned buffer. The bytes are identical;
-    /// a streaming lane reuses one buffer across publications instead of
-    /// allocating a payload `String`, a formatted frame `String` and their
-    /// copies on every token.
+    /// Write [`Self::render`] into a caller-owned buffer, appending. The bytes
+    /// are identical; the streaming lanes reuse one buffer across
+    /// publications instead of allocating and copying a frame `String` per
+    /// token.
     pub fn render_into(&self, out: &mut Vec<u8>) {
         if self.done {
-            out.extend_from_slice(b"data: [DONE]\n\n");
+            out.extend_from_slice(SSE_DONE);
             return;
         }
-        if let Some(event) = &self.event {
+        if let Some(event) = self.event.as_deref() {
             out.extend_from_slice(b"event: ");
             out.extend_from_slice(event.as_bytes());
-            out.extend_from_slice(b"\ndata: ");
-        } else {
-            out.extend_from_slice(b"data: ");
+            out.push(b'\n');
         }
-        // `Value`'s own `Display` is this serializer; writing straight into the
-        // frame drops the intermediate payload `String` and its copy.
+        out.extend_from_slice(b"data: ");
+        // Serialize straight into the frame; the JSON encoding itself escapes
+        // any newline, so the data line cannot break the event framing.
         serde_json::to_writer(&mut *out, &self.data)
             .expect("an SSE frame's JSON serialises into a byte buffer");
         out.extend_from_slice(b"\n\n");
     }
 }
 
-/// A Responses named event. Flare puts `type` and a monotonic
-/// `sequence_number` in the data object; the SSE `event:` line repeats `type`.
+/// A Responses named event. The public Responses stream carries `type` and a
+/// monotonic `sequence_number` inside the data object and repeats `type` on
+/// the SSE `event:` line.
 pub fn responses_event(name: &str, sequence: u64, data: Value) -> SseFrame {
     let mut object = match data {
         Value::Object(map) => map,
@@ -338,7 +430,7 @@ pub fn responses_event(name: &str, sequence: u64, data: Value) -> SseFrame {
 // ---------------------------------------------------------------------------
 
 /// One raw completions prompt: text or explicit token IDs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CompletionPrompt {
     Text(String),
     Tokens(Vec<u32>),
@@ -353,13 +445,11 @@ pub struct CompletionRequest {
     pub max_tokens: Option<u64>,
     pub stream: bool,
     pub include_usage: bool,
-    /// Only effective when `include_usage` is true, matching Flare.
+    /// Only honored when `include_usage` is true; set alone it yields no
+    /// usage object at all.
     pub continuous_usage_stats: bool,
     pub echo: bool,
     pub stop: Vec<String>,
-    /// Whether the request suppresses the package's EOS/end-of-turn id. Only
-    /// honored when the server was started with `--allow-ignore-eos`
-    /// .
     pub ignore_eos: bool,
     /// Minimum generated tokens before EOS may finish the request. Only
     /// honored under the same benchmark gate.
@@ -386,8 +476,12 @@ pub struct CompletionRequest {
     pub forced_tokens: Vec<u32>,
 }
 
-/// Parse `POST /v1/completions` per Flare's `decode::raw_prompts`,
-/// `decode::options`, and `decode::generation_logprobs`.
+/// Parse `POST /v1/completions` against the OpenAI text-completion schema.
+///
+/// Every control the serving layer honors is retained and validated; a control
+/// Ember cannot apply is refused by name rather than silently ignored. The
+/// order below is the public refusal order: a request with several problems
+/// names the same one every time.
 pub fn parse_completions(body: &Value) -> Result<CompletionRequest, ProtocolError> {
     let object = body
         .as_object()
@@ -397,8 +491,8 @@ pub fn parse_completions(body: &Value) -> Result<CompletionRequest, ProtocolErro
     reject_unsupported(object, &["tools", "tool_choice"])?;
     reject_global_controls(object)?;
 
-    let prompts = parse_completion_prompts(object.get("prompt"))?;
-    let n = match object.get("n").filter(|value| !value.is_null()) {
+    let prompts = parse_completion_prompts(field(object, "prompt"))?;
+    let n = match field(object, "n") {
         None => 1,
         Some(value) => value
             .as_u64()
@@ -407,15 +501,15 @@ pub fn parse_completions(body: &Value) -> Result<CompletionRequest, ProtocolErro
             .ok_or_else(|| ProtocolError::bad_request("n must be positive"))?,
     };
     validate_best_of(object, n)?;
-    let max_tokens = match object.get("max_tokens").filter(|value| !value.is_null()) {
+    let max_tokens = match field(object, "max_tokens") {
         None => None,
         Some(value) => {
             let limit = value.as_u64().ok_or_else(|| {
                 ProtocolError::bad_request("output limit must be a nonnegative integer")
             })?;
-            // `helios/src/server/request.rs:438-452`: a limit above i32::MAX is
-            // a 400. Zero is the completions-only tokenize/echo path
-            // (`request.rs:332`), not an output budget.
+            // Zero is the completions-only echo/tokenize request, not an
+            // output budget. Ember's published budget is a signed 32-bit token
+            // count, so a larger limit is refused instead of clamped.
             if limit > i32::MAX as u64 {
                 return Err(ProtocolError::bad_request(
                     "output limit must be between 1 and 2147483647 tokens",
@@ -424,12 +518,12 @@ pub fn parse_completions(body: &Value) -> Result<CompletionRequest, ProtocolErro
             Some(limit)
         }
     };
-    let stream = flag(object.get("stream"), "stream")?;
+    let stream = flag(field(object, "stream"), "stream")?;
     let (include_usage, continuous_usage_stats) = parse_stream_options(object)?;
-    let echo = flag(object.get("echo"), "echo")?;
-    let stop = strings(object.get("stop"))?;
-    let ignore_eos = flag(object.get("ignore_eos"), "ignore_eos")?;
-    let min_tokens = match object.get("min_tokens").filter(|value| !value.is_null()) {
+    let echo = flag(field(object, "echo"), "echo")?;
+    let stop = strings(field(object, "stop"))?;
+    let ignore_eos = flag(field(object, "ignore_eos"), "ignore_eos")?;
+    let min_tokens = match field(object, "min_tokens") {
         None => 0,
         Some(value) => usize::try_from(value.as_u64().ok_or_else(|| {
             ProtocolError::bad_request("min_tokens must be a non-negative integer")
@@ -440,7 +534,7 @@ pub fn parse_completions(body: &Value) -> Result<CompletionRequest, ProtocolErro
     let logprob_token_ids = parse_logprob_token_ids(object)?;
     let forced_tokens = parse_forced_tokens(object)?;
     let return_tokens_as_token_ids = flag(
-        object.get("return_tokens_as_token_ids"),
+        field(object, "return_tokens_as_token_ids"),
         "return_tokens_as_token_ids",
     )?;
     if !logprob_token_ids.is_empty() && logprobs.is_none() {
@@ -448,21 +542,18 @@ pub fn parse_completions(body: &Value) -> Result<CompletionRequest, ProtocolErro
             "logprob_token_ids requires generation logprobs to be enabled",
         ));
     }
-    let prompt_logprobs_present = object
-        .get("prompt_logprobs")
-        .is_some_and(|value| !value.is_null());
-    let prompt_logprobs = match object
-        .get("prompt_logprobs")
-        .filter(|value| !value.is_null())
-    {
+    let prompt_logprobs_present = field(object, "prompt_logprobs").is_some();
+    let prompt_logprobs = match field(object, "prompt_logprobs") {
         Some(Value::Bool(false)) => None,
         None if echo => logprobs,
         None => None,
         Some(value) => {
-            // An echo request with generation logprobs is refused by the
-            // completion planner with `prompt_logprobs_unavailable`. Do not
-            // mask that named refusal with the stream-specific message: the
-            // prompt/generated offset conflict is the same buffered and SSE.
+            // Prompt logprobs ride the buffered echo path: a stream would have
+            // to place prompt positions and generated positions in one
+            // response. Ember refuses that combination rather than dropping
+            // the prompt side. An echo request with generation logprobs is
+            // refused later by the planner with the named
+            // `prompt_logprobs_unavailable` reason, so it passes this gate.
             if stream && !(echo && (logprobs.is_some() || prompt_logprobs_present)) {
                 return Err(ProtocolError::bad_request(
                     "prompt_logprobs are not available when stream=true; use echo with logprobs",
@@ -492,21 +583,20 @@ pub fn parse_completions(body: &Value) -> Result<CompletionRequest, ProtocolErro
 }
 
 fn parse_completion_prompts(value: Option<&Value>) -> Result<Vec<CompletionPrompt>, ProtocolError> {
-    let value = value.filter(|value| !value.is_null()).ok_or_else(|| {
-        ProtocolError::bad_request("prompt must be text or a nonempty prompt/token array")
-    })?;
+    const SHAPE: &str = "prompt must be text or a nonempty prompt/token array";
+    let value = value.ok_or_else(|| ProtocolError::bad_request(SHAPE))?;
     if let Some(text) = value.as_str() {
         return Ok(vec![CompletionPrompt::Text(text.to_string())]);
     }
     let items = value
         .as_array()
         .filter(|items| !items.is_empty())
-        .ok_or_else(|| {
-            ProtocolError::bad_request("prompt must be text or a nonempty prompt/token array")
-        })?;
+        .ok_or_else(|| ProtocolError::bad_request(SHAPE))?;
+    // A leading number selects the single token-ID form; a leading string or
+    // array selects the batch form.
     if items[0].is_number() {
-        let ids: Vec<u32> = serde_json::from_value(value.clone())
-            .map_err(|_| ProtocolError::bad_request("prompt token IDs must be uint32"))?;
+        let ids = token_ids(value)
+            .ok_or_else(|| ProtocolError::bad_request("prompt token IDs must be uint32"))?;
         return Ok(vec![CompletionPrompt::Tokens(ids)]);
     }
     if !items.iter().all(Value::is_string) && !items.iter().all(Value::is_array) {
@@ -516,11 +606,10 @@ fn parse_completion_prompts(value: Option<&Value>) -> Result<Vec<CompletionPromp
     }
     items
         .iter()
-        .map(|item| {
-            if let Some(text) = item.as_str() {
-                Ok(CompletionPrompt::Text(text.to_string()))
-            } else {
-                let ids: Vec<u32> = serde_json::from_value(item.clone()).map_err(|_| {
+        .map(|item| match item.as_str() {
+            Some(text) => Ok(CompletionPrompt::Text(text.to_string())),
+            None => {
+                let ids = token_ids(item).ok_or_else(|| {
                     ProtocolError::bad_request(
                         "prompt batch must contain only text or token arrays",
                     )
@@ -534,24 +623,36 @@ fn parse_completion_prompts(value: Option<&Value>) -> Result<Vec<CompletionPromp
         .collect()
 }
 
+/// Decode a JSON array of uint32 token IDs. `None` covers a non-array, an
+/// element that is not an integer (including JSON floats and negatives), and
+/// a value outside `u32`.
+fn token_ids(value: &Value) -> Option<Vec<u32>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| item.as_u64().and_then(|id| u32::try_from(id).ok()))
+        .collect()
+}
+
 fn parse_completion_logprobs(object: &Map<String, Value>) -> Result<Option<u8>, ProtocolError> {
-    if object
-        .get("top_logprobs")
-        .is_some_and(|value| !value.is_null())
-    {
+    if field(object, "top_logprobs").is_some() {
+        // Chat and Responses spell the alternatives `top_logprobs`; the
+        // legacy completions schema uses the integer `logprobs` form.
         return Err(ProtocolError::bad_request(
             "completions use integer logprobs",
         ));
     }
-    match object.get("logprobs").filter(|value| !value.is_null()) {
+    match field(object, "logprobs") {
         None => Ok(None),
-        // A `false` here is the neutral "no logprobs" value clients send; it
-        // must not be read as an out-of-range integer.
+        // `false` is the neutral "no logprobs" spelling a typed client sends;
+        // it is not an out-of-range integer.
         Some(Value::Bool(false)) => Ok(None),
         Some(value) => Ok(Some(integer_top_logprobs(value, "logprobs")?)),
     }
 }
 
+/// Decode an integer alternative count in `0..=MAX_TOP_LOGPROBS`. Booleans,
+/// floats, negatives and larger counts are all refusals, never truncations.
 fn integer_top_logprobs(value: &Value, name: &str) -> Result<u8, ProtocolError> {
     value
         .as_u64()
@@ -593,11 +694,16 @@ pub fn completions_usage(
     })
 }
 
-/// Chat `completion` usage. Unlike raw `text_completion`, OpenAI Chat always
-/// carries the `completion_tokens_details` object and reports the generated
-/// tokens the output pipeline published as reasoning. A request with no
-/// reasoning region still reports the field with a zero count, matching the
-/// reference encoder.
+/// Chat `completion` usage. Unlike raw `text_completion`, Chat's schema always
+/// carries the `completion_tokens_details` object, reporting the generated
+/// tokens the output pipeline published as reasoning. Ember emits the object
+/// on every Chat answer, with a zero count when no reasoning region was
+/// published, so the shape does not depend on the model's output.
+///
+/// DeepSeek's schema additionally requires the context-cache split at the top
+/// level: `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens`, whose sum
+/// is `prompt_tokens`. `cached_tokens` is the same hit count nested under
+/// `prompt_tokens_details`.
 pub fn chat_usage(
     prompt_tokens: u64,
     completion_tokens: u64,
@@ -609,6 +715,8 @@ pub fn chat_usage(
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
         "prompt_tokens_details": {"cached_tokens": cached_tokens},
+        "prompt_cache_hit_tokens": cached_tokens,
+        "prompt_cache_miss_tokens": prompt_tokens.saturating_sub(cached_tokens),
         "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
     })
 }
@@ -684,10 +792,22 @@ pub fn completions_usage_chunk(id: &str, created: u64, model: &str, usage: &Valu
 }
 
 // ---------------------------------------------------------------------------
-// Shared validation helpers
+// JSON controls
 // ---------------------------------------------------------------------------
+//
+// One reader set for every request parser in this module. Each reader treats
+// an absent field and an explicit JSON `null` alike, names the offending field
+// in the public message, and refuses a wrong JSON type instead of coercing it.
+// Boolean-shaped controls also accept the neutral `false`, but an integer
+// control does not: `logprobs: false` means "no logprobs", while
+// `logprobs: true` is a refusal.
 
-/// Controls the reference refuses on every protocol, plus any server-side
+/// The value of `key`, or `None` when the field is absent or JSON `null`.
+fn field<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    object.get(key).filter(|value| !value.is_null())
+}
+
+/// Controls Ember refuses on every protocol it serves, plus any server-side
 /// context edit. Only `/v1/messages` has the preserve-all form; the surfaces
 /// parsed here never do, so any non-null `context_management` is refused.
 fn reject_global_controls(object: &Map<String, Value>) -> Result<(), ProtocolError> {
@@ -701,10 +821,7 @@ fn reject_global_controls(object: &Map<String, Value>) -> Result<(), ProtocolErr
             "max_tool_calls",
         ],
     )?;
-    if object
-        .get("context_management")
-        .is_some_and(|value| !value.is_null())
-    {
+    if field(object, "context_management").is_some() {
         return Err(ProtocolError::bad_request(
             "context_management supports only preserving all thinking; server-side context edits are not supported",
         ));
@@ -712,23 +829,23 @@ fn reject_global_controls(object: &Map<String, Value>) -> Result<(), ProtocolErr
     Ok(())
 }
 
+/// `best_of` is OpenAI's ranked-sampling count. Ember does not rank, so it is
+/// neutral when absent or null and accepted only when it equals `n`.
 fn validate_best_of(object: &Map<String, Value>, n: usize) -> Result<(), ProtocolError> {
-    if object.get("best_of").is_some_and(|value| !value.is_null())
-        && object["best_of"].as_u64() != Some(n as u64)
-    {
-        return Err(ProtocolError::bad_request(
+    match field(object, "best_of") {
+        None => Ok(()),
+        Some(value) if value.as_u64() == Some(n as u64) => Ok(()),
+        Some(_) => Err(ProtocolError::bad_request(
             "best_of must equal n; ranked sampling is not supported",
-        ));
+        )),
     }
-    Ok(())
 }
 
-/// Parse and deduplicate the explicit token IDs whose logprobs were requested.
+/// Parse and deduplicate the explicit token IDs whose logprobs were requested,
+/// preserving the first occurrence order. The cap bounds the readback work one
+/// request can ask for.
 fn parse_logprob_token_ids(object: &Map<String, Value>) -> Result<Vec<u32>, ProtocolError> {
-    let Some(value) = object
-        .get("logprob_token_ids")
-        .filter(|value| !value.is_null())
-    else {
+    let Some(value) = field(object, "logprob_token_ids") else {
         return Ok(Vec::new());
     };
     let values = value.as_array().ok_or_else(|| {
@@ -756,8 +873,10 @@ fn parse_logprob_token_ids(object: &Map<String, Value>) -> Result<Vec<u32>, Prot
     Ok(ids)
 }
 
+/// The diagnostic teacher-forcing sequence. Its public bound is 1..=256 IDs;
+/// duplicates are kept because a repeated token is a legitimate forcing plan.
 fn parse_forced_tokens(object: &Map<String, Value>) -> Result<Vec<u32>, ProtocolError> {
-    let Some(value) = object.get("forced_tokens").filter(|value| !value.is_null()) else {
+    let Some(value) = field(object, "forced_tokens") else {
         return Ok(Vec::new());
     };
     let values = value
@@ -784,13 +903,12 @@ fn parse_forced_tokens(object: &Map<String, Value>) -> Result<Vec<u32>, Protocol
         .collect()
 }
 
+/// Refuse any of `keys` that the request actually sets. `null` and `false`
+/// are the neutral spellings for a boolean control; every other value is
+/// refused by name.
 fn reject_unsupported(object: &Map<String, Value>, keys: &[&str]) -> Result<(), ProtocolError> {
     for key in keys {
-        // Flare's `reject` treats an explicit `false` as the neutral no-op.
-        if object
-            .get(*key)
-            .is_some_and(|value| !value.is_null() && value != &Value::Bool(false))
-        {
+        if field(object, key).is_some_and(|value| value != &Value::Bool(false)) {
             return Err(ProtocolError::bad_request(format!(
                 "{key} is not supported"
             )));
@@ -803,6 +921,8 @@ fn flag(value: Option<&Value>, name: &str) -> Result<bool, ProtocolError> {
     flag_default(value, name, false)
 }
 
+/// A boolean control: absent/null takes `default`; a JSON boolean is the
+/// value; any other type is refused with the field's public name.
 fn flag_default(value: Option<&Value>, name: &str, default: bool) -> Result<bool, ProtocolError> {
     match value {
         None | Some(Value::Null) => Ok(default),
@@ -813,6 +933,9 @@ fn flag_default(value: Option<&Value>, name: &str, default: bool) -> Result<bool
     }
 }
 
+/// `stream_options` carries the usage opt-ins. Only the two implemented keys
+/// are read; an unknown key is refused by name rather than ignored, and
+/// `continuous_usage_stats` takes effect only under `include_usage`.
 fn parse_stream_options(object: &Map<String, Value>) -> Result<(bool, bool), ProtocolError> {
     match object.get("stream_options") {
         None | Some(Value::Null) => Ok((false, false)),
@@ -838,6 +961,7 @@ fn parse_stream_options(object: &Map<String, Value>) -> Result<(bool, bool), Pro
     }
 }
 
+/// A stop control: one string or an array of strings; absent/null is empty.
 fn strings(value: Option<&Value>) -> Result<Vec<String>, ProtocolError> {
     match value {
         None | Some(Value::Null) => Ok(Vec::new()),

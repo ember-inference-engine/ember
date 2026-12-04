@@ -1,6 +1,39 @@
 //! Boot args, GPU/peer parsing, `run_rank_body` and `start_front`; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
 
+/// Bind one serving listener.
+///
+/// A requested port already in use (EADDRINUSE) is a deterministic
+/// configuration refusal: the same command cannot work until the other
+/// process is gone or the port changes. Any other bind refusal is classified
+/// the same way — the address is part of the command.
+pub(crate) fn bind_serving_listener(bind: &str, port: u16) -> Result<std::net::TcpListener> {
+    std::net::TcpListener::bind((bind, port))
+        .map_err(|error| crate::serve::config_refusal(format!("binding {bind}:{port}: {error}")))
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::bind_serving_listener;
+    use crate::serve::ConfigRefusal;
+
+    /// Port in use is the port family's configuration refusal: the same
+    /// command cannot succeed while the first listener lives.
+    #[test]
+    fn a_port_in_use_is_a_config_refusal() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind the holder");
+        let port = held.local_addr().expect("address").port();
+        let error = bind_serving_listener("127.0.0.1", port)
+            .expect_err("a second bind on the same port is refused");
+        assert!(
+            error.downcast_ref::<ConfigRefusal>().is_some(),
+            "port in use is configuration, not a transient boot failure: {error:#}"
+        );
+        drop(held);
+        bind_serving_listener("127.0.0.1", port).expect("the port is free again");
+    }
+}
+
 /// Parse `--gpus`: a comma-separated device list in rank order.
 ///
 /// The list is the rank order, not a pool: rank `r` is device `list[r]`. A
@@ -13,21 +46,23 @@ pub(crate) fn parse_gpu_list(text: &str) -> Result<Vec<i32>> {
         if part.is_empty() {
             continue;
         }
-        let device: i32 = part
-            .parse()
-            .map_err(|_| anyhow::anyhow!("--gpus {part:?} is not a device ordinal"))?;
+        let device: i32 = part.parse().map_err(|_| {
+            crate::serve::config_refusal_message(format!("--gpus {part:?} is not a device ordinal"))
+        })?;
         if devices.contains(&device) {
-            anyhow::bail!("--gpus names device {device} more than once");
+            return Err(crate::serve::config_refusal_message(format!(
+                "--gpus names device {device} more than once"
+            )));
         }
         devices.push(device);
     }
     if !(1..=ember_core::rank::MAX_BOOT_DEGREE).contains(&devices.len()) {
-        anyhow::bail!(
+        return Err(crate::serve::config_refusal_message(format!(
             "--gpus needs 1..={} device ordinals (one per rank; one device is the \
              single-5090 continuous-admission front); {} given",
             ember_core::rank::MAX_BOOT_DEGREE,
             devices.len()
-        );
+        )));
     }
     Ok(devices)
 }
@@ -37,18 +72,30 @@ mod gpu_list_tests {
     use super::parse_gpu_list;
 
     /// A one-device list is the single-5090 front for continuous admission;
-    /// duplicate ordinals and an empty list stay refused.
+    /// duplicate ordinals and an empty list stay refused as configuration.
     #[test]
     fn a_one_device_gpu_list_is_a_valid_world_front() {
         assert_eq!(parse_gpu_list("0").unwrap(), vec![0]);
-        assert!(parse_gpu_list("0,0").is_err());
-        assert!(parse_gpu_list("").is_err());
+        let too_many = (0..=ember_core::rank::MAX_BOOT_DEGREE)
+            .map(|device| device.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        for bad in ["0,0", "", "x", too_many.as_str()] {
+            let error = parse_gpu_list(bad).expect_err("a bad --gpus list is refused");
+            assert!(
+                error
+                    .downcast_ref::<crate::serve::ConfigRefusal>()
+                    .is_some(),
+                "{bad}: a bad --gpus list is configuration: {error:#}"
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod deferred_reply_tests {
     use super::NetConn;
+    use crate::serve::tests::assert_no_bytes;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
@@ -61,7 +108,7 @@ mod deferred_reply_tests {
         let client = TcpStream::connect(addr).expect("connect");
         let (server, _) = listener.accept().expect("accept");
         client
-            .set_read_timeout(Some(Duration::from_millis(50)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("read timeout");
         (NetConn::new_deferred(server), client)
     }
@@ -75,9 +122,7 @@ mod deferred_reply_tests {
             "503 Service Unavailable",
             "{\"error\":\"snapshot_capacity\"}",
         );
-        let mut early = [0u8; 16];
-        let error = client.read(&mut early).expect_err("nothing is on the wire");
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_no_bytes(&mut client);
         conn.release_deferred();
         drop(conn);
         let mut body = Vec::new();
@@ -122,9 +167,7 @@ mod deferred_reply_tests {
     fn a_deferred_sse_header_is_buffered_until_the_lane_is_admitted() {
         let (mut conn, mut client) = pair();
         conn.begin_sse().expect("buffer the SSE header");
-        let mut early = [0u8; 16];
-        let error = client.read(&mut early).expect_err("nothing is on the wire");
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_no_bytes(&mut client);
         conn.release_deferred();
         drop(conn);
         let mut body = Vec::new();
@@ -278,12 +321,6 @@ mod peer_spec_tests {
 }
 
 /// The kernel-visible name of rank `rank`'s driver thread.
-///
-/// `/proc/<pid>/task/<tid>/comm` is the only stable join between a rank's
-/// CPU use and its launch-gate position: the four `--gpus` rank drivers are
-/// `thread::scope` children with no other identity, while the Engram workers
-/// already carry `engram-<layer>-mailbox`. A host sample uses this name to
-/// pick one rank for `perf stat` (`the host-placement probe`).
 pub(crate) fn rank_thread_name(rank: usize) -> String {
     format!("ember-rank-{rank}")
 }

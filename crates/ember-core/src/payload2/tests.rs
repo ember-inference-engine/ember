@@ -74,6 +74,9 @@ struct Opts {
     relocation: bool,
     bad_alignment: bool,
     bad_arch: bool,
+    /// `DeploymentBody.preparation` (field 10) with a `tensor_parallel`
+    /// parameter of this `uint_value`; `None` omits the record.
+    preparation_tp: Option<u64>,
     graph_nodes_zero: bool,
     graph_named_cubin: bool,
     module_cubin_graph: bool,
@@ -82,6 +85,8 @@ struct Opts {
     asset_role: Option<u64>,
     exec_kind: Option<&'static str>,
     contract_kind: Option<u64>,
+    /// `GraphContract.terminal_prefill_min_tokens` (field 10) on the graph.
+    contract_min_tokens: Option<u64>,
     zero_descriptor: bool,
     eos: Option<Vec<u64>>,
     bad_image: bool,
@@ -134,6 +139,19 @@ struct Opts {
     /// whole payload; `0` (or `1`) keeps the one-module fixture every
     /// other test uses.
     shared_module_spans: usize,
+    /// Optional decoded byte length per module in `shared_module_spans` mode.
+    module_bytes: usize,
+    /// Optional explicit per-payload byte lengths for skewed stored-payload
+    /// scheduling tests.
+    skewed_weight_sizes: Vec<usize>,
+    /// Extra distinct graph resources (`graph-0..N-1`) packed in one shared
+    /// graphs payload, for multi-graph read / parallel decode tests.
+    extra_graphs: usize,
+    /// Decoded byte length per extra graph when `extra_graphs > 0`.
+    graph_bytes: usize,
+    /// Optional byte length for the `"tokenizer"` asset (`0` keeps the tiny
+    /// default JSON fixture).
+    asset_bytes: usize,
 }
 
 impl Opts {
@@ -164,8 +182,23 @@ fn fixture(opts: &Opts) -> Fixture {
     // Payload tensor layout: initializer bytes, compressed resource, asset.
     // Each extra weight payload gets a distinct first byte so its descriptor
     // id (and therefore its hash job) is unique, not a memo hit.
-    let weight_payloads = opts.weight_payloads.max(1);
-    let weights: Vec<Vec<u8>> = if opts.weights_bytes == 0 {
+    let weight_payloads = if !opts.skewed_weight_sizes.is_empty() {
+        opts.skewed_weight_sizes.len()
+    } else {
+        opts.weight_payloads.max(1)
+    };
+    let weights: Vec<Vec<u8>> = if !opts.skewed_weight_sizes.is_empty() {
+        opts.skewed_weight_sizes
+            .iter()
+            .enumerate()
+            .map(|(index, &size)| {
+                let mut bytes = vec![0x5A; size.max(16)];
+                bytes[0] = index as u8;
+                bytes[1] = (index >> 8) as u8;
+                bytes
+            })
+            .collect()
+    } else if opts.weights_bytes == 0 {
         (0..weight_payloads)
             .map(|index| {
                 let mut bytes = b"AAAABBBBCCCCDDDD".to_vec();
@@ -198,7 +231,20 @@ fn fixture(opts: &Opts) -> Fixture {
     let plaintext = b"\x7fELFember-graph".to_vec();
     let compressed = zstd::encode_all(&plaintext[..], 1).unwrap();
     let chunk = sha256(&compressed);
-    let asset = b"{\"tokenizer\":true}".to_vec();
+    let asset = if opts.asset_bytes > 0 {
+        let mut buf = vec![b' '; opts.asset_bytes];
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for chunk in buf.chunks_exact_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let ascii = x.to_le_bytes().map(|b| b'a' + (b % 26));
+            chunk.copy_from_slice(&ascii);
+        }
+        buf
+    } else {
+        b"{\"tokenizer\":true}".to_vec()
+    };
     // A span fixture binds every module to one payload descriptor and
     // stores each compressed cubin as a partial slice of it.
     let sharing = opts.shared_module_spans > 1;
@@ -207,6 +253,9 @@ fn fixture(opts: &Opts) -> Fixture {
     let mut shared_descriptor: Option<(Vec<u8>, u64)> = None;
     let mut graph_descriptor: Option<(Vec<u8>, u64)> = None;
     let mut shared_tensor: Option<Vec<u8>> = None;
+    let mut extra_graph_descriptor: Option<(Vec<u8>, u64)> = None;
+    let mut extra_graph_tensor: Option<Vec<u8>> = None;
+    let mut extra_graph_entries: Vec<(String, u64)> = Vec::new();
 
     let mut payload = weights[0].clone();
     let resource_offset = payload.len() as u64;
@@ -228,8 +277,10 @@ fn fixture(opts: &Opts) -> Fixture {
     // one initializer covering the whole allocation, so the loader (not
     // just the hasher) actually reads it.
     let bench_weights = opts.weights_bytes as u64;
-    let bench = bench_weights != 0;
-    let weight_total = if bench {
+    let bench = bench_weights != 0 || !opts.skewed_weight_sizes.is_empty();
+    let weight_total = if !opts.skewed_weight_sizes.is_empty() {
+        weights.iter().map(|w| w.len() as u64).sum::<u64>()
+    } else if bench {
         bench_weights * weight_payloads as u64
     } else {
         16 * weight_payloads as u64
@@ -277,17 +328,25 @@ fn fixture(opts: &Opts) -> Fixture {
 
     let mut initializers = Vec::new();
     if bench || weight_payloads > 1 {
-        let per_payload = if bench { bench_weights } else { 4 };
+        let mut dst = 0u64;
         for (index, id) in weights_ids.iter().enumerate() {
+            let per_payload = if !opts.skewed_weight_sizes.is_empty() {
+                weights[index].len() as u64
+            } else if bench {
+                bench_weights
+            } else {
+                4
+            };
             let mut init = Vec::new();
             put_str(&mut init, 1, "device-0");
-            put_u64(&mut init, 2, index as u64 * per_payload);
+            put_u64(&mut init, 2, dst);
             put_msg(
                 &mut init,
                 3,
                 &payload_use_role(id, 0, per_payload, opts.init_role.unwrap_or(1)),
             );
             initializers.push(init);
+            dst += per_payload;
         }
     } else {
     for (index, (dst, offset)) in [(8u64, 12u64), (0, 0), (4, 4)].into_iter().enumerate() {
@@ -366,7 +425,25 @@ fn fixture(opts: &Opts) -> Fixture {
         let n = opts.shared_module_spans;
         let mut frames = Vec::with_capacity(n);
         for index in 0..n {
-            let plaintext_i = format!("\x7fELFmodule-{index}").into_bytes();
+            let plaintext_i = if opts.module_bytes > 0 {
+                let mut buf = vec![0u8; opts.module_bytes];
+                let mut x = (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                for chunk in buf.chunks_exact_mut(8) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    chunk.copy_from_slice(&x.to_le_bytes());
+                }
+                // Mix repeated instruction-like motifs so zstd gets realistic ~2x compression.
+                for pos in (0..buf.len()).step_by(32) {
+                    if pos + 16 <= buf.len() {
+                        buf[pos..pos + 16].copy_from_slice(b"\x7fELFcubin_inst__");
+                    }
+                }
+                buf
+            } else {
+                format!("\x7fELFmodule-{index}").into_bytes()
+            };
             frames.push(zstd::encode_all(&plaintext_i[..], 1).unwrap());
             module_plaintexts.push(plaintext_i);
         }
@@ -408,6 +485,47 @@ fn fixture(opts: &Opts) -> Fixture {
         put_bytes(&mut graph_resource, 6, &graph_chunk);
         resources.push(graph_resource);
         graph_descriptor = Some((graph_id.to_vec(), compressed.len() as u64));
+    }
+
+    if opts.extra_graphs > 0 {
+        let gsize = opts.graph_bytes.max(64);
+        let mut gframes = Vec::with_capacity(opts.extra_graphs);
+        let mut gplains = Vec::with_capacity(opts.extra_graphs);
+        for index in 0..opts.extra_graphs {
+            let mut buf = vec![0u8; gsize];
+            let mut x = (index as u64 + 17).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for chunk in buf.chunks_exact_mut(8) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                chunk.copy_from_slice(&x.to_le_bytes());
+            }
+            for pos in (0..buf.len()).step_by(32) {
+                if pos + 16 <= buf.len() {
+                    buf[pos..pos + 16].copy_from_slice(b"ember_graph_node");
+                }
+            }
+            gframes.push(zstd::encode_all(&buf[..], 1).unwrap());
+            gplains.push(buf);
+        }
+        let gblob: Vec<u8> = gframes.concat();
+        let gblob_id = sha256(&gblob);
+        let mut goff = 0u64;
+        for (index, frame) in gframes.iter().enumerate() {
+            let res_idx = resources.len() as u64;
+            let mut res = Vec::new();
+            put_u64(&mut res, 1, 10_000 + index as u64);
+            put_u64(&mut res, 2, 2); // graph
+            put_msg(&mut res, 3, &slice(&gblob_id, goff, frame.len() as u64));
+            put_u64(&mut res, 4, gplains[index].len() as u64);
+            put_u64(&mut res, 5, MAX_CHUNK as u64);
+            put_bytes(&mut res, 6, &sha256(frame));
+            resources.push(res);
+            extra_graph_entries.push((format!("graph-{index}"), res_idx));
+            goff += frame.len() as u64;
+        }
+        extra_graph_descriptor = Some((gblob_id.to_vec(), gblob.len() as u64));
+        extra_graph_tensor = Some(gblob);
     }
 
     let global = |symbol: &str, nbytes: u64, offset: u64, carried: u64| {
@@ -689,6 +807,9 @@ fn fixture(opts: &Opts) -> Fixture {
     if let Some((id, size)) = &graph_descriptor {
         put_msg(&mut rank, 7, &descriptor(id, *size));
     }
+    if let Some((id, size)) = &extra_graph_descriptor {
+        put_msg(&mut rank, 7, &descriptor(id, *size));
+    }
     for resource in &resources {
         put_msg(&mut rank, 8, resource);
     }
@@ -697,6 +818,15 @@ fn fixture(opts: &Opts) -> Fixture {
     }
     put_msg(&mut rank, 10, &function);
     put_msg(&mut rank, 11, &graph);
+    for (gname, res_idx) in &extra_graph_entries {
+        let mut extra_g = Vec::new();
+        put_str(&mut extra_g, 1, gname);
+        put_u64(&mut extra_g, 2, 1);
+        put_u64(&mut extra_g, 3, *res_idx);
+        put_u64(&mut extra_g, 4, 3);
+        put_u64(&mut extra_g, 5, 2);
+        put_msg(&mut rank, 11, &extra_g);
+    }
     if opts.tuning {
         // A tuning graph is itself an executable graph in the catalog.
         let mut tune_catalog = Vec::new();
@@ -724,6 +854,9 @@ fn fixture(opts: &Opts) -> Fixture {
     put_msg(&mut contract_graph, 2, &contract_input);
     put_u64(&mut contract_graph, 4, 1);
     put_u64(&mut contract_graph, 8, opts.contract_kind.unwrap_or(5));
+    if let Some(minimum) = opts.contract_min_tokens {
+        put_u64(&mut contract_graph, 10, minimum);
+    }
     if opts.tuning && !opts.semantic_mismatch {
         let mut tuned_binding = Vec::new();
         put_str(&mut tuned_binding, 1, "tuned0");
@@ -752,6 +885,18 @@ fn fixture(opts: &Opts) -> Fixture {
     );
     put_u64(&mut deployment, 3, 1);
     put_msg(&mut deployment, 4, &serving_contract);
+    if let Some(tp) = opts.preparation_tp {
+        let mut oneof = Vec::new();
+        put_u64(&mut oneof, 3, tp);
+        let mut parameter = Vec::new();
+        put_str(&mut parameter, 1, "tensor_parallel");
+        put_u64(&mut parameter, 2, 1);
+        put_msg(&mut parameter, 3, &oneof);
+        let mut preparation = Vec::new();
+        put_u64(&mut preparation, 1, 1);
+        put_msg(&mut preparation, 8, &parameter);
+        put_msg(&mut deployment, 10, &preparation);
+    }
     for (id, bytes) in weights_ids.iter().zip(&weights) {
         put_msg(
             &mut deployment,
@@ -837,6 +982,9 @@ fn fixture(opts: &Opts) -> Fixture {
     if let Some((id, size)) = &graph_descriptor {
         put_msg(&mut package, 8, &descriptor(id, *size));
     }
+    if let Some((id, size)) = &extra_graph_descriptor {
+        put_msg(&mut package, 8, &descriptor(id, *size));
+    }
     put_msg(&mut package, 8, &descriptor(&asset_id, asset.len() as u64));
     let mut asset_msg = Vec::new();
     put_str(&mut asset_msg, 1, "tokenizer");
@@ -914,6 +1062,9 @@ fn fixture(opts: &Opts) -> Fixture {
             location_rows.push((id.as_slice(), "payloads.0".to_string()));
         }
     }
+    if let Some((id, _)) = &extra_graph_descriptor {
+        location_rows.push((id.as_slice(), "payloads.2".to_string()));
+    }
     location_rows.push((&asset_id[..], "frontend.0".to_string()));
     for (id, tensor) in location_rows {
         let mut location = Vec::new();
@@ -943,6 +1094,9 @@ fn fixture(opts: &Opts) -> Fixture {
             "payloads.0".into(),
             payload[resource_offset as usize..asset_offset as usize].to_vec(),
         ));
+    }
+    if let Some(extra) = extra_graph_tensor {
+        payload_tensors.push(("payloads.2".into(), extra));
     }
     payload_tensors.push(("frontend.0".into(), asset));
     let plaintext = if sharing {
@@ -1020,6 +1174,7 @@ fn flip_tensor_byte(path: &Path, tensor: &str, index: u64) {
         .write(true)
         .open(path)
         .unwrap();
+    let old_mtime = file.metadata().unwrap().modified().unwrap();
     let layout = container::read_header(&mut file).unwrap();
     let (offset, len) = layout.tensor_abs(tensor).unwrap();
     assert!(index < len, "byte {index} outside {tensor} ({len} B)");
@@ -1029,6 +1184,9 @@ fn flip_tensor_byte(path: &Path, tensor: &str, index: u64) {
     byte[0] ^= 0xFF;
     file.seek(SeekFrom::Start(offset + index)).unwrap();
     file.write_all(&byte).unwrap();
+    // A same-size edit must invalidate a cached stamp even on a filesystem
+    // where both writes land in one timestamp tick.
+    file.set_modified(old_mtime + Duration::from_secs(4)).unwrap();
     file.sync_all().unwrap();
 }
 
@@ -1681,12 +1839,323 @@ fn tp2_key() -> [u8; 32] {
     }
     out
 }
+const TP4_T14_PRIMES: [u64; 24] = [
+    16000477, 16000487, 16000499, 16000507, 16000511, 16000573, 16000609, 16000627, 16000667,
+    16000669, 16000693, 16000697, 16000711, 16000729, 16000759, 16000769, 16000781, 16000799,
+    16000813, 16000819, 16000841, 16000877, 16000879, 16000889,
+];
+const TP4_T14_OFFSETS: [u64; 24] = [
+    0, 96003988, 192008122, 288012374, 16000477, 112004475, 208008621, 304012881, 32000988,
+    128005048, 224009230, 320013508, 48001655, 144005717, 240009923, 336014205, 64002366,
+    160006446, 256010682, 352014974, 80003147, 176007245, 272011495, 368015793,
+];
+
+/// The four-rank table-14 staging `rank` plans: its own head partition, with its
+/// planes at the front of the payload image.
+///
+/// **Fixture fidelity.** The table geometry is checkpoint-exact — 24 hash
+/// heads, these primes, this head-order packing, 384,016,682 rows — and is the
+/// same for any DSV41 package that signs table 14 this way, including
+/// `1a828e72`. The surrounding package (signatures, payload descriptors, plane
+/// bytes and buffer shapes) is synthetic test scaffolding; no byte of a real
+/// Engram plane is used. `staged_heads` is `None` for the full 24-head layout
+/// and `Some(6)` for the rank-local compact layout, which is the only
+/// difference between the two fixtures.
+fn tp4_table14(rank: u32) -> Payload2EngramTable {
+    tp4_table14_with(rank, None)
+}
+
+/// The signed table-14 head packing: per-canonical-column offsets and the
+/// four rank spans `(first_row, rows)` in head order (rank `r` owns heads
+/// `r, r+4, …`).
+fn tp4_t14_layout() -> ([u64; 24], Vec<(u64, u64)>) {
+    let mut offsets = [0u64; 24];
+    let mut spans = Vec::new();
+    let mut first_row = 0u64;
+    for partition in 0..4 {
+        let mut rows = 0;
+        for head in (partition..offsets.len()).step_by(4) {
+            offsets[head] = first_row + rows;
+            rows += TP4_T14_PRIMES[head];
+        }
+        spans.push((first_row, rows));
+        first_row += rows;
+    }
+    assert_eq!(
+        offsets, TP4_T14_OFFSETS,
+        "head-order packing is the signed layout"
+    );
+    (offsets, spans)
+}
+
+/// [`tp4_table14`] with the rank's graph-declared compact staging width.
+fn tp4_table14_with(rank: u32, staged_heads: Option<usize>) -> Payload2EngramTable {
+    let (offsets, spans) = tp4_t14_layout();
+    let first_row: u64 = spans.iter().map(|span| span.1).sum();
+    let (selected_first_row, selected_rows) = spans[rank as usize];
+    Payload2EngramTable {
+        layer: 14,
+        rows: first_row,
+        embedding_width: 256,
+        scale_block: 32,
+        encoding: 1,
+        weight_buffer: "engram_14_weights".into(),
+        scale_buffer: "engram_14_scales".into(),
+        hash_buffer: "engram_14_hashes".into(),
+        ready_event: "engram_14_ready".into(),
+        request_buffer: "engram_14_requests".into(),
+        global_scale: 0.0,
+        method: 1,
+        orders: [[2; 8], [3; 8], [4; 8]].concat(),
+        multipliers: vec![
+            67716810739261,
+            51510806800915,
+            30921347202721,
+            82619226485591,
+        ],
+        row_layout: EngramRowLayout::classify(
+            spans.iter().map(|span| span.1),
+            &TP4_T14_PRIMES,
+            &offsets,
+        ),
+        primes: TP4_T14_PRIMES.to_vec(),
+        offsets: offsets.to_vec(),
+        selected_rank: rank,
+        selected_first_row,
+        selected_rows,
+        weights_offset: 0,
+        scales_offset: selected_rows * 256,
+        weights_bytes: selected_rows * 256,
+        scales_bytes: selected_rows * 8,
+        staged_heads,
+    }
+}
+#[rustfmt::skip]
+mod head_partition;
+#[rustfmt::skip]
+mod rank_bounds;
 
 #[rustfmt::skip]
 mod admission;
+#[rustfmt::skip]
+mod compact_engram;
 #[rustfmt::skip]
 mod family;
 #[rustfmt::skip]
 mod authenticity;
 #[rustfmt::skip]
 mod multirank;
+#[rustfmt::skip]
+mod schema_census;
+#[rustfmt::skip]
+mod temp_dirs;
+#[rustfmt::skip]
+mod unserved;
+
+#[test]
+fn direct_graph_and_resource_reads_skip_synthetic_image_and_match_image_bytes() {
+    let key = signing_key().verifying_key().to_bytes();
+    let f = fixture(&Opts {
+        shared_module_spans: 8,
+        extra_graphs: 8,
+        graph_bytes: 32 << 10,
+        ..Opts::good()
+    });
+    let (_dir, path) = write(&f.bytes);
+    let mut pkg = crate::Package::open(&path).unwrap();
+    let _ = pkg
+        .admit_payload2(
+            &key,
+            AdmissionOptions {
+                mode: AdmissionMode::Fast,
+                receipts: None,
+                defer: false,
+            },
+        )
+        .unwrap();
+    let p2 = pkg.payload2_shared().unwrap();
+    let raw = pkg.manifest_raw.clone();
+    let meta = pkg.metadata_of(&raw).unwrap();
+
+    let all = pkg.graphs_for_rank(&meta, &key, "ns", 0).unwrap();
+    assert_eq!(all.len(), 9);
+    assert_eq!(
+        std::fs::metadata(p2.synthetic_path()).unwrap().len(),
+        0,
+        "parallel graphs_for_rank must not materialize the synthetic image"
+    );
+
+    let single = pkg.graph_for_rank(&meta, &key, "ns", 0, "graph-5").unwrap();
+    assert_eq!(single.bytes, all[6].bytes);
+    assert_eq!(
+        std::fs::metadata(p2.synthetic_path()).unwrap().len(),
+        0,
+        "graph_for_rank must not materialize the synthetic image"
+    );
+
+    let dir0 = p2.rank_view(0).unwrap();
+    let file5 = dir0.directory.file(&single.row.file).unwrap().clone();
+    let via_resource = pkg.read_resource(&meta, file5.offset, file5.size).unwrap();
+    assert_eq!(via_resource, single.bytes);
+    assert_eq!(
+        std::fs::metadata(p2.synthetic_path()).unwrap().len(),
+        0,
+        "Package::read_resource on payload-2 must not materialize the synthetic image"
+    );
+
+    // Compare against the legacy synthetic-image payload read for bit-exact parity.
+    let via_image = pkg.read_payload(file5.offset, file5.size).unwrap();
+    assert_eq!(via_image, single.bytes);
+}
+
+#[test]
+fn rank_verification_memo_refuses_wrong_key_and_poisoned_package() {
+    let key = signing_key().verifying_key().to_bytes();
+    let f = fixture(&Opts {
+        extra_graphs: 2,
+        graph_bytes: 4096,
+        ..Opts::good()
+    });
+    let (_dir, path) = write(&f.bytes);
+    let mut pkg = crate::Package::open(&path).unwrap();
+    let _ = pkg
+        .admit_payload2(
+            &key,
+            AdmissionOptions {
+                mode: AdmissionMode::Fast,
+                receipts: None,
+                defer: false,
+            },
+        )
+        .unwrap();
+    let raw = pkg.manifest_raw.clone();
+    let meta = pkg.metadata_of(&raw).unwrap();
+
+    // First call verifies and memoizes (rank 0, key); second call hits the memo.
+    let g0 = pkg.graph_for_rank(&meta, &key, "ns", 0, "graph-0").unwrap();
+    let g1 = pkg.graph_for_rank(&meta, &key, "ns", 0, "graph-1").unwrap();
+    assert_eq!(g0.bytes.len(), 4096);
+    assert_eq!(g1.bytes.len(), 4096);
+
+    // A different publisher key must NOT inherit the memoized verification.
+    let wrong_key = [0xAAu8; 32];
+    assert!(
+        pkg.graph_for_rank(&meta, &wrong_key, "ns", 0, "graph-0")
+            .is_err(),
+        "memoized rank verification must be keyed by publisher public key"
+    );
+
+    // Mutating the primary file after admission must poison via stamp check,
+    // and the memoized rank path must refuse immediately on the next call.
+    let mut mutated = std::fs::read(&path).unwrap();
+    mutated.push(0);
+    std::fs::write(&path, &mutated).unwrap();
+    let err = pkg
+        .graph_for_rank(&meta, &key, "ns", 0, "graph-0")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("poisoned"), "expected poison refusal, got: {err}");
+    let err2 = pkg
+        .graph_for_rank(&meta, &key, "ns", 0, "graph-1")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err2.contains("poisoned"),
+        "subsequent call must fail closed once poisoned, got: {err2}"
+    );
+}
+
+#[test]
+fn read_asset_materializes_once_and_matches_repeated_read() {
+    let key = signing_key().verifying_key().to_bytes();
+    let f = fixture(&Opts {
+        asset_bytes: 64 << 10,
+        ..Opts::good()
+    });
+    let (_dir, path) = write(&f.bytes);
+    let mut pkg = crate::Package::open(&path).unwrap();
+    let _ = pkg
+        .admit_payload2(
+            &key,
+            AdmissionOptions {
+                mode: AdmissionMode::Fast,
+                receipts: None,
+                defer: false,
+            },
+        )
+        .unwrap();
+    let p2 = pkg.payload2_shared().unwrap();
+    let asset_meta = p2.assets[0].clone();
+
+    let first = pkg.read_asset("tokenizer").unwrap();
+    assert_eq!(first.len(), 64 << 10);
+    assert_eq!(
+        std::fs::metadata(p2.synthetic_path()).unwrap().len(),
+        asset_meta.offset + asset_meta.size,
+        "first asset read must still materialize the asset range in synthetic_path"
+    );
+
+    // Second read goes through the already-materialized synthetic image path.
+    let second = pkg.read_asset("tokenizer").unwrap();
+    assert_eq!(first, second);
+}
+
+#[test]
+fn batch_graph_reads_match_single_reads_isolate_missing_and_keep_synthetic_empty() {
+    let key = signing_key().verifying_key().to_bytes();
+    let f = fixture(&Opts {
+        extra_graphs: 8,
+        graph_bytes: 32 << 10,
+        ..Opts::good()
+    });
+    let (_dir, path) = write(&f.bytes);
+    let mut pkg = crate::Package::open(&path).unwrap();
+    let _ = pkg
+        .admit_payload2(
+            &key,
+            AdmissionOptions {
+                mode: AdmissionMode::Fast,
+                receipts: None,
+                defer: false,
+            },
+        )
+        .unwrap();
+    let p2 = pkg.payload2_shared().unwrap();
+    let raw = pkg.manifest_raw.clone();
+    let meta = pkg.metadata_of(&raw).unwrap();
+
+    let names = [
+        "graph-0",
+        "graph-3",
+        "graph-3", // duplicate alias
+        "no-such-graph",
+        "graph-7",
+    ];
+    let rank_batch = pkg
+        .graphs_for_rank_batch(&meta, &key, "ns", 0, &names)
+        .unwrap();
+    assert_eq!(rank_batch.len(), 5);
+    assert!(rank_batch[3].is_err(), "missing graph error stays isolated");
+    for &(idx, name) in &[(0, "graph-0"), (1, "graph-3"), (2, "graph-3"), (4, "graph-7")] {
+        let single = pkg.graph_for_rank(&meta, &key, "ns", 0, name).unwrap();
+        let got = rank_batch[idx].as_ref().unwrap();
+        assert_eq!(got.name, single.name);
+        assert_eq!(got.row.file, single.row.file);
+        assert_eq!(got.bytes, single.bytes);
+    }
+
+    let blob_batch = pkg
+        .graph_blobs_batch(&meta, &key, "ns", &names)
+        .unwrap();
+    assert_eq!(blob_batch.len(), 5);
+    assert!(blob_batch[3].is_err());
+    for &(idx, name) in &[(0, "graph-0"), (1, "graph-3"), (2, "graph-3"), (4, "graph-7")] {
+        let single = pkg.graph_for_rank(&meta, &key, "ns", 0, name).unwrap();
+        assert_eq!(blob_batch[idx].as_ref().unwrap(), &single.bytes);
+    }
+    assert_eq!(
+        std::fs::metadata(p2.synthetic_path()).unwrap().len(),
+        0,
+        "batch graph reads must not materialize the synthetic image"
+    );
+}

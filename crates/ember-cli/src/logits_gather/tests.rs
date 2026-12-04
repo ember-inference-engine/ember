@@ -1,9 +1,6 @@
 use super::*;
 use ember_core::graph::{Bind, Edge, Memset, Slot};
 
-/// The largest target region a declared graph can ask for.
-const MAX_TARGET_BYTES: u64 = MAX_TARGET_ROWS as u64 * WORLD_ROW_BYTES;
-
 fn catalog(function: &str) -> CatalogRow {
     CatalogRow {
         module: "module-153".into(),
@@ -91,137 +88,11 @@ fn buffers() -> Buffers {
     }
 }
 
-/// The default regions with a target capacity sized from declared graphs.
-fn buffers_with_target(bytes: u64) -> Buffers {
-    let mut regions = buffers();
-    regions.target.bytes = bytes;
-    regions
-}
-
 /// The single plan a covered graph claims.
 fn claimed(selection: Result<Option<Selection>, Refusal>) -> Plan {
     let mut selection = selection.expect("selection").expect("a covered graph");
     assert_eq!(selection.plans.len(), 1, "expected exactly one plan");
     selection.plans.remove(0)
-}
-
-/// The wide target graphs claim their declared batch from one region sized
-/// for the widest declared graph. The row slice a consumer names moves to
-/// the same row of the fast region, so the row order is preserved beyond
-/// the dense 32-row width.
-#[test]
-fn wide_target_gather_claims_declared_batch() {
-    let out = 0x5000_0000u64;
-    let catalog = [catalog("x_AllGatherHeadsLaunch_y")];
-    let mode = Mode::parse(Some("wide")).expect("explicit wide target opt-in");
-    for (name, rows) in [
-        ("packed-speculative8x8-drafts7-tokens64", 64u32),
-        ("packed-speculative16x8-drafts7-tokens128", 128),
-        ("packed-speculative64x8-drafts7-tokens512", 512),
-    ] {
-        let default = Mode::parse(None).unwrap().target_capacity([name]);
-        assert_eq!(default, MAX_BYTES);
-        assert!(!covers(name, Some(&buffers_with_target(default))));
-        let bytes = mode.target_capacity([name]);
-        assert_eq!(bytes, u64::from(rows) * WORLD_ROW_BYTES, "{name}");
-        let regions = buffers_with_target(bytes);
-        assert!(covers(name, Some(&regions)), "{name}");
-        let mut graph = packed_spec_graph_both(rows);
-        // The last target reader names the final row directly; the fast
-        // plan must move it to the same row of the wide region.
-        graph.records[7] = Record::Node(consumer(vec![(out
-            + u64::from(rows - 1) * WORLD_ROW_BYTES)
-            .to_le_bytes()
-            .to_vec()]));
-        let selection = plan_for(mode, Some(&regions), &graph, &catalog, &[], name)
-            .expect("selection")
-            .expect("both sites claim");
-        assert!(
-            selection.refusals.is_empty(),
-            "{name}: {:?}",
-            selection.refusals
-        );
-        assert_eq!(selection.plans.len(), 2, "{name}");
-        let target = selection
-            .plans
-            .iter()
-            .find(|plan| plan.site == Site::Target)
-            .expect("the target plan");
-        assert_eq!(target.rows, rows, "{name}");
-        assert_eq!(target.local_packs, EXPECTED_LOCAL_PACKS, "{name}");
-        assert_eq!(target.local, regions.target.local, "{name}");
-        assert_eq!(
-            target.verify,
-            regions.target.local + bytes + SIGNAL_BYTES,
-            "{name}: the verify word sits past the wide capacity"
-        );
-        assert_eq!(target.consumers.len(), 4, "{name}");
-        let (_, last) = target
-            .consumers
-            .iter()
-            .find(|(index, _)| *index == 7)
-            .expect("the last-row reader");
-        assert_eq!(
-            u64::from_le_bytes(last[0].as_slice().try_into().expect("eight")),
-            regions.target.local + u64::from(rows - 1) * WORLD_ROW_BYTES,
-            "{name}: the last row keeps its offset"
-        );
-        let dst = target.dst_args(3);
-        assert_eq!(
-            u64::from_le_bytes(dst[1].as_slice().try_into().expect("eight")),
-            regions.target.peers[3],
-            "{name}"
-        );
-        assert_eq!(
-            u32::from_le_bytes(dst[2].as_slice().try_into().expect("four")),
-            rows,
-            "{name}"
-        );
-        assert_eq!(
-            u32::from_le_bytes(dst[3].as_slice().try_into().expect("four")),
-            EXPECTED_LOCAL_PACKS,
-            "{name}"
-        );
-        let draft = selection
-            .plans
-            .iter()
-            .find(|plan| plan.site == Site::Draft)
-            .expect("the draft plan");
-        let draft_region = regions.draft.expect("the draft region");
-        assert_eq!(draft.rows, 7, "{name}");
-        assert_eq!(draft.local, draft_region.local, "{name}");
-        assert_eq!(
-            draft.verify,
-            draft_region.local + DRAFT_BYTES + SIGNAL_BYTES,
-            "{name}"
-        );
-    }
-}
-
-#[test]
-fn wide_target_refuses_a_stale_last_row_or_foreign_shard() {
-    let out = 0x5000_0000u64;
-    let catalog = [catalog("x_AllGatherHeadsLaunch_y")];
-    for (name, rows) in [
-        ("packed-speculative8x8-drafts7-tokens64", 64u32),
-        ("packed-speculative16x8-drafts7-tokens128", 128),
-    ] {
-        let regions = buffers_with_target(target_bytes([name]));
-        let mut graph = hot_graph(rows, out);
-        let interior = out + u64::from(rows - 1) * WORLD_ROW_BYTES + 8;
-        graph.records.push(Record::Node(consumer(vec![interior
-            .to_le_bytes()
-            .to_vec()])));
-        assert!(matches!(
-            select(&graph, &catalog, &[], name, &regions),
-            Err(Refusal::StaleReference(_))
-        ));
-        graph.records[0] = Record::Node(node(0, gather_args_with(rows, out, 505, 8, 266_640)));
-        assert!(matches!(
-            select(&graph, &catalog, &[], name, &regions),
-            Err(Refusal::ForeignLayout(_))
-        ));
-    }
 }
 
 #[test]
@@ -370,96 +241,18 @@ fn foreign_at(selection: Result<Option<Selection>, Refusal>, index: usize) -> bo
 }
 
 #[test]
-fn the_default_switch_is_fast() {
-    assert_eq!(Mode::parse(None), Ok(Mode::Fast));
-    assert_eq!(Mode::parse(Some("")), Ok(Mode::Fast));
-    assert_eq!(Mode::parse(Some(" fast ")), Ok(Mode::Fast));
-    assert_eq!(Mode::parse(Some("1")), Ok(Mode::Fast));
-    assert_eq!(Mode::parse(Some("package")), Ok(Mode::Package));
-    assert_eq!(Mode::parse(Some("off")), Ok(Mode::Package));
-    assert_eq!(Mode::parse(Some("0")), Ok(Mode::Package));
-    assert_eq!(
-        Mode::parse(Some("packge")),
-        Err("packge".to_string()),
-        "an unrecognised value must not silently select either path"
-    );
-    assert!(Mode::Fast.fast());
-    assert!(!Mode::Package.fast());
-}
-
-#[test]
-fn the_selected_switch_names_every_environment_path() {
-    assert_eq!(Mode::resolve(None), Mode::Fast);
-    assert_eq!(Mode::resolve(Some(String::new())), Mode::Fast);
-    assert_eq!(Mode::resolve(Some("package".into())), Mode::Package);
-    assert_eq!(
-        Mode::resolve(Some("packge".into())),
-        Mode::Package,
-        "an unrecognised value warns and keeps the signed gather"
-    );
-}
-
-#[test]
-fn selected_reads_the_environment_once() {
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    struct Restore(Option<std::ffi::OsString>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => std::env::set_var("EMBER_LOGITS_GATHER", value),
-                None => std::env::remove_var("EMBER_LOGITS_GATHER"),
-            }
-        }
-    }
-    let _guard = ENV.lock().unwrap_or_else(|poison| poison.into_inner());
-    let _restore = Restore(std::env::var_os("EMBER_LOGITS_GATHER"));
-
-    std::env::remove_var("EMBER_LOGITS_GATHER");
-    assert_eq!(Mode::selected(), Mode::Fast, "unset is the default");
-    std::env::set_var("EMBER_LOGITS_GATHER", "");
-    assert_eq!(Mode::selected(), Mode::Fast, "empty is not a value");
-    std::env::set_var("EMBER_LOGITS_GATHER", "package");
-    assert_eq!(Mode::selected(), Mode::Package);
-    std::env::set_var("EMBER_LOGITS_GATHER", "packge");
-    assert_eq!(
-        Mode::selected(),
-        Mode::Package,
-        "a typo must not select a path the operator did not name"
-    );
-}
-
-#[test]
-fn package_mode_keeps_the_signed_gather_node() {
+fn eligible_graph_claims_only_with_a_published_buffer() {
     let graph = hot_graph(32, 0x5000_0000);
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    assert_eq!(
-        plan_for(
-            Mode::Package,
-            Some(&buffers()),
-            &graph,
-            &catalog,
-            &[],
-            "decode32"
-        ),
-        Ok(None),
-        "package mode leaves the graph on the signed node"
-    );
     assert!(
         matches!(
-            plan_for(
-                Mode::Fast,
-                Some(&buffers()),
-                &graph,
-                &catalog,
-                &[],
-                "decode32"
-            ),
+            plan_for(Some(&buffers()), &graph, &catalog, &[], "decode32"),
             Ok(Some(_))
         ),
-        "the same graph is claimed in the default mode"
+        "an eligible graph with a mapped buffer uses the fast chain"
     );
     assert_eq!(
-        plan_for(Mode::Fast, None, &graph, &catalog, &[], "decode32"),
+        plan_for(None, &graph, &catalog, &[], "decode32"),
         Ok(None),
         "fast without a mapped buffer has nothing to write into"
     );
@@ -507,30 +300,25 @@ fn the_graph_name_declares_both_row_counts() {
     assert_eq!(gather_widths("prefill64"), None);
 }
 
-/// The target region is the widest claimable graph in the declared set,
-/// never the graphs built so far and never below the dense minimum.
+/// The target region holds the fixed dense capacity: a wider dense or packed
+/// graph keeps the package gather, and the kernel's uint32 index bound still
+/// covers one grid stride past the largest addressable row count.
 #[test]
-fn the_target_region_is_sized_from_the_declared_graphs() {
-    assert_eq!(target_bytes(std::iter::empty::<&str>()), MAX_BYTES);
-    assert_eq!(
-        target_bytes([
-            "decode32",
-            "packed-speculative8x8-drafts7-tokens64",
-            "packed-speculative16x8-drafts7-tokens128",
-        ]),
-        128 * WORLD_ROW_BYTES,
-        "the widest declared graph sizes the shared region"
-    );
-    assert_eq!(
-        target_bytes(["decode64"]),
-        MAX_BYTES,
-        "a dense width above MAX_ROWS never claims, so it does not size the region"
-    );
+fn the_target_region_holds_the_dense_capacity() {
+    assert_eq!(MAX_BYTES, MAX_ROWS as u64 * WORLD_ROW_BYTES);
+    let regions = buffers();
+    assert_eq!(regions.target.bytes, MAX_BYTES);
+    assert!(covers("decode32", Some(&regions)));
+    assert!(!covers("decode64", Some(&regions)));
+    assert!(!covers(
+        "packed-speculative16x8-drafts7-tokens128",
+        Some(&regions)
+    ));
     // The bound fits the copy and compare kernels' uint32 index domain,
     // including one grid stride past the last element.
     let count = u64::from(MAX_TARGET_ROWS) * WORLD as u64 * u64::from(EXPECTED_LOCAL_PACKS);
     let step = DST_GRID[0] * DST_BLOCK[0];
-    assert_eq!(MAX_TARGET_BYTES, count * 16);
+    assert_eq!(count * 16, u64::from(MAX_TARGET_ROWS) * WORLD_ROW_BYTES);
     assert!(
         count
             .checked_add(step)
@@ -539,34 +327,20 @@ fn the_target_region_is_sized_from_the_declared_graphs() {
     );
 }
 
-/// A declared `P` above the kernel limit is skipped when sizing and can
-/// never claim, even from the maximum region; the draft site still claims.
+/// A declared `P` above the fixed region can never claim; the draft site
+/// still claims, and a `P` that fills a `u32` is refused the same way.
 #[test]
-fn a_target_width_above_the_kernel_limit_never_sizes_or_claims() {
+fn a_target_width_above_the_region_never_claims() {
     let oversized = "packed-speculative25000x8-drafts7-tokens200000";
     assert_eq!(gather_width(oversized), Some(200_000));
-    assert_eq!(target_bytes([oversized]), MAX_BYTES);
     // The name parser does not bound `B`: this P fills a `u32`.
     let unaddressable = "packed-speculative536870912x8-drafts7-tokens4294967295";
     assert_eq!(gather_width(unaddressable), Some(u32::MAX));
-    assert_eq!(target_bytes([unaddressable]), MAX_BYTES);
-    assert!(!covers(
-        unaddressable,
-        Some(&buffers_with_target(MAX_TARGET_BYTES))
-    ));
-    assert_eq!(
-        target_bytes(["packed-speculative32x8-drafts7-tokens256", oversized]),
-        256 * WORLD_ROW_BYTES,
-        "a valid graph still sizes the region when an oversized one is declared"
-    );
-    assert!(!covers(
-        oversized,
-        Some(&buffers_with_target(MAX_TARGET_BYTES))
-    ));
+    assert!(!covers(unaddressable, Some(&buffers())));
+    assert!(!covers(oversized, Some(&buffers())));
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let regions = buffers_with_target(MAX_TARGET_BYTES);
+    let regions = buffers();
     let selection = plan_for(
-        Mode::Fast,
         Some(&regions),
         &packed_spec_graph_both(200_000),
         &catalog,
@@ -593,7 +367,7 @@ fn the_mapped_region_covers_the_zeroed_tail() {
     for (bytes, granularity) in [
         (MAX_BYTES, gran),
         (64 * WORLD_ROW_BYTES, gran),
-        (MAX_TARGET_BYTES, gran),
+        (u64::from(MAX_TARGET_ROWS) * WORLD_ROW_BYTES, gran),
         (3 * gran - SIGNAL_BYTES, gran),
         (3 * gran - TAIL_BYTES, gran),
     ] {
@@ -609,13 +383,13 @@ fn the_mapped_region_covers_the_zeroed_tail() {
     assert_eq!(mapped_region_bytes(u64::MAX, 4096), None);
 }
 
-/// A rank publishes the region's logical capacity, so a directory that
-/// computes a different widest graph must not pass the table check: the
-/// counters and verify word are addressed at `va + capacity`.
+/// A rank publishes the region's logical capacity, so a table whose entries
+/// disagree must not pass the check: the counters and verify word are
+/// addressed at `va + capacity`.
 #[test]
 fn the_peer_table_must_agree_on_the_logical_capacity() {
-    let capacity = 64 * WORLD_ROW_BYTES;
-    let wide = 128 * WORLD_ROW_BYTES;
+    let capacity = MAX_BYTES;
+    let other = 2 * MAX_BYTES;
     let local = 0x2000_0000u64;
     let table = [
         (0x1000_0000, capacity),
@@ -628,13 +402,13 @@ fn the_peer_table_must_agree_on_the_logical_capacity() {
     assert_eq!(region.bytes, capacity);
     let mixed = [
         (0x1000_0000, capacity),
-        (local, wide),
-        (0x3000_0000, wide),
-        (0x4000_0000, wide),
+        (local, other),
+        (0x3000_0000, other),
+        (0x4000_0000, other),
     ];
     assert!(buffer_from_table(&mixed, 1, capacity).is_none());
     assert!(
-        buffer_from_table(&mixed, 1, wide).is_none(),
+        buffer_from_table(&mixed, 1, other).is_none(),
         "the other ranks still disagree"
     );
     assert!(buffer_from_table(&table[..3], 1, capacity).is_none());
@@ -691,7 +465,6 @@ fn the_draft_plan_uses_its_own_region_and_verify_word() {
     }];
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
     let selection = plan_for(
-        Mode::Fast,
         Some(&buffers),
         &graph,
         &catalog,
@@ -756,7 +529,6 @@ fn the_boot_claim_line_names_each_site() {
     let graph = packed_spec_graph_both(3);
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
     let selection = plan_for(
-        Mode::Fast,
         Some(&buffers),
         &graph,
         &catalog,
@@ -808,7 +580,6 @@ fn a_speculative_graph_is_claimed_at_its_packed_width() {
         ("speculative1x1", 1),
     ] {
         let plan = claimed(plan_for(
-            Mode::Fast,
             Some(&buffers()),
             &hot_graph(rows, out),
             &catalog,
@@ -822,7 +593,6 @@ fn a_speculative_graph_is_claimed_at_its_packed_width() {
     // gather batch is B*W rather than P is not the launch-width node.
     assert_eq!(
         plan_for(
-            Mode::Fast,
             Some(&buffers()),
             &hot_graph(16, out),
             &catalog,
@@ -833,16 +603,6 @@ fn a_speculative_graph_is_claimed_at_its_packed_width() {
     );
 }
 
-/// The target-only half of a packed graph: the verification head at
-/// `rows` with four sampler-tail consumers (one naming the last row's
-/// slice directly for tokens3..6), the 1-row sampling broadcast, and —
-/// measured by SPEC-GATHER-5 — a `Record::Bind` that sends
-/// [`PACKED_BIND_BYTES`] (8 x 517,120 B, the whole 8-row logits capacity)
-/// to `out+0` in tokens2..7 (records 1721/1729/1681/1649/1651/1683).
-/// Each graph's own gathered tensor is only `rows` x 517,120 B, so the
-/// bind covers the tensor and runs past its end; tokens8 has no such bind
-/// (its claim line reads 0 relocated bind(s)). No draft gather: the bind
-/// and tail tests need the target's record indices alone.
 fn packed_spec_graph(rows: u32, out: u64) -> Graph {
     let mut records = vec![Record::Node(node(0, gather_args(rows, out)))];
     for i in 0..4 {
@@ -905,8 +665,6 @@ fn packed_spec_graph_both(rows: u32) -> Graph {
     Graph { records }
 }
 
-/// The bind extent SPEC-GATHER-5 measured in every refusing packed width:
-/// 8 x 517,120 B, the whole 8-row logits capacity.
 const PACKED_BIND_BYTES: u64 = 8 * WORLD_ROW_BYTES;
 
 /// The measured packed bind: a copy of `size` bytes from `device-999` at
@@ -939,14 +697,7 @@ fn assert_packed_claim(rows: u32) {
     }];
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
     let name = format!("packed-speculative1x8-drafts7-tokens{rows}");
-    let selection = match plan_for(
-        Mode::Fast,
-        Some(&buffers),
-        &graph,
-        &catalog,
-        &devices,
-        &name,
-    ) {
+    let selection = match plan_for(Some(&buffers), &graph, &catalog, &devices, &name) {
         Ok(Some(selection)) => selection,
         Ok(None) => panic!("{name}: the graph is not covered"),
         Err(refusal) => panic!("{name}: {refusal:?}"),
@@ -1052,15 +803,8 @@ fn a_covering_bind_past_the_fast_buffer_is_refused() {
         va: out,
     }];
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let refusal = plan_for(
-        Mode::Fast,
-        Some(&buffers()),
-        &graph,
-        &catalog,
-        &devices,
-        "decode32",
-    )
-    .expect_err("a range past the fast buffer is refused");
+    let refusal = plan_for(Some(&buffers()), &graph, &catalog, &devices, "decode32")
+        .expect_err("a range past the fast buffer is refused");
     assert!(
         matches!(
             refusal,
@@ -1195,7 +939,7 @@ fn a_bind_starting_before_the_gathered_tensor_is_refused() {
         size: 4096,
     }));
     // `device-356` names the word before the gathered tensor: the range
-    // [out - 8, out + 4088 overlaps without being contained.
+    // [out - 8, out + 4088) overlaps without being contained.
     let devices = [DeviceRange {
         name: "device-356",
         va: out - 8,
@@ -1338,7 +1082,6 @@ fn a_draft_only_graph_keeps_the_target_on_package() {
     }];
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
     let selection = plan_for(
-        Mode::Fast,
         Some(&buffers()),
         &graph,
         &catalog,
@@ -1538,7 +1281,7 @@ fn a_multi_lane_speculative_graph_claims_its_draft_site() {
     );
     let graph = packed_spec_graph_both(64);
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let selection = plan_for(Mode::Fast, Some(&buffers()), &graph, &catalog, &[], name)
+    let selection = plan_for(Some(&buffers()), &graph, &catalog, &[], name)
         .expect("selection")
         .expect("the draft site claims");
     assert_eq!(selection.plans.len(), 1, "only the draft site claims");
@@ -1562,7 +1305,6 @@ fn a_multi_lane_speculative_graph_claims_its_draft_site() {
     // neither site claims and the graph keeps the package node silently.
     assert_eq!(
         plan_for(
-            Mode::Fast,
             Some(&buffers()),
             &hot_graph(32, 0x5000_0000),
             &catalog,
@@ -1573,38 +1315,26 @@ fn a_multi_lane_speculative_graph_claims_its_draft_site() {
     );
 }
 
-/// The target region is shared, so a graph narrower than the widest
-/// declared one may still carry a record that covers the whole catalog
-/// tensor. The region holds that range; one byte more than the region
-/// refuses with the shared capacity in the detail.
+/// The target region holds its fixed capacity, so a graph narrower than it
+/// may still carry a record that covers the whole catalog tensor. The region
+/// holds that range; one byte more than the region refuses with the capacity
+/// in the detail.
 #[test]
 fn a_record_may_cover_the_whole_shared_target_region() {
     let out = 0x5000_0000u64;
-    let declared = [
-        "packed-speculative4x8-drafts7-tokens31",
-        "packed-speculative8x8-drafts7-tokens64",
-    ];
-    let bytes = target_bytes(declared);
-    assert_eq!(bytes, 64 * WORLD_ROW_BYTES);
-    let regions = buffers_with_target(bytes);
+    let bytes = MAX_BYTES;
+    let regions = buffers();
     let devices = [DeviceRange {
         name: "device-356",
         va: out,
     }];
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let name = declared[0];
+    let name = "packed-speculative4x8-drafts7-tokens31";
 
     let mut graph = hot_graph(31, out);
     let index = graph.records.len();
     graph.records.push(packed_bind(0, bytes));
-    let plan = claimed(plan_for(
-        Mode::Fast,
-        Some(&regions),
-        &graph,
-        &catalog,
-        &devices,
-        name,
-    ));
+    let plan = claimed(plan_for(Some(&regions), &graph, &catalog, &devices, name));
     assert_eq!(plan.rows, 31);
     assert_eq!(
         plan.binds,
@@ -1617,7 +1347,7 @@ fn a_record_may_cover_the_whole_shared_target_region() {
 
     let mut graph = hot_graph(31, out);
     graph.records.push(packed_bind(0, bytes + 8));
-    let refusal = plan_for(Mode::Fast, Some(&regions), &graph, &catalog, &devices, name)
+    let refusal = plan_for(Some(&regions), &graph, &catalog, &devices, name)
         .expect_err("a bind past the shared region is refused");
     assert!(
         matches!(
@@ -1663,7 +1393,6 @@ fn a_record_naming_a_covering_bind_tail_keeps_the_package_node() {
     }];
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
     let refusal = plan_for(
-        Mode::Fast,
         Some(&buffers()),
         &graph,
         &catalog,
@@ -1732,7 +1461,6 @@ fn a_second_bind_into_a_covering_bind_tail_keeps_the_package_node() {
     }];
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
     let refusal = plan_for(
-        Mode::Fast,
         Some(&buffers()),
         &graph,
         &catalog,
@@ -1787,7 +1515,6 @@ fn a_memset_of_a_covering_bind_tail_keeps_the_package_node() {
     }];
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
     let refusal = plan_for(
-        Mode::Fast,
         Some(&buffers()),
         &graph,
         &catalog,
@@ -1811,10 +1538,10 @@ fn a_memset_of_a_covering_bind_tail_keeps_the_package_node() {
     );
 }
 
-/// From the dense-minimum region, a multi-lane graph with no batch-`D`
+/// From the fixed dense-capacity region, a multi-lane graph with no batch-`D`
 /// gather has nothing to claim: the capped target site is not a covered
 /// graph on its own, so the graph keeps the package node without a typed
-/// refusal. The wide target claim is `wide_target_gather_claims_declared_batch`.
+/// refusal.
 #[test]
 fn a_multi_lane_speculative_graph_without_a_draft_gather_keeps_the_package_node() {
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
@@ -1828,7 +1555,6 @@ fn a_multi_lane_speculative_graph_without_a_draft_gather_keeps_the_package_node(
         );
         assert_eq!(
             plan_for(
-                Mode::Fast,
                 Some(&buffers()),
                 &hot_graph(32, 0x5000_0000),
                 &catalog,
@@ -1847,7 +1573,6 @@ fn a_multi_lane_speculative_graph_without_a_draft_gather_keeps_the_package_node(
     let edge = "packed-speculative4x8-drafts7-tokens32";
     assert!(covers(edge, Some(&buffers())));
     let plan = claimed(plan_for(
-        Mode::Fast,
         Some(&buffers()),
         &hot_graph(32, 0x5000_0000),
         &catalog,
@@ -1868,920 +1593,216 @@ fn a_one_row_speculative_broadcast_keeps_its_kernel() {
     };
     let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
     assert_eq!(
-        plan_for(
-            Mode::Fast,
-            Some(&buffers()),
-            &graph,
-            &catalog,
-            &[],
-            "speculative1x1"
-        ),
+        plan_for(Some(&buffers()), &graph, &catalog, &[], "speculative1x1"),
         Ok(None),
         "a one-consumer one-row gather is the broadcast, not the hot verify gather"
     );
 }
 
-/// The packed-speculative C1 shape: eight target rows, one rank shard of
-/// 32,320 FP32 values.
-const SPEC_ROWS: usize = 8;
-const SPEC_SHARD: usize = EXPECTED_LOCAL_PACKS as usize * 4;
-const SPEC_VOCAB: usize = SPEC_SHARD * WORLD;
-
-/// A deterministic full-vocabulary matrix with the speculative gather's
-/// recorded shape. This cell has no GPU and no package payload, so the
-/// exact model bytes cannot be recorded here; the matrix stands in for the
-/// `packed-speculative1x8-drafts7-tokens8` launch. The GPU arm replays a
-/// real dump through the same assertions.
-fn seeded_logits(seed: u64, rows: usize) -> Vec<f32> {
-    let mut state = seed | 1;
-    let mut out = Vec::with_capacity(rows * SPEC_VOCAB);
-    for _ in 0..rows * SPEC_VOCAB {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        out.push((state % 1000) as f32 / 10.0);
-    }
-    out
-}
-
-/// The package gather: each rank's row shard at its fixed column range.
-fn package_gather(shards: &[Vec<f32>]) -> Vec<f32> {
-    let mut out = vec![0.0f32; SPEC_ROWS * SPEC_VOCAB];
-    for (rank, shard) in shards.iter().enumerate() {
-        assert_eq!(shard.len(), SPEC_ROWS * SPEC_SHARD);
-        for row in 0..SPEC_ROWS {
-            let src = &shard[row * SPEC_SHARD..(row + 1) * SPEC_SHARD];
-            let at = row * SPEC_VOCAB + rank * SPEC_SHARD;
-            out[at..at + SPEC_SHARD].copy_from_slice(src);
-        }
-    }
-    out
-}
-
-/// The fast chain's destination layout: rank `r`'s shard lands at
-/// `(row * 4 + r) * 8,080` uint4, i.e. `(row * 4 + r) * 32,320` FP32.
-fn fast_gather(shards: &[Vec<f32>], destination: usize) -> Vec<f32> {
-    assert!(destination < WORLD);
-    let mut out = vec![0.0f32; SPEC_ROWS * SPEC_VOCAB];
-    for (rank, shard) in shards.iter().enumerate() {
-        for row in 0..SPEC_ROWS {
-            let src = &shard[row * SPEC_SHARD..(row + 1) * SPEC_SHARD];
-            let at = (row * WORLD + rank) * SPEC_SHARD;
-            out[at..at + SPEC_SHARD].copy_from_slice(src);
-        }
-    }
-    out
-}
-
 #[test]
-fn the_fast_gather_keeps_every_verification_decision() {
-    use ember_core::mtp::round::{accept, propose, Acceptance};
-
-    // Seven draft rows and eight verification rows: the C1 packed graph.
-    // Draft row i proposes a token; verify rows 0..=2 agree, row 3
-    // disagrees, so the recorded round accepts three drafts and commits
-    // row 3's own argmax. Row 7 is the full-agreement bonus (unread here).
-    let mut draft = seeded_logits(0xd4a7_51ee, 7);
-    let mut verify = seeded_logits(0x5eed_1234, SPEC_ROWS);
-    let mut proposal = Vec::with_capacity(7);
-    for row in 0..7 {
-        let token = (row * 53 + 7) % SPEC_VOCAB;
-        draft[row * SPEC_VOCAB + token] = 500.0;
-        proposal.push(token as u32);
-    }
-    for row in 0..7 {
-        let token = if row < 3 {
-            proposal[row] as usize
-        } else {
-            (proposal[row] as usize + 1) % SPEC_VOCAB
-        };
-        verify[row * SPEC_VOCAB + token] = if row < 3 { 500.0 } else { 600.0 };
-    }
-    let bonus = (7 * 97 + 3) % SPEC_VOCAB;
-    verify[7 * SPEC_VOCAB + bonus] = 700.0;
-
-    // The four rank shards are the package gather's inputs: the same
-    // matrix split at fixed column ranges.
-    let shards: Vec<Vec<f32>> = (0..WORLD)
-        .map(|rank| {
-            let mut shard = Vec::with_capacity(SPEC_ROWS * SPEC_SHARD);
-            for row in 0..SPEC_ROWS {
-                let at = row * SPEC_VOCAB + rank * SPEC_SHARD;
-                shard.extend_from_slice(&verify[at..at + SPEC_SHARD]);
-            }
-            shard
-        })
-        .collect();
-    let package = package_gather(&shards);
-    assert_eq!(package, verify, "the shard split is the package gather");
-    let fast: Vec<Vec<f32>> = (0..WORLD).map(|rank| fast_gather(&shards, rank)).collect();
-    for (rank, buffer) in fast.iter().enumerate() {
-        assert_eq!(
-            buffer, &package,
-            "rank {rank}'s fast destination is byte-identical to the package gather"
-        );
-    }
-
-    let draft_rows: Vec<&[f32]> = draft.chunks_exact(SPEC_VOCAB).collect();
-    assert_eq!(propose(&draft_rows).expect("proposal"), proposal);
-
-    let package_rows: Vec<&[f32]> = package.chunks_exact(SPEC_VOCAB).collect();
-    let expected = accept(&proposal, &package_rows).expect("acceptance");
-    assert_eq!(
-        expected,
-        Acceptance {
-            committed: vec![
-                proposal[0],
-                proposal[1],
-                proposal[2],
-                (proposal[3] as usize + 1) as u32 % SPEC_VOCAB as u32,
-            ],
-            accepted: 3,
-        }
-    );
-    for (rank, buffer) in fast.iter().enumerate() {
-        let rows: Vec<&[f32]> = buffer.chunks_exact(SPEC_VOCAB).collect();
-        assert_eq!(
-            accept(&proposal, &rows).expect("acceptance"),
-            expected,
-            "rank {rank}'s fast buffer makes the same acceptance decision"
-        );
-    }
-    // The sampled path's top-k truncation is the other CPU consumer of
-    // these bytes; every fast destination must rank the same candidates.
-    let package_top: Vec<_> = package_rows
-        .iter()
-        .map(|row| ember_ref::logprob::top_k(row, 20).expect("finite logits"))
-        .collect();
-    for (rank, buffer) in fast.iter().enumerate() {
-        let rows: Vec<&[f32]> = buffer.chunks_exact(SPEC_VOCAB).collect();
-        for (row, expected) in package_top.iter().enumerate() {
-            assert_eq!(
-                &ember_ref::logprob::top_k(rows[row], 20).expect("finite logits"),
-                expected,
-                "rank {rank} row {row} top-k"
-            );
-        }
-    }
-}
-
-/// The GPU arm's real-logits replay. A dump of the gathered buffer is a
-/// raw `[8, 129280]` FP32 little-endian window; the same package-versus-
-/// fast layout and greedy acceptance assertions run on the recorded bytes.
-/// Ignored because a CPU-only cell has no GPU or package payload to record.
-#[test]
-#[ignore = "GPU arm: EMBER_SPEC_LOGITS_FIXTURE=<raw f32 [8,129280] gathered buffer>"]
-fn a_recorded_logits_window_keeps_every_verification_decision() {
-    use ember_core::mtp::round::{accept, propose};
-
-    let path = std::env::var("EMBER_SPEC_LOGITS_FIXTURE")
-        .expect("set EMBER_SPEC_LOGITS_FIXTURE to a raw [8,129280] FP32 dump");
-    let bytes = std::fs::read(&path).expect("read the recorded logits window");
-    assert_eq!(
-        bytes.len(),
-        SPEC_ROWS * SPEC_VOCAB * 4,
-        "{path} is not a {SPEC_ROWS} x {SPEC_VOCAB} FP32 window"
-    );
-    let recorded: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|word| f32::from_le_bytes(word.try_into().expect("four bytes")))
-        .collect();
-
-    // Split the recorded gathered matrix back into the four rank shards,
-    // then rebuild it both ways. The draft ids are the first seven rows'
-    // argmax, so the recorded round fully accepts and row 7 is the bonus;
-    // a second shifted proposal forces rejection at row 0. Both decisions
-    // must be equal on the package and every fast destination.
-    let shards: Vec<Vec<f32>> = (0..WORLD)
-        .map(|rank| {
-            let mut shard = Vec::with_capacity(SPEC_ROWS * SPEC_SHARD);
-            for row in 0..SPEC_ROWS {
-                let at = row * SPEC_VOCAB + rank * SPEC_SHARD;
-                shard.extend_from_slice(&recorded[at..at + SPEC_SHARD]);
-            }
-            shard
-        })
-        .collect();
-    let package = package_gather(&shards);
-    assert_eq!(package, recorded, "the recorded window is a package gather");
-
-    let rows: Vec<&[f32]> = recorded.chunks_exact(SPEC_VOCAB).collect();
-    let proposal = propose(&rows[..7]).expect("a recorded proposal");
-    let full = accept(&proposal, &rows).expect("the recorded round");
-    let mut shifted = proposal.clone();
-    shifted[0] = (shifted[0] + 1) % SPEC_VOCAB as u32;
-    let rejected = accept(&shifted, &rows).expect("a forced-rejection round");
-
-    for (rank, buffer) in (0..WORLD)
-        .map(|rank| fast_gather(&shards, rank))
-        .enumerate()
-    {
-        assert_eq!(buffer, recorded, "rank {rank} rebuilds the recorded bytes");
-        let fast_rows: Vec<&[f32]> = buffer.chunks_exact(SPEC_VOCAB).collect();
-        assert_eq!(
-            accept(&proposal, &fast_rows).expect("acceptance"),
-            full,
-            "rank {rank} matches the recorded full-accept decision"
-        );
-        assert_eq!(
-            accept(&shifted, &fast_rows).expect("acceptance"),
-            rejected,
-            "rank {rank} matches the recorded rejection decision"
-        );
-    }
-}
-
-#[test]
-fn a_foreign_head_layout_keeps_the_package_node() {
+fn duplicate_device_names_use_first_match_for_bind_and_memset() {
     let out = 0x5000_0000u64;
-    let mut args = gather_args(32, out);
-    // 512 local heads x 8 packs = 4,096 uint4/row, not the frozen 8,080.
-    args[35] = 512u32.to_le_bytes().to_vec();
-    let mut records = vec![Record::Node(node(0, args))];
-    for _ in 0..4 {
-        records.push(Record::Node(consumer(vec![out.to_le_bytes().to_vec()])));
-    }
-    let graph = Graph { records };
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    assert!(foreign_at(
-        select(&graph, &catalog, &[], "decode32", &buffers()),
-        0
-    ));
-    let reason = select(&graph, &catalog, &[], "decode32", &buffers())
-        .expect_err("a foreign layout is refused")
-        .reason();
-    assert!(
-        reason.contains("(batch 32, local_heads 512, packs_per_head 8, slot_delta 533280)"),
-        "{reason}"
-    );
-    assert!(
-        reason.contains("no later claimable AllGatherHeads node at this row count has it"),
-        "{reason}"
-    );
-}
-
-#[test]
-fn a_whole_word_slice_pointer_is_rewritten() {
-    let out = 0x5000_0000u64;
-    let buffers = buffers();
-    let local = buffers.target.local;
-    let row = out + WORLD_ROW_BYTES;
-    let shard = out + u64::from(EXPECTED_LOCAL_PACKS) * 16;
-    let mut graph = hot_graph(32, out);
-    graph.records.push(Record::Node(consumer(vec![
-        out.to_le_bytes().to_vec(),
-        row.to_le_bytes().to_vec(),
-        shard.to_le_bytes().to_vec(),
-    ])));
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let plan = claimed(select(&graph, &catalog, &[], "decode32", &buffers));
-    let (_, args) = plan
-        .consumers
-        .iter()
-        .find(|(index, _)| *index == 5)
-        .expect("the slice consumer");
-    let word = |i: usize| u64::from_le_bytes(args[i].as_slice().try_into().expect("eight"));
-    assert_eq!(word(0), local);
-    assert_eq!(word(1), local + WORLD_ROW_BYTES);
-    assert_eq!(word(2), local + u64::from(EXPECTED_LOCAL_PACKS) * 16);
-}
-
-/// The relocation rule is byte-pattern-based: a whole 8-byte argument
-/// that is stride-aligned and inside the gathered region is rewritten,
-/// whatever the argument means. This consumer's word merely *equals*
-/// `out + 2 * WORLD_ROW_BYTES` — nothing in the fixture marks it a
-/// pointer — and the plan rewrites it like any row-slice pointer
-/// anyway. The assumption that such a word is a pointer is unproven;
-/// this test records it deliberately.
-#[test]
-fn an_aligned_word_that_is_not_a_pointer_is_still_rewritten() {
-    let out = 0x5000_0000u64;
-    let buffers = buffers();
-    let local = buffers.target.local;
-    let word = out + 2 * WORLD_ROW_BYTES;
-    let mut graph = hot_graph(32, out);
-    graph.records.push(Record::Node(consumer(vec![
-        word.to_le_bytes().to_vec(),
-        7u32.to_le_bytes().to_vec(),
-    ])));
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let plan = claimed(select(&graph, &catalog, &[], "decode32", &buffers));
-    let (_, args) = plan
-        .consumers
-        .iter()
-        .find(|(index, _)| *index == 5)
-        .expect("the word consumer");
-    assert_eq!(
-        u64::from_le_bytes(args[0].as_slice().try_into().expect("eight")),
-        local + 2 * WORLD_ROW_BYTES
-    );
-}
-
-#[test]
-fn a_foreign_layout_before_the_hot_gather_does_not_veto_it() {
-    let out = 0x5000_0000u64;
-    let decoy_out = out - 0x1_0000;
-    let mut args = gather_args(32, decoy_out);
-    args[35] = 512u32.to_le_bytes().to_vec();
-    let mut records = vec![Record::Node(node(0, args))];
-    for _ in 0..4 {
-        records.push(Record::Node(consumer(vec![decoy_out
-            .to_le_bytes()
-            .to_vec()])));
-    }
-    records.push(Record::Node(node(0, gather_args(32, out))));
-    for _ in 0..4 {
-        records.push(Record::Node(consumer(vec![out.to_le_bytes().to_vec()])));
-    }
-    let graph = Graph { records };
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let plan = claimed(select(&graph, &catalog, &[], "decode32", &buffers()));
-    assert_eq!(plan.index, 5);
-    assert_eq!(plan.consumers.len(), 4);
-    assert!(
-        plan.consumers.iter().all(|(index, _)| *index > 5),
-        "the decoy's readers are not the hot gather's consumers"
-    );
-}
-
-#[test]
-fn a_foreign_layout_with_a_thin_later_gather_names_it() {
-    let out = 0x5000_0000u64;
-    let mut args = gather_args(32, out);
-    args[35] = 512u32.to_le_bytes().to_vec();
-    let mut records = vec![Record::Node(node(0, args))];
-    for _ in 0..4 {
-        records.push(Record::Node(consumer(vec![out.to_le_bytes().to_vec()])));
-    }
-    // The frozen layout in a later node, but with no reader: not the hot
-    // gather. The refusal names both facts.
-    records.push(Record::Node(node(0, gather_args(32, 0x6000_0000))));
-    let graph = Graph { records };
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let refusal =
-        select(&graph, &catalog, &[], "decode32", &buffers()).expect_err("no node is claimable");
-    let reason = refusal.reason();
-    assert!(
-        matches!(
-            refusal,
-            Refusal::ForeignLayout(ForeignLayout {
-                index: 0,
-                later: Some((5, 0)),
-                ..
-            })
-        ),
-        "{reason}"
-    );
-    assert!(
-        reason.contains("later node 5 has it but only 0 whole-word consumer(s)"),
-        "{reason}"
-    );
-}
-
-/// A skipped foreign-layout decoy records a `ForeignLayout`, but a later
-/// candidate that fails on its own reference scan is the blocker that
-/// matters: the reported refusal names that record, not the decoy.
-#[test]
-fn a_skipped_decoy_does_not_mask_the_surviving_refusal() {
-    let out = 0x5000_0000u64;
-    let decoy_out = out - 0x1_0000;
-    let mut args = gather_args(32, decoy_out);
-    args[35] = 512u32.to_le_bytes().to_vec();
-    let mut records = vec![Record::Node(node(0, args))];
-    for _ in 0..4 {
-        records.push(Record::Node(consumer(vec![decoy_out
-            .to_le_bytes()
-            .to_vec()])));
-    }
-    records.push(Record::Node(node(0, gather_args(32, out))));
-    for _ in 0..4 {
-        records.push(Record::Node(consumer(vec![out.to_le_bytes().to_vec()])));
-    }
-    // A bind that runs eight bytes past the gathered tensor: it overlaps
-    // without being contained, so the surviving candidate refuses.
-    records.push(Record::Bind(Bind {
-        src: "device-999".into(),
-        src_offset: 0,
-        dst: "device-356".into(),
-        dst_offset: 8,
-        size: MAX_BYTES,
-    }));
-    let graph = Graph { records };
-    let devices = [DeviceRange {
-        name: "device-356",
-        va: out,
-    }];
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let refusal = select(&graph, &catalog, &devices, "decode32", &buffers())
-        .expect_err("the bind blocks the frozen-layout candidate");
-    assert!(
-        matches!(
-            refusal,
-            Refusal::BindOutside(BindOutside {
-                index: 10,
-                kind: "bind dst",
-                ..
-            })
-        ),
-        "{}",
-        refusal.reason()
-    );
-}
-
-/// A malformed `AllGatherHeadsLaunch` (not the 38-argument ABI) is a
-/// decoy, not a veto: it is recorded and skipped, and a later node with
-/// the frozen layout and enough readers still claims.
-#[test]
-fn a_malformed_decoy_does_not_veto_the_hot_gather() {
-    let out = 0x5000_0000u64;
-    let decoy_out = out - 0x1_0000;
-    let mut args = gather_args(32, decoy_out);
-    args.pop();
-    let mut records = vec![Record::Node(node(0, args))];
-    for _ in 0..4 {
-        records.push(Record::Node(consumer(vec![decoy_out
-            .to_le_bytes()
-            .to_vec()])));
-    }
-    records.push(Record::Node(node(0, gather_args(32, out))));
-    for _ in 0..4 {
-        records.push(Record::Node(consumer(vec![out.to_le_bytes().to_vec()])));
-    }
-    let graph = Graph { records };
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let plan = claimed(select(&graph, &catalog, &[], "decode32", &buffers()));
-    assert_eq!(plan.index, 5);
-    assert_eq!(plan.consumers.len(), 4);
-
-    // With no later node, the malformed decoy itself is the refusal.
-    let only_decoy = Graph {
+    let first_va = out;
+    let second_va = 0x9000_0000u64;
+    let devices = vec![
+        DeviceRange {
+            name: "dup",
+            va: first_va,
+        },
+        DeviceRange {
+            name: "dup",
+            va: second_va,
+        },
+    ];
+    let graph = Graph {
         records: vec![
-            Record::Node(node(0, {
-                let mut args = gather_args(32, decoy_out);
-                args.pop();
-                args
-            })),
-            Record::Node(consumer(vec![decoy_out.to_le_bytes().to_vec()])),
+            Record::Node(node(0, gather_args(1, out))),
+            Record::Node(consumer(vec![out.to_le_bytes().to_vec()])),
+            Record::Node(consumer(vec![out.to_le_bytes().to_vec()])),
+            Record::Node(consumer(vec![out.to_le_bytes().to_vec()])),
+            Record::Node(consumer(vec![out.to_le_bytes().to_vec()])),
+            Record::Bind(Bind {
+                src: "other".into(),
+                src_offset: 0,
+                dst: "dup".into(),
+                dst_offset: 0,
+                size: WORLD_ROW_BYTES,
+            }),
         ],
     };
+    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
+    let sel = select(&graph, &catalog, &devices, "decode1", &buffers())
+        .expect("select ok")
+        .expect("selection");
+    assert_eq!(sel.plans.len(), 1);
     assert_eq!(
-        select(&only_decoy, &catalog, &[], "decode32", &buffers()),
-        Err(Refusal::BadAbi(0))
+        sel.plans[0].binds.len(),
+        1,
+        "first matching device VA must win over later duplicates, matching slice::iter().find()"
     );
-}
-
-/// The plan names records by index in `graph.records`, the builder keys its
-/// arrays by position among non-edge records, and the two agree only when
-/// every `Record::Edge` is trailing. A graph that interleaves an edge keeps
-/// the package node instead of mapping the plan onto the wrong record.
-#[test]
-fn a_graph_with_an_interleaved_edge_keeps_the_package_node() {
-    let out = 0x5000_0000u64;
-    let mut graph = hot_graph(32, out);
-    graph.records.insert(
-        0,
-        Record::Edge(Edge {
-            from: 0,
-            to: 1,
-            tag: [0; 8],
-        }),
-    );
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let refusal = select(&graph, &catalog, &[], "decode32", &buffers())
-        .expect_err("an interleaved edge shifts every record ordinal");
-    assert_eq!(refusal, Refusal::InterleavedEdges);
-    assert!(
-        refusal.reason().contains("not trailing"),
-        "{}",
-        refusal.reason()
-    );
-    // Trailing edges are the package's layout and stay claimable.
-    let mut trailing = hot_graph(32, out);
-    trailing.records.push(Record::Edge(Edge {
-        from: 0,
-        to: 1,
-        tag: [0; 8],
-    }));
-    assert_eq!(
-        claimed(select(&trailing, &catalog, &[], "decode32", &buffers())).index,
-        0
-    );
-}
-
-/// `edges_are_trailing` exists so a [`Plan`]'s record indices — here
-/// `plan.binds[0].index` — equal the non-edge ordinals the builder keys
-/// its record arrays by (its `Bind` arm uses `record_node.len()`). This
-/// in-range graph carries trailing edges and one contained bind: the
-/// plan's bind index is the bind's position among non-edge records,
-/// computed independently in the test. The substitution itself only
-/// runs under `graph_add_memcpy` (no CUDA here), so this test pins the
-/// invariant the gate protects.
-#[test]
-fn a_plan_bind_index_is_the_non_edge_ordinal() {
-    let out = 0x5000_0000u64;
-    let mut graph = hot_graph(32, out);
-    let index = graph.records.len();
-    graph.records.push(packed_bind(0, WORLD_ROW_BYTES));
-    for _ in 0..2 {
-        graph.records.push(Record::Edge(Edge {
-            from: 0,
-            to: 1,
-            tag: [0; 8],
-        }));
-    }
-    let ordinal = graph
-        .records
-        .iter()
-        .take(index)
-        .filter(|record| !matches!(record, Record::Edge(_)))
-        .count();
-    assert_eq!(ordinal, index, "trailing edges shift no ordinal");
-    let devices = [DeviceRange {
-        name: "device-356",
-        va: out,
-    }];
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    let plan = claimed(select(&graph, &catalog, &devices, "decode32", &buffers()));
-    assert_eq!(plan.binds.len(), 1);
-    assert_eq!(
-        plan.binds[0].index, ordinal,
-        "the plan names the bind by its non-edge ordinal"
-    );
+    assert_eq!(sel.plans[0].binds[0].dst, Some(buffers().target.local));
 }
 
 #[test]
-fn an_unexpected_row_count_keeps_the_package_node() {
-    let graph = hot_graph(64, 0x5000_0000);
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    assert_eq!(
-        select(&graph, &catalog, &[], "decode64", &buffers()),
-        Err(Refusal::NoRows)
-    );
-    assert_eq!(
-        select(
-            &graph,
-            &catalog,
-            &[],
-            "decode64",
-            &buffers_with_target(MAX_TARGET_BYTES)
-        ),
-        Err(Refusal::NoRows),
-        "a dense width above MAX_ROWS keeps its refusal even from a wide region"
-    );
-    assert_eq!(
-        select(
-            &hot_graph(1, 0x5000_0000),
-            &catalog,
-            &[],
-            "decode",
-            &buffers()
-        ),
-        Ok(None),
-        "a non-numeric graph name is never claimed"
-    );
-}
-
-#[test]
-fn an_offset_reference_keeps_the_package_node() {
-    let out = 0x5000_0000u64;
-    let mut graph = hot_graph(32, out);
-    // 8 B is not a row (517,120 B) or shard (129,280 B) boundary: the
-    // builder cannot prove this is a slice of the gathered tensor.
-    let offset = (out + 8).to_le_bytes().to_vec();
-    graph.records.push(Record::Node(consumer(vec![offset])));
-    let named = vec![
-        catalog("x_AllGatherHeadsLaunch_y"),
-        catalog("sampler_tail_kernel"),
-    ];
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    assert!(
-        stale_at(select(&graph, &catalog, &[], "decode32", &buffers()), 5),
-        "a pointer to the old output plus an unaligned offset is not rewritten"
-    );
-    let reason = select(&graph, &named, &[], "decode32", &buffers())
-        .expect_err("an unaligned pointer is refused")
-        .reason();
-    assert!(
-        reason.contains("node \"sampler_tail_kernel\" arg 0 at out+8 B"),
-        "{reason}"
-    );
-}
-
-#[test]
-fn an_embedded_pointer_keeps_the_package_node() {
-    let out = 0x5000_0000u64;
-    let mut graph = hot_graph(32, out);
-    let mut descriptor = vec![0u8; 32];
-    descriptor[8..16].copy_from_slice(&out.to_le_bytes());
-    graph.records.push(Record::Node(consumer(vec![descriptor])));
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    assert!(
-        stale_at(select(&graph, &catalog, &[], "decode32", &buffers()), 5),
-        "a pointer inside a packed descriptor is not a rewritable argument"
-    );
-}
-
-#[test]
-fn a_memset_of_the_old_output_keeps_the_package_node() {
-    let out = 0x5000_0000u64;
-    let mut graph = hot_graph(32, out);
-    graph.records.push(Record::Memset(Memset {
-        dst: "device-356".into(),
-        dst_offset: 0,
-        pitch: 0,
-        value: 0,
-        element_size: 4,
-        width: 4,
-        height: 1,
-        raw: Vec::new(),
-    }));
-    let devices = [DeviceRange {
-        name: "device-356",
-        va: out,
-    }];
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    assert!(
-        stale_at(
-            select(&graph, &catalog, &devices, "decode32", &buffers()),
-            5
-        ),
-        "a memset of the old output is not a whole consumer argument"
-    );
-}
-
-#[test]
-fn a_slot_or_meta_reference_keeps_the_package_node() {
-    let out = 0x5000_0000u64;
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-
-    let mut slot_node = consumer(vec![0u64.to_le_bytes().to_vec()]);
-    slot_node.slots.push(Slot {
-        index: 1,
-        blob: out.to_le_bytes().to_vec(),
-    });
-    let mut graph = hot_graph(32, out);
-    graph.records.push(Record::Node(slot_node));
-    assert!(
-        stale_at(select(&graph, &catalog, &[], "decode32", &buffers()), 5),
-        "an attribute blob can hold an address the builder never rewrites"
-    );
-
-    let mut graph = hot_graph(32, out);
-    graph.records.push(Record::Meta(out.to_le_bytes().to_vec()));
-    assert!(
-        stale_at(select(&graph, &catalog, &[], "decode32", &buffers()), 5),
-        "an unidentified record can hold an address the builder never rewrites"
-    );
-}
-
-#[test]
-fn two_hot_gathers_are_ambiguous() {
-    let first = 0x5000_0000u64;
-    let second = 0x6000_0000u64;
-    let mut records = vec![Record::Node(node(0, gather_args(32, first)))];
-    for _ in 0..4 {
-        records.push(Record::Node(consumer(vec![first.to_le_bytes().to_vec()])));
-    }
-    records.push(Record::Node(node(0, gather_args(32, second))));
-    for _ in 0..4 {
-        records.push(Record::Node(consumer(vec![second.to_le_bytes().to_vec()])));
-    }
-    let graph = Graph { records };
-    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y")];
-    assert_eq!(
-        select(&graph, &catalog, &[], "decode32", &buffers()),
-        Err(Refusal::Ambiguous(2)),
-        "two claimable gathers have no safe choice"
-    );
-}
-
-#[test]
-fn a_rejected_module_keeps_the_package_gather() {
-    use std::collections::HashMap;
-    let mut tried = false;
-    let mut modules: HashMap<String, u32> = HashMap::new();
-    let seen = std::cell::RefCell::new(Vec::new());
-    let loaded = resolve_kernels(
-        &mut tried,
-        &mut modules,
-        true,
-        |image| {
-            seen.replace(image.to_vec());
-            anyhow::bail!("CUDA_ERROR_INVALID_IMAGE")
-        },
-        |_module: &u32, _name: &str| -> anyhow::Result<u32> {
-            unreachable!("no module was loaded")
-        },
-    );
-    assert!(loaded.is_none());
-    assert!(tried, "a rejected image is still a made-once decision");
-    assert!(modules.is_empty(), "a rejected module is not cached");
-    assert_eq!(&*seen.borrow(), b"not a PTX image\0");
-
-    let retried = std::cell::Cell::new(false);
-    let loaded = resolve_kernels(
-        &mut tried,
-        &mut modules,
-        true,
-        |_image| {
-            retried.set(true);
-            anyhow::bail!("a rejected image must not be retried")
-        },
-        |_module: &u32, _name: &str| -> anyhow::Result<u32> { unreachable!() },
-    );
-    assert!(loaded.is_none());
-    assert!(!retried.get(), "the module load is a one-shot decision");
-}
-
-#[test]
-fn a_module_without_an_entry_point_keeps_the_package_gather() {
-    use std::collections::HashMap;
-    let mut tried = false;
-    let mut modules: HashMap<String, u32> = HashMap::new();
-    let loaded = resolve_kernels(
-        &mut tried,
-        &mut modules,
-        false,
-        |_image| Ok(7u32),
-        |module, name| {
-            assert_eq!(*module, 7);
-            if name == DST_KERNEL {
-                Ok(name.len() as u32)
-            } else {
-                anyhow::bail!("missing {name}")
-            }
-        },
-    );
-    assert!(
-        loaded.is_none(),
-        "a module without the rendezvous must not be used"
-    );
-}
-
-#[test]
-fn the_boot_buffer_decision_is_coordinated() {
-    fn no_allocation(_: usize) -> anyhow::Result<Option<Buffers>> {
-        unreachable!("no allocation is expected")
-    }
-    assert!(matches!(
-        acquire(Mode::Package, Some(0), no_allocation).expect("package mode never fails"),
-        Boot::Package
-    ));
-    assert!(matches!(
-        acquire(Mode::Fast, None, no_allocation).expect("no world is a fallback"),
-        Boot::NoWorld
-    ));
-    assert!(matches!(
-        acquire(Mode::Fast, Some(1), |rank| {
-            assert_eq!(rank, 1);
-            Ok(None)
+fn range_scanner_matches_windows_oracle_across_alignments_and_edge_cases() {
+    let oracle = |blob: &[u8], lo: u64, hi: u64| -> Option<u64> {
+        blob.windows(8).find_map(|w| {
+            let v = u64::from_le_bytes(w.try_into().expect("eight bytes"));
+            (v >= lo && v < hi).then_some(v)
         })
-        .expect("an unpublished buffer is a fallback"),
-        Boot::Unpublished
-    ));
-    match acquire(Mode::Fast, Some(1), |rank| {
-        assert_eq!(rank, 1);
-        Ok(Some(buffers()))
-    })
-    .expect("the published buffer is returned")
-    {
-        Boot::Fast(buffers) => {
-            assert_eq!(buffers.target.rank, 1);
-            assert!(buffers.draft.is_some(), "both regions are published");
+    };
+
+    let ranges: &[(u64, u64)] = &[
+        (0x0000_7f40_5000_0000, 0x0000_7f40_5020_0000), // typical high VA, non-zero anchor
+        (0x0000_0000_0000_1000, 0x0000_0000_0000_2000), // low VA, mostly zero bytes
+        (0x0000_0000_0000_0000, 0x0000_0000_0000_0001), // all-zero constant anchor
+        (0x0000_0000_0000_0000, 0x0000_0000_0000_0000), // empty span
+        (0x1000, 0x0fff),                               // inverted span
+        (0xffff_ffff_ffff_ff00, u64::MAX),              // near u64::MAX
+        (0x0000_0000_0000_0000, u64::MAX),              // full-width fallback (anchor = None)
+    ];
+    for &(lo, hi) in ranges {
+        let scanner = RangeScanner::new(lo, hi);
+        // Short blobs + every alignment 0..=17 including SWAR borrow-propagation
+        // traps (`anchor_byte` followed by `anchor_byte ^ 1` in adjacent lanes).
+        for len in 0..=32usize {
+            let mut blob = vec![0u8; len];
+            for (idx, b) in blob.iter_mut().enumerate() {
+                *b = ((idx * 7) & 0xff) as u8;
+            }
+            assert_eq!(scanner.find_first(&blob), oracle(&blob, lo, hi));
         }
-        other => panic!("expected a fast buffer, got {other:?}"),
+        if lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            for target in [lo, mid, hi - 1] {
+                for offset in 0..=17usize {
+                    let mut blob = vec![0u8; offset + 24];
+                    // Plant adjacent near-anchor bytes before the real match to
+                    // exercise SWAR false-positive lane filtering in ascending order.
+                    for (k, byte) in blob.iter_mut().enumerate().take(offset) {
+                        *byte = if k % 2 == 0 {
+                            ((lo >> 24) & 0xff) as u8
+                        } else {
+                            (((lo >> 24) & 0xff) as u8) ^ 1
+                        };
+                    }
+                    blob[offset..offset + 8].copy_from_slice(&target.to_le_bytes());
+                    if offset + 16 <= blob.len() {
+                        blob[offset + 8..offset + 16].copy_from_slice(&lo.to_le_bytes());
+                    }
+                    assert_eq!(
+                        scanner.find_first(&blob),
+                        oracle(&blob, lo, hi),
+                        "mismatch for range [{lo:#x}, {hi:#x}) target={target:#x} offset={offset}"
+                    );
+                }
+            }
+        }
     }
 }
 
 #[test]
-fn a_publication_failure_is_a_hard_boot_error() {
-    let error = acquire(Mode::Fast, Some(1), |rank| {
-        assert_eq!(rank, 1);
-        Err(anyhow::anyhow!("world aborted"))
-    })
-    .expect_err("a publication failure must abort boot");
-    let text = format!("{error:#}");
-    assert!(
-        text.contains("logits gather: rank 2/4 peer-buffer publication failed"),
-        "{text}"
-    );
-    assert!(text.contains("world aborted"), "{text}");
-}
+fn covering_tails_monotonic_prefix_preserves_first_covering_bind() {
+    // Two covering destination binds where the second has a SMALLER stop than
+    // the first, followed by a third with a LARGER stop: a reference in the
+    // overlap of bind 1 & bind 2 must still blame bind 1 (first-match order),
+    // while a reference beyond bind 1 must blame bind 3.
+    let out = 0x0000_7f40_5000_0000u64;
+    let gathered = WORLD_ROW_BYTES; // 1 row
+    let devices = vec![
+        DeviceRange {
+            name: "dev-src",
+            va: 0x0000_7f00_0000_0000,
+        },
+        DeviceRange {
+            name: "dev-out",
+            va: out,
+        },
+    ];
+    let catalog = vec![catalog("x_AllGatherHeadsLaunch_y"), catalog("tail_reader")];
+    let make_graph = |tail_ptr: u64| Graph {
+        records: vec![
+            Record::Node(node(0, gather_args(1, out))),
+            Record::Node(consumer(vec![out.to_le_bytes().to_vec()])),
+            Record::Node(consumer(vec![out.to_le_bytes().to_vec()])),
+            Record::Node(consumer(vec![out.to_le_bytes().to_vec()])),
+            Record::Node(consumer(vec![out.to_le_bytes().to_vec()])),
+            // Record 5: covering bind reaching out + 4 * WORLD_ROW_BYTES
+            Record::Bind(Bind {
+                src: "dev-src".into(),
+                src_offset: 0,
+                dst: "dev-out".into(),
+                dst_offset: 0,
+                size: 4 * gathered,
+            }),
+            // Record 6: smaller covering bind reaching out + 2 * WORLD_ROW_BYTES
+            Record::Bind(Bind {
+                src: "dev-src".into(),
+                src_offset: 0,
+                dst: "dev-out".into(),
+                dst_offset: 0,
+                size: 2 * gathered,
+            }),
+            // Record 7: larger covering bind reaching out + 6 * WORLD_ROW_BYTES
+            Record::Bind(Bind {
+                src: "dev-src".into(),
+                src_offset: 0,
+                dst: "dev-out".into(),
+                dst_offset: 0,
+                size: 6 * gathered,
+            }),
+            // Record 8: node naming a tail byte inside a TMA-like blob
+            Record::Node(Node {
+                catalog: 1,
+                grid: [1, 1, 1],
+                block: [1, 1, 1],
+                shared: 0,
+                args: vec![{
+                    let mut blob = vec![0u8; 32];
+                    blob[11..19].copy_from_slice(&tail_ptr.to_le_bytes());
+                    blob
+                }],
+                slots: Vec::new(),
+            }),
+        ],
+    };
 
-#[test]
-fn the_boot_line_names_each_graph_path() {
-    use std::collections::BTreeMap;
-    let declared: Vec<String> = [
-        "init1",
+    // Inside both bind 5 and bind 6 -> must report bind 5.
+    let err1 = select(
+        &make_graph(out + gathered + 16),
+        &catalog,
+        &devices,
         "decode1",
-        "decode16",
-        "decode32",
-        "decode64",
-        "speculative2x4",
-        "packed-speculative16x8-drafts7-tokens61",
-        "packed-speculative1x8-drafts7-tokens8",
-        "speculative1x2",
-        "prefill128",
-    ]
-    .iter()
-    .map(|name| (*name).to_string())
-    .collect();
-    let mut routes = BTreeMap::new();
-    routes.insert("decode1".to_string(), Route::Fast);
-    routes.insert("decode32".to_string(), Route::Fast);
-    routes.insert("decode64".to_string(), Route::Package);
-    routes.insert("speculative2x4".to_string(), Route::Package);
-    routes.insert(
-        "packed-speculative1x8-drafts7-tokens8".to_string(),
-        Route::Fast,
-    );
-    let line = boot_line(Mode::Fast, Some(&buffers()), None, &declared, &routes);
-    assert_eq!(line.lines().count(), 1, "the boot line is one line");
-    assert!(line.starts_with("Logits gather. fast: "), "{line}");
-    assert!(
-        line.contains("fast [decode1,decode32,packed-speculative1x8-drafts7-tokens8]"),
-        "{line}"
-    );
-    assert!(
-        line.contains("package [decode64,speculative2x4,packed-speculative16x8-drafts7-tokens61]"),
-        "{line}"
-    );
-    assert!(
-        line.contains("first build [decode16,speculative1x2]"),
-        "{line}"
-    );
-    assert!(
-        !line.contains("prefill128") && !line.contains("init1"),
-        "graphs with no logits gather are not listed: {line}"
-    );
-    assert!(line.contains("8 graph(s)"), "{line}");
+        &buffers(),
+    )
+    .unwrap_err();
+    match err1 {
+        Refusal::BindTail(detail) => {
+            assert_eq!(detail.bind, 5);
+            assert_eq!(detail.reference.index, 8);
+            assert_eq!(detail.reference.offset, Some(gathered + 16));
+        }
+        other => panic!("expected BindTail(bind=5), got {other:?}"),
+    }
 
-    let package = boot_line(
-        Mode::Package,
-        Some(&buffers()),
-        None,
-        &declared,
-        &BTreeMap::new(),
-    );
-    assert!(
-        package.contains("package (EMBER_LOGITS_GATHER=package)"),
-        "{package}"
-    );
-    assert!(
-        package.contains("package [decode1,decode16,decode32,decode64,"),
-        "{package}"
-    );
-
-    // A declared wide graph is listed for a lazy build when the region was
-    // sized for it; a graph above the kernel limit stays on the package path.
-    let wide: Vec<String> = [
-        "decode32",
-        "packed-speculative16x8-drafts7-tokens128",
-        "packed-speculative32x8-drafts7-tokens256",
-        "packed-speculative25000x8-drafts7-tokens200000",
-    ]
-    .iter()
-    .map(|name| (*name).to_string())
-    .collect();
-    let regions = buffers_with_target(target_bytes(wide.iter().map(String::as_str)));
-    assert_eq!(regions.target.bytes, 256 * WORLD_ROW_BYTES);
-    let line = boot_line(Mode::Fast, Some(&regions), None, &wide, &BTreeMap::new());
-    assert!(
-        line.contains(
-            "first build [decode32,packed-speculative16x8-drafts7-tokens128,\
-                 packed-speculative32x8-drafts7-tokens256]"
-        ),
-        "{line}"
-    );
-    assert!(
-        line.contains("package [packed-speculative25000x8-drafts7-tokens200000]"),
-        "{line}"
-    );
-    assert!(line.contains("4 graph(s)"), "{line}");
+    // Past bind 5 but inside bind 7 -> must report bind 7.
+    let err2 = select(
+        &make_graph(out + 5 * gathered + 32),
+        &catalog,
+        &devices,
+        "decode1",
+        &buffers(),
+    )
+    .unwrap_err();
+    match err2 {
+        Refusal::BindTail(detail) => {
+            assert_eq!(detail.bind, 7);
+            assert_eq!(detail.reference.index, 8);
+            assert_eq!(detail.reference.offset, Some(5 * gathered + 32));
+        }
+        other => panic!("expected BindTail(bind=7), got {other:?}"),
+    }
 }
 
-#[test]
-fn the_boot_line_reports_an_unavailable_fast_buffer() {
-    use std::collections::BTreeMap;
-    let declared = vec!["decode1".to_string(), "decode32".to_string()];
-    let line = boot_line(
-        Mode::Fast,
-        None,
-        Some("fast needs a 4-rank same-process world"),
-        &declared,
-        &BTreeMap::new(),
-    );
-    assert!(
-        line.contains("package (fast gather unavailable: fast needs a 4-rank same-process world)"),
-        "{line}"
-    );
-    assert!(line.contains("package [decode1,decode32]"), "{line}");
-    assert!(!line.contains("first build"), "{line}");
-}
-
-#[test]
-fn the_boot_line_is_emitted_once() {
-    let mut latch = BootLatch::default();
-    assert!(latch.take(), "the first caller emits the line");
-    assert!(!latch.take(), "a later lazy build never repeats it");
-}
+#[rustfmt::skip]
+mod logits;

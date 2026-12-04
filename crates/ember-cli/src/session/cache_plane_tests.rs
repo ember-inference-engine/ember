@@ -3,8 +3,8 @@ use ember_core::plan::{Allocation, BufferBinding, LoadPlan};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
-/// `1056 x 65_536`: the packager `cache.3.main_k_cache` capacity.
-const PACKAGE_PLANE_BYTES: u64 = 69_206_016;
+/// `1056 x 65_536`: the packaged `cache.3.main_k_cache` capacity.
+const PACKAGED_PLANE_BYTES: u64 = 69_206_016;
 const SNAPSHOT_BASE: u64 = ember_core::cache::SNAPSHOT_BASE;
 const SNAPSHOT_BYTES: u64 = ember_core::cache::SNAPSHOT_BYTES;
 
@@ -74,11 +74,8 @@ fn plan(
     }
 }
 
-/// 3f36f7b: a real packager plan has only the selector entry. It is
-/// 69,206,016 B through `arena_selector`, not the allocation's 2 MiB
-/// `declared`, so its 1,056 pages exist rather than 32.
 #[test]
-fn a_selector_only_packager_plane_uses_the_selector_capacity() {
+fn a_selector_only_packaged_plane_uses_the_selector_capacity() {
     let a = alloc("kv-3-key", SNAPSHOT_BASE, 0, 2 * MIB);
     let p = plan(
         vec![a.clone()],
@@ -86,14 +83,14 @@ fn a_selector_only_packager_plane_uses_the_selector_capacity() {
             selector_buf(
                 "cache.3.main_k_cache",
                 "kv-3-key",
-                PACKAGE_PLANE_BYTES,
+                PACKAGED_PLANE_BYTES,
                 &[1056, 65_536],
             ),
             page_table(&[16, 4096]),
         ],
         0,
     );
-    assert_eq!(scheduler_plane_bytes(&p, &a), PACKAGE_PLANE_BYTES);
+    assert_eq!(scheduler_plane_bytes(&p, &a), PACKAGED_PLANE_BYTES);
 
     let layout = declared_plane_layout(&p, 2 * GIB);
     assert_eq!(
@@ -101,15 +98,13 @@ fn a_selector_only_packager_plane_uses_the_selector_capacity() {
         vec![(
             "kv-3-key".to_string(),
             SNAPSHOT_BASE,
-            SNAPSHOT_BASE + PACKAGE_PLANE_BYTES
+            SNAPSHOT_BASE + PACKAGED_PLANE_BYTES
         )]
     );
     assert_eq!(layout.declared.mapped, 1);
     assert_eq!(layout.declared.pages, 1_056);
     assert_eq!(layout.declared.page_bytes, 65_536);
 
-    // Without the selector there is no scheduler entry at all, so the
-    // pre-3f36f7b declared fallback is 2 MiB / 65,536 = 32 pages.
     let mut no_selector = p.clone();
     no_selector.buffers.retain(|b| b.arena_selector.is_none());
     let old = declared_plane_layout(&no_selector, 2 * GIB);
@@ -119,7 +114,7 @@ fn a_selector_only_packager_plane_uses_the_selector_capacity() {
 
 /// A selector and a `cache.<alloc>` entry both exist: the selector supplies
 /// the capacity. This fixture is deliberately separate from the real
-/// selector-only packager plan (which has no `cache.kv-3-key`).
+/// selector-only packaged plan (which has no `cache.kv-3-key`).
 #[test]
 fn the_selector_wins_over_a_cache_name_entry() {
     let a = alloc("kv-3-key", SNAPSHOT_BASE, 0, 2 * MIB);
@@ -129,7 +124,7 @@ fn the_selector_wins_over_a_cache_name_entry() {
             selector_buf(
                 "cache.3.main_k_cache",
                 "kv-3-key",
-                PACKAGE_PLANE_BYTES,
+                PACKAGED_PLANE_BYTES,
                 &[1056, 65_536],
             ),
             buf("cache.kv-3-key", 2 * MIB, &[32, 65_536]),
@@ -137,10 +132,10 @@ fn the_selector_wins_over_a_cache_name_entry() {
         ],
         0,
     );
-    assert_eq!(scheduler_plane_bytes(&p, &a), PACKAGE_PLANE_BYTES);
+    assert_eq!(scheduler_plane_bytes(&p, &a), PACKAGED_PLANE_BYTES);
 
     let layout = declared_plane_layout(&p, 2 * GIB);
-    assert_eq!(layout.declared.bytes, PACKAGE_PLANE_BYTES);
+    assert_eq!(layout.declared.bytes, PACKAGED_PLANE_BYTES);
     assert_eq!(layout.declared.pages, 1_056);
 }
 
@@ -156,7 +151,7 @@ fn a_selector_linked_plane_takes_its_page_width_from_the_selector() {
             selector_buf(
                 "cache.3.main_k_cache",
                 "kv-3-key",
-                PACKAGE_PLANE_BYTES,
+                PACKAGED_PLANE_BYTES,
                 &[528, 131_072],
             ),
             page_table(&[16, 4096]),
@@ -174,13 +169,13 @@ fn a_selector_linked_plane_takes_its_page_width_from_the_selector() {
     );
 }
 
-/// The integrated packager plan's exact geometry: BF16
+/// The integrated packaged plan's exact geometry: BF16
 /// `[8208, 128, 2, 256]`, capacity 1,075,838,976 B, page table int32
 /// `[4, 16384]`. `shape.last()` is 256, a head_dim; `capacity / shape[0]`
 /// is 131,072. The plane maps its full capacity and advertises 8,208 pages,
 /// not the 4 MiB / 16,384 pages the head-dim rule produced.
 #[test]
-fn a_multidimensional_bf16_packager_plane_uses_capacity_over_page_count() {
+fn a_multidimensional_bf16_packaged_plane_uses_capacity_over_page_count() {
     let a = alloc("kv-3-key", SNAPSHOT_BASE, 0, 2 * MIB);
     let p = plan(
         vec![a.clone()],
@@ -424,10 +419,6 @@ fn continuations_is_sized_by_the_state_pool_not_the_kv_rule() {
     assert_eq!(state_pool_bytes(&q), 113_770_496);
 }
 
-/// The ignition shape: `n` KV planes at fixed addresses plus `continuations`,
-/// each plane sized by a `cache.<alloc>` scheduler entry that names its own
-/// allocation. This is the shape `map_declared_planes` maps - and the one the
-/// region mapper used to map a second time.
 fn ignition_plane_plan(n: u64) -> LoadPlan {
     const PLANE_BYTES: u64 = 2 * GIB;
     const STRIDE: u64 = 512 * MIB;
@@ -498,10 +489,6 @@ fn a_clamp_that_only_covers_the_pools_is_refused() {
     );
 }
 
-/// An explicit `--cache-gib` is a KV budget: the state pool and the snapshot pool
-/// are mapped whole whatever it says, so they are not charged to it. Charging them
-/// is what refused `--cache-gib 8` on the packager 0.8B, whose package-declared
-/// state pool is 15.34 GiB on a 96 GiB card.
 #[test]
 fn an_explicit_budget_smaller_than_the_pools_still_splits_kv() {
     let p = budget_plan();
@@ -535,9 +522,6 @@ fn only_the_free_memory_clamp_is_charged_the_pools() {
     assert_eq!(clamped, explicit);
 }
 
-/// The double map: a package that declares its planes is mapped by
-/// `map_declared_planes` under the explicit budget, and every plane the region
-/// mapper would place is one of those - so the region mapper must not run.
 #[test]
 fn an_explicit_budget_never_maps_a_declared_plane_twice() {
     let p = ignition_plane_plan(4);
@@ -561,7 +545,7 @@ fn an_explicit_budget_never_maps_a_declared_plane_twice() {
     }
     assert!(
         !explicit_region_mapper_runs(Some(declared)),
-        "a second mapper at these VAs is the boot failure"
+        "these virtual addresses must have exactly one mapper"
     );
     // A boot with no declared-plane mapper (a VMM trace or the reference layout)
     // still places its region.
@@ -717,8 +701,6 @@ fn the_narrowest_mapped_plane_sets_the_advertised_page_count() {
     assert_eq!(layout.declared.page_bytes, 131_072);
 }
 
-/// The packager plane starts exactly at SNAPSHOT_BASE. Its manifest size is
-/// 0, so only the mapped range can catch the overlap (7307da6).
 #[test]
 fn a_plane_at_the_snapshot_base_suppresses_the_pool_and_names_itself() {
     let a = alloc("kv-3-key", SNAPSHOT_BASE, 0, 2 * MIB);
@@ -728,7 +710,7 @@ fn a_plane_at_the_snapshot_base_suppresses_the_pool_and_names_itself() {
             selector_buf(
                 "cache.3.main_k_cache",
                 "kv-3-key",
-                PACKAGE_PLANE_BYTES,
+                PACKAGED_PLANE_BYTES,
                 &[1056, 65_536],
             ),
             page_table(&[16, 4096]),
@@ -741,7 +723,7 @@ fn a_plane_at_the_snapshot_base_suppresses_the_pool_and_names_itself() {
         SnapshotPool::Overlaps {
             name: "kv-3-key".to_string(),
             start: SNAPSHOT_BASE,
-            end: SNAPSHOT_BASE + PACKAGE_PLANE_BYTES,
+            end: SNAPSHOT_BASE + PACKAGED_PLANE_BYTES,
         }
     );
 }
@@ -1295,4 +1277,67 @@ fn dedicated_scratch_requires_rows_through_twice_the_batch() {
         (0x300000, 9, 900)
     );
     assert!(scratch_state_requirement(&p, 5, None).is_err());
+}
+
+#[test]
+fn plane_lookup_and_coalesced_overlap_match_linear_oracle() {
+    // Exercise selector-first precedence over `cache.<alloc>`, duplicate buffer
+    // declarations (first-match wins), mixed page widths, continuations, and
+    // overlapping/adjacent/disjoint mapped allocations.
+    let p = plan(
+        vec![
+            alloc("weights-a", 0x500000, 0x100000, 0x100000),
+            alloc("weights-b", 0x600000, 0x100000, 0x100000), // adjacent to weights-a
+            alloc("weights-c", 0x580000, 0x040000, 0x040000), // nested inside weights-a
+            alloc("kv-sel", 0x100000, 0, 2 * MIB),
+            alloc("kv-cache", 0x300000, 0, 2 * MIB),
+            alloc("kv-covered-mid", 0x5f0000, 0, 2 * MIB),
+            alloc("kv-just-after", 0x700000, 0, 2 * MIB),
+            alloc("continuations", 0x900000, 0, 2 * MIB),
+        ],
+        vec![
+            // Duplicate selector & cache rows: first selector must beat both
+            // later selector and `cache.<alloc>`.
+            selector_buf("cache.0.k", "kv-sel", 16 * 65_536, &[16, 65_536]),
+            selector_buf("cache.0.k.dup", "kv-sel", 32 * 131_072, &[32, 131_072]),
+            buf("cache.kv-sel", 64 * 131_072, &[64, 131_072]),
+            // Duplicate `cache.<alloc>` fallback: first match wins.
+            buf("cache.kv-cache", 16 * 131_072, &[16, 131_072]),
+            buf("cache.kv-cache", 8 * 65_536, &[8, 65_536]),
+            buf("cache.kv-covered-mid", 16 * 65_536, &[16, 65_536]),
+            buf("cache.kv-just-after", 16 * 65_536, &[16, 65_536]),
+            buf("state_pool", 512 * 1024, &[2, 256 * 1024]),
+            page_table(&[4, 64]),
+        ],
+        0,
+    );
+
+    let cap = 2 * GIB;
+    let layout = declared_plane_layout(&p, cap);
+    let page_cap = logical_page_cap(&p, cap);
+    let entries = page_table_total_entries(&p);
+    assert_eq!(kv_plane_widths(&p), vec![65_536, 131_072, 65_536, 65_536]);
+    assert_eq!(
+        natural_plane_bytes_with_state(&p, cap, state_pool_bytes(&p)),
+        layout.entries.iter().map(|e| e.size).sum::<u64>()
+    );
+    for entry in &layout.entries {
+        let a = p.allocations.iter().find(|x| x.name == entry.name).unwrap();
+        let expected_width = scheduler_page_width(&p, a);
+        let expected_size = allocation_bytes_with_page_cap(&p, a, entries, page_cap);
+        let expected_overlap = expected_size > 0
+            && p.allocations
+                .iter()
+                .any(|o| o.size > 0 && a.va < o.va + o.size && o.va < a.va + expected_size);
+        assert_eq!(entry.unit_bytes, expected_width, "width for {}", entry.name);
+        assert_eq!(entry.size, expected_size, "size for {}", entry.name);
+        assert_eq!(
+            entry.maps,
+            expected_size > 0 && !expected_overlap,
+            "maps for {}",
+            entry.name
+        );
+    }
+    assert_eq!(layout.declared.covered, 1);
+    assert_eq!(layout.declared.mapped, 4);
 }

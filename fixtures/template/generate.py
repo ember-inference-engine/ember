@@ -5,7 +5,7 @@ This script is a development/provenance tool. It is never invoked by the Rust
 test suite or by a request: the checked-in `.tsv.gz` is the golden input.
 
 Usage:
-    python3 fixtures/float-goldens/generate.py [OUTPUT.tsv.gz]
+    python3 fixtures/template/generate.py [OUTPUT.tsv.gz]
 
 The file has one `tag<TAB>bits<TAB>repr` line per value:
 

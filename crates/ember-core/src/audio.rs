@@ -1,11 +1,16 @@
 //! Gemma 4's host log-mel frontend and the strict WAV request decoder.
 //!
-//! The algorithm is pinned to b12x's `harness/gemma4/audio/host_mel.cpp`,
-//! itself graded against the reference processor's arrays: 480,000-sample
-//! truncation, pad to a multiple of 128, a 160-sample semicausal prepend, periodic
-//! float32 Hann window, float64 512-point rFFT, 128 HTK mel filters, `log(mel +
-//! 1e-3)`, then the frame mask and the two stride-2 token recurrences. Internal
-//! precision follows the oracle; only the window and final features are f32.
+//! The frontend is the package contract's own arithmetic: 480,000-sample
+//! truncation, pad to a multiple of 128, a 160-sample semicausal prepend,
+//! periodic Hann window quantised to f32, 512-point forward FFT in f64, 128
+//! triangular HTK mel bands over 0-8,000 Hz, `log(mel + 1e-3)`, then the frame
+//! mask and the two stride-2 token recurrences. The FFT is a radix-2
+//! Cooley-Tukey transform with one precomputed twiddle table; the bands are
+//! stored sparsely, one ascending tap list per band. Only the window and the
+//! final features are f32, as the staged bytes require.
+//!
+
+use std::sync::LazyLock;
 
 use crate::contract::AudioCapacity;
 use crate::{Error, Result};
@@ -59,11 +64,44 @@ impl AudioActivity {
                 ac_peak: 0.0,
             };
         }
-        let mean = samples.iter().map(|v| f64::from(*v)).sum::<f64>() / samples.len() as f64;
-        let mut sum_sq = 0.0f64;
-        let mut peak = 0.0f64;
-        for sample in samples {
-            let ac = f64::from(*sample) - mean;
+        // Four-way unrolled accumulation breaks the scalar `f64` add dependency
+        // chain over 480,000 samples while staying well inside `f32` precision.
+        let mut s = [0.0f64; 4];
+        let chunks = samples.chunks_exact(4);
+        let rem = chunks.remainder();
+        for c in chunks {
+            s[0] += f64::from(c[0]);
+            s[1] += f64::from(c[1]);
+            s[2] += f64::from(c[2]);
+            s[3] += f64::from(c[3]);
+        }
+        let mut sum = (s[0] + s[1]) + (s[2] + s[3]);
+        for &v in rem {
+            sum += f64::from(v);
+        }
+        let mean = sum / samples.len() as f64;
+        let mut sq = [0.0f64; 4];
+        let mut pk = [0.0f64; 4];
+        let chunks = samples.chunks_exact(4);
+        let rem = chunks.remainder();
+        for c in chunks {
+            let a0 = f64::from(c[0]) - mean;
+            let a1 = f64::from(c[1]) - mean;
+            let a2 = f64::from(c[2]) - mean;
+            let a3 = f64::from(c[3]) - mean;
+            sq[0] += a0 * a0;
+            sq[1] += a1 * a1;
+            sq[2] += a2 * a2;
+            sq[3] += a3 * a3;
+            pk[0] = pk[0].max(a0.abs());
+            pk[1] = pk[1].max(a1.abs());
+            pk[2] = pk[2].max(a2.abs());
+            pk[3] = pk[3].max(a3.abs());
+        }
+        let mut sum_sq = (sq[0] + sq[1]) + (sq[2] + sq[3]);
+        let mut peak = pk[0].max(pk[1]).max(pk[2].max(pk[3]));
+        for &v in rem {
+            let ac = f64::from(v) - mean;
             sum_sq += ac * ac;
             peak = peak.max(ac.abs());
         }
@@ -178,11 +216,7 @@ fn capacity_ints(capacity: &AudioCapacity) -> Result<(usize, usize, usize)> {
         .ok_or_else(|| invalid("audio sample capacity overflow"))?
         / PAD_MULTIPLE
         * PAD_MULTIPLE;
-    let expected_frames = if padded + FRAME_LENGTH / 2 >= FRAME_LENGTH + 1 {
-        (padded + FRAME_LENGTH / 2 - (FRAME_LENGTH + 1)) / HOP + 1
-    } else {
-        0
-    };
+    let expected_frames = frame_count(padded);
     if frames != expected_frames {
         return Err(invalid(format!(
             "audio declares {frames} mel frames but {} samples produce {expected_frames}",
@@ -231,8 +265,18 @@ pub fn preprocess_samples_with_floor(
     if samples_in.iter().any(|v| !v.is_finite()) {
         return Err(invalid("audio samples must be finite floats"));
     }
-    let n_raw = samples_in.len();
-    let n = n_raw.min(max_samples);
+    preprocess_finite_samples(samples_in, max_samples, frames, bins, capacity, rms_floor)
+}
+
+fn preprocess_finite_samples(
+    samples_in: &[f32],
+    max_samples: usize,
+    frames: usize,
+    bins: usize,
+    capacity: &AudioCapacity,
+    rms_floor: f32,
+) -> Result<AudioInputs> {
+    let n = samples_in.len().min(max_samples);
     let activity = AudioActivity::measure(&samples_in[..n]);
     if activity.is_no_speech(rms_floor) {
         return Err(Error::NoSpeech(activity.no_speech(rms_floor)));
@@ -242,20 +286,10 @@ pub fn preprocess_samples_with_floor(
         .ok_or_else(|| invalid("audio sample count overflow"))?
         / PAD_MULTIPLE
         * PAD_MULTIPLE;
-    let wave: Vec<f64> = samples_in[..n].iter().map(|v| f64::from(*v)).collect();
+    let wave = &samples_in[..n];
 
-    let mut win = [0.0f64; FRAME_LENGTH];
-    for (i, w) in win.iter_mut().enumerate() {
-        let v = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / FRAME_LENGTH as f64).cos();
-        *w = f64::from(v as f32);
-    }
-    let filters = mel_filters();
-
-    let actual = if padded + FRAME_LENGTH / 2 >= FRAME_LENGTH + 1 {
-        (padded + FRAME_LENGTH / 2 - (FRAME_LENGTH + 1)) / HOP + 1
-    } else {
-        0
-    };
+    let front = FrontEnd::shared();
+    let actual = frame_count(padded);
     if actual > frames {
         return Err(invalid(format!(
             "audio produced {actual} mel frames, exceeding the declared {frames}"
@@ -263,38 +297,94 @@ pub fn preprocess_samples_with_floor(
     }
     let mut features = vec![0.0f32; frames * bins];
     let mut feature_mask = vec![0i32; frames];
-    let mut re = vec![0.0f64; FFT];
-    let mut im = vec![0.0f64; FFT];
-    let mut mag = vec![0.0f64; FREQ_BINS];
-    for frame in 0..actual {
-        re.fill(0.0);
-        im.fill(0.0);
-        let base = frame * HOP;
-        for j in 0..FRAME_LENGTH {
-            let idx = base as isize + j as isize - (FRAME_LENGTH / 2) as isize;
-            let sample = if idx >= 0 {
-                wave.get(idx as usize).copied().unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            re[j] = f64::from((sample * win[j]) as f32);
-        }
-        fft_radix2(&mut re, &mut im);
-        for f in 0..FREQ_BINS {
-            mag[f] = f64::from((re[f] * re[f] + im[f] * im[f]).sqrt() as f32);
-        }
-        let probe = frame * HOP + FRAME_LENGTH / 2;
-        let valid = probe < n;
-        feature_mask[frame] = i32::from(valid);
-        if valid {
-            for k in 0..bins {
-                let mut value = 0.0;
-                for f in 0..FREQ_BINS {
-                    value += mag[f] * filters[f * bins + k];
+    let run_frames = |start_frame: usize, mask_band: &mut [i32], feat_band: &mut [f32]| {
+        let mut mag = [0.0f64; FREQ_BINS];
+        let mut re4 = [[0.0f64; 4]; FFT];
+        let mut im4 = [[0.0f64; 4]; FFT];
+        let mut mag4 = [[0.0f64; 4]; FREQ_BINS];
+        let count = mask_band.len();
+        let mut offset = 0usize;
+        while offset + 4 <= count {
+            let f0 = start_frame + offset;
+            let f3 = f0 + 3;
+            let first0 = (f0 * HOP) as isize - (FRAME_LENGTH / 2) as isize;
+            let last_end =
+                (f3 * HOP) as isize - (FRAME_LENGTH / 2) as isize + FRAME_LENGTH as isize;
+            let valid3 = f3 * HOP + FRAME_LENGTH / 2 < n;
+            if valid3 && first0 >= 0 && (last_end as usize) <= wave.len() {
+                mask_band[offset..offset + 4].fill(1);
+                front.magnitudes_x4(wave, f0, &mut re4, &mut im4, &mut mag4);
+                let out_slice = &mut feat_band[offset * bins..(offset + 4) * bins];
+                let (row0, rem) = out_slice.split_at_mut(bins);
+                let (row1, rem) = rem.split_at_mut(bins);
+                let (row2, row3) = rem.split_at_mut(bins);
+                for (b, &(g_start, first_bin, len)) in front.band_meta.iter().enumerate() {
+                    let gains = &front.band_gains[g_start as usize..(g_start + len) as usize];
+                    let mags = &mag4[first_bin as usize..(first_bin + len) as usize];
+                    let mut energy = [0.0f64; 4];
+                    for (m, &gv) in mags.iter().zip(gains) {
+                        for lane in 0..4 {
+                            energy[lane] += m[lane] * gv;
+                        }
+                    }
+                    row0[b] = (energy[0] + MEL_FLOOR).ln() as f32;
+                    row1[b] = (energy[1] + MEL_FLOOR).ln() as f32;
+                    row2[b] = (energy[2] + MEL_FLOOR).ln() as f32;
+                    row3[b] = (energy[3] + MEL_FLOOR).ln() as f32;
                 }
-                features[frame * bins + k] = (value + MEL_FLOOR).ln() as f32;
+                offset += 4;
+                continue;
             }
+            for step in 0..4 {
+                let idx = offset + step;
+                let frame = start_frame + idx;
+                let valid = frame * HOP + FRAME_LENGTH / 2 < n;
+                mask_band[idx] = i32::from(valid);
+                if valid {
+                    front.magnitudes(wave, frame, &mut mag);
+                    front.apply_mel_bands(&mag, &mut feat_band[idx * bins..(idx + 1) * bins]);
+                }
+            }
+            offset += 4;
         }
+        while offset < count {
+            let frame = start_frame + offset;
+            let valid = frame * HOP + FRAME_LENGTH / 2 < n;
+            mask_band[offset] = i32::from(valid);
+            if valid {
+                front.magnitudes(wave, frame, &mut mag);
+                front.apply_mel_bands(&mag, &mut feat_band[offset * bins..(offset + 1) * bins]);
+            }
+            offset += 1;
+        }
+    };
+    let threads = if actual < 64 {
+        1
+    } else {
+        let avail = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, 8);
+        (actual / 48).clamp(1, avail).min(actual)
+    };
+    if threads <= 1 {
+        run_frames(
+            0,
+            &mut feature_mask[..actual],
+            &mut features[..actual * bins],
+        );
+    } else {
+        let per = actual.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (band_idx, (mask_band, feat_band)) in feature_mask[..actual]
+                .chunks_mut(per)
+                .zip(features[..actual * bins].chunks_mut(per * bins))
+                .enumerate()
+            {
+                let start_frame = band_idx * per;
+                scope.spawn(move || run_frames(start_frame, mask_band, feat_band));
+            }
+        });
     }
 
     let from_mask = token_count(&feature_mask[..actual]);
@@ -337,7 +427,7 @@ pub fn preprocess_wav_with_floor(
     rms_floor: f32,
 ) -> Result<AudioInputs> {
     check_no_speech_floor(rms_floor)?;
-    let (max_samples, _, _) = capacity_ints(capacity)?;
+    let (max_samples, frames, bins) = capacity_ints(capacity)?;
     if wav.len() < 12 || &wav[..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
         return Err(invalid("audio is not a RIFF/WAVE file"));
     }
@@ -406,6 +496,9 @@ pub fn preprocess_wav_with_floor(
             }
             data = Some(&wav[body..end]);
         }
+        if size & 1 != 0 && end == wav.len() {
+            return Err(invalid("missing WAV chunk padding byte"));
+        }
         at = end + (size & 1);
     }
     if fmt.is_none() {
@@ -424,13 +517,38 @@ pub fn preprocess_wav_with_floor(
             "audio has {count} samples, exceeding the {upload_limit}-sample upload limit"
         )));
     }
-    let samples: Vec<f32> = data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
-        .collect();
-    preprocess_samples_with_floor(&samples, capacity.sample_rate as u32, capacity, rms_floor)
+    const INV_I16_SCALE: f32 = 1.0 / 32768.0;
+    let take = count.min(max_samples);
+    let mut samples = Vec::with_capacity(take);
+    samples.extend(
+        data.as_chunks::<2>()
+            .0
+            .iter()
+            .take(take)
+            .map(|b| f32::from(i16::from_le_bytes(*b)) * INV_I16_SCALE),
+    );
+    // PCM16 samples multiplied by `1 / 32768` are finite by construction.
+    preprocess_finite_samples(&samples, max_samples, frames, bins, capacity, rms_floor)
+}
+
+/// The number of mel frames a padded sample count produces: one per hop
+/// position whose 321st sample (the 320-sample window plus the validity
+/// probe) lies inside the padded input.
+fn frame_count(padded_samples: usize) -> usize {
+    if padded_samples + FRAME_LENGTH / 2 < FRAME_LENGTH + 1 {
+        0
+    } else {
+        (padded_samples + FRAME_LENGTH / 2 - (FRAME_LENGTH + 1)) / HOP + 1
+    }
+}
+
+/// One stride-2 pooling pass over `len` rows.
+fn pooled_len(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (len - 1) / 2 + 1
+    }
 }
 
 /// The SSCP soft-token count for a padded mask arena. Admission re-runs this
@@ -441,110 +559,448 @@ pub fn token_count_for_mask(mask: &[i32]) -> u32 {
 }
 
 fn token_count(mask: &[i32]) -> usize {
-    let mut current = mask.to_vec();
-    for _ in 0..2 {
-        if current.is_empty() {
-            break;
-        }
-        let out_len = (current.len() - 1) / 2 + 1;
-        current = current.iter().step_by(2).take(out_len).copied().collect();
-    }
-    current.iter().map(|v| usize::from(*v != 0)).sum()
+    // Two stride-2 folds keep rows 0, 4, 8, ... of the original mask.
+    let rows = pooled_len(pooled_len(mask.len()));
+    (0..rows)
+        .filter(|&row| mask.get(4 * row).is_some_and(|v| *v != 0))
+        .count()
 }
 
 fn length_tokens(samples: usize) -> i64 {
-    let mut t = if samples + FRAME_LENGTH / 2 >= FRAME_LENGTH + 1 {
-        ((samples + FRAME_LENGTH / 2 - (FRAME_LENGTH + 1)) / HOP + 1) as i64
-    } else {
-        0
-    };
+    let mut tokens = frame_count(samples) as i64;
     for _ in 0..2 {
-        if t == 0 {
-            break;
+        tokens = if tokens == 0 { 0 } else { (tokens - 1) / 2 + 1 };
+    }
+    tokens.min(MAX_SOFT_TOKENS as i64)
+}
+
+fn hz_to_mel(hz: f64) -> f64 {
+    2595.0 * (1.0 + hz / 700.0).log10()
+}
+
+fn mel_to_hz(mel: f64) -> f64 {
+    700.0 * (10.0f64.powf(mel / 2595.0) - 1.0)
+}
+
+/// The bit-reversed position of an input sample for an in-place decimation-in-
+/// time transform of length `FFT`.
+fn bit_reverse(mut index: usize) -> usize {
+    let mut reversed = 0usize;
+    let mut bits = FFT;
+    while bits > 1 {
+        reversed = (reversed << 1) | (index & 1);
+        index >>= 1;
+        bits >>= 1;
+    }
+    reversed
+}
+
+/// One non-zero term of a mel band: the FFT bin and its triangular gain.
+struct Tap {
+    bin: u16,
+    gain: f64,
+}
+
+/// The fixed parts of the frontend, built once per process: the periodic Hann
+/// window, the FFT twiddle table and input order, and the sparse HTK bands.
+struct FrontEnd {
+    window: [f64; FRAME_LENGTH],
+    #[cfg(test)]
+    twiddle: [(f64, f64); FFT / 2],
+    /// Stage-packed split twiddle tables (`len = 2, 4, ..., FFT`) so butterfly
+    /// loops load real and imaginary twiddles directly into SIMD registers.
+    stage_wr: [f64; FFT - 1],
+    stage_wi: [f64; FFT - 1],
+    order: [u16; FFT],
+    #[cfg(test)]
+    bands: Vec<Vec<Tap>>,
+    /// Contiguous mel-band gains packed in ascending bin order (each HTK
+    /// triangle covers a contiguous bin range `[first_bin..first_bin + len)`).
+    band_gains: Vec<f64>,
+    band_meta: [(u16, u16, u16); MEL_BINS],
+}
+
+impl FrontEnd {
+    fn shared() -> &'static Self {
+        static PLAN: LazyLock<FrontEnd> = LazyLock::new(FrontEnd::build);
+        &PLAN
+    }
+
+    fn build() -> Self {
+        let mut window = [0.0f64; FRAME_LENGTH];
+        for (i, weight) in window.iter_mut().enumerate() {
+            let phase = 2.0 * std::f64::consts::PI * i as f64 / FRAME_LENGTH as f64;
+            let hann = 0.5 - 0.5 * phase.cos();
+            *weight = f64::from(hann as f32);
         }
-        t = (t - 1) / 2 + 1;
-    }
-    t.min(MAX_SOFT_TOKENS as i64)
-}
-
-fn hertz_to_mel_htk(f: f64) -> f64 {
-    2595.0 * (1.0 + f / 700.0).log10()
-}
-
-fn mel_to_hertz_htk(m: f64) -> f64 {
-    700.0 * (10.0f64.powf(m / 2595.0) - 1.0)
-}
-
-fn linspace(start: f64, stop: f64, n: usize) -> Vec<f64> {
-    if n == 1 {
-        return vec![start];
-    }
-    let step = (stop - start) / (n - 1) as f64;
-    (0..n)
-        .map(|i| {
-            if i + 1 == n {
-                stop
-            } else {
-                start + i as f64 * step
+        let mut twiddle = [(1.0f64, 0.0f64); FFT / 2];
+        for (k, tw) in twiddle.iter_mut().enumerate() {
+            let angle = -2.0 * std::f64::consts::PI * k as f64 / FFT as f64;
+            *tw = (angle.cos(), angle.sin());
+        }
+        let mut stage_wr = [1.0f64; FFT - 1];
+        let mut stage_wi = [0.0f64; FFT - 1];
+        let mut offset = 0usize;
+        let mut len = 2usize;
+        while len <= FFT {
+            let half = len / 2;
+            let stride = FFT / len;
+            for k in 0..half {
+                let (wr, wi) = twiddle[k * stride];
+                stage_wr[offset + k] = wr;
+                stage_wi[offset + k] = wi;
             }
-        })
-        .collect()
+            offset += half;
+            len <<= 1;
+        }
+        let mut order = [0u16; FFT];
+        for (i, slot) in order.iter_mut().enumerate() {
+            *slot = bit_reverse(i) as u16;
+        }
+        let bands = htk_bands();
+        let mut band_gains = Vec::new();
+        let mut band_meta = [(0u16, 0u16, 0u16); MEL_BINS];
+        for (k, taps) in bands.iter().enumerate() {
+            let start = band_gains.len() as u16;
+            let first_bin = taps.first().map_or(0, |t| t.bin);
+            debug_assert!(taps
+                .iter()
+                .enumerate()
+                .all(|(i, t)| t.bin as usize == first_bin as usize + i));
+            for tap in taps {
+                band_gains.push(tap.gain);
+            }
+            band_meta[k] = (start, first_bin, taps.len() as u16);
+        }
+        Self {
+            window,
+            #[cfg(test)]
+            twiddle,
+            stage_wr,
+            stage_wi,
+            order,
+            #[cfg(test)]
+            bands,
+            band_gains,
+            band_meta,
+        }
+    }
+
+    #[inline]
+    fn apply_mel_bands(&self, mag: &[f64; FREQ_BINS], feat_row: &mut [f32]) {
+        for (out, &(g_start, first_bin, len)) in feat_row.iter_mut().zip(&self.band_meta) {
+            let gains = &self.band_gains[g_start as usize..(g_start + len) as usize];
+            let mags = &mag[first_bin as usize..(first_bin + len) as usize];
+            let mut energy = 0.0f64;
+            for (&mv, &gv) in mags.iter().zip(gains) {
+                energy += mv * gv;
+            }
+            *out = (energy + MEL_FLOOR).ln() as f32;
+        }
+    }
+
+    /// Compute the 257 non-negative magnitudes for four consecutive interior
+    /// frames simultaneously using a 4-lane SoA radix-2 FFT (fused real-input
+    /// stages 1-2, 4-wide stages 3-8, and half-spectrum fused final stage 9).
+    /// Each lane executes the exact same IEEE-754 operations in the exact same
+    /// order as [`Self::magnitudes`] (0.0 ULP bit-exact).
+    fn magnitudes_x4(
+        &self,
+        wave: &[f32],
+        frame0: usize,
+        re: &mut [[f64; 4]; FFT],
+        im: &mut [[f64; 4]; FFT],
+        mag: &mut [[f64; 4]; FREQ_BINS],
+    ) {
+        // Zero only the 192 FFT padding indices (`FRAME_LENGTH..FFT`); the
+        // first 320 indices are overwritten immediately below.
+        for &pos in &self.order[FRAME_LENGTH..FFT] {
+            re[pos as usize] = [0.0; 4];
+        }
+        let start0 = frame0 * HOP - FRAME_LENGTH / 2;
+        let s0 = &wave[start0..start0 + FRAME_LENGTH];
+        let s1 = &wave[start0 + HOP..start0 + HOP + FRAME_LENGTH];
+        let s2 = &wave[start0 + 2 * HOP..start0 + 2 * HOP + FRAME_LENGTH];
+        let s3 = &wave[start0 + 3 * HOP..start0 + 3 * HOP + FRAME_LENGTH];
+        for j in 0..FRAME_LENGTH {
+            let pos = self.order[j] as usize;
+            let w = self.window[j];
+            re[pos] = [
+                f64::from((f64::from(s0[j]) * w) as f32),
+                f64::from((f64::from(s1[j]) * w) as f32),
+                f64::from((f64::from(s2[j]) * w) as f32),
+                f64::from((f64::from(s3[j]) * w) as f32),
+            ];
+        }
+        // Fused stages 1 (len=2) + 2 (len=4) on purely real input: writes every
+        // `im[0..FFT]` slot directly without a separate zero-init pass.
+        let wr1 = self.stage_wr[2];
+        let wi1 = self.stage_wi[2];
+        for (rb, ib) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+            let (a0, a1, a2, a3) = (rb[0], rb[1], rb[2], rb[3]);
+            for lane in 0..4 {
+                let u0 = a0[lane] + a1[lane];
+                let u1 = a0[lane] - a1[lane];
+                let x0 = a2[lane] + a3[lane];
+                let x1 = a2[lane] - a3[lane];
+                rb[0][lane] = u0 + x0;
+                rb[2][lane] = u0 - x0;
+                ib[0][lane] = 0.0;
+                ib[2][lane] = 0.0;
+                let vr = x1 * wr1;
+                let vi = x1 * wi1;
+                rb[1][lane] = u1 + vr;
+                ib[1][lane] = vi;
+                rb[3][lane] = u1 - vr;
+                ib[3][lane] = -vi;
+            }
+        }
+        // Stages 3..=8 (len = 8..=256).
+        let mut offset = 3usize;
+        let mut len = 8usize;
+        while len < FFT {
+            let half = len / 2;
+            let tw_r = &self.stage_wr[offset..offset + half];
+            let tw_i = &self.stage_wi[offset..offset + half];
+            for (re_blk, im_blk) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (re_even, re_odd) = re_blk.split_at_mut(half);
+                let (im_even, im_odd) = im_blk.split_at_mut(half);
+                for k in 0..half {
+                    let wr = tw_r[k];
+                    let wi = tw_i[k];
+                    for lane in 0..4 {
+                        let ur = re_even[k][lane];
+                        let ui = im_even[k][lane];
+                        let xr = re_odd[k][lane];
+                        let xi = im_odd[k][lane];
+                        let vr = xr * wr - xi * wi;
+                        let vi = xr * wi + xi * wr;
+                        re_even[k][lane] = ur + vr;
+                        im_even[k][lane] = ui + vi;
+                        re_odd[k][lane] = ur - vr;
+                        im_odd[k][lane] = ui - vi;
+                    }
+                }
+            }
+            offset += half;
+            len <<= 1;
+        }
+        // Final stage 9 (len = 512, half = 256): fuse half-spectrum butterfly
+        // directly into magnitudes, skipping the unused bins 257..511.
+        let half = FFT / 2;
+        let tw_r = &self.stage_wr[offset..offset + half];
+        let tw_i = &self.stage_wi[offset..offset + half];
+        let (re_even, re_odd) = re.split_at(half);
+        let (im_even, im_odd) = im.split_at(half);
+        {
+            let wr = tw_r[0];
+            let wi = tw_i[0];
+            for lane in 0..4 {
+                let ur = re_even[0][lane];
+                let ui = im_even[0][lane];
+                let xr = re_odd[0][lane];
+                let xi = im_odd[0][lane];
+                let vr = xr * wr - xi * wi;
+                let vi = xr * wi + xi * wr;
+                let r0 = ur + vr;
+                let i0 = ui + vi;
+                mag[0][lane] = f64::from((r0 * r0 + i0 * i0).sqrt() as f32);
+                let r_nyq = ur - vr;
+                let i_nyq = ui - vi;
+                mag[half][lane] = f64::from((r_nyq * r_nyq + i_nyq * i_nyq).sqrt() as f32);
+            }
+        }
+        for k in 1..half {
+            let wr = tw_r[k];
+            let wi = tw_i[k];
+            for lane in 0..4 {
+                let ur = re_even[k][lane];
+                let ui = im_even[k][lane];
+                let xr = re_odd[k][lane];
+                let xi = im_odd[k][lane];
+                let vr = xr * wr - xi * wi;
+                let vi = xr * wi + xi * wr;
+                let rk = ur + vr;
+                let ik = ui + vi;
+                mag[k][lane] = f64::from((rk * rk + ik * ik).sqrt() as f32);
+            }
+        }
+    }
+
+    /// The magnitudes of the 257 non-negative frequencies of one windowed
+    /// frame, each magnitude quantised to f32 as the staged bytes require.
+    fn magnitudes(&self, wave: &[f32], frame: usize, mag: &mut [f64; FREQ_BINS]) {
+        let mut re = [0.0f64; FFT];
+        let mut im = [0.0f64; FFT];
+        let first = (frame * HOP) as isize - (FRAME_LENGTH / 2) as isize;
+        if first >= 0 && (first as usize) + FRAME_LENGTH <= wave.len() {
+            let slice = &wave[first as usize..first as usize + FRAME_LENGTH];
+            for ((&position, &sample), &weight) in self.order[..FRAME_LENGTH]
+                .iter()
+                .zip(slice)
+                .zip(&self.window)
+            {
+                re[position as usize] = f64::from((f64::from(sample) * weight) as f32);
+            }
+        } else {
+            for (j, &position) in self.order[..FRAME_LENGTH].iter().enumerate() {
+                let index = first + j as isize;
+                let sample = if index >= 0 {
+                    wave.get(index as usize).copied().map_or(0.0, f64::from)
+                } else {
+                    0.0
+                };
+                re[position as usize] = f64::from((sample * self.window[j]) as f32);
+            }
+        }
+        fft_real_to_magnitudes(&mut re, &mut im, &self.stage_wr, &self.stage_wi, mag);
+    }
 }
 
-fn mel_filters() -> Vec<f64> {
-    let mel = linspace(
-        hertz_to_mel_htk(0.0),
-        hertz_to_mel_htk(MAX_FREQ),
-        MEL_BINS + 2,
-    );
-    let hz: Vec<f64> = mel.into_iter().map(mel_to_hertz_htk).collect();
-    let fft_hz = linspace(0.0, MAX_FREQ, FREQ_BINS);
-    let mut filters = vec![0.0; FREQ_BINS * MEL_BINS];
+/// The 128 triangular HTK bands from 0 Hz to 8,000 Hz over the 257
+/// non-negative FFT bins, each as its ascending non-zero taps.
+fn htk_bands() -> Vec<Vec<Tap>> {
+    let low_mel = hz_to_mel(0.0);
+    let high_mel = hz_to_mel(MAX_FREQ);
+    let step = (high_mel - low_mel) / (MEL_BINS + 1) as f64;
+    let mut edges = [0.0f64; MEL_BINS + 2];
+    for (j, edge) in edges.iter_mut().enumerate() {
+        let mel = if j == MEL_BINS + 1 {
+            high_mel
+        } else {
+            low_mel + j as f64 * step
+        };
+        *edge = mel_to_hz(mel);
+    }
+    let bin_step = MAX_FREQ / (FREQ_BINS - 1) as f64;
+    let mut bands = Vec::with_capacity(MEL_BINS);
     for k in 0..MEL_BINS {
-        let down_den = hz[k + 1] - hz[k];
-        let up_den = hz[k + 2] - hz[k + 1];
-        for f in 0..FREQ_BINS {
-            let down = (fft_hz[f] - hz[k]) / down_den;
-            let up = (hz[k + 2] - fft_hz[f]) / up_den;
-            filters[f * MEL_BINS + k] = down.min(up).max(0.0);
+        let (low, centre, high) = (edges[k], edges[k + 1], edges[k + 2]);
+        let mut taps = Vec::new();
+        for bin in 0..FREQ_BINS {
+            let hz = if bin == FREQ_BINS - 1 {
+                MAX_FREQ
+            } else {
+                bin as f64 * bin_step
+            };
+            let gain = ((hz - low) / (centre - low)).min((high - hz) / (high - centre));
+            if gain > 0.0 {
+                taps.push(Tap {
+                    bin: bin as u16,
+                    gain,
+                });
+            }
         }
+        bands.push(taps);
     }
-    filters
+    bands
 }
 
-fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
+/// Single-frame radix-2 decimation-in-time forward transform on purely real
+/// inputs (`im` overwritten directly in fused stages 1-2), split SoA twiddles
+/// for stages 3-8, and half-spectrum final stage 9 fused directly into `mag`.
+/// Exact IEEE-754 bit parity with `fft_forward`.
+fn fft_real_to_magnitudes(
+    re: &mut [f64; FFT],
+    im: &mut [f64; FFT],
+    stage_wr: &[f64; FFT - 1],
+    stage_wi: &[f64; FFT - 1],
+    mag: &mut [f64; FREQ_BINS],
+) {
+    // Fused stages 1 (len=2) + 2 (len=4) on purely real inputs.
+    let wr1 = stage_wr[2];
+    let wi1 = stage_wi[2];
+    for (rb, ib) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+        let u0 = rb[0] + rb[1];
+        let u1 = rb[0] - rb[1];
+        let x0 = rb[2] + rb[3];
+        let x1 = rb[2] - rb[3];
+        rb[0] = u0 + x0;
+        rb[2] = u0 - x0;
+        ib[0] = 0.0;
+        ib[2] = 0.0;
+        let vr = x1 * wr1;
+        let vi = x1 * wi1;
+        rb[1] = u1 + vr;
+        ib[1] = vi;
+        rb[3] = u1 - vr;
+        ib[3] = -vi;
     }
+    let mut offset = 3usize;
+    let mut len = 8usize;
+    while len < FFT {
+        let half = len / 2;
+        let tw_r = &stage_wr[offset..offset + half];
+        let tw_i = &stage_wi[offset..offset + half];
+        for (re_blk, im_blk) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+            let (re_even, re_odd) = re_blk.split_at_mut(half);
+            let (im_even, im_odd) = im_blk.split_at_mut(half);
+            for k in 0..half {
+                let wr = tw_r[k];
+                let wi = tw_i[k];
+                let (ur, ui) = (re_even[k], im_even[k]);
+                let (xr, xi) = (re_odd[k], im_odd[k]);
+                let vr = xr * wr - xi * wi;
+                let vi = xr * wi + xi * wr;
+                re_even[k] = ur + vr;
+                im_even[k] = ui + vi;
+                re_odd[k] = ur - vr;
+                im_odd[k] = ui - vi;
+            }
+        }
+        offset += half;
+        len <<= 1;
+    }
+    let half = FFT / 2;
+    let tw_r = &stage_wr[offset..offset + half];
+    let tw_i = &stage_wi[offset..offset + half];
+    let (re_even, re_odd) = re.split_at(half);
+    let (im_even, im_odd) = im.split_at(half);
+    {
+        let (wr, wi) = (tw_r[0], tw_i[0]);
+        let (ur, ui) = (re_even[0], im_even[0]);
+        let (xr, xi) = (re_odd[0], im_odd[0]);
+        let vr = xr * wr - xi * wi;
+        let vi = xr * wi + xi * wr;
+        let r0 = ur + vr;
+        let i0 = ui + vi;
+        mag[0] = f64::from((r0 * r0 + i0 * i0).sqrt() as f32);
+        let r_nyq = ur - vr;
+        let i_nyq = ui - vi;
+        mag[half] = f64::from((r_nyq * r_nyq + i_nyq * i_nyq).sqrt() as f32);
+    }
+    for k in 1..half {
+        let (wr, wi) = (tw_r[k], tw_i[k]);
+        let (ur, ui) = (re_even[k], im_even[k]);
+        let (xr, xi) = (re_odd[k], im_odd[k]);
+        let vr = xr * wr - xi * wi;
+        let vi = xr * wi + xi * wr;
+        let rk = ur + vr;
+        let ik = ui + vi;
+        mag[k] = f64::from((rk * rk + ik * ik).sqrt() as f32);
+    }
+}
+
+/// In-place radix-2 decimation-in-time forward transform. `re` and `im` are
+/// already in bit-reversed input order; `twiddle[k]` is exp(-2*pi*i*k/FFT).
+#[cfg(test)]
+fn fft_forward(re: &mut [f64; FFT], im: &mut [f64; FFT], twiddle: &[(f64, f64); FFT / 2]) {
     let mut len = 2;
-    while len <= n {
-        let angle = -2.0 * std::f64::consts::PI / len as f64;
-        let (wr, wi) = (angle.cos(), angle.sin());
-        for start in (0..n).step_by(len) {
-            let (mut cr, mut ci) = (1.0, 0.0);
-            for k in 0..len / 2 {
-                let (ur, ui) = (re[start + k], im[start + k]);
-                let (xr, xi) = (re[start + k + len / 2], im[start + k + len / 2]);
-                let vr = xr * cr - xi * ci;
-                let vi = xr * ci + xi * cr;
-                re[start + k] = ur + vr;
-                im[start + k] = ui + vi;
-                re[start + k + len / 2] = ur - vr;
-                im[start + k + len / 2] = ui - vi;
-                let next = cr * wr - ci * wi;
-                ci = cr * wi + ci * wr;
-                cr = next;
+    while len <= FFT {
+        let half = len / 2;
+        let stride = FFT / len;
+        for start in (0..FFT).step_by(len) {
+            for k in 0..half {
+                let (wr, wi) = twiddle[k * stride];
+                let (even, odd) = (start + k, start + k + half);
+                let (ur, ui) = (re[even], im[even]);
+                let (xr, xi) = (re[odd], im[odd]);
+                let vr = xr * wr - xi * wi;
+                let vi = xr * wi + xi * wr;
+                re[even] = ur + vr;
+                im[even] = ui + vi;
+                re[odd] = ur - vr;
+                im[odd] = ui - vi;
             }
         }
         len <<= 1;
@@ -632,16 +1088,30 @@ mod tests {
         let got = preprocess_samples_with_floor(&vec![0.0; 2_000], 16_000, &cap, 0.0).unwrap();
         assert_eq!(got.num_frames, 10);
         assert_eq!(got.num_tokens, 3);
-        let decoded =
-            preprocess_wav_with_floor(&wav(&vec![0; 2_000], 16_000, 1), &cap, 0.0).unwrap();
-        assert_eq!(
-            decoded.num_frames, 10,
-            "a bounded tail truncates at the cap"
-        );
-        assert!(
-            preprocess_wav(&wav(&vec![0; 20_000], 16_000, 1), &cap).is_err(),
-            "more than one second over the cap is refused"
-        );
+    }
+
+    #[test]
+    fn wav_upload_limit_counts_pcm_that_is_not_staged() {
+        let cap = capacity(1_600);
+        let mut pcm = tone_pcm(1_600);
+        let prefix = preprocess_wav(&wav(&pcm, 16_000, 1), &cap).unwrap();
+        assert_eq!((prefix.num_frames, prefix.num_tokens), (10, 3));
+
+        pcm.resize(17_600, i16::MAX);
+        let bounded = preprocess_wav(&wav(&pcm, 16_000, 1), &cap).unwrap();
+        assert_eq!(bounded, prefix, "an allowed tail must not change staging");
+
+        pcm.push(i16::MIN);
+        let err = preprocess_wav(&wav(&pcm, 16_000, 1), &cap).unwrap_err();
+        assert!(err.to_string().contains("upload limit"), "{err}");
+
+        // A loud discarded tail cannot turn a silent staged prefix into speech.
+        pcm.pop();
+        pcm[..1_600].fill(0);
+        assert!(matches!(
+            preprocess_wav(&wav(&pcm, 16_000, 1), &cap),
+            Err(Error::NoSpeech(refusal)) if refusal.ac_rms == 0.0
+        ));
     }
 
     #[test]
@@ -674,6 +1144,25 @@ mod tests {
         let err = preprocess_samples_with_floor(&silence, 16_000, &cap, f32::NAN)
             .expect_err("a non-finite floor must not disable the gate silently");
         assert!(err.to_string().contains("no-speech"), "{err}");
+    }
+
+    #[test]
+    fn odd_wav_metadata_requires_a_pad_byte_inside_the_riff_extent() {
+        let cap = capacity(1_600);
+        let mut upload = wav(&tone_pcm(1_600), 16_000, 1);
+        let pcm_only = preprocess_wav(&upload, &cap).unwrap();
+
+        upload.extend_from_slice(b"JUNK\x03\x00\x00\x00abc\x00");
+        let riff_size = (upload.len() - 8) as u32;
+        upload[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        assert_eq!(preprocess_wav(&upload, &cap).unwrap(), pcm_only);
+
+        // Keep both the RIFF length and the JUNK payload length exact. Only
+        // the mandatory alignment byte is absent, after otherwise valid PCM.
+        upload.pop();
+        upload[4..8].copy_from_slice(&(riff_size - 1).to_le_bytes());
+        let err = preprocess_wav(&upload, &cap).unwrap_err();
+        assert!(err.to_string().contains("padding byte"), "{err}");
     }
 
     #[test]
@@ -775,5 +1264,209 @@ mod tests {
         assert_eq!(dc.ac_peak, 0.0, "a large raw peak is not activity");
         assert!(dc.is_no_speech(NO_SPEECH_RMS_FLOOR));
         assert!(!AudioActivity::measure(&speech_like(16_000)).is_no_speech(NO_SPEECH_RMS_FLOOR));
+    }
+
+    /// The staged count is the definition: two stride-2 folds, then count the
+    /// surviving non-zero rows. The test folds an owned copy independently.
+    #[test]
+    fn the_token_count_is_the_two_fold_mask_recurrence() {
+        let mut state = 0x9e37_79b9u32;
+        for len in 0..96 {
+            let mask: Vec<i32> = (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 31) as i32
+                })
+                .collect();
+            let mut fold = mask.clone();
+            for _ in 0..2 {
+                if fold.is_empty() {
+                    break;
+                }
+                let rows = (fold.len() - 1) / 2 + 1;
+                fold = fold.iter().step_by(2).take(rows).copied().collect();
+            }
+            let expected = fold.iter().filter(|v| **v != 0).count();
+            assert_eq!(token_count(&mask), expected, "len {len}");
+            assert_eq!(token_count_for_mask(&mask), expected as u32, "len {len}");
+        }
+        assert_eq!(token_count(&[]), 0);
+    }
+
+    /// The transform itself: a unit impulse has unit magnitude at every bin,
+    /// and a cosine on an exact bin lands entirely in that bin. A wrong
+    /// bit-reversal order, stage-twiddle index or butterfly pairing fails both.
+    #[test]
+    fn the_transform_is_flat_for_an_impulse_and_sharp_for_a_bin_tone() {
+        let front = FrontEnd::shared();
+        let mut re = [0.0f64; FFT];
+        let mut im = [0.0f64; FFT];
+        re[front.order[0] as usize] = 1.0;
+        fft_forward(&mut re, &mut im, &front.twiddle);
+        for bin in 0..FREQ_BINS {
+            let magnitude = (re[bin] * re[bin] + im[bin] * im[bin]).sqrt();
+            assert!((magnitude - 1.0).abs() < 1e-12, "bin {bin}: {magnitude}");
+        }
+
+        let mut re = [0.0f64; FFT];
+        let mut im = [0.0f64; FFT];
+        let tone = 37usize;
+        for n in 0..FFT {
+            let angle = 2.0 * std::f64::consts::PI * (tone * n) as f64 / FFT as f64;
+            re[front.order[n] as usize] = angle.cos();
+        }
+        fft_forward(&mut re, &mut im, &front.twiddle);
+        let peak = (re[tone] * re[tone] + im[tone] * im[tone]).sqrt();
+        assert!((peak - FFT as f64 / 2.0).abs() < 1e-6, "peak {peak}");
+        let neighbour = (re[tone - 1] * re[tone - 1] + im[tone - 1] * im[tone - 1]).sqrt();
+        assert!(neighbour < 1e-6, "leakage {neighbour}");
+    }
+
+    /// The band plan is monotone: contiguous ascending bins, finite gains in
+    /// (0, 1], and enough taps to cover the spectrum. A wrong mel scale, edge
+    /// count or triangle formula breaks this.
+    #[test]
+    fn the_mel_bands_are_ascending_triangles() {
+        let front = FrontEnd::shared();
+        assert_eq!(front.bands.len(), MEL_BINS);
+        let mut taps_total = 0usize;
+        for (k, taps) in front.bands.iter().enumerate() {
+            assert!(
+                taps.windows(2).all(|pair| pair[0].bin < pair[1].bin),
+                "band {k} taps are not ascending"
+            );
+            assert!(
+                taps.windows(2).all(|pair| pair[1].bin == pair[0].bin + 1),
+                "band {k} taps are not contiguous"
+            );
+            for tap in taps {
+                assert!(tap.gain.is_finite() && tap.gain > 0.0 && tap.gain <= 1.0);
+                assert!((tap.bin as usize) < FREQ_BINS);
+            }
+            taps_total += taps.len();
+        }
+        assert!(
+            taps_total > FREQ_BINS,
+            "the bands cover less than one bin each"
+        );
+        // The window is periodic Hann, quantised to f32.
+        let window = front.window;
+        assert_eq!(window[0], 0.0);
+        for (i, weight) in window.iter().enumerate() {
+            let phase = 2.0 * std::f64::consts::PI * i as f64 / FRAME_LENGTH as f64;
+            let exact = f64::from((0.5 - 0.5 * phase.cos()) as f32);
+            assert_eq!(*weight, exact, "window[{i}]");
+        }
+        for i in 0..FRAME_LENGTH / 2 {
+            assert!((window[i] + window[i + FRAME_LENGTH / 2] - 1.0).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn magnitudes_x4_and_real_fft_match_reference_fft_forward_bit_for_bit() {
+        let front = FrontEnd::shared();
+        // Mix of tones and pseudo-random speech-like samples covering interior
+        // 4-frame batches, boundary frames, and threaded (>64 frame) runs.
+        let mut state = 0x51a7_3c29u32;
+        let wave: Vec<f32> = (0..16_384)
+            .map(|i| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (((state >> 16) as i32) - 32_768) as f32 / 65_536.0;
+                let t = i as f32 / 16_000.0;
+                0.35 * (2.0 * std::f32::consts::PI * 330.0 * t).sin() + 0.25 * noise
+            })
+            .collect();
+
+        // Direct reference using `fft_forward` + sparse `front.bands`.
+        let ref_frame = |frame: usize| -> ([f64; FREQ_BINS], [f32; MEL_BINS]) {
+            let mut re = [0.0f64; FFT];
+            let mut im = [0.0f64; FFT];
+            let first = (frame * HOP) as isize - (FRAME_LENGTH / 2) as isize;
+            for j in 0..FRAME_LENGTH {
+                let idx = first + j as isize;
+                let sample = if idx >= 0 {
+                    wave.get(idx as usize).copied().map_or(0.0, f64::from)
+                } else {
+                    0.0
+                };
+                re[front.order[j] as usize] = f64::from((sample * front.window[j]) as f32);
+            }
+            fft_forward(&mut re, &mut im, &front.twiddle);
+            let mut mag = [0.0f64; FREQ_BINS];
+            for (bin, m) in mag.iter_mut().enumerate() {
+                let power = re[bin] * re[bin] + im[bin] * im[bin];
+                *m = f64::from(power.sqrt() as f32);
+            }
+            let mut feat = [0.0f32; MEL_BINS];
+            for (out, taps) in feat.iter_mut().zip(&front.bands) {
+                let mut energy = 0.0f64;
+                for tap in taps {
+                    energy += mag[tap.bin as usize] * tap.gain;
+                }
+                *out = (energy + MEL_FLOOR).ln() as f32;
+            }
+            (mag, feat)
+        };
+
+        // Check `magnitudes_x4` across interior 4-frame groups.
+        let mut re4 = [[0.0f64; 4]; FFT];
+        let mut im4 = [[0.0f64; 4]; FFT];
+        let mut mag4 = [[0.0f64; 4]; FREQ_BINS];
+        for frame0 in [1usize, 5, 17, 60] {
+            front.magnitudes_x4(&wave, frame0, &mut re4, &mut im4, &mut mag4);
+            for lane in 0..4 {
+                let (ref_mag, _) = ref_frame(frame0 + lane);
+                for (bin, (got_bins, &want_bin)) in mag4.iter().zip(&ref_mag).enumerate() {
+                    assert_eq!(
+                        got_bins[lane].to_bits(),
+                        want_bin.to_bits(),
+                        "magnitudes_x4 frame={} bin={bin}",
+                        frame0 + lane
+                    );
+                }
+            }
+        }
+
+        // Check full `preprocess_samples` (exercises both `magnitudes_x4` and
+        // boundary `magnitudes` across threaded bands) bit-for-bit vs reference.
+        let cap = capacity(wave.len() as u64);
+        let got = preprocess_samples(&wave, 16_000, &cap).unwrap();
+        for frame in 0..got.num_frames as usize {
+            let valid = frame * HOP + FRAME_LENGTH / 2 < wave.len();
+            assert_eq!(got.feature_mask[frame], i32::from(valid));
+            if valid {
+                let (_, ref_feat) = ref_frame(frame);
+                let got_row = &got.features[frame * MEL_BINS..(frame + 1) * MEL_BINS];
+                for b in 0..MEL_BINS {
+                    assert_eq!(
+                        got_row[b].to_bits(),
+                        ref_feat[b].to_bits(),
+                        "feature frame={frame} mel={b}"
+                    );
+                }
+            }
+        }
+
+        // Check 4-way unrolled `AudioActivity::measure` on odd lengths and DC.
+        for len in [0usize, 1, 2, 3, 4, 5, 7, 1023] {
+            let slice = &wave[..len];
+            let got_act = AudioActivity::measure(slice);
+            if len == 0 {
+                assert_eq!(got_act.ac_rms, 0.0);
+                assert_eq!(got_act.ac_peak, 0.0);
+                continue;
+            }
+            let mean = slice.iter().map(|v| f64::from(*v)).sum::<f64>() / len as f64;
+            let mut sum_sq = 0.0f64;
+            let mut peak = 0.0f64;
+            for &s in slice {
+                let ac = f64::from(s) - mean;
+                sum_sq += ac * ac;
+                peak = peak.max(ac.abs());
+            }
+            assert!((got_act.dc_offset - mean as f32).abs() <= 1e-6);
+            assert!((got_act.ac_rms - (sum_sq / len as f64).sqrt() as f32).abs() <= 1e-6);
+            assert!((got_act.ac_peak - peak as f32).abs() <= 1e-6);
+        }
     }
 }

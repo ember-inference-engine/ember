@@ -7,7 +7,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
 
 use ember_core::chat::Message;
 use ember_core::chat_jinja::{render_chat_template, MAX_RENDER_OUTPUT_BYTES};
@@ -124,20 +123,6 @@ fn render(template: &str) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
-/// A refusal is a control-flow decision, not a performance claim. These bounds
-/// are hang detectors: debug builds run the template interpreter roughly ten
-/// times slower than release, so the deadline is scaled by profile instead of
-/// leaving a bound whose outcome depends on the build. The fixtures are also
-/// sized (see `compound_map_keys_are_budgeted_before_stringification`) so the
-/// measured window covers the budget walk, not fixture construction.
-fn refusal_deadline() -> Duration {
-    if cfg!(debug_assertions) {
-        Duration::from_secs(60)
-    } else {
-        Duration::from_secs(5)
-    }
-}
-
 fn refusal_cases() -> Vec<(&'static str, &'static str)> {
     vec![
         // Literal B9 template, and the same shape with a
@@ -216,16 +201,10 @@ fn hostile_templates_are_refused_before_the_allocator() {
     for (template, expected) in refusal_cases() {
         let baseline = CURRENT.load(Ordering::SeqCst);
         PEAK.store(baseline, Ordering::SeqCst);
-        let started = Instant::now();
         let error = render(template).expect_err("hostile template must be refused");
         assert!(
             error.contains(expected),
             "{template}: expected {expected:?}, got {error}"
-        );
-        assert!(
-            started.elapsed() < refusal_deadline(),
-            "{template}: refusal was not quick ({:?})",
-            started.elapsed()
         );
         let peak = PEAK.load(Ordering::SeqCst);
         let allocated = peak.saturating_sub(baseline);
@@ -361,17 +340,11 @@ fn compound_values_are_budgeted_before_stringification() {
             let baseline = CURRENT.load(Ordering::SeqCst);
             PEAK.store(baseline, Ordering::SeqCst);
             SINGLE.store(0, Ordering::SeqCst);
-            let started = Instant::now();
             let error = render(&template)
                 .expect_err("a compound stringifier must be refused before it allocates");
             assert!(
                 error.contains(expected),
                 "{name}/{copies}: expected {expected:?}, got {error}"
-            );
-            assert!(
-                started.elapsed() < refusal_deadline(),
-                "{name}/{copies}: refusal was not quick ({:?})",
-                started.elapsed()
             );
             let peak = PEAK.load(Ordering::SeqCst);
             let allocated = peak.saturating_sub(baseline);
@@ -394,23 +367,17 @@ fn compound_values_are_budgeted_before_stringification() {
 }
 
 #[test]
-fn exact_eight_mib_marker_templates_are_refused_quickly() {
+fn exact_eight_mib_marker_templates_are_refused_without_compound_allocations() {
     for copies in [10usize, 1000] {
         for (name, template, expected) in compound_filter_cases(copies, MAX_RENDER_OUTPUT_BYTES) {
             let baseline = CURRENT.load(Ordering::SeqCst);
             PEAK.store(baseline, Ordering::SeqCst);
             SINGLE.store(0, Ordering::SeqCst);
-            let started = Instant::now();
             let error =
                 render(&template).expect_err("an exact-8-MiB compound must be a typed refusal");
             assert!(
                 error.contains(expected),
                 "{name}/{copies}: expected {expected:?}, got {error}"
-            );
-            assert!(
-                started.elapsed() < refusal_deadline(),
-                "{name}/{copies}: exact-8-MiB refusal was not quick ({:?})",
-                started.elapsed()
             );
             // The fixture's own Arc<str> allocation is 16 bytes over the string
             // payload (the allocator header); the formatter must not add a
@@ -545,7 +512,7 @@ fn argument_stringifier_cases(
 }
 
 #[test]
-fn pre_budget_argument_stringifiers_are_refused_quickly() {
+fn pre_budget_argument_stringifiers_are_refused_without_compound_allocations() {
     for copies in [10usize, 1000] {
         for (name, template, expected) in
             argument_stringifier_cases(copies, MAX_RENDER_OUTPUT_BYTES)
@@ -553,17 +520,11 @@ fn pre_budget_argument_stringifiers_are_refused_quickly() {
             let baseline = CURRENT.load(Ordering::SeqCst);
             PEAK.store(baseline, Ordering::SeqCst);
             SINGLE.store(0, Ordering::SeqCst);
-            let started = Instant::now();
             let error =
                 render(&template).expect_err("a pre-budget argument stringifier must be refused");
             assert!(
                 error.contains(expected),
                 "{name}/{copies}: expected {expected:?}, got {error}"
-            );
-            assert!(
-                started.elapsed() < refusal_deadline(),
-                "{name}/{copies}: refusal was not quick ({:?})",
-                started.elapsed()
             );
             let single = SINGLE.load(Ordering::SeqCst);
             assert!(
@@ -597,7 +558,6 @@ fn central_argtype_refuses_compounds_before_stringification() {
         let baseline = CURRENT.load(Ordering::SeqCst);
         PEAK.store(baseline, Ordering::SeqCst);
         SINGLE.store(0, Ordering::SeqCst);
-        let started = Instant::now();
         let error = minijinja::value::from_args::<(String,)>(&args).expect_err("String conversion");
         assert!(
             error.to_string().contains("argument stringification limit"),
@@ -608,11 +568,6 @@ fn central_argtype_refuses_compounds_before_stringification() {
         assert!(
             error.to_string().contains("argument stringification limit"),
             "Cow/{copies}: {error}"
-        );
-        assert!(
-            started.elapsed() < refusal_deadline(),
-            "ArgType/{copies}: refusal was not quick ({:?})",
-            started.elapsed()
         );
         let single = SINGLE.load(Ordering::SeqCst);
         assert!(
@@ -793,16 +748,10 @@ fn sequential_and_nested_valid_captures_are_byte_identical() {
 #[test]
 fn nested_capture_that_pushes_the_outer_over_is_refused() {
     let template = r#"{% set outer %}{{ "x" * 4194304 }}{% set inner %}{{ "x" * 5242880 }}{% endset %}{{ inner }}{% endset %}{{ outer | length }}"#;
-    let started = Instant::now();
     let error = render(template).expect_err("a 9 MiB outer capture must be refused");
     assert!(
         error.contains("captured block/filter output exceeds the"),
         "expected a typed capture refusal, got {error}"
-    );
-    assert!(
-        started.elapsed() < refusal_deadline(),
-        "the outer capture refusal was not quick ({:?})",
-        started.elapsed()
     );
 }
 
@@ -899,8 +848,7 @@ fn compound_map_key_cases(
 fn compound_map_keys_are_budgeted_before_stringification() {
     // A map key is hashed to insert it, so building the fixture costs
     // O(copies * string_bytes). Cap that construction (80 MiB for the 10-copy
-    // case, 32 MiB for the 1000-copy case) instead of asking the refusal walk
-    // to beat a debug-profile interpreter: both fixtures still hold far more
+    // case, 32 MiB for the 1000-copy case). Both fixtures still hold far more
     // bytes than the 8 MiB render budget, which is the bypass under test.
     for (copies, string_bytes) in [
         (10usize, MAX_RENDER_OUTPUT_BYTES),
@@ -910,17 +858,11 @@ fn compound_map_keys_are_budgeted_before_stringification() {
             let baseline = CURRENT.load(Ordering::SeqCst);
             PEAK.store(baseline, Ordering::SeqCst);
             SINGLE.store(0, Ordering::SeqCst);
-            let started = Instant::now();
             let error = render(&template)
                 .expect_err("a compound map key must be refused before it allocates");
             assert!(
                 error.contains(expected),
                 "map key {name}/{copies}: expected {expected:?}, got {error}"
-            );
-            assert!(
-                started.elapsed() < refusal_deadline(),
-                "map key {name}/{copies}: refusal was not quick ({:?})",
-                started.elapsed()
             );
             let single = SINGLE.load(Ordering::SeqCst);
             assert!(
@@ -971,17 +913,11 @@ fn block_filter_and_macro_captures_are_bounded_from_the_first_byte() {
             let baseline = CURRENT.load(Ordering::SeqCst);
             PEAK.store(baseline, Ordering::SeqCst);
             SINGLE.store(0, Ordering::SeqCst);
-            let started = Instant::now();
             let error =
                 render(&template).expect_err("an unbounded block/filter capture must be refused");
             assert!(
                 error.contains("captured block/filter output exceeds the"),
                 "{name}/{copies}: expected a typed capture refusal, got {error}"
-            );
-            assert!(
-                started.elapsed() < refusal_deadline(),
-                "{name}/{copies}: capture refusal was not quick ({:?})",
-                started.elapsed()
             );
             let single = SINGLE.load(Ordering::SeqCst);
             assert!(

@@ -1,42 +1,69 @@
-//! The serve unit tests, split by subject; moved out of `serve.rs` unchanged
-//! (wave 3). The hub re-exports the parent scope and the helpers shared
-//! across subject files.
 pub(super) use super::*;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 mod admission;
+mod admission_spans;
+mod alloc_probe;
 mod arm_calibration;
 mod budget;
+mod census;
 mod cohort_fuzz;
 mod cohort_fuzz_caps;
 mod cohort_fuzz_degrade;
 mod cohort_fuzz_lane_cap;
-mod cohort_fuzz_wide;
 mod cohort_step;
 mod completion;
+mod cpu_step_bench;
+mod dense_pending_page;
+mod digest;
+mod exact_continue;
+mod exact_resume;
+mod forced_decode;
 mod gate_degrade;
-mod identity_preflight;
+mod holdback;
+mod host_stop;
+mod host_tier;
 mod join;
+mod join_promotion;
 mod join_slice;
+mod lane_agreement;
 mod lookahead;
+mod loopback;
 mod mtp;
 mod native;
-mod online_wide;
+mod native_passthrough;
+mod no_dense;
+mod no_join_word;
+mod prefill_staging;
 mod prefix_cache;
 mod protocol;
 mod publication;
+mod publish_after_launch;
 mod publish_apply_cost;
 mod queued_join;
 mod queued_launch;
+mod reasoning;
+mod reply_continue;
 mod restore;
+mod round_account;
+mod round_rate;
+mod round_wait;
 mod sampling;
 mod session_cache;
+mod snapshot_overflow;
+mod snapshot_overflow_demotion;
+mod spec_reject;
+mod spec_wave_frame;
+mod staged_round;
+mod survive_wave;
 mod test_requests;
-mod wide_profile;
+mod restore_readback;
+mod wide_partition;
+mod world_boundary;
+mod world_fuzz;
 pub(super) use self::admission::{
-    armed_successor, armed_successor_blocking, armed_successor_blocking_staged, backed_pages,
-    model2_without_numeric,
+    armed_successor, armed_successor_blocking, armed_successor_blocking_staged, model2_without_numeric,
 };
 pub(super) use self::completion::{
     completion_test_group, completion_test_inputs, completion_test_lane, data_frames,
@@ -48,7 +75,9 @@ pub(super) use self::join::{
 };
 pub(super) use self::lookahead::{
     engram_test_inflight, lookahead_model, pooled_session_lane, prefetch_facts, FakeDenseBackend,
-    FakeDenseClock,
+};
+pub(super) use self::loopback::{
+    assert_no_bytes, close_client, pair, read_available, read_reply, read_until_contains,
 };
 pub(super) use self::mtp::{
     mtp_advanced_live, mtp_seam_catalog, mtp_seam_lane, mtp_seam_policy, mtp_seam_record_table,
@@ -62,10 +91,10 @@ pub(super) use self::prefix_cache::{
     test_boot, test_render,
 };
 pub(super) use self::protocol::{
-    assert_no_bytes, char_tokenizer, chat_input_of, deferred_pair, dsv41_package_sampling,
+    char_tokenizer, chat_input_of, deferred_pair, dsv41_package_sampling,
     dsv41_package_sampling_with_temperature_range, json_body, mtp_test_sidecar,
-    native_qwen_frontend, native_tool_request, pair, qwen_one_call, read_available, read_reply,
-    test_live, vision_image,
+    native_glm_frontend, native_qwen_frontend, native_tool_request, qwen_one_call, test_live,
+    vision_image,
 };
 pub(super) use self::publication::{
     handle_buffered_and_stream, has_cors_grant, incremental_text_tokenizer, named_sse_events,
@@ -103,6 +132,67 @@ impl RankConn {
     }
 }
 
+/// Observe a causal milestone before advancing another rank. The bound only
+/// diagnoses a missing milestone; it never selects a simulated outcome.
+fn wait_for_state(description: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waiting for {description}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// Let a deliberately late rank enter the board only after every peer has
+/// received its failure. No peer is left at a barrier if the late rank panics.
+#[derive(Default)]
+struct LatePlanRank(std::sync::atomic::AtomicUsize);
+
+impl LatePlanRank {
+    fn expire(&self, world: &crate::rank_group::RankWorld, key: u64, rank: usize) {
+        world
+            .test_step_board()
+            .wait_for_arrivals(key, world.degree() - 1);
+        assert_eq!(world.plan_pending(), Some((key, vec![rank])));
+        world.expire_plan_deadline_at(key);
+        wait_for_state("peers to discard the expired board", || {
+            self.0.load(std::sync::atomic::Ordering::Acquire) == world.degree() - 1
+        });
+    }
+
+    fn peer_returned(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Run this test alone in a child process, so exact reads of a process-wide
+/// counter are not moved by sibling tests. The child is this binary with
+/// exactly `--exact <this test's libtest thread name>`.
+pub(crate) fn run_isolated_test() -> bool {
+    let name = std::thread::current()
+        .name()
+        .expect("the libtest thread names its test")
+        .to_string();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 2 && args[0] == "--exact" && args[1] == name {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary path"))
+        .args(["--exact", &name])
+        .output()
+        .expect("run the isolated test child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed;"),
+        "the isolated test {name} did not run once in its child process: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    false
+}
+
 /// Serialise the gate fuzzers: each opens a four-rank world of up to 32 lane
 /// descriptors per rank, and running them in parallel is what exhausted the
 /// test job's descriptors (`Too many open files`). One world at a time bounds
@@ -113,4 +203,20 @@ fn fuzz_gate_serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Declare the dense widths used by multi-lane planning tests.
+fn set_dense_test_widths(serving: &mut Serving) {
+    let graphs = &mut serving.contracts.model.graphs;
+    let one = graphs
+        .iter()
+        .find(|g| g.name == "decode1")
+        .expect("the replay package declares a single-lane decode graph")
+        .clone();
+    for width in [2, 4, 8, 16] {
+        graphs.push(ember_core::GraphContract {
+            name: format!("decode{width}"),
+            ..one.clone()
+        });
+    }
 }

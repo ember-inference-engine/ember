@@ -1,5 +1,6 @@
 //! `finish_lane`/`reply`, the completion group run and the scripted prefill ladder; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
+use crate::serve_log::FrameFacts;
 impl Serving {
     /// Render and release one completed lane while its siblings keep decoding.
     ///
@@ -23,17 +24,7 @@ impl Serving {
         first_error: &mut Option<anyhow::Error>,
     ) -> Option<Live> {
         // A successor staged for this lane has no boundary left to launch it.
-        // Fence it before the lane is answered: the armed Engram ticket is at
-        // the delivery FIFO head and the queued H2D copies still read the
-        // lane's input planes. A held lane is a retiring lane too, so this
-        // runs before the world-fact return.
-        if self
-            .spec_staged
-            .as_ref()
-            .is_some_and(|staged| staged.covers(&lane))
-        {
-            self.abandon_prepared_successor();
-        }
+        self.fence_staged_successor(&lane);
         // A round queued behind the one that ended this lane reads the lane's
         // pages. It is waited out and dropped before they are released. A held
         // lane keeps it: the step its peers commit that round in still runs
@@ -43,17 +34,64 @@ impl Serving {
                 queued.slots == [usize::try_from(lane.slot).unwrap_or(usize::MAX)]
             })
         {
-            self.discard_queued_round();
+            self.discard_queued_round("lane_ended");
         }
         if lane.holds_world_fact() {
             return Some(lane);
         }
         self.finish_lane_inner(&mut lane, first_error);
+        // After the finalizer: a deferred publication or the final reply can
+        // be the first place a disconnect is observed, and retirement flags
+        // are set by the same pass. The event keys to the last committed
+        // round's own (generation, sequence), never to a dense step count.
+        self.note_ledger_lane_end(&lane);
         self.release_lane_pages(&mut lane);
         None
     }
 
-    /// Finish a lane a decode step returned as done, unless its client left.
+    /// Fence the successor launch a lane that is about to leave the wave still
+    /// names.
+    ///
+    /// The armed Engram ticket is at the delivery FIFO head and the queued
+    /// H2D copies still read the lane's input planes, so a lane that is
+    /// answered, held for its plan or retired must drop the staged successor
+    /// before its pages can return. A held lane never reaches the launch that
+    /// would consume it.
+    fn fence_staged_successor(&mut self, lane: &Live) {
+        if self
+            .spec_staged
+            .as_ref()
+            .is_some_and(|staged| staged.covers(lane))
+        {
+            self.abandon_prepared_successor();
+        }
+    }
+
+    /// Whether a lane-local failure must wait for the next step plan on a
+    /// multi-rank world.
+    ///
+    /// The plan is the only rank-independent answer for a failed lane: its
+    /// next report names the lane `lost`, `RetireReason::Lost` replaces the
+    /// cause with the shared `lane_retired` terminal on every holder (the
+    /// faulting rank included), and `RetireReason::Failed` keeps each rank's
+    /// own deterministic code when every rank lost it. Answering the local
+    /// failure before that plan writes this rank's status (the card's packed
+    /// width fault is a generic `internal_error`) while the surviving ranks
+    /// write `lane_retired`, and the world front aborts on the difference.
+    ///
+    /// A single-rank boot answers immediately, exactly as before: there is no
+    /// peer to disagree with. A client-gone lane is not this case (`finish_done_lane`
+    /// holds it for its own reason); it has no answer to compare.
+    pub(crate) fn lane_failure_waits_for_plan(&self, lane: &Live) -> bool {
+        !lane.gone
+            && lane.failure.is_some()
+            && !lane.holds_world_fact()
+            && self.world
+            && self.rank_world().is_some_and(|world| world.degree() > 1)
+    }
+
+    /// Finish a lane a decode step returned as done, unless its client left
+    /// or its lane-local failure must wait for the next step plan.
     ///
     /// A `ClientGone` observed on one rank is a world fact only when the next
     /// step plan names it. Reaping the lane here removed its slot from this
@@ -61,17 +99,58 @@ impl Serving {
     /// with the typed `lane_retired` frame while this rank's socket ended
     /// silently, and the world front compared that as a divergence. Holding
     /// the lane lets the next plan retire it as `RetireReason::Client` on
-    /// every rank; no launch names it in between (`done`).
-    #[must_use = "a client-gone lane waits for the step plan that retires it on every rank"]
+    /// every rank; no launch names it in between (`done`). Under a pending
+    /// window plan the next plan predates the hang-up, so the lane is not
+    /// done and keeps launching with its peers until the plan after it
+    /// ([`Self::hold_window_hangup`]).
+    ///
+    /// A lane-local failure on a multi-rank world waits for the same reason
+    /// ([`Self::lane_failure_waits_for_plan`]): the plan names the one
+    /// terminal every rank writes. The caller must keep it out of the
+    /// boundary's remaining decode steps; [`Self::settle_decoded_lanes`]
+    /// parks it in the joining set.
+    #[must_use = "a client-gone or failed lane waits for the step plan that retires it on every rank"]
     pub(crate) fn finish_done_lane(
         &mut self,
         lane: Live,
         first_error: &mut Option<anyhow::Error>,
     ) -> Option<Live> {
-        if lane.gone {
+        if lane.gone || self.lane_failure_waits_for_plan(&lane) {
             return Some(lane);
         }
         self.finish_lane(lane, first_error)
+    }
+
+    /// Route the lanes a decode step returned as finished.
+    ///
+    /// A lane-local failure on a multi-rank world is not answered here: the
+    /// next step plan is the only rank-independent answer. The lane is parked
+    /// in `joining`, which no remaining decode step of this boundary launches
+    /// and which the next boundary reports; a wave abort answers it too,
+    /// because `decode_or_abandon` folds `joining` into its lane list. The
+    /// plan then names `RetireReason::Lost` (the shared terminal replaces the
+    /// cause on every holder, the faulting rank included) or
+    /// `RetireReason::Failed` (every rank lost it; each keeps its own typed
+    /// code).
+    pub(crate) fn settle_decoded_lanes(
+        &mut self,
+        done: Vec<Live>,
+        lives: &mut Vec<Live>,
+        joining: &mut Vec<Live>,
+        first_error: &mut Option<anyhow::Error>,
+    ) {
+        for lane in done {
+            if self.lane_failure_waits_for_plan(&lane) {
+                // It leaves the launch set like a finished lane: a prepared
+                // successor naming it cannot run. The queued round stays for
+                // the boundary plan that retires the lane on every rank (the
+                // same hold a world fact takes in `finish_lane`).
+                self.fence_staged_successor(&lane);
+                joining.push(lane);
+            } else if let Some(held) = self.finish_done_lane(lane, first_error) {
+                lives.push(held);
+            }
+        }
     }
 
     /// Answer a lane that ended on its typed terminal error after its SSE 200
@@ -92,12 +171,131 @@ impl Serving {
     /// ([`note_streaming_lane_failure_with_usage`]): the sink writes the usage
     /// bytes inside its exactly-once terminal branch, so a client that takes
     /// the last `usage` it saw cannot miss it and no byte follows the terminal.
+    /// Capture a failed native tool turn: its request body and the raw visible
+    /// completion, for replay. Bounded and independent of the general capture
+    /// cap; a parse failure is the turn a replay is most needed for.
+    pub(crate) fn capture_native_failure(
+        &self,
+        req: &serde_json::Value,
+        out: &[u32],
+        model: &str,
+        max_tokens: u64,
+        error_class: &str,
+        request_id: &str,
+        session: Option<&str>,
+        frame_outcome: &str,
+    ) -> Option<String> {
+        let capture = self.capture.as_ref()?;
+        let raw = self.tokenizer.decode_visible(out).unwrap_or_default();
+        capture.capture_failure(
+            model,
+            req,
+            max_tokens,
+            &raw,
+            error_class,
+            request_id,
+            session,
+            Some(frame_outcome),
+        )
+    }
+
+    /// Keep the raw completion for a native tool terminal error: a forced
+    /// `tool_choice` the output did not satisfy, or a malformed frame naming a
+    /// declared tool. Called at every seam that can surface one, so the bundle
+    /// exists even when the error arrives from the streaming sink rather than
+    /// the reply builder.
+    pub(crate) fn capture_native_terminal(
+        &self,
+        req: &serde_json::Value,
+        out: &[u32],
+        max_tokens: u64,
+        err: &anyhow::Error,
+        request_id: &str,
+        session: Option<&str>,
+    ) {
+        if err.downcast_ref::<NativeToolRefusal>().is_some() {
+            self.capture_native_error(
+                req,
+                out,
+                &self.model_id,
+                max_tokens,
+                err,
+                request_id,
+                session,
+            );
+        }
+    }
+
+    /// A native terminal's bundle: the refusal's own visible completion when
+    /// it carries one, else the lane's token vector. The seam that refuses a
+    /// fed frame has the text but not the tokens.
+    fn capture_native_error(
+        &self,
+        req: &serde_json::Value,
+        out: &[u32],
+        model: &str,
+        max_tokens: u64,
+        err: &anyhow::Error,
+        request_id: &str,
+        session: Option<&str>,
+    ) -> Option<String> {
+        let capture = self.capture.as_ref()?;
+        let raw = err
+            .downcast_ref::<NativeToolRefusal>()
+            .and_then(|refusal| refusal.raw_completion.as_deref())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.tokenizer.decode_visible(out).unwrap_or_default());
+        capture.capture_failure(
+            model,
+            req,
+            max_tokens,
+            &raw,
+            "native_tool_parse",
+            request_id,
+            session,
+            Some("error"),
+        )
+    }
+
     pub(crate) fn answer_failed_lane(&mut self, lane: &mut Live, err: &anyhow::Error) {
+        // The round the lane last committed reaches the client before its
+        // terminal, as it does when publication is inline.
+        if let Err(e) = self.settle_owed_publication(lane) {
+            crate::serve_log::err(format_args!(
+                "[  warn  ] lane {}: its deferred publication failed before its failure \
+                 answer: {e:#}",
+                lane.slot
+            ));
+        }
         let answered = lane.streaming
             && !lane.gone
             && lane.completion.is_none()
             && lane.sink.started()
             && lane.sink.is_sse();
+        // A native tool terminal is a forced choice the output did not
+        // satisfy or a malformed frame naming a declared tool. It leaves a
+        // replay bundle with the raw completion; every other terminal error
+        // keeps the generic class. The client got the typed error frame and
+        // no body, so the frame outcome is `error`.
+        let native_class = err
+            .downcast_ref::<NativeToolRefusal>()
+            .map(NativeToolRefusal::error_class);
+        let mut facts = FrameFacts::default();
+        let bundle = if native_class.is_some() {
+            facts.frame_outcome = Some("error");
+            self.capture_native_error(
+                &lane.req,
+                &lane.out,
+                &lane.chunk.model,
+                u64::from(lane.budget),
+                err,
+                lane.chunk.id.as_str(),
+                lane.session.as_deref(),
+            )
+        } else {
+            None
+        };
+        facts.failure_bundle = bundle.as_deref();
         let usage = if answered {
             self.failed_lane_usage_frame(lane)
         } else {
@@ -111,7 +309,19 @@ impl Serving {
             usage.as_deref(),
         );
         if answered {
-            self.publish_lane_record(lane, "error");
+            // The status the client saw: a committed SSE 200, or 500 for a
+            // lane that never wrote a status line.
+            let status = if lane.sink.started() { 200 } else { 500 };
+            self.publish_lane_record(
+                lane,
+                "error",
+                0,
+                0,
+                status,
+                Some(native_class.unwrap_or("terminal_error")),
+                lane.gone,
+                facts,
+            );
         }
     }
 
@@ -164,13 +374,24 @@ impl Serving {
     /// decode rate is `(out - 1) / decode_us` because the first published token
     /// is the TTFT. Every number is already collected here: no clock read, no
     /// device sync.
-    pub(crate) fn publish_lane_record(&mut self, lane: &Live, finish: &str) {
+    pub(crate) fn publish_lane_record(
+        &mut self,
+        lane: &mut Live,
+        finish: &str,
+        tool_calls: u32,
+        reasoning: u64,
+        status: u16,
+        error_class: Option<&'static str>,
+        stream_cut: bool,
+        facts: FrameFacts<'_>,
+    ) {
         record_answer(
             &mut self.metrics,
             lane.ids.len(),
             lane.out.len(),
             lane.resume.prefix_len,
             0,
+            lane.sink.token(),
         );
         record_timing(&mut self.metrics, &lane.timing, lane.started);
         let record = request_record(
@@ -183,8 +404,102 @@ impl Serving {
             lane.started,
             &lane.per_request,
             finish,
+            self.lane_extras(
+                lane,
+                reasoning,
+                tool_calls,
+                status,
+                error_class,
+                stream_cut,
+                facts,
+            ),
+            self.self_test
+                .as_ref()
+                .is_some_and(|state| state.window_active()),
         );
         finish_request(&mut self.metrics, &record);
+        self.record_lane_cache_event(lane);
+    }
+
+    /// The JSONL log's request-side facts for one lane. No clock read and no
+    /// text: everything is already on the lane or on the metrics gauge.
+    fn lane_extras<'a>(
+        &self,
+        lane: &'a Live,
+        reasoning: u64,
+        tool_calls: u32,
+        status: u16,
+        error_class: Option<&'static str>,
+        stream_cut: bool,
+        facts: FrameFacts<'a>,
+    ) -> crate::serve_log::RequestExtras<'a> {
+        crate::serve_log::RequestExtras {
+            model: &lane.chunk.model,
+            session: lane.session.as_deref(),
+            reasoning,
+            lanes_at_admission: lane.lanes_at_admission,
+            lanes_at_finish: active_lanes(&self.metrics),
+            tool_calls,
+            // A rendered body carries the calls its parser published. An error
+            // lane passes zero here because it has no body; an answered lane
+            // with a passthrough anomaly still has one.
+            tool_calls_parsed: tool_calls,
+            status,
+            error_class,
+            stream_cut,
+            failure_bundle: facts.failure_bundle,
+            frame_outcome: facts.frame_outcome,
+            frame_markers: facts.frame_markers,
+            // The max_tokens histogram and the JSONL log both read this shape,
+            // so every request resolves it once, here.
+            shape: crate::serve_log::RequestShape::from_body(lane_api(lane), &lane.req, None),
+            // The `Continue` policy is the exact-turn restore; a hit under it
+            // is the reply-continue the digest counts. Evidence alone (no hit)
+            // is not a hit.
+            reply_continue_hit: self.continue_allowed()
+                && lane.exact_end_ok
+                && lane.resume.prefix_len > 0,
+        }
+    }
+
+    /// Record a lane whose client disconnected before its tail. The
+    /// `[ request ]` line and the HTTP histograms stay silent for this case
+    /// (the historical contract); the in-memory digest still counts the cut
+    /// turn and the JSONL log writes it when `--request-log` is on.
+    pub(crate) fn log_cut_lane(&mut self, lane: &mut Live) {
+        let record = request_record(
+            self.rank,
+            lane.chunk.id.as_str(),
+            lane.ids.len(),
+            lane.resume.prefix_len,
+            lane.out.len(),
+            &lane.timing,
+            lane.started,
+            &lane.per_request,
+            "client_gone",
+            self.lane_extras(
+                lane,
+                0,
+                0,
+                200,
+                Some("client_gone"),
+                true,
+                FrameFacts::default(),
+            ),
+            self.self_test
+                .as_ref()
+                .is_some_and(|state| state.window_active()),
+        );
+        self.metrics
+            .digest
+            .observe(&record, std::time::Instant::now());
+        if let Some(journal) = &self.metrics.journal {
+            journal.record_summary(&record);
+        }
+        if let Some(log) = &self.metrics.request_log {
+            log.append_record(&record);
+        }
+        self.record_lane_cache_event(lane);
     }
 
     /// Publish the checkpoint a lane's completed prefill leaves behind.
@@ -192,23 +507,23 @@ impl Serving {
     /// The seam through which a finished lane settles its prefix ticket: a
     /// confirmed hit grows its entry, a completed miss may store its span, and
     /// either path closes the ticket with the arm the lane's prefill staged.
-    ///
-    /// The **prefill** is what a checkpoint needs, not a clean generated tail.
-    /// A lane whose native tool call is cut by the token cap still prefilled
-    /// every prompt token and snapshotted the same prompt boundary, so its
-    /// checkpoint is as usable as a clean finish's. `finish_lane_inner` calls
-    /// this on that failure too; before it did, a `finish error` turn published
-    /// nothing and the conversation's next turn re-prefilled the whole prompt
-    ///  15/25 C1 turns on the default arm, 26.0 % of the phase's
-    /// prompt tokens).
     pub(crate) fn publish_lane_prefix(&mut self, lane: &mut Live) {
+        let cache_owner = lane.per_request.cache_owner;
+        if cache_owner != 0 {
+            self.cache_events.set_owner(cache_owner);
+        }
         let state_arm = lane_state_arm(lane);
         // A multi-lane cohort is dense by construction only while the cohort
         // mask is off. With the mask on, the cohort calibrates and its
         // speculative probe stages a speculative row; the row's own arm, not
         // the cohort width, is what the cache entry may be stamped with.
         let dense_structural = lane.prefill_cohort > 1 && state_arm == StateArm::Dense;
-        if lane.resume.prefix_len > 0 {
+        let store_started = self
+            .cache_events
+            .enabled()
+            .then(|| (std::time::Instant::now(), lane.resume.prefix_len));
+        self.cache_events.last_store_suppressed = None;
+        let published = if lane.resume.prefix_len > 0 {
             self.prefix_finish_hit_session_with_dense(
                 lane.prefix_ticket,
                 lane.resume.prefix_len,
@@ -225,9 +540,8 @@ impl Serving {
                 false,
                 state_arm,
                 dense_structural,
-            );
+            )
         } else {
-            let lane_pages = lane.pages.clone();
             let stored = self.prefix_store_with_dense(
                 &lane.ids,
                 lane.cache_boundary,
@@ -235,7 +549,7 @@ impl Serving {
                 lane.reasoning_expected,
                 lane.resume.snapshot_slot,
                 lane.resume.page_base,
-                &lane_pages,
+                &lane.pages,
                 lane.pool_lease.as_mut(),
                 lane.pages.len(),
                 state_arm,
@@ -256,6 +570,54 @@ impl Serving {
             } else {
                 self.prefix_finish_miss(lane.prefix_ticket, stored, lane.resume.snapshot_slot);
             }
+            stored
+        };
+        if let Some((started, restored)) = store_started {
+            if restored == 0 {
+                let reason = if published {
+                    None
+                } else {
+                    self.cache_events
+                        .last_store_suppressed
+                        .take()
+                        .map(|(reason, _)| reason)
+                };
+                let (span, origin) = self
+                    .cached
+                    .iter()
+                    .find(|entry| entry.slot == lane.resume.snapshot_slot)
+                    .map_or((lane.cache_boundary, None), |entry| {
+                        (entry.key.span(), entry.host_origin)
+                    });
+                self.cache_record_store(
+                    lane.per_request.cache_owner,
+                    published,
+                    reason,
+                    lane.resume.snapshot_slot,
+                    span,
+                    origin,
+                    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                );
+            }
+        }
+        if published {
+            self.stamp_snapshot_writer(
+                lane.resume.snapshot_slot,
+                lane.slot,
+                lane.resume.generation,
+            );
+        }
+        if cache_owner != 0 {
+            self.cache_events.end_owner(cache_owner);
+        }
+    }
+
+    pub(super) fn stamp_snapshot_writer(&mut self, row: i64, slot: i64, generation: i64) {
+        if let Some(entry) = self.cached.iter_mut().find(|entry| entry.slot == row) {
+            // An in-place extension publishes a new endpoint; it must not
+            // carry the restored source's old manifest into another vote.
+            entry.host_origin = None;
+            entry.writer = Some((slot, generation));
         }
     }
 
@@ -297,8 +659,17 @@ impl Serving {
         arm: StateArm,
         hit_refused: bool,
         test: TestControls,
+        cache_owner: u64,
     ) {
-        if resume.prefix_len > 0 {
+        if cache_owner != 0 {
+            self.cache_events.set_owner(cache_owner);
+        }
+        let store_started = self
+            .cache_events
+            .enabled()
+            .then(|| (std::time::Instant::now(), resume.prefix_len));
+        self.cache_events.last_store_suppressed = None;
+        let published = if resume.prefix_len > 0 {
             self.prefix_finish_hit_session(
                 ticket,
                 resume.prefix_len,
@@ -312,7 +683,7 @@ impl Serving {
                 reasoning_expected,
                 !images.is_empty() || audio,
                 arm,
-            );
+            )
         } else {
             let stored = if test.bypasses_cache() {
                 self.suppress_session_store(resume.snapshot_slot, "test_bypass")
@@ -341,6 +712,107 @@ impl Serving {
             } else {
                 self.prefix_finish_miss(ticket, stored, resume.snapshot_slot);
             }
+            stored
+        };
+        if let Some((started, restored)) = store_started {
+            if restored == 0 {
+                let reason = if published {
+                    None
+                } else {
+                    self.cache_events
+                        .last_store_suppressed
+                        .take()
+                        .map(|(reason, _)| reason)
+                };
+                let (span, origin) = self
+                    .cached
+                    .iter()
+                    .find(|entry| entry.slot == resume.snapshot_slot)
+                    .map_or((cache_boundary, None), |entry| {
+                        (entry.key.span(), entry.host_origin)
+                    });
+                self.cache_record_store(
+                    cache_owner,
+                    published,
+                    reason,
+                    resume.snapshot_slot,
+                    span,
+                    origin,
+                    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                );
+            }
+        }
+        if published {
+            self.stamp_snapshot_writer(resume.snapshot_slot, 0, resume.generation);
+        }
+        if cache_owner != 0 {
+            self.cache_events.end_owner(cache_owner);
+        }
+    }
+
+    /// The key of the lane's last committed speculative round, when one
+    /// exists. Admission sets `last_sequence` too; `ledger_committed` is the
+    /// fact that separates it from a committed round.
+    fn ledger_event_key(lane: &Live) -> Option<(i64, i64)> {
+        let sidecar = lane.mtp.as_ref()?;
+        if !sidecar.ledger_committed {
+            return None;
+        }
+        sidecar
+            .lane
+            .last_sequence
+            .map(|sequence| (sidecar.lane.generation, sequence))
+    }
+
+    fn note_ledger_lane_end(&mut self, lane: &Live) {
+        let Some((generation, sequence)) = Self::ledger_event_key(lane) else {
+            return;
+        };
+        let (end, reason) = if lane.gone {
+            ("disconnect", Some("client_gone"))
+        } else if let Some(detail) = lane.finish_detail {
+            ("retirement", Some(detail))
+        } else {
+            return;
+        };
+        let Some(log) = self.step_log.as_mut() else {
+            return;
+        };
+        log.record_ledger_end(lane.slot, generation, sequence, end, reason);
+    }
+
+    /// The reply parser knows about actual tool calls and decoded string
+    /// matches; neither follows from the presence of tools/stops in the request.
+    fn note_ledger_reply_end(&mut self, lane: &Live, finish: &str, stopped_by_string: bool) {
+        let (end, reason) = match finish {
+            "tool_calls" => ("tool", "tool_calls"),
+            "tool_use" => ("tool", "tool_use"),
+            _ if stopped_by_string => ("stop_string", "decoded_stop"),
+            _ => return,
+        };
+        let Some((generation, sequence)) = Self::ledger_event_key(lane) else {
+            return;
+        };
+        let Some(log) = self.step_log.as_mut() else {
+            return;
+        };
+        log.record_ledger_end(lane.slot, generation, sequence, end, Some(reason));
+    }
+
+    /// A failed fence or shutdown makes device state unsafe to reuse.
+    pub(super) fn can_keep_cut_checkpoint(&self) -> bool {
+        !self.context_dead && !self.abandoned_launch && !shutdown::requested()
+    }
+
+    fn settle_cut_lane(&mut self, lane: &mut Live) {
+        if lane.cut_keeps_checkpoint() && self.can_keep_cut_checkpoint() {
+            self.publish_lane_prefix(lane);
+        } else {
+            self.prefix_abandon(
+                lane.prefix_ticket,
+                lane.resume.prefix_slot,
+                lane.resume.snapshot_slot,
+            );
         }
     }
 
@@ -349,32 +821,29 @@ impl Serving {
         lane: &mut Live,
         first_error: &mut Option<anyhow::Error>,
     ) {
+        // A lane carrying a deferred host return that never won the all-ready
+        // vote owns no published hit: retire the ticket and settle it as the
+        // miss admission it never became. No terminal frame may claim a span
+        // the world did not consume.
+        if lane.host_return_pending() {
+            self.host_restore_abort_for(lane.slot);
+            lane.host_origin = None;
+            lane.resume.prefix_len = 0;
+            lane.resume.prefix_slot = 0;
+            lane.resume.snapshot_slot = 0;
+        }
+        // A deferred publication goes out before any other byte this lane
+        // writes; a failure to make it is this lane's failure. The ledger end
+        // is written by the caller after this whole pass, so a disconnect this
+        // publication reveals is attributed to the last committed round.
+        if let Err(e) = self.settle_owed_publication(lane) {
+            lane.failure.get_or_insert(e);
+        }
         // H1: the drain's prefetch is launched before the commit that may finish
         // this lane. If that launch still stages the lane's pages, the device
         // can read or write them after this function returns the lease. Wait
         // for it before the first unpin and before the lease can drop.
         self.fence_prefetch_naming(lane);
-        // A streamed native frame that never closed at a stop/EOS already
-        // published a ToolBegin and argument fragments. Presenting those as a
-        // success would fabricate a call the model never finished, so the lane
-        // answers with the typed incomplete-call error. A token cap is not a
-        // failure: the references return the partial call with
-        // `finish_reason: length`, and the success tail below does exactly
-        // that. No sibling is affected.
-        if lane.streaming
-            && lane.failure.is_none()
-            && native_stop_inside_emitted_call(
-                lane.native.as_ref(),
-                lane.stopped,
-                &self.tokenizer,
-                &lane.out,
-                &lane.req,
-            )
-        {
-            lane.failure = Some(anyhow::Error::new(NativeStreamFailure(
-                "incomplete emitted tool call".to_owned(),
-            )));
-        }
         // A speculative commit refused this lane while its siblings kept going.
         // Answer the refusal on this socket only, release both leases, and let
         // the rest of the wave finish. The device state of this lane is ended;
@@ -390,22 +859,13 @@ impl Serving {
             // The refusal ends this request, not the wave. Abandon its ticket
             // and both leases exactly like a dense per-lane failure; using
             // `release_prefix(prefix_slot)` alone would leave the ticket open
-            // and unpin by the wrong key. A capped native tool call is the
-            // exception: its prefill completed and snapshotted the prompt
-            // boundary, so publishing that checkpoint first is what lets the
-            // conversation's next turn restore instead of re-prefilling the
-            // whole prompt.
-            if e.downcast_ref::<NativeStreamFailure>()
-                .is_some_and(NativeStreamFailure::is_incomplete_tool_call)
-            {
-                self.publish_lane_prefix(lane);
-            } else {
-                self.prefix_abandon(
-                    lane.prefix_ticket,
-                    lane.resume.prefix_slot,
-                    lane.resume.snapshot_slot,
-                );
-            }
+            // and unpin by the wrong key. A native tool mistake no longer
+            // reaches this arm: its turn finished normally below.
+            self.prefix_abandon(
+                lane.prefix_ticket,
+                lane.resume.prefix_slot,
+                lane.resume.snapshot_slot,
+            );
             if lane.gone {
                 return;
             }
@@ -435,27 +895,17 @@ impl Serving {
         // The decode commit flushes a normal lane before its final delta; this
         // is the same release for a lane that reached the finalizer without a
         // commit, and it keeps the buffered body and the SSE tail identical.
-        let released = lane.holdback.finish();
-        if !released.is_empty() {
-            if lane.logprobs.is_some() {
-                append_answer_tokens(&mut lane.out, Some(&mut lane.logprob_entries), released);
-            } else {
-                append_answer_tokens(&mut lane.out, None, released);
-            }
-        }
+        let rows = lane.logprobs.is_some().then_some(&mut lane.logprob_entries);
+        lane.holdback.finish_into(&mut lane.out, rows);
         if lane.streaming && !lane.gone {
             // A successful answer with no published delta (an immediate stop, or
             // a tool-call-only tail) still needs its committed stream framing.
             if !ensure_lane_stream(lane).unwrap_or(false) {
-                // The client left at the header. This lane still owns its prefix
-                // ticket and its snapshot reservation; an early return here must
-                // release both, or the row is `503 snapshot_capacity` until
-                // restart.
-                self.prefix_abandon(
-                    lane.prefix_ticket.take(),
-                    lane.resume.prefix_slot,
-                    lane.resume.snapshot_slot,
-                );
+                // The client left at the header after this lane's prefill. It
+                // still owns a prefix ticket and snapshot reservation: settle
+                // the completed checkpoint if there is one, else release both
+                // so the row is not `503 snapshot_capacity` until restart.
+                self.settle_cut_lane(lane);
                 return;
             }
         }
@@ -466,6 +916,7 @@ impl Serving {
             // like the normal deltas: writing the socket directly could
             // overtake queued frames and block the step thread on a slow
             // reader. The `StreamOut` drop joins the writer before the close.
+            let usage = lane.chat_stream_usage();
             let mut frame = lane.sink.frame();
             let flushed = flush_logprob_stream(
                 &mut frame,
@@ -480,6 +931,7 @@ impl Serving {
                 &mut lane.stream_logprobs,
                 lane.reasoning_expected,
                 &stops,
+                usage,
             );
             // A failed flush can still have emitted a partial frame; publish it
             // before the typed terminal, exactly as the direct writer did.
@@ -491,6 +943,8 @@ impl Serving {
                 .is_err()
             {
                 lane.gone = true;
+            } else if let Some(usage) = usage {
+                lane.note_chat_usage(usage);
             }
             if let Err(e) = flushed {
                 // One lane's flush failure must not strand its siblings. The
@@ -512,12 +966,17 @@ impl Serving {
         if lane.gone {
             // The client left before this lane's tail. Its decode stopped at
             // that write (`ClientGone`), so there is no answer to render or
-            // count; only the two leases it still holds need returning.
-            self.prefix_abandon(
-                lane.prefix_ticket,
-                lane.resume.prefix_slot,
-                lane.resume.snapshot_slot,
-            );
+            // count. The prompt prefill, however, is not part of the reply: a
+            // checkpoint it completed and verified is exactly the state a
+            // finished turn would advertise, and keeping it lets the next
+            // turn restore the prompt instead of prefilling it again. The
+            // finalizer's ordinary checkpoint policy still decides hit
+            // extension, store and suppression; a lane with no accepted
+            // checkpoint (or a failed/held/partial prefill) stays a release.
+            // The generated reply is never published: `publish_lane_reply` is
+            // below the gone return, so no decode end becomes an entry.
+            self.log_cut_lane(lane);
+            self.settle_cut_lane(lane);
             return;
         }
         // MTP holds back a suffix that could still become a host stop string.
@@ -525,15 +984,20 @@ impl Serving {
         // single-request sink; otherwise a stream would drop its last tokens.
         if lane.mtp.is_some() && lane.streaming {
             if let Err(e) = flush_mtp_stream(lane, &self.tokenizer) {
+                if e.downcast_ref::<ClientGone>().is_some() {
+                    // The failed write is this lane's cut, after its prefill
+                    // completed. Keep the verified prompt checkpoint and count
+                    // the offline completion; the reply tail is not written.
+                    lane.gone = true;
+                    self.settle_cut_lane(lane);
+                    note_offline_completion(&mut self.metrics, &lane.chunk.id, lane.out.len());
+                    return;
+                }
                 self.prefix_abandon(
                     lane.prefix_ticket,
                     lane.resume.prefix_slot,
                     lane.resume.snapshot_slot,
                 );
-                if e.downcast_ref::<ClientGone>().is_some() {
-                    note_offline_completion(&mut self.metrics, &lane.chunk.id, lane.out.len());
-                    return;
-                }
                 self.answer_failed_lane(lane, &e);
                 if first_error.is_none() {
                     *first_error = Some(e);
@@ -547,6 +1011,9 @@ impl Serving {
             body: resp,
             finish,
             tail,
+            anomaly,
+            stopped_by_string,
+            deferred_prompt_token_ids,
         } = match self.finish_reply(lane, elapsed) {
             Ok(finished) => finished,
             Err(e) => {
@@ -569,13 +1036,51 @@ impl Serving {
                 return;
             }
         };
+        self.note_ledger_reply_end(lane, &finish, stopped_by_string);
         // The token trace is the lane's answer, whatever envelope carries it.
         trace_completion(&lane.chunk.id, &lane.out);
         // A completed lane closes its ticket here. A restore is a confirmed hit;
         // a full prefill is a completed miss and may have stored its span. The
         // entry either path leaves carries the arm this lane's prefill staged.
         self.publish_lane_prefix(lane);
-        self.publish_lane_record(lane, finish.as_str());
+        let tool_calls = crate::serve_log::reply_tool_calls(&resp);
+        let reasoning = crate::serve_log::reply_reasoning_tokens(&resp);
+        // A tool-call mistake the answer passed through is a normal 200 with
+        // its own request-log class and a replayable failure bundle. It never
+        // changes the body or the transport.
+        let anomaly_class = anomaly.map(native_anomaly_class);
+        let frame_markers = crate::serve::native::reply_frame_markers(&resp);
+        let mut facts = FrameFacts {
+            frame_markers,
+            ..FrameFacts::default()
+        };
+        let bundle = if let Some(class) = anomaly_class {
+            let outcome = native_frame_outcome(tool_calls, frame_markers);
+            facts.frame_outcome = Some(outcome);
+            self.capture_native_failure(
+                &lane.req,
+                &lane.out,
+                &lane.chunk.model,
+                u64::from(lane.budget),
+                class,
+                lane.chunk.id.as_str(),
+                lane.session.as_deref(),
+                outcome,
+            )
+        } else {
+            None
+        };
+        facts.failure_bundle = bundle.as_deref();
+        self.publish_lane_record(
+            lane,
+            finish.as_str(),
+            tool_calls,
+            reasoning,
+            200,
+            anomaly_class,
+            false,
+            facts,
+        );
         // A protocol lane carries its own terminal event pair in `tail`; the
         // chat lane's tail and sentinel are rendered here. Both are one gated
         // publication, queued behind every delta.
@@ -586,13 +1091,17 @@ impl Serving {
             }
         };
         if !lane.streaming {
-            lane.sink.reply(final_route, "200 OK", &resp.to_string());
+            let wire = serialize_chat_reply_body(
+                &resp,
+                deferred_prompt_token_ids.then_some(lane.ids.as_slice()),
+            );
+            lane.sink.reply(final_route, "200 OK", &wire);
         } else if !lane.gone {
             let bytes: Vec<u8> = match tail {
                 Some(frames) => {
-                    let mut bytes = Vec::new();
+                    let mut bytes = Vec::with_capacity(512);
                     for frame in &frames {
-                        bytes.extend_from_slice(frame.render().as_bytes());
+                        frame.render_into(&mut bytes);
                     }
                     bytes
                 }
@@ -605,6 +1114,7 @@ impl Serving {
                         &lane.chunk,
                         lane.sent_role,
                         lane.include_usage,
+                        lane.continuous_usage_stats,
                         tool_streamed,
                     );
                     if let Err(e) = write_sse_done(&mut frame) {
@@ -617,17 +1127,17 @@ impl Serving {
                 serve_err!("[  warn  ] client left before the stream ended: {e}");
             }
         }
+        // `--reply-continue`: keep the decode end under the exact-P entry
+        // published above. After the answer is queued, so the snapshot is not
+        // on the client's latency, and before `finish_lane` releases the pages
+        // and the state row it reads.
+        self.publish_lane_reply(lane);
     }
 
     /// Render one finished lane's answer in its own wire shape.
     ///
-    /// The chat shape is the pre-existing reply, extension block included. The
-    /// Messages and Responses shapes use the same builders their single path
-    /// uses (`messages_reply`'s answer/usage pair, `responses_answer` +
-    /// `responses_reply`), and a streamed lane also renders the protocol's
-    /// terminal event pair. The Anthropic and Responses envelopes have no
-    /// extension block, so `ember.*` timing and the prefix decision stay off
-    /// them: a client of those surfaces receives the bytes its protocol names.
+    /// Messages and Responses share their single-request projections, including
+    /// the protocol terminal events. Only chat carries the `ember` extension.
     pub(crate) fn finish_reply(&mut self, lane: &mut Live, elapsed: f64) -> Result<LaneFinished> {
         // Bound once: the protocol arms below borrow `lane.reply` mutably and
         // may build their stream state from these values.
@@ -636,7 +1146,12 @@ impl Serving {
         let cached = lane.resume.prefix_len as u64;
         match &mut lane.reply {
             LaneReply::Chat => {
-                let mut resp = chat_reply(
+                let crate::serve::chat::ChatReply {
+                    body: mut resp,
+                    anomaly,
+                    stopped_by_string,
+                    deferred_prompt_token_ids,
+                } = chat_reply_wire(
                     self,
                     &self.tokenizer,
                     &lane.req,
@@ -678,6 +1193,9 @@ impl Serving {
                     body: resp,
                     finish,
                     tail: None,
+                    anomaly,
+                    stopped_by_string,
+                    deferred_prompt_token_ids,
                 })
             }
             LaneReply::Messages { plan, stream } => {
@@ -711,43 +1229,33 @@ impl Serving {
                     body,
                     finish: stop_reason.to_string(),
                     tail,
+                    anomaly: None,
+                    stopped_by_string: stop_sequence.is_some(),
+                    deferred_prompt_token_ids: false,
                 })
             }
             LaneReply::Responses { plan, stream } => {
-                let (answer, incomplete) = responses_answer(
-                    &self.tokenizer,
-                    &lane.req,
-                    &lane.out,
-                    lane.stopped,
-                    lane.reasoning_expected,
-                )?;
-                let usage = responses_usage_for(
-                    &self.tokenizer,
-                    &lane.ids,
-                    &lane.out,
-                    cached,
-                    lane.reasoning_expected,
-                );
-                let status = if incomplete {
-                    ResponsesStatus::Incomplete
-                } else {
-                    ResponsesStatus::Completed
-                };
-                let body = responses_reply(plan, &model, &answer, incomplete, &usage);
-                let tail = if lane.streaming {
-                    let state = stream.get_or_insert_with(|| plan.stream(&model));
-                    // The terminal item is the buffered answer, not whatever
-                    // the deltas happened to accumulate.
-                    state.set_text(answer.clone());
-                    Some(state.finish(status, Some(&usage), None))
+                let state = if lane.streaming {
+                    Some(stream.get_or_insert_with(|| plan.stream(&model)))
                 } else {
                     None
                 };
-                // The `[ request ]` line's word is the single path's
-                // (`reply_finish`): a Responses status maps to `stop` or
-                // `length`, so one turn cannot log two different finishes.
-                let finish = reply_finish(&body).to_string();
-                Ok(LaneFinished { body, finish, tail })
+                finish_responses_turn(
+                    self,
+                    &self.tokenizer,
+                    plan,
+                    &lane.chunk,
+                    &lane.stamp,
+                    &lane.req,
+                    &lane.ids,
+                    &lane.out,
+                    cached,
+                    lane.stopped,
+                    lane.reasoning_expected,
+                    lane.tool,
+                    lane.native.is_some(),
+                    state,
+                )
             }
         }
     }
@@ -760,14 +1268,12 @@ impl Serving {
         plan: &CompletionPlan,
         check_context: bool,
     ) -> Result<Vec<CompletionInput>, CompletionGroupRefusal> {
-        let mut inputs = Vec::with_capacity(plan.prompts.len());
-        let mut distinct: Vec<(usize, CompletionInput)> = Vec::new();
+        let mut inputs: Vec<CompletionInput> = Vec::with_capacity(plan.prompts.len());
+        let mut seen: std::collections::HashMap<&protocols::CompletionPrompt, usize> =
+            std::collections::HashMap::with_capacity(plan.prompts.len());
         for (index, prompt) in plan.prompts.iter().enumerate() {
-            if let Some((_, cached)) = distinct
-                .iter()
-                .find(|(first, _)| plan.request.prompts[*first] == plan.request.prompts[index])
-            {
-                inputs.push(cached.clone());
+            if let Some(&first) = seen.get(&plan.request.prompts[index]) {
+                inputs.push(inputs[first].clone());
                 continue;
             }
             let input = match chat_input(self, &self.tokenizer, &prompt.body, "/v1/completions") {
@@ -798,7 +1304,7 @@ impl Serving {
                 session_boundary: input.session_boundary,
                 test: input.test,
             };
-            distinct.push((index, prepared.clone()));
+            seen.insert(&plan.request.prompts[index], index);
             inputs.push(prepared);
         }
         Ok(inputs)
@@ -884,18 +1390,19 @@ impl Serving {
         Ok(())
     }
 
-    /// Return every admitted lane's prefix pin and snapshot reservation. A
-    /// lane that already finished is not in the slice; calling this twice for
-    /// the same lane is therefore not expected.
-    pub(crate) fn release_completion_lanes(&mut self, lanes: &mut [Live]) {
-        // H1/H2: this is a terminal release (cancel or a wave failure), so the
-        // groups' lanes are dropped right after this returns. Drain the
-        // prefetched launch and any other serving-stream work before the first
-        // lease can return; the cleared prefetch also stops `finish_lane` from
-        // waiting on an event that no survivor will read.
+    /// Fence and drain the device work a terminal completion release ends.
+    ///
+    /// H1/H2: the groups' lanes are dropped right after a release returns, so
+    /// the prefetched launch and any other serving-stream work must be drained
+    /// before the first lease can return; the cleared prefetch also stops
+    /// `finish_lane` from waiting on an event that no survivor will read.
+    fn fence_completion_release(&mut self) {
         self.fence_all_inflight();
         if !shutdown::requested() {
-            if let Err(error) = self.sync_serving_stream() {
+            if let Err(error) = self.sync_serving_stream_at(
+                "completion release drain",
+                super::stall::RoundShape::default(),
+            ) {
                 serve_err!(
                     "[  warn  ] completion release could not drain the serving stream: {error:#}"
                 );
@@ -908,12 +1415,50 @@ impl Serving {
         // clear every ticket whose launch this release abandons. The next
         // request's `finish` must pop its own launch, never this one.
         self.abort_engram();
+    }
+
+    /// Return every admitted lane's prefix pin and snapshot reservation. A
+    /// lane that already finished is not in the slice; calling this twice for
+    /// the same lane is therefore not expected.
+    ///
+    /// This is the failure (and explicit release) arm: no lane's checkpoint is
+    /// published. A group the client cancelled uses
+    /// [`Self::release_completion_cut_lanes`], which keeps a lane's completed
+    /// prompt checkpoint and releases only the rest.
+    pub(crate) fn release_completion_lanes(&mut self, lanes: &mut [Live]) {
+        self.fence_completion_release();
         for lane in lanes.iter_mut() {
             self.prefix_abandon(
                 lane.prefix_ticket.take(),
                 lane.resume.prefix_slot,
                 lane.resume.snapshot_slot,
             );
+        }
+    }
+
+    /// Return a cancelled group's lanes, keeping the prompt checkpoint every
+    /// lane that completed and verified one; the others are released.
+    ///
+    /// A multi-choice group can cancel because one choice's socket failed
+    /// while a sibling had already prefilled its own prompt. That sibling's
+    /// checkpoint is the same state a finished turn stores, so this cut path
+    /// settles it through the ordinary completion finalizer (hit confirmation
+    /// or store/miss) and never publishes the cancelled reply. A lane with a
+    /// pending ladder, a refused snapshot or a lane-local failure stays a
+    /// release.
+    pub(crate) fn release_completion_cut_lanes(&mut self, lanes: &mut [Live]) {
+        self.fence_completion_release();
+        let settle = self.can_keep_cut_checkpoint();
+        for lane in lanes.iter_mut() {
+            if settle && lane.cut_keeps_checkpoint() {
+                self.settle_completion_prefix(lane);
+            } else {
+                self.prefix_abandon(
+                    lane.prefix_ticket.take(),
+                    lane.resume.prefix_slot,
+                    lane.resume.snapshot_slot,
+                );
+            }
         }
     }
 
@@ -981,7 +1526,7 @@ impl Serving {
         // step plan.
         if let Some(refusal) = completion_group_boot_refusal(
             self.rank_world().is_some_and(|world| world.degree() > 1),
-            self.mtp_catalog.is_some() || self.mtp,
+            self.speculation(self.mtp_catalog.is_some() || self.mtp),
             self.contract,
         ) {
             return self.reply_completion_group_refusal(conn, refusal);
@@ -1097,9 +1642,7 @@ impl Serving {
                 note_offline_completion(&mut self.metrics, &plan.id, 0);
                 return Ok(());
             }
-            if write_zero_completion_stream(&mut conn.stream, &plan, &self.model_id, prompt_tokens)
-                .is_err()
-            {
+            if write_zero_completion_stream(conn, &plan, &self.model_id, prompt_tokens).is_err() {
                 note_offline_completion(&mut self.metrics, &plan.id, 0);
                 return Ok(());
             }
@@ -1107,7 +1650,14 @@ impl Serving {
             let body = completion_zero_reply(&plan, &self.model_id, prompt_tokens);
             conn.reply("200 OK", &body.to_string());
         }
-        record_answer(&mut self.metrics, prompt_tokens as usize, 0, 0, 0);
+        record_answer(
+            &mut self.metrics,
+            prompt_tokens as usize,
+            0,
+            0,
+            0,
+            conn.token.as_ref(),
+        );
         // One request answered however many prompt rows it carried: one line
         // and one histogram set, with a zero prefill and decode span.
         let record = request_record(
@@ -1123,6 +1673,21 @@ impl Serving {
                 ..RequestTiming::default()
             },
             "length",
+            crate::serve_log::RequestExtras {
+                // A prompt array with `max_tokens: 0` is still the completions
+                // route: its canonical body drops the zero budget, so the
+                // requested value is passed explicitly rather than letting the
+                // record fall back to the chat defaults.
+                shape: crate::serve_log::RequestShape::from_body(
+                    "completions",
+                    &plan.body,
+                    plan.request.max_tokens,
+                ),
+                ..crate::serve_log::RequestExtras::answered(&self.model_id)
+            },
+            self.self_test
+                .as_ref()
+                .is_some_and(|state| state.window_active()),
         );
         finish_request(&mut self.metrics, &record);
         Ok(())
@@ -1139,7 +1704,6 @@ impl Serving {
             frame: ember_core::Frame::default(),
             reports: vec![crate::contract_stage::Report {
                 graph: "prefill64".to_string(),
-                bytes: 64,
                 skipped: Vec::new(),
                 sample: false,
                 pending_input: false,
@@ -1160,5 +1724,46 @@ impl Serving {
             whole_ladder: true,
             staging: Default::default(),
         }
+    }
+}
+/// The API a lane answers with, for the request log's shape.
+///
+/// A completion-choice lane keeps `LaneReply::Chat` for its shared chat-shaped
+/// machinery, so the choice itself identifies `/v1/completions`. Ollama rows are
+/// served on the single path, never as a wave lane, so every `Live` chat lane
+/// here is the OpenAI chat route.
+fn lane_api(lane: &Live) -> &'static str {
+    if lane.completion.is_some() {
+        return "completions";
+    }
+    match &lane.reply {
+        LaneReply::Chat => "openai-chat",
+        LaneReply::Messages { .. } => "anthropic-messages",
+        LaneReply::Responses { .. } => "openai-responses",
+    }
+}
+
+#[cfg(test)]
+mod completion_dedup_tests {
+    use super::*;
+
+    #[test]
+    fn completion_inputs_hash_dedup_preserves_order_and_duplicate_inputs() {
+        let serving = crate::serve::tests::replay_dsv41_serving(&[], false);
+        let body = serde_json::json!({
+            "model": "test",
+            "prompt": ["alpha prompt", "beta prompt", "alpha prompt", "gamma prompt", "beta prompt"],
+            "max_tokens": 8
+        });
+        let plan = completion_plan(&serving.tokenizer, &body).expect("plan");
+        let inputs = serving
+            .completion_inputs(&plan, false)
+            .ok()
+            .expect("completion inputs");
+        assert_eq!(inputs.len(), 5);
+        assert_eq!(inputs[0].ids, inputs[2].ids);
+        assert_eq!(inputs[1].ids, inputs[4].ids);
+        assert_ne!(inputs[0].ids, inputs[1].ids);
+        assert_ne!(inputs[0].ids, inputs[3].ids);
     }
 }

@@ -1,24 +1,110 @@
 //! Boot config enums, attention/decode-shape choices and their inline tests; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
 
-/// Prefill attention choice for 512-wide full-attention layers.
+/// A boot-time configuration refusal: a flag, environment value, package,
+/// token file or requested port that is wrong, so retrying the same command
+/// cannot work.
 ///
-/// The package's cubin exports both the paged fallback its catalog names and
-/// `attn_prefill_kernel`, which processes eight rows per block with a shared
-/// K/V tile. `auto` (the default) uses the latter for text-only requests;
-/// `paged` keeps the catalog function and is the paired A/B control.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PrefillAttn {
-    Auto,
-    Paged,
-    Lane,
+/// `main` maps this marker to exit 2. It must wrap only deterministic
+/// refusals: a transient device, CUDA or IO failure during the same boot is
+/// not this marker (or carries no marker) and exits 1, so `--restart
+/// on-failure` retries it.
+#[derive(Debug)]
+pub(crate) struct ConfigRefusal(String);
+
+impl ConfigRefusal {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    /// The refusal text, with no chain: the marker is created at the refusal
+    /// site and stores the flattened `{error:#}` when it wraps one.
+    pub(crate) fn message(&self) -> &str {
+        &self.0
+    }
 }
 
-impl PrefillAttn {
-    /// Whether a request with no image span may use the lane kernel.
-    #[must_use]
-    pub(crate) fn uses_lane(self) -> bool {
-        !matches!(self, Self::Paged)
+impl std::fmt::Display for ConfigRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigRefusal {}
+
+/// Wrap a boot-stage error as a [`ConfigRefusal`], flattening its context
+/// chain so `main`'s one final line keeps every cause.
+pub(crate) fn config_refusal(error: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::Error::new(ConfigRefusal::new(format!("{error:#}")))
+}
+
+/// A [`ConfigRefusal`] from an owned message at a validation site.
+pub(crate) fn config_refusal_message(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ConfigRefusal::new(message))
+}
+
+/// The serving-limit checks that used to run as inline `bail!`s after the
+/// socket was bound. They are pure configuration, so they live here where a
+/// test can drive every arm without a device.
+pub(crate) fn validate_serving_limits(
+    max_queue: usize,
+    max_batch: usize,
+    launch_gate_timeout_ms: u64,
+) -> anyhow::Result<()> {
+    if max_queue < max_batch {
+        return Err(config_refusal_message(format!(
+            "--max-queue ({max_queue}) must be >= --max-batch ({max_batch})"
+        )));
+    }
+    // A gate deadline is a liveness backstop, not a policy threshold: a
+    // sub-second value would trip on a legitimate first-use graph
+    // instantiation, and a zero would never expire.
+    if !(100..=3_600_000).contains(&launch_gate_timeout_ms) {
+        return Err(config_refusal_message(format!(
+            "the launch-gate deadline ({launch_gate_timeout_ms} ms) must be between 100 and \
+             3600000"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod config_refusal_tests {
+    use super::{config_refusal, config_refusal_message, validate_serving_limits, ConfigRefusal};
+
+    /// The serving-range family: each bad value is a typed configuration
+    /// refusal (exit 2), and the boundary values are accepted.
+    #[test]
+    fn a_bad_serving_limit_is_a_config_refusal() {
+        for error in [
+            validate_serving_limits(1, 2, 30_000).unwrap_err(),
+            validate_serving_limits(32, 32, 99).unwrap_err(),
+            validate_serving_limits(32, 32, 3_600_001).unwrap_err(),
+        ] {
+            assert!(
+                error.downcast_ref::<ConfigRefusal>().is_some(),
+                "a bad serving limit is a configuration refusal: {error:#}"
+            );
+        }
+        validate_serving_limits(32, 32, 100).expect("the documented boundary");
+        validate_serving_limits(32, 32, 3_600_000).expect("the documented boundary");
+    }
+
+    /// A wrapping refusal keeps the whole chain in its message and downcasts
+    /// through contexts, so a caller above it does not lose the marker.
+    #[test]
+    fn a_config_refusal_survives_context() {
+        let wrapped = config_refusal(anyhow::anyhow!("bad --gpus list"))
+            .context("parsing the boot arguments");
+        let refusal = wrapped
+            .downcast_ref::<ConfigRefusal>()
+            .expect("the marker survives context");
+        assert!(refusal.message().contains("bad --gpus list"), "{refusal}");
+        let message = config_refusal_message("typed");
+        assert_eq!(
+            message.downcast_ref::<ConfigRefusal>().unwrap().message(),
+            "typed"
+        );
     }
 }
 
@@ -30,11 +116,10 @@ impl PrefillAttn {
 /// that is enough to flip a genuine near-tie (FIX-EMBER-BATCH-PREFILL-LANE).
 pub(crate) fn lane_prefill_selected(
     lane_attn_available: bool,
-    prefill_attn: PrefillAttn,
     text_only: bool,
     graph: &str,
 ) -> bool {
-    text_only && lane_attn_available && prefill_attn.uses_lane() && graph.starts_with("prefill")
+    text_only && lane_attn_available && crate::prefill_policy::prefill_rung_tail(graph).is_some()
 }
 
 /// Largest request body this HTTP surface reads, and the same cap for an image
@@ -47,27 +132,10 @@ pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 32 << 20;
 /// served 1,034/1,034 requests at 271.20 output tok/s against hyperflare's
 /// 198.24, with hit TTFT p50 0.42 s against 10.08 s and latency p50 10.83 s
 /// against 19.36 s.
-///
-/// It is a ceiling, not a target, and it is the **multi-rank `--gpus` world
-/// default**; a one-device boot keeps the pre-flip single-lane 1.
-/// The earlier replay's wave arm measured 76 cohorts with the width histogram
-/// `1:22 2:17 3:2 7:1 8:1 9:20 10:5 12:5 13:2 15:1` (15-lane maximum, 5.37
-/// mean;, measures 8-16 under
-/// the same 2 ms gather, and the earlier replay's exact live widths were 1..20 with p50
-/// about 14-15. A default at the mean would cap those
-/// waves; 32 leaves every measured cohort intact and is the width the recorded
-/// acceptance boot named explicitly.
 pub(crate) const DEFAULT_MAX_BATCH: usize = 32;
 
 /// The multi-rank `--gpus` world's default admission queue depth
 /// (`--max-queue`).
-///
-/// 64 is the value the earlier replay booted with and a **sizing model**, not a measured
-/// bound: 32 closed-loop clients plus the 32-lane cohort ceiling. The arm
-/// completed 1,034/1,034 requests with 0 failed rows; the receipt has no front
-/// 429 counter, so no 429 was observed, but its live-lane histogram (exact
-/// widths 1..20, max 20) shows the queue was never filled and no 32+32 shape
-/// ran.
 ///
 /// The continuous front's collector parks at `inflight >= max_queue`, so the
 /// default must cover the client count, not just the cohort width. The derived
@@ -79,7 +147,7 @@ pub(crate) const DEFAULT_MAX_QUEUE: usize = 64;
 ///
 /// A single-rank process has no membership protocol: the note it used to print
 /// while running the pre-continuous path left `--admission continuous`
-/// silently inert (known risk 1). The two supported single-rank shapes are
+/// silently inert (FLIPCHECK risk 1). The two supported single-rank shapes are
 /// the one-device world front (`--gpus <device>`) and the explicit wave control
 /// arm (`--admission wave`); anything else is refused at boot instead of
 /// serving a different mode than the operator asked for.
@@ -116,18 +184,6 @@ pub(crate) enum DecodeAttn {
 /// chooses the same cover. On the measured DSV41 ladder
 /// that is one launch for every cohort from 3 to 32 lanes; a decomposition only
 /// wins when it is more than 5 % cheaper.
-///
-/// `serial` is the one-request-per-wave path (the accuracy baseline);
-/// `batched` stages one `decodeN` launch per exact-width group (the row-0
-/// experiment,; `per-lane` keeps the wide wave but decomposes
-/// each decode step into one `decode1` launch per lane, which is the launch
-/// shape official Flare's dense arm uses. The pre-fix arm lost answers once a
-/// second lane was admitted; the prefill fix landed and
-///  measures 95.54 % (1,178/1,233) on the full C32 set, so `per-lane`
-/// is the measured reference arm. `padded` is Flare's steady-state cohort
-/// policy: one launch per step for the live cohort, the smallest captured width
-/// covering it, ascending slot order, dead rows staged with the package's
-/// padding values.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DecodeWave {
     /// The cheapest cover per cohort: one padded launch of the next captured
@@ -139,11 +195,6 @@ pub(crate) enum DecodeWave {
     /// Up to `--max-batch` lanes in one `decodeN` launch, split into the
     /// package's exact captured widths.
     Batched,
-    /// Up to `--max-batch` lanes, one `decode1` launch per lane. Opt-in. The
-    /// pre-fix DSV41 gb202 arm was not answer-safe with a second lane admitted
-    /// the prefill fix makes 4/8/32 lanes match their
-    /// serial runs and the full C32 set 95.54 % (1,178/1,233). `cover` is the
-    /// default; this arm is opt-in.
     PerLane,
     /// Up to `--max-batch` lanes in ONE `decodeN` launch: the smallest captured
     /// width that covers the live cohort, with the trailing rows staged as the
@@ -213,28 +264,9 @@ impl DecodeExclusions {
 }
 
 /// The short-wave bound `--deterministic` uses in place of the admission hold.
-///
-/// The flag removes the clocked *admission* wait, but a rank's tagged-wave gate
-/// uses the hold as its bound for the rest of the cohort the world front
-/// announced. The front writes every lane of a wave to every rank before it
-/// reads any response, and the measured handoff spread is 0.35-2.1 ms; forcing
-/// the hold to 0 collapses the gate to `hold.max(1 ms)` and aborts a cohort the
-/// front did form. With `settle == 0` `Queue::next` still takes immediately, so
-/// this bound changes no admission decision. Five seconds is far above the
-/// handoff spread and well below the world's request deadline. replaces
-/// the hold with the front's own lane-delivery count; this bound is the fix on
-/// the base rule and becomes inert when that lands.
 pub(crate) const DETERMINISTIC_HOLD_US: u64 = 5_000_000;
 
 /// Resolve the exclusion set from the CLI spelling and the wave.
-///
-/// There is no default exclusion: an unset flag selects the plain ladder on
-/// every policy, so a captured width is never removed because. An
-/// explicit list is the diagnostic switch and always wins, including
-/// `none`/`-`/empty. The wave is still part of the signature because the boot
-/// receipt scopes an explicit list to the width-grouping policies (`cover`,
-/// `batched`); keeping the resolver pure is what lets that precedence be tested
-/// without a package or a GPU.
 pub(crate) fn resolve_decode_exclusions(
     explicit: Option<&str>,
     _wave: DecodeWave,
@@ -248,10 +280,10 @@ pub(crate) fn resolve_decode_exclusions(
 /// One boot line describing the exclusion switch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeExclusionBoot {
-    /// The switch applies; printed as `[ OK ]`.
+    /// The switch applies; printed as `[    OK    ]`.
     Applied(String),
     /// The switch is accepted but has no (or a partial) effect; printed as
-    /// `[ warn ]`.
+    /// `[  warn  ]`.
     Warn(String),
 }
 
@@ -329,17 +361,6 @@ pub(crate) fn decode_exclusion_boot(
     Ok(lines)
 }
 
-/// Resolve the wave mode from the two CLI spellings: the legacy
-/// `--batched-decode` alias wins over the defaulted `--decode-wave`, and clap
-/// already refuses the two together when both are explicit.
-pub(crate) fn decode_wave_selection(batched_decode: bool, decode_wave: DecodeWave) -> DecodeWave {
-    if batched_decode {
-        DecodeWave::Batched
-    } else {
-        decode_wave
-    }
-}
-
 impl DecodeWave {
     /// Generation-wave width the world front forms for this mode.
     #[must_use]
@@ -408,52 +429,17 @@ mod decode_attn_tests {
 
 #[cfg(test)]
 mod prefill_attn_tests {
-    use super::{lane_prefill_selected, PrefillAttn};
-
-    #[test]
-    fn paged_is_the_control_arm_and_auto_is_not() {
-        assert!(!PrefillAttn::Paged.uses_lane());
-        assert!(PrefillAttn::Auto.uses_lane());
-        assert!(PrefillAttn::Lane.uses_lane());
-    }
+    use super::lane_prefill_selected;
 
     #[test]
     fn a_text_prefill_takes_the_lane_kernel_on_every_path() {
-        for policy in [PrefillAttn::Auto, PrefillAttn::Lane] {
-            assert!(lane_prefill_selected(true, policy, true, "prefill64"));
-            assert!(lane_prefill_selected(true, policy, true, "prefill128"));
-        }
-        // The paged control, a missing kernel, an image prefill and a decode
-        // graph all keep the package's function.
-        assert!(!lane_prefill_selected(
-            true,
-            PrefillAttn::Paged,
-            true,
-            "prefill64"
-        ));
-        assert!(!lane_prefill_selected(
-            false,
-            PrefillAttn::Auto,
-            true,
-            "prefill64"
-        ));
-        assert!(!lane_prefill_selected(
-            true,
-            PrefillAttn::Auto,
-            false,
-            "prefill64"
-        ));
-        assert!(!lane_prefill_selected(
-            true,
-            PrefillAttn::Auto,
-            true,
-            "decode2"
-        ));
-        assert!(!lane_prefill_selected(
-            true,
-            PrefillAttn::Auto,
-            true,
-            "init1"
-        ));
+        assert!(lane_prefill_selected(true, true, "prefill64"));
+        assert!(lane_prefill_selected(true, true, "prefill128"));
+        // A missing kernel, an image prefill and non-prefill graphs all
+        // keep the package's function.
+        assert!(!lane_prefill_selected(false, true, "prefill64"));
+        assert!(!lane_prefill_selected(true, false, "prefill64"));
+        assert!(!lane_prefill_selected(true, true, "decode2"));
+        assert!(!lane_prefill_selected(true, true, "init1"));
     }
 }

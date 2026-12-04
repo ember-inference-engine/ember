@@ -14,6 +14,9 @@
 //! lies outside its reservation`, `allocation range overflow`,
 //! `rank allocation addresses overlap`, `execution buffer exceeds its allocation`.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use crate::manifest::{Backing, Device, Directory, Extent, Reservation};
 use crate::Result;
 use serde::Serialize;
@@ -54,20 +57,23 @@ impl Allocation {
 /// to. `sysconf` is thread-safe and reads no caller memory; a platform that
 /// cannot report it gets the 4 KiB CUDA host-registration granularity.
 fn host_page_size() -> u64 {
-    #[cfg(unix)]
-    {
-        // SAFETY: `_SC_PAGESIZE` is a valid sysconf name and takes no pointer.
-        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if size > 0 {
-            size as u64
-        } else {
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            // SAFETY: `_SC_PAGESIZE` is a valid sysconf name and takes no pointer.
+            let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if size > 0 {
+                size as u64
+            } else {
+                4096
+            }
+        }
+        #[cfg(not(unix))]
+        {
             4096
         }
-    }
-    #[cfg(not(unix))]
-    {
-        4096
-    }
+    })
 }
 
 /// The byte ranges inside `[0, size` that no payload extent fills.
@@ -176,7 +182,7 @@ impl LoadPlan {
     pub fn build_with(dir: &Directory, reservations: &[Reservation]) -> Result<Self> {
         let mut violations = Vec::new();
         let notes = Vec::new();
-        let mut allocations = Vec::new();
+        let mut allocations = Vec::with_capacity(dir.devices.len());
         let mut model_bytes = 0u64;
         let mut stored_bytes = 0u64;
 
@@ -318,8 +324,25 @@ impl LoadPlan {
         }
 
         // Scheduler buffers must land inside a declared allocation.
-        let mut buffers = Vec::new();
+        let mut buffers = Vec::with_capacity(dir.scheduler.as_ref().map_or(0, |s| s.buffers.len()));
         if let Some(s) = &dir.scheduler {
+            // Only pay HashMap construction when the device table is large
+            // enough to amortize hashing; preserve `dir.device(name)`
+            // first-match semantics either way.
+            let device_by_name: Option<HashMap<&str, &Device>> =
+                (dir.devices.len() > 128 && s.buffers.len() > 16).then(|| {
+                    let mut map = HashMap::with_capacity(dir.devices.len());
+                    for d in &dir.devices {
+                        map.entry(d.name.as_str()).or_insert(d);
+                    }
+                    map
+                });
+            let lookup_device = |name: &str| -> Option<&Device> {
+                match &device_by_name {
+                    Some(map) => map.get(name).copied(),
+                    None => dir.device(name),
+                }
+            };
             for b in &s.buffers {
                 let (device, offset, selector) = match &b.backing {
                     Backing::Device { device, offset } => {
@@ -337,14 +360,13 @@ impl LoadPlan {
                     // described by some other mechanism, and pretending it starts at
                     // zero makes it look like an overflow.
                     Backing::Other { name, .. } => {
-                        let fits = dir
-                            .device(name)
-                            .is_some_and(|d| b.capacity <= d.size.max(d.size2));
+                        let fits =
+                            lookup_device(name).is_some_and(|d| b.capacity <= d.size.max(d.size2));
                         (Some(name.clone()), if fits { Some(0) } else { None }, None)
                     }
                 };
                 if let (Some(dev), Some(off)) = (&device, offset) {
-                    match dir.device(dev) {
+                    match lookup_device(dev) {
                         Some(d) => {
                             // `capacity` is a **byte** count, not an element
                             // count: all 57 device-backed buffers fit their
@@ -495,4 +517,40 @@ impl Device {
             .iter()
             .fold(0u64, |total, e| total.saturating_add(e.length))
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extent(dst_offset: u64, length: u64) -> Extent {
+        Extent { dst_offset, length }
+    }
+
+    #[test]
+    fn free_ranges_are_the_complement_of_the_stored_extents() {
+        assert_eq!(package_free_ranges(0x3000, &[]), [(0, 0x3000)]);
+        assert_eq!(package_free_ranges(0x3000, &[extent(0, 0x1000)]), [(0x1000, 0x3000)]);
+        assert_eq!(
+            package_free_ranges(0x3000, &[extent(0x1000, 0x1000)]),
+            [(0, 0x1000), (0x2000, 0x3000)]
+        );
+        assert_eq!(
+            package_free_ranges(0x3000, &[extent(0, 0x800), extent(0x800, 0x800)]),
+            [(0x1000, 0x3000)]
+        );
+        assert_eq!(package_free_ranges(0x3000, &[extent(0x2000, 0x2000)]), [(0, 0x2000)]);
+        assert_eq!(
+            package_free_ranges(0x3000, &[extent(0, 0x1000), extent(0x800, 0x1000)]),
+            [(0x1800, 0x3000)]
+        );
+    }
+
+    #[test]
+    fn a_tail_clear_reports_bytes_it_would_overwrite() {
+        let extents = [extent(0x3800, 0x100), extent(0x4400, 0x100)];
+        assert_eq!(bytes_a_tail_clear_would_erase(0x200000, 0x200, &extents), 0x200);
+        assert_eq!(bytes_a_tail_clear_would_erase(0x200000, 0x2000, &[extent(0, 0x2000)]), 0);
+    }
+
 }

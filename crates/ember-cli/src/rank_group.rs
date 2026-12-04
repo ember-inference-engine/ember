@@ -24,9 +24,14 @@ use std::time::{Duration, Instant};
 use ember_cuda::LaunchGate;
 
 use crate::launch_plan::{StepBoard, StepPlan, StepReport};
+use crate::mtp_serve::SpecSampler;
 
+mod batch_prep;
 mod decode;
-pub(crate) use self::decode::{DenseInputs, StageIntent, StageWork};
+pub(crate) use self::batch_prep::{
+    BatchPrepCache, BatchPrepTicket, SharedBatchPrep, SharedLaneReply,
+};
+pub(crate) use self::decode::{DegradeReason, DenseInputs, StageIntent, StageWork};
 
 static INSTALLED: OnceLock<Arc<RankWorld>> = OnceLock::new();
 
@@ -50,10 +55,44 @@ pub(crate) const DEFAULT_LAUNCH_GATE_TIMEOUT_MS: u64 = 30_000;
 /// a slow NVMe and four concurrent uploads can legitimately take minutes.
 const BOOT_WAIT: Duration = Duration::from_secs(1800);
 
+/// How many wave-scoped failure records a world keeps before it drops the
+/// oldest id. A front forgets a record when its dispatch ends
+/// ([`RankWorld::forget_wave`]), so the map is normally empty between waves;
+/// the bound is a leak guard for a front that died between the rank write and
+/// its own cleanup. Wave ids are monotonic and never reused, so dropping the
+/// lowest id can never resurrect a stale failure.
+const MAX_WAVE_FAILURES: usize = 64;
+
 #[derive(Default)]
 struct CommitState {
     committed: Vec<bool>,
+    #[cfg(test)]
+    entered_commit_wait: bool,
     aborted: Option<String>,
+    /// The admitted wave the first abort belongs to, when the failure is one
+    /// wave's. A rank death, a failed front or a watchdog abort has no wave;
+    /// its reason text is the only witness of those.
+    wave: Option<u64>,
+    /// Wave-scoped failures that did not launch a lane the peers did not: the
+    /// pre-launch gate/plan/admission refusals. A front reads this to answer
+    /// only that wave instead of aborting the world on rank-local body text.
+    /// First writer wins; [`CommitState::aborted`] dominates (a terminal abort
+    /// clears the map and [`RankWorld::wave_failure`] then reports `None`).
+    waves: std::collections::BTreeMap<u64, String>,
+}
+
+/// The identity of one MTP restore whose completion header every rank
+/// validates before its suffix launches.
+///
+/// The wave, request slot and the rung's frame and submission sequence all
+/// come from the launch, so two restores cannot alias each other and a late
+/// rank cannot join another round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RestoreVoteKey {
+    pub(crate) wave: u64,
+    pub(crate) slot: i64,
+    pub(crate) frame: usize,
+    pub(crate) sequence: i64,
 }
 
 pub(crate) struct RankWorld {
@@ -81,7 +120,7 @@ pub(crate) struct RankWorld {
     /// wave. `plan_step` refuses such a round: the plan would otherwise take
     /// the leader's generation and apply one wave's lane decisions to another
     /// (a silent retirement, not a typed failure).
-    plan_waves: Mutex<std::collections::BTreeMap<u64, u64>>,
+    plan_waves: Mutex<PlanWaveTable>,
     contexts: Mutex<Vec<Option<u64>>>,
     contexts_cv: Condvar,
     commits: Mutex<CommitState>,
@@ -97,6 +136,10 @@ pub(crate) struct RankWorld {
     /// has one: the target publishes first, and a second publication into its
     /// table would return a mixed table without waiting for the other ranks.
     gather_draft_buffers: PeerTable,
+    /// The boot self-test's one state, shared by every rank, the world front
+    /// and its driver. `None` on a `--self-test off` boot. Scoped to this world
+    /// (not a process static) so parallel tests cannot disarm each other.
+    self_test: std::sync::OnceLock<Arc<crate::serve::self_test::SelfTest>>,
     /// The departure fence's counters, published before the commit barrier in
     /// the same way. A separate table is required: the gather publishes first,
     /// and a second publication into the gather's table would return a mixed
@@ -106,7 +149,236 @@ pub(crate) struct RankWorld {
     stage_agreement: Arc<decode::StageBoard>,
     /// One contiguous [`PlanBoard`](crate::launch_plan::PlanBoard) key per
     /// rank; the real wave/step/entry identity travels in the report.
-    stage_keys: Vec<AtomicU64>,
+    stage_keys: Vec<PaddedAtomicU64>,
+    /// Mid-round two-phase split verification width agreement: rank 0 chooses
+    /// `packed` from round `t`'s `proposal_confidence` and broadcasts the
+    /// single `usize` to all peers before phase 2 (`packed-verify`) launches.
+    split_verify: Arc<crate::launch_plan::PlanBoard<Option<usize>, usize>>,
+    /// Per-rank monotonic key for [`Self::split_verify`].
+    split_verify_keys: Vec<PaddedAtomicU64>,
+    /// A test world's own drain, so a world-front drain test never drains
+    /// the process-wide [`crate::serve::drain::GLOBAL`] other tests read.
+    #[cfg(test)]
+    test_drain: std::sync::OnceLock<&'static crate::serve::drain::Drain>,
+    /// Each rank's cumulative device/wall rows (`serve::device_perf`). Rank 0
+    /// folds every rank's row for a shape to the slowest, so `/metrics` reports
+    /// the max-over-ranks device interval hyperflare reports, with the
+    /// device-side wait kept in its own column. The last per-round sample of
+    /// each rank travels beside its cumulative row so the minute census can
+    /// print the same slowest-rank sample without reading cumulative rows as
+    /// per-round values.
+    perf: Vec<PaddedPerfSlot>,
+    /// The leader's public-wire journal, observed by the world front. Weak on
+    /// purpose: the transport holds the strong reference for one request, and
+    /// the journal drains when the last live client record is dropped.
+    request_journal: OnceLock<std::sync::Weak<crate::serve::journal::Journal>>,
+    /// The boot's accepted bearer tokens, for the public front's body-record
+    /// auth verdict. `None` means the keys were installed and the boot is open;
+    /// an unset cell means this world cannot decide and the front fails closed
+    /// (no prompt body is recorded).
+    request_auth: OnceLock<Option<std::sync::Arc<crate::serve::api_keys::ApiKeys>>>,
+    /// Shared prompt render/tokenization/block-chain cache across all ranks.
+    prompt_tokens: Arc<Mutex<crate::prompt_token_cache::PromptTokenCache>>,
+    /// Single-flight batch preparation cache shared across ranks.
+    batch_prep: BatchPrepCache,
+    /// Shared read-only Engram weight mappings and resident scale planes across
+    /// ranks in this world (deduplicating identical full-table planes).
+    engram_planes: Arc<ember_core::engram::SharedEngramPlanes>,
+    /// Single-flight parsed package tokenizer + SHA-256 digest shared across
+    /// all ranks at boot.
+    boot_tokenizer_cache: SingleFlightCache<(), (Arc<ember_core::Tokenizer>, [u8; 32])>,
+    /// Single-flight rank-0 speculative verifier classification keyed by
+    /// `(namespace, graph_name)`.
+    boot_spec_verifier_cache: SingleFlightCache<(String, String), SpecSampler>,
+    /// Single-flight grammar consumer graph scan keyed by
+    /// `(namespace, mask_va, grammar_catalog_indices)`.
+    boot_grammar_scan_cache: SingleFlightCache<(String, u64, Vec<usize>), (bool, Option<String>)>,
+    /// Single-flight compiled `GrammarEngine` keyed by `(mask_words, eos_ids)`.
+    boot_grammar_engine_cache:
+        SingleFlightCache<(usize, Vec<u32>), ember_core::grammar::GrammarEngine>,
+}
+
+enum SingleFlightSlot<V> {
+    Loading,
+    Ready(V),
+}
+
+/// Lock-free-during-work single-flight cache for immutable boot artifacts
+/// shared across all ranks in a same-process world. Errors and panics remove
+/// the in-flight marker so peers wake cleanly and failures are never cached.
+struct SingleFlightCache<K, V> {
+    entries: Mutex<std::collections::HashMap<K, SingleFlightSlot<V>>>,
+    cv: Condvar,
+}
+
+impl<K, V> Default for SingleFlightCache<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(std::collections::HashMap::new()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+impl<K, V> SingleFlightCache<K, V>
+where
+    K: Eq + std::hash::Hash + Clone,
+    V: Clone,
+{
+    fn get_or_try_init<E>(
+        &self,
+        key: K,
+        init: impl FnOnce() -> std::result::Result<V, E>,
+    ) -> std::result::Result<V, E> {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match guard.get(&key) {
+                Some(SingleFlightSlot::Ready(value)) => return Ok(value.clone()),
+                Some(SingleFlightSlot::Loading) => {
+                    guard = self
+                        .cv
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                None => {
+                    guard.insert(key.clone(), SingleFlightSlot::Loading);
+                    drop(guard);
+                    break;
+                }
+            }
+        }
+
+        struct LoadingGuard<'a, K: Eq + std::hash::Hash, V> {
+            cache: &'a SingleFlightCache<K, V>,
+            key: Option<K>,
+        }
+        impl<K: Eq + std::hash::Hash, V> Drop for LoadingGuard<'_, K, V> {
+            fn drop(&mut self) {
+                if let Some(key) = self.key.take() {
+                    let mut guard = self
+                        .cache
+                        .entries
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if matches!(guard.get(&key), Some(SingleFlightSlot::Loading)) {
+                        guard.remove(&key);
+                    }
+                    self.cache.cv.notify_all();
+                }
+            }
+        }
+
+        let mut cleanup = LoadingGuard {
+            cache: self,
+            key: Some(key.clone()),
+        };
+        let value = init()?;
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(key, SingleFlightSlot::Ready(value.clone()));
+        cleanup.key = None;
+        self.cv.notify_all();
+        Ok(value)
+    }
+}
+
+/// Cache-line-padded atomic counter so per-rank decode-stage sequence numbers
+/// never false-share across worker cores.
+#[repr(align(64))]
+struct PaddedAtomicU64(AtomicU64);
+
+/// One rank's cumulative device/wall rows plus its latest per-round delta.
+#[derive(Default)]
+struct RankPerfSlot {
+    rows: Vec<crate::serve::PerfRow>,
+    sample: Option<crate::serve::PerfRow>,
+}
+
+/// Cache-line-padded per-rank lock so converging TP ranks never contend when
+/// publishing round timings.
+#[repr(align(64))]
+struct PaddedPerfSlot(Mutex<RankPerfSlot>);
+
+/// Inline zero-allocation tracker for active `(plan_key, generation)` rounds.
+/// Each entry records the opening generation and a bitmask of distinct ranks
+/// that have checked in; once all `degree` ranks match, the last arriver
+/// retires the entry in the same lock acquisition, halving mutex traffic per
+/// `plan_step` and removing `BTreeMap` node allocations.
+///
+/// If >16 incomplete rounds ever pile up (e.g. repeated `PlanTimeout`s) or a
+/// world ever exceeds 64 ranks, entries spill to `overflow` so a late rank can
+/// never bypass generation-mismatch detection.
+#[derive(Default)]
+struct PlanWaveTable {
+    entries: [(u64, u64, u64); 16],
+    len: usize,
+    overflow: std::collections::BTreeMap<u64, u64>,
+}
+
+impl PlanWaveTable {
+    /// Record `rank`'s arrival for `(key, generation)`. Returns `Err(opened)`
+    /// when another rank opened `key` under a different generation.
+    fn check_in(
+        &mut self,
+        rank: usize,
+        degree: usize,
+        key: u64,
+        generation: u64,
+    ) -> Result<(), u64> {
+        if !self.overflow.is_empty() {
+            if let Some(&opened) = self.overflow.get(&key) {
+                return if opened == generation {
+                    Ok(())
+                } else {
+                    Err(opened)
+                };
+            }
+        }
+        if degree > u64::BITS as usize || rank >= u64::BITS as usize {
+            let opened = *self.overflow.entry(key).or_insert(generation);
+            return if opened == generation {
+                Ok(())
+            } else {
+                Err(opened)
+            };
+        }
+        let bit = 1u64 << rank;
+        for idx in 0..self.len {
+            let (entry_key, opened, seen_mask) = self.entries[idx];
+            if entry_key == key {
+                if opened != generation {
+                    return Err(opened);
+                }
+                let updated = seen_mask | bit;
+                if updated.count_ones() as usize >= degree {
+                    self.len -= 1;
+                    self.entries[idx] = self.entries[self.len];
+                } else {
+                    self.entries[idx].2 = updated;
+                }
+                return Ok(());
+            }
+        }
+        if degree <= 1 {
+            return Ok(());
+        }
+        if self.len == self.entries.len() {
+            // Spill the oldest unretired entry to `overflow` rather than
+            // dropping it so a very late rank still trips generation mismatch.
+            let (old_key, old_gen, _) = self.entries[0];
+            self.overflow.insert(old_key, old_gen);
+            self.entries.copy_within(1.., 0);
+            self.len -= 1;
+        }
+        self.entries[self.len] = (key, generation, bit);
+        self.len += 1;
+        Ok(())
+    }
 }
 
 /// One purpose-scoped peer-buffer rendezvous.
@@ -231,7 +503,14 @@ impl RankWorld {
         let progress = crate::launch_plan::ProgressClock::new(degree);
         Ok(Arc::new(Self {
             gpus,
-            gate: LaunchGate::new(degree, gate_timeout),
+            gate: LaunchGate::with_copy_policy(
+                degree,
+                gate_timeout,
+                crate::serve::stall::SERVING_STREAM_BOUND,
+                Some(|cause| {
+                    crate::serve::shutdown::request_fault(cause);
+                }),
+            ),
             admission: Arc::new(crate::continuous::WorldAdmission::new(degree)),
             step_plan: crate::launch_plan::PlanBoard::with_progress(
                 degree,
@@ -245,14 +524,29 @@ impl RankWorld {
                 decode::decide_stage,
                 Some(Arc::clone(&progress)),
             ),
-            stage_keys: (0..degree).map(|_| AtomicU64::new(0)).collect(),
+            stage_keys: (0..degree)
+                .map(|_| PaddedAtomicU64(AtomicU64::new(0)))
+                .collect(),
+            split_verify: crate::launch_plan::PlanBoard::with_progress(
+                degree,
+                gate_timeout,
+                decide_split_verify,
+                Some(Arc::clone(&progress)),
+            ),
+            split_verify_keys: (0..degree)
+                .map(|_| PaddedAtomicU64(AtomicU64::new(0)))
+                .collect(),
             progress,
-            plan_waves: Mutex::new(std::collections::BTreeMap::new()),
+            plan_waves: Mutex::new(PlanWaveTable::default()),
             contexts: Mutex::new(vec![None; degree]),
             contexts_cv: Condvar::new(),
             commits: Mutex::new(CommitState {
                 committed: vec![false; degree],
+                #[cfg(test)]
+                entered_commit_wait: false,
                 aborted: None,
+                wave: None,
+                waves: std::collections::BTreeMap::new(),
             }),
             commits_cv: Condvar::new(),
             capacities: Mutex::new(vec![None; degree]),
@@ -260,7 +554,83 @@ impl RankWorld {
             peer_buffers: PeerTable::new(degree, "peer-buffer"),
             gather_draft_buffers: PeerTable::new(degree, "gather-draft-buffer"),
             fence_buffers: PeerTable::new(degree, "fence-counter"),
+            perf: (0..degree)
+                .map(|_| PaddedPerfSlot(Mutex::new(RankPerfSlot::default())))
+                .collect(),
+            prompt_tokens: Arc::new(Mutex::new(Default::default())),
+            batch_prep: BatchPrepCache::default(),
+            engram_planes: Arc::new(ember_core::engram::SharedEngramPlanes::default()),
+            boot_tokenizer_cache: SingleFlightCache::default(),
+            boot_spec_verifier_cache: SingleFlightCache::default(),
+            boot_grammar_scan_cache: SingleFlightCache::default(),
+            boot_grammar_engine_cache: SingleFlightCache::default(),
+            self_test: std::sync::OnceLock::new(),
+            request_journal: std::sync::OnceLock::new(),
+            request_auth: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            test_drain: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// Install this boot's self-test state. First call wins; a world without
+    /// one is a `--self-test off` world.
+    pub(crate) fn install_self_test(&self, state: Arc<crate::serve::self_test::SelfTest>) {
+        let _ = self.self_test.set(state);
+    }
+
+    /// This boot's self-test state, if it was armed.
+    pub(crate) fn self_test(&self) -> Option<&Arc<crate::serve::self_test::SelfTest>> {
+        self.self_test.get()
+    }
+
+    /// Install the leader's public-wire journal. The world keeps a weak
+    /// reference: the front upgrades it for one request's lifetime, and the
+    /// writer drains when that last transport record is dropped. First call
+    /// wins, as with every other world-local singleton.
+    pub(crate) fn install_request_journal(
+        &self,
+        journal: std::sync::Arc<crate::serve::journal::Journal>,
+    ) {
+        let _ = self
+            .request_journal
+            .set(std::sync::Arc::downgrade(&journal));
+    }
+
+    /// The leader's journal, if this boot still owns a live one.
+    pub(crate) fn request_journal(&self) -> Option<std::sync::Arc<crate::serve::journal::Journal>> {
+        self.request_journal.get()?.upgrade()
+    }
+
+    /// Install the boot's auth verdict input. `Some(keys)` checks a presented
+    /// token; `None` is an open boot and admits every request. First call wins.
+    pub(crate) fn install_request_auth(
+        &self,
+        keys: Option<std::sync::Arc<crate::serve::api_keys::ApiKeys>>,
+    ) {
+        let _ = self.request_auth.set(keys);
+    }
+
+    /// `None` when the boot never installed the keys: no prompt body may be
+    /// recorded from the public wire in that state.
+    pub(crate) fn request_auth(
+        &self,
+    ) -> Option<Option<std::sync::Arc<crate::serve::api_keys::ApiKeys>>> {
+        self.request_auth.get().cloned()
+    }
+
+    /// The drain this world's front gates on (`serve/drain.rs`).
+    pub(crate) fn drain(&self) -> &'static crate::serve::drain::Drain {
+        #[cfg(test)]
+        if let Some(drain) = self.test_drain.get() {
+            return drain;
+        }
+        &crate::serve::drain::GLOBAL
+    }
+
+    /// Give a test world its own drain. First call wins.
+    #[cfg(test)]
+    pub(crate) fn use_drain(&self, drain: &'static crate::serve::drain::Drain) {
+        let _ = self.test_drain.set(drain);
     }
 
     pub(crate) fn degree(&self) -> usize {
@@ -277,6 +647,140 @@ impl RankWorld {
 
     pub(crate) fn gate(&self) -> Arc<LaunchGate> {
         Arc::clone(&self.gate)
+    }
+
+    pub(crate) fn gate_ref(&self) -> &Arc<LaunchGate> {
+        &self.gate
+    }
+
+    pub(crate) fn prompt_tokens(&self) -> Arc<Mutex<crate::prompt_token_cache::PromptTokenCache>> {
+        Arc::clone(&self.prompt_tokens)
+    }
+
+    pub(crate) fn batch_prep(&self) -> &BatchPrepCache {
+        &self.batch_prep
+    }
+
+    pub(crate) fn engram_planes(&self) -> &Arc<ember_core::engram::SharedEngramPlanes> {
+        &self.engram_planes
+    }
+
+    /// Parse and hash the package tokenizer once per world, sharing the
+    /// immutable `(Arc<Tokenizer>, [u8; 32])` across all ranks.
+    pub(crate) fn boot_tokenizer<E>(
+        &self,
+        load: impl FnOnce() -> std::result::Result<(Arc<ember_core::Tokenizer>, [u8; 32]), E>,
+    ) -> std::result::Result<(Arc<ember_core::Tokenizer>, [u8; 32]), E> {
+        self.boot_tokenizer_cache.get_or_try_init((), load)
+    }
+
+    /// Classify the rank-0 speculative verifier once per `(namespace, graph_name)`.
+    pub(crate) fn boot_spec_verifier<E>(
+        &self,
+        namespace: &str,
+        graph_name: &str,
+        check: impl FnOnce() -> std::result::Result<SpecSampler, E>,
+    ) -> std::result::Result<SpecSampler, E> {
+        self.boot_spec_verifier_cache
+            .get_or_try_init((namespace.to_string(), graph_name.to_string()), check)
+    }
+
+    /// Run the sampling-graph grammar consumer scan once per distinct
+    /// `(namespace, mask_va, grammar_catalog_indices)`.
+    pub(crate) fn boot_grammar_consumer_scan<E>(
+        &self,
+        namespace: &str,
+        mask_va: u64,
+        grammar_cat_indices: &[usize],
+        scan: impl FnOnce() -> std::result::Result<(bool, Option<String>), E>,
+    ) -> std::result::Result<(bool, Option<String>), E> {
+        self.boot_grammar_scan_cache.get_or_try_init(
+            (namespace.to_string(), mask_va, grammar_cat_indices.to_vec()),
+            scan,
+        )
+    }
+
+    /// Build the package `GrammarEngine` once per `(mask_words, eos_ids)`.
+    pub(crate) fn boot_grammar_engine<E>(
+        &self,
+        mask_words: usize,
+        eos_ids: &[u32],
+        build: impl FnOnce() -> std::result::Result<ember_core::grammar::GrammarEngine, E>,
+    ) -> std::result::Result<ember_core::grammar::GrammarEngine, E> {
+        self.boot_grammar_engine_cache
+            .get_or_try_init((mask_words, eos_ids.to_vec()), build)
+    }
+
+    /// Publish one rank's updated `(lanes, shape)` row. The row vector is
+    /// sorted, so a steady round replaces one entry in place. The delta from
+    /// the row it replaces is kept as the rank's latest per-round sample; a
+    /// first publication is its own sample.
+    pub(crate) fn publish_perf_row(&self, rank: usize, row: crate::serve::PerfRow) {
+        let Some(slot) = self.perf.get(rank) else {
+            return;
+        };
+        let mut guard = slot.0.lock().unwrap_or_else(|error| error.into_inner());
+        let sample = match guard
+            .rows
+            .binary_search_by_key(&(row.lanes, row.shape), |seen| (seen.lanes, seen.shape))
+        {
+            Ok(index) => {
+                let previous = guard.rows[index];
+                guard.rows[index] = row;
+                crate::serve::PerfRow {
+                    lanes: row.lanes,
+                    shape: row.shape,
+                    rounds: row.rounds.saturating_sub(previous.rounds),
+                    device_us: row.device_us.saturating_sub(previous.device_us),
+                    wait_us: row.wait_us.saturating_sub(previous.wait_us),
+                    wall_us: row.wall_us.saturating_sub(previous.wall_us),
+                }
+            }
+            Err(index) => {
+                guard.rows.insert(index, row);
+                row
+            }
+        };
+        guard.sample = Some(sample);
+    }
+
+    /// Every other rank's rows, for the leader's max-over-ranks fold.
+    pub(crate) fn fold_perf(&self, rank: usize) -> Vec<crate::serve::PerfRow> {
+        let mut rows = Vec::new();
+        for (peer, slot) in self.perf.iter().enumerate() {
+            if peer == rank {
+                continue;
+            }
+            let guard = slot.0.lock().unwrap_or_else(|error| error.into_inner());
+            rows.extend_from_slice(&guard.rows);
+        }
+        rows
+    }
+
+    /// The slowest rank's latest per-round sample for `(lanes, shape)`: the
+    /// same rank [`Self::fold_perf`] selects for `/metrics`, but with the
+    /// round's own delta rather than its cumulative row. `None` when no rank
+    /// has published that key or the winner published no sample yet.
+    pub(crate) fn fold_perf_sample(
+        &self,
+        lanes: usize,
+        shape: crate::serve::Shape,
+    ) -> Option<crate::serve::PerfRow> {
+        let mut winner: Option<(u64, Option<crate::serve::PerfRow>)> = None;
+        for slot in &self.perf {
+            let guard = slot.0.lock().unwrap_or_else(|error| error.into_inner());
+            if let Ok(index) = guard
+                .rows
+                .binary_search_by_key(&(lanes, shape), |seen| (seen.lanes, seen.shape))
+            {
+                let busy = guard.rows[index].busy_us();
+                if winner.is_none_or(|(best_busy, _)| busy > best_busy) {
+                    winner = Some((busy, guard.sample));
+                }
+            }
+        }
+        let (_, sample) = winner?;
+        sample.filter(|sample| sample.lanes == lanes && sample.shape == shape)
     }
 
     /// The mid-wave membership coordinator shared by every rank and the front.
@@ -301,33 +805,47 @@ impl RankWorld {
         // lanes would then be retired from the wave-12 empty report. Refuse
         // the round as soon as the reports disagree, before any rank gets a
         // plan, and abort the world with the same reason on every rank.
-        let generation = report.generation;
-        {
-            let mut waves = self
-                .plan_waves
-                .lock()
-                .map_err(|_| anyhow::anyhow!("rank-world plan-wave mutex poisoned"))?;
-            match waves.get(&key).copied() {
-                Some(opened) if opened != generation => {
-                    let reason = format!(
-                        "plan round {key} pairs wave {generation} with wave {opened}; the ranks \
-                         are not in the same wave"
-                    );
-                    drop(waves);
-                    self.abort(rank, &reason);
-                    anyhow::bail!(reason);
-                }
-                Some(_) => {}
-                None => {
-                    waves.insert(key, generation);
-                }
+        let degree = self.degree();
+        if degree > 1 {
+            let generation = report.generation;
+            let mismatch = {
+                let mut waves = self
+                    .plan_waves
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("rank-world plan-wave mutex poisoned"))?;
+                waves.check_in(rank, degree, key, generation).err()
+            };
+            if let Some(opened) = mismatch {
+                let reason = format!(
+                    "plan round {key} pairs wave {generation} with wave {opened}; the ranks \
+                     are not in the same wave"
+                );
+                self.abort(rank, &reason);
+                anyhow::bail!(reason);
             }
         }
-        let plan = self.step_plan.report(rank, key, report)?;
-        if let Ok(mut waves) = self.plan_waves.lock() {
-            waves.remove(&key);
-        }
-        Ok(plan)
+        self.step_plan.report(rank, key, report)
+    }
+
+    /// `rank`'s last step-plan rendezvous split, in microseconds: its
+    /// submission to the last rank's arrival, and that arrival to the wake.
+    /// `(0, 0)` before the first plan, which is what a single-rank boot reports.
+    pub(crate) fn plan_wait_us(&self, rank: usize) -> (u64, u64) {
+        self.step_plan.last_wait_us(rank)
+    }
+
+    /// `rank`'s last decode-stage agreement split, in microseconds, as
+    /// [`Self::plan_wait_us`]. A degraded boundary runs two rounds; this is
+    /// the second.
+    pub(crate) fn stage_wait_us(&self, rank: usize) -> (u64, u64) {
+        self.stage_agreement.last_wait_us(rank)
+    }
+
+    /// `rank`'s cumulative condvar parks on the step-plan board (also the
+    /// wide window's board) and the stage agreement board, for the step
+    /// profile's wait census.
+    pub(crate) fn board_parks(&self, rank: usize) -> u64 {
+        self.step_plan.parks(rank) + self.stage_agreement.parks(rank)
     }
 
     /// Publish one unit of liveness for `rank`.
@@ -354,6 +872,39 @@ impl RankWorld {
     #[cfg(test)]
     pub(crate) fn plan_pending(&self) -> Option<(u64, Vec<usize>)> {
         self.step_plan.pending_round()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_step_board(&self) -> &StepBoard {
+        &self.step_plan
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_plan_deadline_at(&self, key: u64) {
+        self.step_plan.expire_progress_deadline_at(key);
+    }
+
+    /// Hold this rank back until every peer has reported its next stage round.
+    #[cfg(test)]
+    pub(crate) fn wait_for_stage_peers(&self, rank: usize) {
+        let key = self.stage_keys[rank]
+            .0
+            .load(std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.stage_agreement
+            .wait_for_arrivals(key, self.degree() - 1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stage_test_time(&self, now: std::time::Instant) {
+        self.stage_agreement.set_test_time(now);
+    }
+
+    /// Whether the world's step board was failed closed. A wave-scoped launch
+    /// failure must leave it un-aborted, so the next wave can take a new round.
+    #[cfg(test)]
+    pub(crate) fn plan_aborted(&self) -> bool {
+        self.step_plan.is_aborted()
     }
 
     /// Publish this rank's context and wait until every rank published one.
@@ -439,6 +990,10 @@ impl RankWorld {
                     "rank {rank} waited {BOOT_WAIT:?} for peers to commit; still pending \
                      {pending:?}"
                 );
+            }
+            #[cfg(test)]
+            {
+                state.entered_commit_wait = true;
             }
             let (next, _) = self
                 .commits_cv
@@ -557,11 +1112,30 @@ impl RankWorld {
     }
 
     pub(crate) fn abort(&self, rank: usize, reason: impl Into<String>) {
-        let reason = reason.into();
+        self.record_abort(rank, None, reason.into());
+    }
+
+    /// Record a world abort caused by an admitted wave, keeping the wave
+    /// beside the reason.
+    ///
+    /// The text stays exactly what [`Self::abort`] writes (`rank N: wave W
+    /// failed: …`), so every existing log reader and test keeps matching. The
+    /// structured wave is what lets `/health` and the process's last line name
+    /// `wave=W` without parsing the prose.
+    pub(crate) fn abort_in_wave(&self, rank: usize, wave: u64, reason: impl Into<String>) {
+        self.record_abort(rank, Some(wave), reason.into());
+    }
+
+    fn record_abort(&self, rank: usize, wave: Option<u64>, reason: String) {
         if let Ok(mut state) = self.commits.lock() {
             if state.aborted.is_none() {
                 state.aborted = Some(format!("rank {rank}: {reason}"));
+                state.wave = wave;
             }
+            // A terminal abort dominates every wave-scoped record: a front
+            // that reads after this must take the abort path, never a
+            // wave-only 503. Clearing here also keeps the map bounded.
+            state.waves.clear();
             self.commits_cv.notify_all();
         }
         self.gate.abort(format!("rank {rank}: {reason}"));
@@ -595,6 +1169,42 @@ impl RankWorld {
         // a rank that fails elsewhere must wake it with the same cause instead
         // of letting the step sit until the launch-gate deadline.
         self.stage_agreement.abort(format!("rank {rank}: {reason}"));
+        self.split_verify.abort(format!("rank {rank}: {reason}"));
+    }
+
+    /// Broadcast rank 0's midpoint `packed-verify` token capacity to every
+    /// rank in this world so all ranks launch the exact same phase-2 verify
+    /// graph in lockstep.
+    pub(crate) fn agree_split_verify(
+        &self,
+        rank: usize,
+        leader_packed: Option<usize>,
+    ) -> anyhow::Result<usize> {
+        self.agree_split_verify_or_discard(rank, leader_packed)?
+            .ok_or_else(|| {
+                anyhow::anyhow!("split verify agreement received no leader selection from rank 0")
+            })
+    }
+
+    /// Lockstep midpoint agreement for a queued two-phase split proposal:
+    /// rank 0 reports `Some(packed)` (`packed > 0`) when open, followers
+    /// report `None` when open, and any rank whose lane ended or lost coverage
+    /// reports `Some(0)` to veto verification. Returns `Ok(None)` when any
+    /// rank voted discard, otherwise `Ok(Some(packed))`.
+    pub(crate) fn agree_split_verify_or_discard(
+        &self,
+        rank: usize,
+        report: Option<usize>,
+    ) -> anyhow::Result<Option<usize>> {
+        let Some(counter) = self.split_verify_keys.get(rank) else {
+            anyhow::bail!("rank {rank} is outside the {}-rank world", self.gpus.len());
+        };
+        let key = counter.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let chosen = *self
+            .split_verify
+            .report(rank, key, report)
+            .map_err(|error| anyhow::anyhow!("split verify agreement failed: {error}"))?;
+        Ok((chosen > 0).then_some(chosen))
     }
 
     pub(crate) fn abort_reason(&self) -> Option<String> {
@@ -602,6 +1212,66 @@ impl RankWorld {
             .lock()
             .ok()
             .and_then(|state| state.aborted.clone())
+    }
+
+    /// The first abort's admitted wave, when the failure named one.
+    ///
+    /// `None` for a rank death, a failed front or a watchdog abort, and for
+    /// every clean world. The `/health` failed window and the process's last
+    /// line publish it beside the reason.
+    pub(crate) fn abort_wave(&self) -> Option<u64> {
+        self.commits.lock().ok().and_then(|state| state.wave)
+    }
+
+    /// Record that `wave` failed before it could launch a lane the peers did
+    /// not launch.
+    ///
+    /// This is **not** a poison and never a terminal state: the gate, the plan
+    /// boards, the admission board and [`Self::abort_reason`] are untouched,
+    /// so every later wave runs normally. It only lets the world front turn a
+    /// rank-local *body* difference on this one wave (two ranks refusing the
+    /// same pre-launch cohort for different local reasons) into a typed
+    /// retryable answer instead of failing the whole world.
+    ///
+    /// Only the writers that are detected at a shared lockstep point may call
+    /// this: a [`PlanTimeout`](crate::launch_plan::PlanTimeout), a wave-scoped
+    /// [`ember_cuda::LaunchGateError`], the vote-agreed cohort refusal and the
+    /// vote-agreed pooled refusal. A failure after any lane may have launched
+    /// is not symmetric and must stay an abort. The first writer wins; an
+    /// aborted world ignores the call and reports only its abort.
+    pub(crate) fn fail_wave(&self, wave: u64, reason: impl Into<String>) {
+        if let Ok(mut state) = self.commits.lock() {
+            if state.aborted.is_some() {
+                return;
+            }
+            if !state.waves.contains_key(&wave) && state.waves.len() >= MAX_WAVE_FAILURES {
+                if let Some(oldest) = state.waves.keys().next().copied() {
+                    state.waves.remove(&oldest);
+                }
+            }
+            state.waves.entry(wave).or_insert_with(|| reason.into());
+        }
+    }
+
+    /// This wave's recorded failure, or `None`.
+    ///
+    /// `None` once the world aborted: an abort always wins, so a front that
+    /// reaches this after a concurrent terminal failure takes the abort path.
+    pub(crate) fn wave_failure(&self, wave: u64) -> Option<String> {
+        let state = self.commits.lock().ok()?;
+        if state.aborted.is_some() {
+            return None;
+        }
+        state.waves.get(&wave).cloned()
+    }
+
+    /// Drop a retired wave's record. The front calls this when its dispatch
+    /// that could read the record is over, so a long-lived serving process
+    /// keeps the failure map empty between waves.
+    pub(crate) fn forget_wave(&self, wave: u64) {
+        if let Ok(mut state) = self.commits.lock() {
+            state.waves.remove(&wave);
+        }
     }
 }
 
@@ -619,12 +1289,25 @@ pub(crate) fn installed() -> Option<Arc<RankWorld>> {
     INSTALLED.get().cloned()
 }
 
+pub(crate) fn installed_ref() -> Option<&'static Arc<RankWorld>> {
+    INSTALLED.get()
+}
+
+/// Rank 0 is the authority for the midpoint split-verify capacity `P_t`;
+/// followers report `None` and receive rank 0's chosen `usize`.
+fn decide_split_verify(reports: &[Option<usize>]) -> usize {
+    if reports.contains(&Some(0)) {
+        return 0;
+    }
+    reports.first().copied().flatten().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::RankWorld;
+    use super::{RankWorld, SpecSampler, MAX_WAVE_FAILURES};
     use ember_cuda::{BatchFingerprint, LaunchGateError, LaunchIdentity};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
 
     /// Play one rank's gated entries of a wave in order, returning the first
     /// refusal.
@@ -642,7 +1325,6 @@ mod tests {
         Ok(())
     }
 
-    /// The CPU reproduction of the two wedged boots.
     ///
     /// After `--session-cache on` the maintenance snapshot is a gated launch
     /// per lane per step, and whether a rank makes it depends on rank-local
@@ -656,9 +1338,12 @@ mod tests {
     /// decode collective that waits for rank 2 — and rank 2 then parked alone
     /// at the next barrier for 600 s. With the launch identity the same
     /// interleaving is a typed `IdentityMismatch` naming `snapshot1` and
-    /// `decode1` within milliseconds, and the wave's abort reason carries it.
+    /// `decode1` at the divergent barrier, not a timeout. Both graphs sit at
+    /// the same entry, so no rank launched it and every rank's ordinal is still
+    /// aligned: the failure is wave-scoped, the world stays up and the next
+    /// wave releases.
     #[test]
-    fn a_skipped_maintenance_launch_fails_the_world_typed_instead_of_parking_it() {
+    fn a_skipped_maintenance_launch_fails_its_wave_typed_instead_of_parking_the_world() {
         let world = RankWorld::with_gate_timeout(vec![0, 1, 2, 3], Duration::from_secs(30))
             .expect("a four-rank test world");
         let wave = 25;
@@ -680,7 +1365,6 @@ mod tests {
             (5, "snapshot1"),
             (6, "decode1"),
         ];
-        let started = Instant::now();
         let mut threads = Vec::new();
         for rank in 0..4 {
             let world = Arc::clone(&world);
@@ -691,12 +1375,6 @@ mod tests {
             .into_iter()
             .map(|thread| thread.join().expect("a rank thread"))
             .collect();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "a desync must fail typed at once, not park the world: {elapsed:?}"
-        );
-        let mut failure = String::new();
         for (rank, result) in results.into_iter().enumerate() {
             let error = result.expect_err("every rank of a desynchronised barrier fails");
             let typed = error
@@ -709,23 +1387,29 @@ mod tests {
             let text = typed.to_string();
             assert!(text.contains("'snapshot1'"), "rank {rank}: {text}");
             assert!(text.contains("'decode1'"), "rank {rank}: {text}");
-            if rank == 2 {
-                failure = text;
-            }
+            assert!(typed.wave_scoped(), "rank {rank}: {typed:?}");
         }
-        // The rank loop's exit cause: the wave names the gate failure, so the
-        // `[ FAIL ] Rank.` line and the 502 the front publishes are typed.
-        world.abort(2, format!("wave {wave} failed: {failure}"));
-        let reason = world.abort_reason().expect("the world records the cause");
-        assert!(reason.contains("wave 25 failed"), "{reason}");
-        assert!(reason.contains("identity mismatch"), "{reason}");
-        assert!(world.gate().is_aborted());
+        assert!(
+            !world.gate().is_aborted(),
+            "one failed wave is not a desync"
+        );
+        assert!(!world.gate().failure_open(), "every rank took the failure");
+        assert_eq!(world.abort_reason(), None);
+        let next: [(u64, &'static str); 1] = [(6, "vote")];
+        let threads: Vec<_> = (0..4)
+            .map(|rank| {
+                let world = Arc::clone(&world);
+                std::thread::spawn(move || play(&world, rank, wave + 1, &next))
+            })
+            .collect();
+        for thread in threads {
+            thread
+                .join()
+                .expect("a rank thread")
+                .expect("the next wave releases");
+        }
     }
 
-    /// Requirement 2 of the launch-plan ticket at the world seam: one rank is
-    /// given divergent local state per bullet and the four real rank
-    /// threads still execute exactly the same planned launches, through the
-    /// real launch gate, and the request's lanes finish.
     ///
     /// Divergences: rank 2 cannot take the step-2 checkpoint (a refused
     /// snapshot), rank 2's measured table is slower, rank 3 backs 18 fewer
@@ -736,7 +1420,6 @@ mod tests {
         use crate::launch_plan::{CoverGroup, LaneReport, StepReport};
         use crate::mtp_serve::DenseFallbackPolicy;
         use ember_cuda::{BatchFingerprint, LaunchIdentity};
-        use std::collections::BTreeMap;
         use std::sync::Mutex;
 
         let world = RankWorld::with_gate_timeout(vec![0, 1, 2, 3], Duration::from_secs(10))
@@ -755,7 +1438,7 @@ mod tests {
                 let mut retired_here = 0usize;
                 for step in 0..6u64 {
                     let done = step >= 4;
-                    let mut lanes = BTreeMap::new();
+                    let mut lanes = crate::launch_plan::SlotMap::new();
                     for slot in 0..2i64 {
                         lanes.insert(
                             slot,
@@ -763,10 +1446,12 @@ mod tests {
                                 live: !done,
                                 retire: done,
                                 lost: false,
+                                finished: false,
                                 pool_exhausted: false,
                                 prefix_len: 0,
                                 prefetch: false,
                                 arm: None,
+                                cut_span: 0,
                             },
                         );
                     }
@@ -856,7 +1541,7 @@ mod tests {
                     let report = StepReport {
                         generation: 7,
                         step: 0,
-                        lanes: BTreeMap::from([(0, LaneReport::live(0, 0))]),
+                        lanes: crate::launch_plan::SlotMap::from([(0, LaneReport::live(0, 0))]),
                         admission: AdmissionReport {
                             hits: BTreeMap::from([(key, hit)]),
                             ..AdmissionReport::default()
@@ -891,7 +1576,6 @@ mod tests {
     #[test]
     fn a_refused_restore_on_rank_two_retires_the_lane_on_every_rank() {
         use crate::launch_plan::{LaneReport, RetireReason, StepReport};
-        use std::collections::BTreeMap;
         use std::sync::Mutex;
 
         let world = RankWorld::with_gate_timeout(vec![0, 1, 2, 3], Duration::from_secs(10))
@@ -903,7 +1587,7 @@ mod tests {
                 let world = Arc::clone(&world);
                 let decisions = Arc::clone(&decisions);
                 threads.push(std::thread::spawn(move || {
-                    let mut lanes = BTreeMap::new();
+                    let mut lanes = crate::launch_plan::SlotMap::new();
                     for slot in 0..2i64 {
                         lanes.insert(slot, LaneReport::live(slot, 4096));
                     }
@@ -964,16 +1648,88 @@ mod tests {
         assert!(RankWorld::new(vec![0, 1]).is_ok());
     }
 
+    /// A `fail_wave` record never becomes a terminal state: the first writer
+    /// wins, `forget_wave` drops it, and a later `abort` dominates and clears
+    /// every record. A front reads `wave_failure` only while its dispatch
+    /// lives; the map is bounded for a front that died before forgetting.
+    #[test]
+    fn a_wave_failure_record_is_first_writer_wins_and_an_abort_clears_it() {
+        let world = RankWorld::new(vec![0, 1]).unwrap();
+        assert_eq!(world.wave_failure(7), None);
+        world.fail_wave(7, "first writer");
+        world.fail_wave(7, "second writer");
+        assert_eq!(world.wave_failure(7).as_deref(), Some("first writer"));
+        assert_eq!(world.abort_reason(), None);
+        assert_eq!(world.abort_wave(), None);
+        world.forget_wave(7);
+        assert_eq!(world.wave_failure(7), None);
+        world.fail_wave(8, "wave 8 failed before admission");
+        assert_eq!(world.abort_reason(), None, "a record is not an abort");
+        world.abort(0, "rank died");
+        assert_eq!(
+            world.wave_failure(8),
+            None,
+            "an abort wins over a wave record"
+        );
+        world.fail_wave(9, "late record");
+        assert_eq!(
+            world.wave_failure(9),
+            None,
+            "an aborted world records no wave failure"
+        );
+    }
+
+    /// The map keeps only the newest [`MAX_WAVE_FAILURES`] ids, so a front
+    /// that never forgets cannot grow it without bound. Wave ids never repeat,
+    /// so dropping the oldest cannot resurrect a stale record.
+    #[test]
+    fn a_wave_failure_map_is_bounded() {
+        let world = RankWorld::new(vec![0]).unwrap();
+        let last = MAX_WAVE_FAILURES as u64 + 1;
+        for wave in 0..=last {
+            world.fail_wave(wave, format!("wave {wave} failed"));
+        }
+        assert_eq!(
+            world.wave_failure(0),
+            None,
+            "the oldest record is dropped at the cap"
+        );
+        assert_eq!(
+            world.wave_failure(last),
+            Some(format!("wave {last} failed")),
+            "the newest record survives the cap"
+        );
+    }
+
+    /// Observe the first rank's publication under the same lock as its wait.
+    /// The timeout only diagnoses a rank that never reached the barrier.
+    fn wait_for_publication<T>(
+        state: &Mutex<T>,
+        changed: &Condvar,
+        published: impl Fn(&T) -> bool,
+    ) {
+        let (state, _) = changed
+            .wait_timeout_while(state.lock().unwrap(), Duration::from_secs(30), |state| {
+                !published(state)
+            })
+            .unwrap();
+        assert!(
+            published(&state),
+            "rank did not publish at the boot barrier"
+        );
+    }
+
     #[test]
     fn contexts_are_published_once_and_all_ranks_must_arrive() {
         let world = RankWorld::new(vec![0, 1]).unwrap();
-        // Rank 0 waits; a second thread publishes rank 1 and both return the
-        // complete table.
+        // Rank 1 publishes first; neither rank can return a partial table.
         let peer = {
             let world = std::sync::Arc::clone(&world);
             std::thread::spawn(move || world.register_context(1, 0xfeed).unwrap())
         };
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        wait_for_publication(&world.contexts, &world.contexts_cv, |slots| {
+            slots[1] == Some(0xfeed)
+        });
         let table = world.register_context(0, 0xbeef).unwrap();
         assert_eq!(table, vec![0xbeef, 0xfeed]);
         assert_eq!(peer.join().unwrap(), table);
@@ -986,7 +1742,9 @@ mod tests {
             let world = std::sync::Arc::clone(&world);
             std::thread::spawn(move || world.commit(1).unwrap())
         };
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        wait_for_publication(&world.commits, &world.commits_cv, |state| {
+            state.entered_commit_wait
+        });
         world.commit(0).unwrap();
         peer.join().unwrap();
     }
@@ -994,22 +1752,37 @@ mod tests {
     #[test]
     fn an_abort_wakes_context_and_commit_waiters() {
         let world = RankWorld::new(vec![0, 1]).unwrap();
-        let waiter = {
-            let world = std::sync::Arc::clone(&world);
-            std::thread::spawn(move || world.commit(0).unwrap_err().to_string())
+        let (tx, rx) = std::sync::mpsc::channel();
+        let commit = {
+            let world = Arc::clone(&world);
+            let tx = tx.clone();
+            std::thread::spawn(move || tx.send(world.commit(0).unwrap_err()).unwrap())
         };
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let context = {
+            let world = Arc::clone(&world);
+            std::thread::spawn(move || {
+                tx.send(world.register_context(0, 0xbeef).unwrap_err())
+                    .unwrap()
+            })
+        };
+        wait_for_publication(&world.commits, &world.commits_cv, |state| {
+            state.entered_commit_wait
+        });
+        wait_for_publication(&world.contexts, &world.contexts_cv, |slots| {
+            slots[0] == Some(0xbeef)
+        });
         world.abort(1, "CUDA_ERROR_ILLEGAL_ADDRESS");
-        let error = waiter.join().unwrap();
-        assert!(error.contains("rank 1"), "{error}");
+        for _ in 0..2 {
+            let error = rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("abort did not release both boot waiters");
+            assert!(error.to_string().contains("rank 1"), "{error}");
+        }
+        commit.join().unwrap();
+        context.join().unwrap();
         assert!(world.abort_reason().unwrap().contains("rank 1"));
     }
 
-    /// A plan round is keyed by its ordinal only. Reports from two waves must
-    /// not take one round: the plan would copy the leader's generation and
-    /// apply wave N's lane decision to wave N+1's cohort. The round fails
-    /// typed and aborts the world instead (the wave-exit park and the
-    /// plan-key skew are the silent-retirement class.
     #[test]
     fn a_plan_round_refuses_reports_from_two_waves() {
         let world = RankWorld::with_gate_timeout(vec![0, 1, 2, 3], Duration::from_secs(5))
@@ -1101,5 +1874,244 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn plan_wave_table_detects_mismatches_retires_and_bounds_timeouts() {
+        let mut table = super::PlanWaveTable::default();
+        // 4 distinct ranks agree on key 7 generation 3 -> entry retires on rank 3.
+        assert_eq!(table.check_in(0, 4, 7, 3), Ok(()));
+        assert_eq!(table.check_in(1, 4, 7, 3), Ok(()));
+        // Duplicate rank check-in does not prematurely retire.
+        assert_eq!(table.check_in(1, 4, 7, 3), Ok(()));
+        assert_eq!(table.len, 1);
+        // Mismatching generation is refused and leaves the opening generation intact.
+        assert_eq!(table.check_in(2, 4, 7, 4), Err(3));
+        assert_eq!(table.check_in(2, 4, 7, 3), Ok(()));
+        assert_eq!(table.check_in(3, 4, 7, 3), Ok(()));
+        assert_eq!(table.len, 0);
+
+        // Next wave can reuse key 7 with generation 4 cleanly.
+        assert_eq!(table.check_in(0, 4, 7, 4), Ok(()));
+        assert_eq!(table.len, 1);
+
+        // Repeated incomplete (timed-out) keys spill to overflow so a very
+        // late rank still trips generation-mismatch detection.
+        for k in 100..130u64 {
+            assert_eq!(table.check_in(0, 4, k, 1), Ok(()));
+        }
+        assert_eq!(table.len, table.entries.len());
+        assert_eq!(table.check_in(1, 4, 100, 1), Ok(()));
+        assert_eq!(table.check_in(2, 4, 100, 2), Err(1));
+
+        // Worlds above 64 ranks also preserve exact mismatch detection.
+        assert_eq!(table.check_in(0, 65, 999, 5), Ok(()));
+        assert_eq!(table.check_in(64, 65, 999, 5), Ok(()));
+        assert_eq!(table.check_in(64, 65, 999, 6), Err(5));
+    }
+
+    #[test]
+    fn boot_single_flight_caches_share_across_ranks_and_do_not_cache_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let world = RankWorld::with_gate_timeout(vec![0, 1, 2, 3], Duration::from_secs(10))
+            .expect("four-rank world");
+
+        // 1. boot_tokenizer: error is NOT cached; next 4 concurrent calls parse once.
+        let tok_calls = Arc::new(AtomicUsize::new(0));
+        let err: Result<_, &str> = world.boot_tokenizer(|| {
+            tok_calls.fetch_add(1, Ordering::Relaxed);
+            Err("transient")
+        });
+        assert_eq!(err.err(), Some("transient"));
+        assert_eq!(tok_calls.load(Ordering::Relaxed), 1);
+
+        let tiny_tok_json =
+            br#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}"#;
+        let barrier = Arc::new(Barrier::new(4));
+        let results: Vec<(Arc<ember_core::Tokenizer>, [u8; 32])> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let w = Arc::clone(&world);
+                let b = Arc::clone(&barrier);
+                let calls = Arc::clone(&tok_calls);
+                handles.push(scope.spawn(move || {
+                    b.wait();
+                    w.boot_tokenizer(|| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        let tok = ember_core::Tokenizer::from_json(tiny_tok_json)
+                            .expect("tiny tokenizer");
+                        Ok::<_, anyhow::Error>((Arc::new(tok), [0x5Au8; 32]))
+                    })
+                    .expect("boot tokenizer")
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(tok_calls.load(Ordering::Relaxed), 2);
+        for (tok, digest) in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0].0, tok));
+            assert_eq!(digest, &[0x5Au8; 32]);
+        }
+
+        // 2. boot_spec_verifier: shares per (namespace, graph_name), distinct keys run independently, errors not cached.
+        let spec_calls = Arc::new(AtomicUsize::new(0));
+        assert!(world
+            .boot_spec_verifier("ns0", "spec_g", || {
+                spec_calls.fetch_add(1, Ordering::Relaxed);
+                Err::<SpecSampler, _>("fail")
+            })
+            .is_err());
+        let barrier = Arc::new(Barrier::new(4));
+        let verdicts: Vec<SpecSampler> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let w = Arc::clone(&world);
+                let b = Arc::clone(&barrier);
+                let calls = Arc::clone(&spec_calls);
+                handles.push(scope.spawn(move || {
+                    b.wait();
+                    w.boot_spec_verifier("ns0", "spec_g", || {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok::<_, anyhow::Error>(SpecSampler::VocabularyFiltered)
+                    })
+                    .expect("spec verifier")
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(verdicts, vec![SpecSampler::VocabularyFiltered; 4]);
+        assert_eq!(spec_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            world
+                .boot_spec_verifier("ns0", "other_g", || {
+                    spec_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok::<_, anyhow::Error>(SpecSampler::VocabularyUnfiltered)
+                })
+                .unwrap(),
+            SpecSampler::VocabularyUnfiltered
+        );
+        assert_eq!(spec_calls.load(Ordering::Relaxed), 3);
+
+        // 3. boot_grammar_consumer_scan: shares per (namespace, mask_va, grammar_cat_indices).
+        let scan_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let scans: Vec<(bool, Option<String>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let w = Arc::clone(&world);
+                let b = Arc::clone(&barrier);
+                let calls = Arc::clone(&scan_calls);
+                handles.push(scope.spawn(move || {
+                    b.wait();
+                    w.boot_grammar_consumer_scan("ns0", 0x1000, &[3, 7], || {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok::<_, anyhow::Error>((true, None))
+                    })
+                    .expect("grammar scan")
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(scans, vec![(true, None); 4]);
+        assert_eq!(scan_calls.load(Ordering::Relaxed), 1);
+        // Different mask_va must NOT reuse the cached verdict.
+        let other_va = world
+            .boot_grammar_consumer_scan("ns0", 0x2000, &[3, 7], || {
+                scan_calls.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, anyhow::Error>((false, Some("decode1".to_string())))
+            })
+            .unwrap();
+        assert_eq!(other_va, (false, Some("decode1".to_string())));
+        assert_eq!(scan_calls.load(Ordering::Relaxed), 2);
+        // Different grammar catalog indices must NOT reuse the cached verdict.
+        let other_cat = world
+            .boot_grammar_consumer_scan("ns0", 0x1000, &[4], || {
+                scan_calls.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, anyhow::Error>((false, Some("prefill1".to_string())))
+            })
+            .unwrap();
+        assert_eq!(other_cat, (false, Some("prefill1".to_string())));
+        assert_eq!(scan_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn split_verify_agreement_broadcasts_leader_packed_capacity() {
+        let world = RankWorld::new(vec![0, 1, 2, 3]).unwrap();
+        let chosen: Vec<usize> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for rank in 0..4 {
+                let w = Arc::clone(&world);
+                handles.push(scope.spawn(move || {
+                    w.agree_split_verify(rank, (rank == 0).then_some(16))
+                        .expect("split verify agreement")
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(chosen, vec![16, 16, 16, 16]);
+    }
+
+    #[test]
+    fn split_verify_or_discard_vetoes_all_ranks_when_any_rank_reports_zero() {
+        let world = RankWorld::new(vec![0, 1, 2, 3]).unwrap();
+
+        // 1. Open round: rank 0 selects P=6, followers pass None -> all agree Some(6).
+        let open: Vec<Option<usize>> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|rank| {
+                    let w = Arc::clone(&world);
+                    scope.spawn(move || {
+                        w.agree_split_verify_or_discard(rank, (rank == 0).then_some(6))
+                            .expect("open split verify agreement")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        assert_eq!(open, vec![Some(6); 4]);
+
+        // 2. Leader gone: rank 0 reports Some(0) -> all 4 ranks agree None (discard).
+        let leader_veto: Vec<Option<usize>> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|rank| {
+                    let w = Arc::clone(&world);
+                    scope.spawn(move || {
+                        w.agree_split_verify_or_discard(rank, (rank == 0).then_some(0))
+                            .expect("leader veto split verify agreement")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        assert_eq!(leader_veto, vec![None; 4]);
+
+        // 3. Follower gone: rank 0 proposes Some(8) while rank 2 vetoes with Some(0)
+        //    -> all 4 ranks agree None (discard) without deadlock.
+        let follower_veto: Vec<Option<usize>> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|rank| {
+                    let w = Arc::clone(&world);
+                    scope.spawn(move || {
+                        let report = match rank {
+                            0 => Some(8),
+                            2 => Some(0),
+                            _ => None,
+                        };
+                        w.agree_split_verify_or_discard(rank, report)
+                            .expect("follower veto split verify agreement")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        assert_eq!(follower_veto, vec![None; 4]);
     }
 }

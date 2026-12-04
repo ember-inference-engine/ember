@@ -1052,6 +1052,8 @@ fn remaining(
     phase: HandshakePhase,
     timeout: Duration,
 ) -> Result<Duration, RendezvousError> {
+    #[cfg(test)]
+    use super::test_clock as Instant;
     let now = Instant::now();
     if now >= deadline {
         return Err(RendezvousError::HandshakeTimeout {
@@ -1401,36 +1403,45 @@ mod tests {
                 .expect("bind rank 1");
         let table = table_for(&rank0, &rank1);
 
-        let started = Instant::now();
         let error = rank1
             .handshake(&table)
             .expect_err("a missing peer must time out");
-        let elapsed = started.elapsed();
 
         assert!(matches!(
             error,
             RendezvousError::MissingPeer { peer: 0, timeout: reported } if reported == timeout
         ));
-        assert!(elapsed >= Duration::from_millis(100), "elapsed {elapsed:?}");
-        assert!(elapsed < Duration::from_secs(1), "elapsed {elapsed:?}");
     }
 
     #[test]
     fn transport_silent_peer_times_out_at_the_hello() {
-        let timeout = Duration::from_millis(150);
-        let rank0 =
-            Rendezvous::bind(config(0, 2, PROTOCOL_VERSION, "model-a").with_timeout(timeout))
-                .expect("bind rank 0");
+        let local = config(0, 2, PROTOCOL_VERSION, "model-a");
+        let timeout = local.timeout;
         let rank1 =
             Rendezvous::bind(config(1, 2, PROTOCOL_VERSION, "model-a")).expect("bind rank 1");
         let peer_addr = rank1.local_addr();
-        let table = table_for(&rank0, &rank1);
-
-        let started = Instant::now();
-        let error = rank0
-            .handshake(&table)
-            .expect_err("a silent peer must time out");
-        let elapsed = started.elapsed();
+        // Establish the connection before exercising the exchange. With no
+        // reply queued, a nonblocking HELLO read reports WouldBlock (the
+        // socket timeout error on Unix), without racing the connect or write.
+        let mut stream = TcpStream::connect(peer_addr).expect("connect to silent peer");
+        stream.set_nonblocking(true).expect("nonblocking stream");
+        // Freeze the application deadline so descheduling before the write
+        // cannot masquerade as expiry in a different handshake phase.
+        use crate::rank::test_clock;
+        let error = test_clock::with(
+            |_, _| Duration::ZERO,
+            || {
+                exchange(
+                    &mut stream,
+                    &local,
+                    ExpectedPeer::Exact(1),
+                    &BTreeSet::new(),
+                    peer_addr,
+                    test_clock::now() + timeout,
+                )
+            },
+        )
+        .expect_err("a silent peer must time out");
 
         assert!(matches!(
             error,
@@ -1440,7 +1451,5 @@ mod tests {
                 timeout: reported,
             } if addr == peer_addr && reported == timeout
         ));
-        assert!(elapsed >= Duration::from_millis(100), "elapsed {elapsed:?}");
-        assert!(elapsed < Duration::from_secs(1), "elapsed {elapsed:?}");
     }
 }

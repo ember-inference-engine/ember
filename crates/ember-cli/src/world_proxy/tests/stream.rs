@@ -15,7 +15,7 @@ pub(super) fn streaming_wave_clients_for(lanes: usize, path: &str) -> (Vec<Incom
     for _ in 0..lanes {
         let (server, client) = pair();
         wave.push(Incoming {
-            stream: ClientStream::Tcp(server),
+            stream: ClientStream::tcp(server, false),
             request: Request {
                 method: "POST".into(),
                 path: path.into(),
@@ -24,6 +24,8 @@ pub(super) fn streaming_wave_clients_for(lanes: usize, path: &str) -> (Vec<Incom
                 stream: true,
             },
             head_at: Instant::now(),
+            _lane: crate::serve::drain::Lane::untracked(),
+            capture: None,
         });
         clients.push(client);
     }
@@ -44,6 +46,8 @@ pub(super) fn streaming_incoming() -> (Incoming, TestSink) {
                 stream: true,
             },
             head_at: Instant::now(),
+            _lane: crate::serve::drain::Lane::untracked(),
+            capture: None,
         },
         sink,
     )
@@ -805,4 +809,64 @@ pub(super) fn a_cancelled_buffered_lane_is_still_sent_to_every_rank() {
         assert!(seen.iter().all(|(_, _, lanes)| *lanes == 3));
     }
     assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
+}
+
+/// Continuous join collection dispatches immediately when lanes are already
+/// active (`gather = ZERO`), pays only one adaptive quiet gap for a lone idle
+/// arrival (strictly less than the fixed 2 ms `IDLE_GATHER`), and still
+/// coalesces a simultaneous idle burst into one cohort.
+#[test]
+pub(super) fn continuous_join_wave_is_immediate_when_active_and_adaptive_when_idle() {
+    // Active wave: zero gather wait, still drains already-queued companions.
+    let mut active = FakeWaveIo::new(Instant::now(), &[]);
+    active.queue(0, "/v1/chat/completions");
+    active.queue(0, "/v1/chat/completions");
+    let mut deferred = std::collections::VecDeque::new();
+    let wave = collect_join_wave(&mut active, &mut deferred, 32, None, Duration::ZERO)
+        .expect("active join wave");
+    assert_eq!(wave.len(), 2);
+    assert_eq!(
+        active.elapsed_us(),
+        0,
+        "an active-wave join must not sleep before forwarding"
+    );
+
+    // Idle lone arrival: closes at `WAVE_QUIET_GAP`, not `IDLE_GATHER`.
+    let mut lone = FakeWaveIo::new(Instant::now(), &[]);
+    lone.queue(0, "/v1/chat/completions");
+    let mut deferred = std::collections::VecDeque::new();
+    let wave = collect_join_wave(
+        &mut lone,
+        &mut deferred,
+        32,
+        Some(WAVE_QUIET_GAP),
+        IDLE_GATHER,
+    )
+    .expect("idle lone wave");
+    assert_eq!(wave.len(), 1);
+    assert_eq!(
+        lone.elapsed_us(),
+        WAVE_QUIET_GAP.as_micros() as u64,
+        "a lone idle arrival pays one quiet gap, not the 2 ms fixed cap"
+    );
+
+    // Idle burst: four arrivals 250 us apart coalesce into one cohort.
+    let mut burst = FakeWaveIo::new(Instant::now(), &[]);
+    for idx in 0..4 {
+        burst.queue(idx * 250, "/v1/chat/completions");
+    }
+    let mut deferred = std::collections::VecDeque::new();
+    let wave = collect_join_wave(
+        &mut burst,
+        &mut deferred,
+        32,
+        Some(WAVE_QUIET_GAP),
+        IDLE_GATHER,
+    )
+    .expect("idle burst wave");
+    assert_eq!(
+        wave.len(),
+        4,
+        "a 250 us idle burst must still coalesce into one cohort"
+    );
 }

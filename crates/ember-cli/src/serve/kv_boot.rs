@@ -2,7 +2,7 @@
 //!
 //! Everything here runs before the listener binds: how many pages a lane may
 //! own, which state rows the mapper is asked for, the snapshot ring the boot may
-//! use, and whether `--kv-pool-pages` / `--session-cache on` may page this
+//! use, and whether `--kv-pool-pages` / the session cache may page this
 //! package at all. The functions are pure over the package's declared numbers so
 //! the refusals are executable without a package or a CUDA session; the callers
 //! that read a device live in `super` (`serve.rs`). Moved out of `serve.rs`
@@ -31,29 +31,6 @@ pub(crate) fn pages_per_request_for(width: i64, concurrency: i64, backed: Option
         None => span,
     };
     span.max(1)
-}
-
-/// The ABI-6 execution block `EMBER_STATE_BLOCK_ROWS=1` asks a dense boot to
-/// use, or `None` to keep the legacy `1 + slot` numbering.
-///
-/// The switch names a layout, not a graph: it applies only when the verified
-/// package has an eligible ABI-6 speculative catalogue, and takes the same
-/// catalogue-wide `execution_rows` the `--mtp` boot takes. ABI-4 (and a package
-/// whose speculative declarations are unusable) has no ABI-6 block; the boot
-/// keeps its old number and discloses the no-op.
-pub(crate) fn state_block_rows_opt_in(
-    environment: Option<&str>,
-    model: &ember_core::contract::ModelContract,
-) -> Option<u64> {
-    if environment != Some("1") {
-        return None;
-    }
-    match crate::mtp_serve::SpeculativeCatalog::classify(model) {
-        crate::mtp_serve::PackageEligibility::Eligible(catalog) if catalog.abi6() => {
-            Some(catalog.execution_rows())
-        }
-        _ => None,
-    }
 }
 
 /// State geometry requested from the mapper: execution rows, the ring end, and
@@ -145,20 +122,9 @@ pub(crate) fn lane_page_ceiling_for(
 /// off: `prefix_admit` allocates a snapshot destination for every request, and a
 /// lane's closing snapshot into row `2` would otherwise overwrite lane 1's live
 /// state row (I9/D11). The ring therefore always starts above the live rows.
-///
-/// `declared_snapshots` is the package's declared ring end (`ServingContract.
-/// snapshots`, H0. With reuse on, the boot must not invent a row or
-/// widen the declared pool: an `EMBER_CACHE_SLOTS` end may only narrow the
-/// declared end and never extend it, and the ring must keep two rows above the
-/// live rows (I8). The serving boot does not pass an override here: when
-/// `EMBER_CACHE_SLOTS` is set it selects the dedicated state-pool geometry
-/// instead (no shared ring), so this helper's shrink arm is defensive. With
-/// reuse off the legacy small-ring fallback remains for packages that do not
-/// declare enough rows, but the ring still has to start above the live rows.
 pub(crate) fn snapshot_ring_for_boot(
     prefix_cache: bool,
     declared_snapshots: u64,
-    slots_override: Option<i64>,
     batch_cap: usize,
     execution_block: Option<u64>,
 ) -> Result<(i64, i64), String> {
@@ -181,32 +147,9 @@ pub(crate) fn snapshot_ring_for_boot(
     } else {
         declared
     };
-    // `EMBER_CACHE_SLOTS=N` names N rows from row 2; the usable ring starts
-    // above the live rows, so a requested end below that is refused, not
-    // silently shrunk to a one-row or inverted ring.
-    let override_end = match slots_override {
-        Some(n) if n >= 2 => Some(n.saturating_add(1)),
-        _ => None,
-    };
-    if let Some(end) = override_end {
-        if end > declared {
-            return Err(if declared == 0 {
-                format!(
-                    "EMBER_CACHE_SLOTS asks for a ring through row {end}, but the package \
-                     declares no snapshot rows"
-                )
-            } else {
-                format!(
-                    "EMBER_CACHE_SLOTS asks for a ring through row {end}, but the package \
-                     declares snapshot rows only through {declared}"
-                )
-            });
-        }
-    }
     if prefix_cache {
-        // The declared pool, not an override, must provide the rows: otherwise
-        // `EMBER_CACHE_SLOTS` could rescue a package that declares none and the
-        // fabricated-row defect D12 would be back.
+        // The declared pool must provide the rows: a package that declares none
+        // cannot be rescued, or the fabricated-row defect D12 would be back.
         if declared < slot_lo.saturating_add(1) {
             return Err(format!(
                 "--prefix-cache needs two snapshot rows above the {batch} live state rows; \
@@ -216,16 +159,9 @@ pub(crate) fn snapshot_ring_for_boot(
         // The ring ends at the package's declaration. The mapper clips it to
         // the rows the state pool and KV aliases can back and the boot prints
         // the clip; a constant here would silently discard declared rows.
-        let slot_hi = override_end.unwrap_or(declared);
-        if slot_hi < slot_lo.saturating_add(1) {
-            return Err(format!(
-                "EMBER_CACHE_SLOTS through row {slot_hi} leaves fewer than two snapshot rows \
-                 above the {batch} live state rows"
-            ));
-        }
-        Ok((slot_lo, slot_hi))
+        Ok((slot_lo, declared))
     } else {
-        let slot_hi = override_end.unwrap_or(if declared >= 1 { declared } else { 3 });
+        let slot_hi = if declared >= 1 { declared } else { 3 };
         if slot_hi < slot_lo {
             return Err(format!(
                 "--max-batch {batch} needs a snapshot row above the live state rows; this \
@@ -267,28 +203,17 @@ pub(crate) fn boot_cache(
     cache_page_tokens: usize,
     serving_page_tokens: u64,
     declared_snapshots: u64,
-    slots_override: Option<i64>,
     batch_cap: usize,
     execution_block: Option<u64>,
 ) -> Result<BootCache, String> {
-    //  H0.1: a cache hit names physical page ids, so the cache contract's
-    // page size and the serving sizing must agree. A package that declares both
-    // and disagrees is a packager defect; with reuse on, refuse rather than pick
-    // one silently. A zero serving value means the declaration is absent, and
-    // the cache value is used.
     if prefix_cache && serving_page_tokens != 0 && serving_page_tokens != cache_page_tokens as u64 {
         return Err(format!(
             "--prefix-cache page size disagrees: the cache contract says {cache_page_tokens} \
              tokens/page, the serving contract says {serving_page_tokens}"
         ));
     }
-    let (slot_lo, slot_hi) = snapshot_ring_for_boot(
-        prefix_cache,
-        declared_snapshots,
-        slots_override,
-        batch_cap,
-        execution_block,
-    )?;
+    let (slot_lo, slot_hi) =
+        snapshot_ring_for_boot(prefix_cache, declared_snapshots, batch_cap, execution_block)?;
     Ok(BootCache { slot_lo, slot_hi })
 }
 
@@ -300,7 +225,7 @@ pub(crate) struct KvPoolBoot {
     pub(crate) page_table_reach: u64,
 }
 
-/// Whether `--session-cache on` should lease through the fixed KV pool when the
+/// Whether the session cache should lease through the fixed KV pool when the
 /// operator did not name `--kv-pool-pages`.
 ///
 /// Session growth adopts a request's suffix pages into the resident entry, and
@@ -332,7 +257,7 @@ pub(crate) fn session_cache_auto_pool(
 
 /// The first package fact that keeps an auto-paged session cache on the legacy
 /// static slices, named for the boot line. `None` means every paged
-/// prerequisite holds. Callers only ask after `--session-cache on` and with no
+/// prerequisite holds. Callers only ask when the session cache is on and with no
 /// explicit `--kv-pool-pages`, so an explicit capacity is not a fallback here.
 ///
 /// Speculation is not a prerequisite: an `--mtp` boot's lanes take leases like
@@ -360,12 +285,12 @@ pub(crate) fn session_cache_auto_pool_blocker(
     None
 }
 
-/// The line `serve` prints when `--session-cache on` cannot take the auto pool:
+/// The line `serve` prints when the session cache cannot take the auto pool:
 /// it names the missing fact and the static path the boot keeps.
 pub(crate) fn session_cache_auto_pool_note(missing: &str) -> String {
     format!(
-        "[  NOTE  ] KV pool. --session-cache on cannot auto-page this package \
-         ({missing}); the session cache stays on the legacy static slices and its hits \
+        "[  NOTE  ] KV pool. the session cache cannot auto-page this package \
+         ({missing}); it stays on the legacy static slices and its hits \
          will restore but not grow"
     )
 }
@@ -460,7 +385,7 @@ pub(crate) fn kv_pool_boot(
     let Some(backed) = backed else {
         return Err(
             "--kv-pool-pages needs mapped KV planes to lease; this boot mapped none \
-             (drop --no-cache, or use a package with a declared cache)"
+             (use a package with a declared cache)"
                 .to_string(),
         );
     };
@@ -597,7 +522,7 @@ pub(crate) fn page_count_for(page_tokens: usize, prompt_len: usize, budget: u32)
 
 /// Pages a growable pooled request reserves at admission.
 ///
-/// The official rule (`helios/src/scheduler.rs::admission_pages`) reserves the
+/// The official rule reserves the
 /// prompt plus one page of answer, so decoding grows in whole pages at page
 /// boundaries instead of reserving the whole `max_tokens` window up front.
 /// `quantum = true` is that reservation; `quantum = false` is the floor of

@@ -162,6 +162,96 @@ fn check_params(params: &MaskParams) -> Result<(), MaskError> {
     Ok(())
 }
 
+#[inline]
+fn has_any_allowed(row: &[u32], vocab: usize) -> bool {
+    let full_words = vocab / MASK_BITS_PER_WORD;
+    if row[..full_words].iter().any(|&w| w != 0) {
+        return true;
+    }
+    let rem_bits = vocab % MASK_BITS_PER_WORD;
+    if rem_bits > 0 {
+        let rem_mask = (1u32 << rem_bits) - 1;
+        return (row[full_words] & rem_mask) != 0;
+    }
+    false
+}
+
+#[inline]
+fn count_allowed(row: &[u32], vocab: usize) -> usize {
+    let full_words = vocab / MASK_BITS_PER_WORD;
+    let mut total: usize = row[..full_words]
+        .iter()
+        .map(|&w| w.count_ones() as usize)
+        .sum();
+    let rem_bits = vocab % MASK_BITS_PER_WORD;
+    if rem_bits > 0 {
+        let rem_mask = (1u32 << rem_bits) - 1;
+        total += (row[full_words] & rem_mask).count_ones() as usize;
+    }
+    total
+}
+
+/// Word-wise masked greedy argmax matching
+/// `ember_core::tiebreak::argmax_or_lowest(logits, |t| allows(row, t))`:
+/// highest real logit wins, ties keep lower token id, NaN and `-inf` never win
+/// over any real score, and an all-NaN/all-`-inf` allowed set falls back to
+/// the lowest allowed id.
+#[inline]
+fn masked_argmax_or_lowest(logits: &[f32], row: &[u32], vocab: usize) -> Option<u32> {
+    let full_words = vocab / MASK_BITS_PER_WORD;
+    let (chunks, tail) = logits.as_chunks::<MASK_BITS_PER_WORD>();
+    let mut best_score = f32::NEG_INFINITY;
+    let mut best_token: Option<u32> = None;
+    let mut lowest_allowed: Option<u32> = None;
+
+    for (word_idx, (chunk, &word)) in chunks.iter().zip(&row[..full_words]).enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let base = word_idx * MASK_BITS_PER_WORD;
+        if word == u32::MAX {
+            lowest_allowed.get_or_insert(base as u32);
+            for (bit, &score) in chunk.iter().enumerate() {
+                if score > best_score {
+                    best_score = score;
+                    best_token = Some((base + bit) as u32);
+                }
+            }
+        } else {
+            lowest_allowed.get_or_insert((base + word.trailing_zeros() as usize) as u32);
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let score = chunk[bit];
+                if score > best_score {
+                    best_score = score;
+                    best_token = Some((base + bit) as u32);
+                }
+                bits &= bits - 1;
+            }
+        }
+    }
+    if !tail.is_empty() {
+        let rem_mask = (1u32 << tail.len()) - 1;
+        let word = row[full_words] & rem_mask;
+        if word != 0 {
+            let base = full_words * MASK_BITS_PER_WORD;
+            lowest_allowed.get_or_insert((base + word.trailing_zeros() as usize) as u32);
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let score = tail[bit];
+                if score > best_score {
+                    best_score = score;
+                    best_token = Some((base + bit) as u32);
+                }
+                bits &= bits - 1;
+            }
+        }
+    }
+    best_token.or(lowest_allowed)
+}
+
 /// Apply the mask to `logits` in place: every disallowed logit becomes `-inf`.
 ///
 /// Bits inside the last word but outside `0..vocab` are padding and are not
@@ -169,17 +259,34 @@ fn check_params(params: &MaskParams) -> Result<(), MaskError> {
 pub fn apply_mask(logits: &mut [f32], row: &[u32], vocab: usize) -> Result<(), MaskError> {
     check_shape(logits, row, vocab)?;
     // Check before mutating: an `Empty` refusal leaves the logits untouched.
-    if !logits
-        .iter()
-        .enumerate()
-        .any(|(token, _)| allows(row, token as u32))
-    {
+    if !has_any_allowed(row, vocab) {
         // Every allowed bit was padding: no token of this vocabulary survives.
         return Err(MaskError::Empty);
     }
-    for (token, logit) in logits.iter_mut().enumerate() {
-        if !allows(row, token as u32) {
-            *logit = f32::NEG_INFINITY;
+    let full_words = vocab / MASK_BITS_PER_WORD;
+    let (chunks, tail) = logits.as_chunks_mut::<MASK_BITS_PER_WORD>();
+    for (chunk, &word) in chunks.iter_mut().zip(&row[..full_words]) {
+        if word == u32::MAX {
+            continue;
+        }
+        if word == 0 {
+            chunk.fill(f32::NEG_INFINITY);
+            continue;
+        }
+        let mut disallowed = !word;
+        while disallowed != 0 {
+            let bit = disallowed.trailing_zeros() as usize;
+            chunk[bit] = f32::NEG_INFINITY;
+            disallowed &= disallowed - 1;
+        }
+    }
+    if !tail.is_empty() {
+        let rem_mask = (1u32 << tail.len()) - 1;
+        let mut disallowed = (!row[full_words]) & rem_mask;
+        while disallowed != 0 {
+            let bit = disallowed.trailing_zeros() as usize;
+            tail[bit] = f32::NEG_INFINITY;
+            disallowed &= disallowed - 1;
         }
     }
     Ok(())
@@ -201,49 +308,77 @@ pub fn masked_distribution(
     check_params(params)?;
     check_shape(logits, row, vocab)?;
 
-    let mut allowed: Vec<(u32, f32)> = Vec::new();
-    for (token, &logit) in logits.iter().enumerate() {
-        if allows(row, token as u32) {
-            allowed.push((token as u32, logit));
-        }
-    }
-    if allowed.is_empty() {
-        return Err(MaskError::Empty);
-    }
-
     if params.temperature <= GREEDY_TEMPERATURE {
         // The shared decode tie rule: highest logit, ties to the lowest id,
         // NaN never wins (`ember_core::tiebreak`). A masked token cannot win.
-        // `argmax_or_lowest` keeps this oracle's historical all-`-inf` floor;
-        // the device publication fails closed instead.
-        let best = ember_core::tiebreak::argmax_or_lowest(logits, |token| allows(row, token))
-            .ok_or(MaskError::Empty)?;
+        // `masked_argmax_or_lowest` matches `argmax_or_lowest` bit-for-bit
+        // without allocating an intermediate allowed-token vector.
+        let best = masked_argmax_or_lowest(logits, row, vocab).ok_or(MaskError::Empty)?;
         return Ok(vec![(best, 1.0)]);
     }
 
-    // Mask-before-softmax: only allowed logits are exponentiated, so a masked
-    // token cannot reappear through renormalisation.
+    let allowed_count = count_allowed(row, vocab);
+    if allowed_count == 0 {
+        return Err(MaskError::Empty);
+    }
+
+    // Mask-before-softmax: collect only allowed scaled logits in one word-wise
+    // pass, then exponentiate in place without a second full allocation.
     let inv_temperature = 1.0 / params.temperature;
-    let max = allowed
-        .iter()
-        .map(|&(_, logit)| logit * inv_temperature)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let mut weighted: Vec<(u32, f32)> = allowed
-        .iter()
-        .map(|&(token, logit)| (token, (logit * inv_temperature - max).exp()))
-        .collect();
-
-    // Most likely first; equal weights keep the lower token id. This is the
-    // same total order the wire uses for `top_logprobs`
-    // (`ember_core::tiebreak`), so top-k and top-p truncate the same list in
-    // the same order on every run and in every row.
-    ember_core::tiebreak::rank_descending(&mut weighted);
-
-    if params.top_k > 0 {
-        let keep = params.top_k as usize;
-        if keep < weighted.len() {
-            weighted.truncate(keep);
+    let mut weighted: Vec<(u32, f32)> = Vec::with_capacity(allowed_count);
+    let mut max = f32::NEG_INFINITY;
+    let full_words = vocab / MASK_BITS_PER_WORD;
+    let (chunks, tail) = logits.as_chunks::<MASK_BITS_PER_WORD>();
+    for (word_idx, (chunk, &word)) in chunks.iter().zip(&row[..full_words]).enumerate() {
+        if word == 0 {
+            continue;
         }
+        let base = word_idx * MASK_BITS_PER_WORD;
+        if word == u32::MAX {
+            for (bit, &logit) in chunk.iter().enumerate() {
+                let scaled = logit * inv_temperature;
+                max = max.max(scaled);
+                weighted.push(((base + bit) as u32, scaled));
+            }
+        } else {
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let scaled = chunk[bit] * inv_temperature;
+                max = max.max(scaled);
+                weighted.push(((base + bit) as u32, scaled));
+                bits &= bits - 1;
+            }
+        }
+    }
+    if !tail.is_empty() {
+        let rem_mask = (1u32 << tail.len()) - 1;
+        let mut bits = row[full_words] & rem_mask;
+        let base = full_words * MASK_BITS_PER_WORD;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            let scaled = tail[bit] * inv_temperature;
+            max = max.max(scaled);
+            weighted.push(((base + bit) as u32, scaled));
+            bits &= bits - 1;
+        }
+    }
+
+    for entry in &mut weighted {
+        entry.1 = (entry.1 - max).exp();
+    }
+
+    // Most likely first; equal weights keep the lower token id. Because
+    // `compare_ranked` is a strict total order, selecting the top-k prefix
+    // with `select_nth_unstable_by` and sorting only the `k` winners yields
+    // the exact same sequence as sorting the full vector and truncating.
+    if params.top_k > 0 && (params.top_k as usize) < weighted.len() {
+        let keep = params.top_k as usize;
+        weighted.select_nth_unstable_by(keep, |a, b| ember_core::tiebreak::compare_ranked(*a, *b));
+        weighted.truncate(keep);
+        weighted.sort_unstable_by(|a, b| ember_core::tiebreak::compare_ranked(*a, *b));
+    } else {
+        weighted.sort_unstable_by(|a, b| ember_core::tiebreak::compare_ranked(*a, *b));
     }
 
     if params.top_p < 1.0 {
@@ -270,7 +405,7 @@ pub fn masked_distribution(
     for entry in &mut weighted {
         entry.1 /= total;
     }
-    weighted.sort_by_key(|&(token, _)| token);
+    weighted.sort_unstable_by_key(|&(token, _)| token);
     Ok(weighted)
 }
 
@@ -282,8 +417,7 @@ pub fn masked_distribution(
 /// function is the reference oracle for the device contract.
 pub fn sample_argmax(logits: &[f32], row: &[u32], vocab: usize) -> Result<u32, MaskError> {
     check_shape(logits, row, vocab)?;
-    ember_core::tiebreak::argmax_or_lowest(logits, |token| allows(row, token))
-        .ok_or(MaskError::Empty)
+    masked_argmax_or_lowest(logits, row, vocab).ok_or(MaskError::Empty)
 }
 
 /// Sample from the masked distribution with a deterministic xorshift64* stream.
@@ -1024,8 +1158,7 @@ mod tests {
     /// The synthetic exact tie, pinned in the reference sampler: greedy
     /// selection, the top-k boundary and the top-p boundary all keep the
     /// lowest token ids, and the answer is the same in every row/batch order
-    /// because no row identity enters the rule
-    /// .
+    /// because no row identity enters the rule.
     #[test]
     fn an_exact_tie_takes_the_lowest_id_in_greedy_top_k_and_top_p() {
         let row = all_ones(1);
@@ -1117,5 +1250,160 @@ mod tests {
             mirror.len(),
             requests
         );
+    }
+
+    #[test]
+    fn word_wise_mask_argmax_and_distribution_are_bit_exact_with_bit_oracle() {
+        fn oracle_distribution(
+            logits: &[f32],
+            row: &[u32],
+            params: &MaskParams,
+        ) -> Result<Vec<(u32, f32)>, MaskError> {
+            let mut allowed = Vec::new();
+            for (t, &l) in logits.iter().enumerate() {
+                if allows(row, t as u32) {
+                    allowed.push((t as u32, l));
+                }
+            }
+            if allowed.is_empty() {
+                return Err(MaskError::Empty);
+            }
+            if params.temperature <= GREEDY_TEMPERATURE {
+                let best = ember_core::tiebreak::argmax_or_lowest(logits, |t| allows(row, t))
+                    .ok_or(MaskError::Empty)?;
+                return Ok(vec![(best, 1.0)]);
+            }
+            let inv_t = 1.0 / params.temperature;
+            let max = allowed
+                .iter()
+                .map(|&(_, l)| l * inv_t)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut w: Vec<(u32, f32)> = allowed
+                .iter()
+                .map(|&(t, l)| (t, (l * inv_t - max).exp()))
+                .collect();
+            ember_core::tiebreak::rank_descending(&mut w);
+            if params.top_k > 0 && (params.top_k as usize) < w.len() {
+                w.truncate(params.top_k as usize);
+            }
+            if params.top_p < 1.0 {
+                let total: f32 = w.iter().map(|&(_, p)| p).sum();
+                if !total.is_finite() || total <= 0.0 {
+                    return Err(MaskError::NoToken);
+                }
+                let mut cum = 0.0;
+                let mut keep = 1;
+                for (i, &(_, p)) in w.iter().enumerate() {
+                    cum += p;
+                    keep = i + 1;
+                    if cum / total >= params.top_p {
+                        break;
+                    }
+                }
+                w.truncate(keep);
+            }
+            let total: f32 = w.iter().map(|&(_, p)| p).sum();
+            if !total.is_finite() || total <= 0.0 {
+                return Err(MaskError::NoToken);
+            }
+            for e in &mut w {
+                e.1 /= total;
+            }
+            w.sort_by_key(|&(t, _)| t);
+            Ok(w)
+        }
+
+        let mut rng: u64 = 0xD00D_F00D_1234_5678;
+        let mut next_u64 = || {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            rng
+        };
+
+        for vocab in [1usize, 7, 31, 32, 33, 63, 64, 65, 129, 257] {
+            let words = needed_words(vocab);
+            // Set padding bits above `vocab` to 1 to prove tail masking ignores them.
+            let mut row: Vec<u32> = (0..words)
+                .map(|wi| match wi % 4 {
+                    0 => u32::MAX,
+                    1 => 0,
+                    2 => 0x0010_0005,
+                    _ => (next_u64() as u32) | 0x8000_0001,
+                })
+                .collect();
+            if let Some(last) = row.last_mut() {
+                *last |= !0u32 << (vocab % 32).min(31);
+            }
+            let logits: Vec<f32> = (0..vocab)
+                .map(|i| match i % 11 {
+                    0 => 3.5,
+                    1 => -0.0,
+                    2 => 0.0,
+                    _ => ((next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32)) * 8.0 - 4.0,
+                })
+                .collect();
+
+            // apply_mask parity.
+            let mut got_masked = logits.clone();
+            apply_mask(&mut got_masked, &row, vocab).unwrap();
+            let mut exp_masked = logits.clone();
+            for (t, slot) in exp_masked.iter_mut().enumerate() {
+                if !allows(&row, t as u32) {
+                    *slot = f32::NEG_INFINITY;
+                }
+            }
+            for (g, e) in got_masked.iter().zip(&exp_masked) {
+                assert_eq!(g.to_bits(), e.to_bits(), "apply_mask vocab={vocab}");
+            }
+
+            // sample_argmax parity (including dead-row NaN / -inf fallback).
+            assert_eq!(
+                sample_argmax(&logits, &row, vocab).unwrap(),
+                ember_core::tiebreak::argmax_or_lowest(&logits, |t| allows(&row, t)).unwrap()
+            );
+            let dead = vec![f32::NEG_INFINITY; vocab];
+            assert_eq!(
+                sample_argmax(&dead, &row, vocab).unwrap(),
+                ember_core::tiebreak::argmax_or_lowest(&dead, |t| allows(&row, t)).unwrap()
+            );
+
+            // masked_distribution parity across greedy, top-k, top-p, and full.
+            for params in [
+                MaskParams {
+                    temperature: 0.0,
+                    top_k: 0,
+                    top_p: 1.0,
+                },
+                MaskParams {
+                    temperature: 0.7,
+                    top_k: 5,
+                    top_p: 1.0,
+                },
+                MaskParams {
+                    temperature: 0.8,
+                    top_k: 12,
+                    top_p: 0.9,
+                },
+                MaskParams {
+                    temperature: 1.0,
+                    top_k: 0,
+                    top_p: 0.75,
+                },
+                MaskParams::default(),
+            ] {
+                let got = masked_distribution(&logits, &row, vocab, &params).unwrap();
+                let exp = oracle_distribution(&logits, &row, &params).unwrap();
+                assert_eq!(got.len(), exp.len(), "vocab={vocab} params={params:?}");
+                for (g, e) in got.iter().zip(&exp) {
+                    assert_eq!(g.0, e.0);
+                    assert_eq!(
+                        g.1.to_bits(),
+                        e.1.to_bits(),
+                        "vocab={vocab} params={params:?}"
+                    );
+                }
+            }
+        }
     }
 }

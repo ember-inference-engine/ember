@@ -1,8 +1,8 @@
 //! Prefill chunk width and buckets. Moved out of `contract_stage.rs` unchanged.
 use super::publisher::default_ladder_publisher_resume;
 use super::{
-    default_ladder_publisher, default_ladder_split, kind, mtp_prefill_ladder,
-    prefill_chunk, with_prefill_chunk_cap, PackageContracts,
+    default_ladder_publisher, default_ladder_split, kind, mtp_prefill_ladder, prefill_chunk,
+    with_prefill_chunk_cap, PackageContracts,
 };
 use ember_core::{GraphContract, ModelContract};
 
@@ -418,12 +418,6 @@ fn a_publisher_resume_ladder_restores_at_the_store_boundary() {
     );
 }
 
-/// A fresh MTP lane with no reproducible page has nothing a snapshot row
-/// could restore, so its prefill stages no snapshot: the dense session
-/// ladder drops the same launch at split 0. Before this rule the reference
-/// ladder was `init, prefill128, prefill128, prefill128, snapshot1`, and
-/// the first speculative request of every boot instantiated that snapshot
-/// on its own first-token path.
 #[test]
 fn a_fresh_mtp_lane_with_nothing_to_store_launches_no_snapshot() {
     let pkg = package(
@@ -440,7 +434,7 @@ fn a_fresh_mtp_lane_with_nothing_to_store_launches_no_snapshot() {
         0,
     );
     let (names, windows) =
-        with_prefill_chunk_cap(Some(1024), || mtp_prefill_ladder(&pkg, 284, 1, 0, 0, 0))
+        with_prefill_chunk_cap(Some(1024), || mtp_prefill_ladder(&pkg, 284, 0, 0, 0))
             .expect("a fresh non-storing ladder builds");
     assert!(
         names.iter().all(|name| !name.starts_with("snapshot")),
@@ -456,9 +450,8 @@ fn a_fresh_mtp_lane_with_nothing_to_store_launches_no_snapshot() {
     // A boot that splits its prefill at --prefill-split keeps the
     // mid-prompt checkpoint (it is a page-whole store boundary); only the
     // closing snapshot, the one nothing can restore, is dropped.
-    let (split, _) =
-        with_prefill_chunk_cap(Some(1024), || mtp_prefill_ladder(&pkg, 284, 1, 0, 0, 64))
-            .expect("a split fresh ladder builds");
+    let (split, _) = with_prefill_chunk_cap(Some(1024), || mtp_prefill_ladder(&pkg, 284, 0, 0, 64))
+        .expect("a split fresh ladder builds");
     assert_eq!(
         split.iter().filter(|name| *name == "snapshot1").count(),
         1,
@@ -474,7 +467,7 @@ fn a_fresh_mtp_lane_with_nothing_to_store_launches_no_snapshot() {
     // A fresh lane that may store keeps the page-whole checkpoint the
     // resume builder left for it.
     let (names, _) =
-        with_prefill_chunk_cap(Some(1024), || mtp_prefill_ladder(&pkg, 284, 1, 0, 128, 0))
+        with_prefill_chunk_cap(Some(1024), || mtp_prefill_ladder(&pkg, 284, 0, 128, 0))
             .expect("a storing fresh ladder builds");
     assert_eq!(
         names.iter().filter(|name| *name == "snapshot1").count(),
@@ -485,11 +478,45 @@ fn a_fresh_mtp_lane_with_nothing_to_store_launches_no_snapshot() {
     // A hit has already had its prompt-end snapshot dropped by the resume
     // builder; the rule leaves that shape alone.
     let (names, _) =
-        with_prefill_chunk_cap(Some(1024), || mtp_prefill_ladder(&pkg, 284, 1, 128, 0, 0))
+        with_prefill_chunk_cap(Some(1024), || mtp_prefill_ladder(&pkg, 284, 128, 0, 0))
             .expect("a hit ladder builds");
     assert_eq!(names[0], "restore1");
     assert!(
         names.iter().all(|name| !name.starts_with("snapshot")),
         "a short suffix takes no checkpoint: {names:?}"
     );
+}
+
+/// The prefill cut keeps the publisher's speculative eligibility rule. A
+/// catalogue whose only kind-8 graph is the packed family was refused even
+/// though `is_speculative_name` accepts that spelling: the cut needs a rung
+/// beginning `speculative`. A `copy-speculative…` catalogue has no admitted
+/// spec graph at all and keeps the builder's own refusal.
+#[test]
+fn mtp_prefill_ladder_refuses_catalogues_the_publisher_cut_cannot_name() {
+    let packed = package(
+        vec![
+            graph("init1", kind::INIT),
+            graph("prefill128", kind::PREFILL),
+            graph("snapshot1", kind::SNAPSHOT),
+            graph("packed-speculative1x8-drafts7-tokens8", kind::SPECULATIVE),
+        ],
+        0,
+    );
+    let err = with_prefill_chunk_cap(Some(1024), || mtp_prefill_ladder(&packed, 64, 0, 0, 0))
+        .expect_err("a packed-only catalogue has no plain speculative rung");
+    assert!(err.to_string().contains("no speculative launch"), "{err}");
+
+    let copy = package(
+        vec![
+            graph("init1", kind::INIT),
+            graph("prefill128", kind::PREFILL),
+            graph("snapshot1", kind::SNAPSHOT),
+            graph("copy-speculative1x8-drafts7-tokens8", kind::SPECULATIVE),
+        ],
+        0,
+    );
+    let err = with_prefill_chunk_cap(Some(1024), || mtp_prefill_ladder(&copy, 64, 0, 0, 0))
+        .expect_err("copy-speculative is not an admitted speculative graph");
+    assert!(err.to_string().contains("no speculative graph"), "{err}");
 }

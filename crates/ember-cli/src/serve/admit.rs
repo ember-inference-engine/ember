@@ -28,6 +28,7 @@ impl Serving {
                 lives,
                 RefusalReply::Sent,
                 allow_hit,
+                false,
                 enqueued_at,
             )? {
                 AdmissionAttempt::Lane(lane) => Some(BatchAdmission::Lane(lane)),
@@ -57,6 +58,7 @@ impl Serving {
         lives: &mut [Live],
         reply: RefusalReply,
         allow_hit: bool,
+        defer_host_restore: bool,
         enqueued_at: Option<std::time::Instant>,
     ) -> Result<AdmissionAttempt> {
         let mut conn = match reply {
@@ -87,6 +89,7 @@ impl Serving {
         };
         let BatchLane {
             input,
+            session,
             req,
             reply,
             stamp,
@@ -190,16 +193,13 @@ impl Serving {
                 }
             }
         }
-        // A batch lane is a physical lane, never the single path. Both
-        // allocators give a lane disjoint physical pages (static slice or pool
-        // lease), and admission refuses a restore over a live range, so the
-        // page-rebinding capability requires is measured on both.
         let ownership = PrefixOwnership::Batch {
             lane: slot,
             max_batch: self.max_batch,
             page_rebinding_measured: true,
         };
-        let admission = match self.prefix_admit_with_cohort(
+        self.host_restore_defer = defer_host_restore;
+        let admission = self.prefix_admit_with_cohort_arm(
             reply.prefix_route(),
             lives,
             slot,
@@ -215,7 +215,15 @@ impl Serving {
             // The join is priced against the lanes already live plus itself;
             // `lives.len() + 1` is the prefill cohort the caller stages at.
             lives.len() + 1,
-        ) {
+            // The catalog's speculative sampler cannot run this request's
+            // sampling words, and a generation-logprob request must write its
+            // rows through the dense launches; either fact makes this lane's
+            // prefill the dense arm, so a dense-staged checkpoint is its own
+            // arm.
+            self.prefills_dense(input.logprobs.is_some(), &input.sampling),
+        );
+        self.host_restore_defer = false;
+        let admission = match admission {
             Ok(admission) => admission,
             Err(PrefixNoRow) => {
                 reply_capacity_error(
@@ -231,12 +239,17 @@ impl Serving {
         let mut resume = admission.resume;
         let prefix_ticket = admission.ticket;
         let prefix_view = admission.view;
+        // A deferred host return has no resident source entry and no suffix
+        // lease yet. Its image, destination pages and row live exclusively in
+        // the host tier until the all-ready step plan promotes it; taking a
+        // lease here would hold pool pages across the wait for no consumer.
+        let host_pending = resume.prefix_slot == HOST_RETURN_PENDING_SLOT;
         let restored = resume.prefix_len / self.page_tokens.max(1);
         // The batch chat path grows its page table at decode boundaries
         // (`grow_decode_pages`), so it reserves only the prompt plus one page.
         // Idle stored prefixes are reclaimed before a tight pool refuses it;
         // the growth helper then funds the quantum or falls back to the prompt.
-        if self.kv_pool.is_some() {
+        if self.kv_pool.is_some() && !host_pending {
             let want = pooled_admission_pages(
                 self.page_tokens,
                 input.ids.len(),
@@ -252,7 +265,7 @@ impl Serving {
                 self.evict_idle_prefixes_until(want);
             }
         }
-        let mut pool_admission = match self.kv_pool.as_ref() {
+        let mut pool_admission = match self.kv_pool.as_ref().filter(|_| !host_pending) {
             Some(pool) => match kv_pool_lease_growable_request_for(
                 pool,
                 self.page_tokens,
@@ -294,7 +307,7 @@ impl Serving {
         };
         // The allocator already proved the page ids are disjoint; the legacy
         // range-overlap lease is only for the static-slice path.
-        if self.kv_pool.is_none() {
+        if self.kv_pool.is_none() && !host_pending {
             if let Err(e) = self.lease_admission(
                 lives,
                 &input.ids,
@@ -315,9 +328,11 @@ impl Serving {
             }
         }
         let chunk = ChunkMeta::stamped(&self.model_id, &stamp);
+        conn.bind_direct(&chunk.id);
         let native = input
             .native
             .map(|config| NativeStream::new(config, chunk.id.as_str()));
+        let lanes_at_admission = active_lanes(&self.metrics);
         Ok(AdmissionAttempt::Lane(Live {
             sink: LaneSink::new(conn).at_slot(slot as i64),
             req,
@@ -345,6 +360,12 @@ impl Serving {
             gone: false,
             cache_boundary: resume.prefix_len,
             session_boundary: input.session_boundary,
+            exact_end_ok: self.keeps_exact_end(
+                input.exact_end_ok,
+                input.shared_head,
+                input.session_boundary,
+                resume.prefix_len,
+            ),
             resume,
             prefix_ticket,
             hit_refused: false,
@@ -365,11 +386,14 @@ impl Serving {
             reasoning_sent: 0,
             stream_keepalive: std::time::Duration::ZERO,
             include_usage: input.include_usage,
+            continuous_usage_stats: input.continuous_usage_stats,
+            stream_usage_sent: 0,
             mtp: None,
             mtp_launches: 0,
             mtp_prefill: None,
             state_arm: StateArm::Dense,
             checkpoint_arm: admission.checkpoint_arm,
+            host_origin: admission.host_origin,
             prefill_cohort: 1,
             failure: None,
             completion: None,
@@ -377,9 +401,12 @@ impl Serving {
             prefill: None,
             per_request: RequestTiming {
                 enqueued_at,
+                cache_owner: admission.cache_owner,
                 ..RequestTiming::default()
             },
             active: Some(ActiveRequests::enter(&self.metrics)),
+            lanes_at_admission,
+            session,
         }))
     }
 
@@ -401,6 +428,26 @@ impl Serving {
         &mut self,
         candidates: Vec<WaveCandidate>,
     ) -> std::result::Result<Vec<Live>, WaveAdmissionFailure> {
+        // One wave's armed test refusal. It returns the exact typed error the
+        // real page-window / snapshot-ring paths return, after the same gate
+        // vote, but before any reservation; the world-state digest therefore
+        // proves the failed wave left nothing behind.
+        #[cfg(test)]
+        if let Some(refusal) = self.forced_admission_refusal.take() {
+            let error = match refusal {
+                crate::serve::ForcedAdmissionRefusal::PageLeaseBusy => {
+                    anyhow::Error::new(PageLeaseBusy)
+                }
+                crate::serve::ForcedAdmissionRefusal::SnapshotCapacity => {
+                    anyhow::Error::new(SnapshotCapacity)
+                }
+            };
+            return Err(WaveAdmissionFailure {
+                error,
+                unadmitted: candidates,
+                lives: Vec::new(),
+            });
+        }
         let pooled = self.kv_pool.is_some();
         let mut pending = candidates.into_iter();
         let mut lives: Vec<Live> = Vec::new();
@@ -447,7 +494,7 @@ impl Serving {
                     }
                 }
             }
-            let admission = match self.prefix_admit_with_cohort(
+            let admission = match self.prefix_admit_with_cohort_arm(
                 candidate.reply.prefix_route(),
                 &lives,
                 lives.len(),
@@ -469,6 +516,14 @@ impl Serving {
                 // far: every lane is staged at this width, so a dense-staged
                 // checkpoint is the wave's own arm.
                 lives.len() + 1 + pending.len(),
+                // A lane whose resolved sampling the catalog's speculative
+                // sampler cannot run, or that asks for generation logprobs,
+                // prefills dense; it is not a sidecar reader for the mask's
+                // dense-checkpoint refusal.
+                self.prefills_dense(
+                    candidate.input.logprobs.is_some(),
+                    &candidate.input.sampling,
+                ),
             ) {
                 Ok(admission) => admission,
                 Err(PrefixNoRow) => {
@@ -508,6 +563,7 @@ impl Serving {
             }
             let WaveCandidate {
                 stamp,
+                session,
                 conn,
                 req,
                 reply,
@@ -516,6 +572,7 @@ impl Serving {
                 ..
             } = candidate;
             let chunk = ChunkMeta::stamped(&self.model_id, &stamp);
+            conn.bind_direct(&chunk.id);
             let native = input
                 .native
                 .map(|config| NativeStream::new(config, chunk.id.as_str()));
@@ -546,6 +603,12 @@ impl Serving {
                 gone: false,
                 cache_boundary: resume.prefix_len,
                 session_boundary: input.session_boundary,
+                exact_end_ok: self.keeps_exact_end(
+                    input.exact_end_ok,
+                    input.shared_head,
+                    input.session_boundary,
+                    resume.prefix_len,
+                ),
                 resume,
                 prefix_ticket,
                 hit_refused: false,
@@ -560,17 +623,23 @@ impl Serving {
                 done: false,
                 finish_detail: None,
                 steps: 0,
+                #[cfg(not(test))]
                 started: std::time::Instant::now(),
+                #[cfg(test)]
+                started: sample_clock::stamp(std::time::Instant::now()),
                 chunk,
                 sent_role: false,
                 reasoning_sent: 0,
                 stream_keepalive: std::time::Duration::ZERO,
                 include_usage: input.include_usage,
+                continuous_usage_stats: input.continuous_usage_stats,
+                stream_usage_sent: 0,
                 mtp: None,
                 mtp_launches: 0,
                 mtp_prefill: None,
                 state_arm: StateArm::Dense,
                 checkpoint_arm: admission.checkpoint_arm,
+                host_origin: admission.host_origin,
                 prefill_cohort: 1,
                 failure: None,
                 completion: None,
@@ -578,9 +647,12 @@ impl Serving {
                 prefill: None,
                 per_request: RequestTiming {
                     enqueued_at: Some(enqueued_at),
+                    cache_owner: admission.cache_owner,
                     ..RequestTiming::default()
                 },
                 active: Some(ActiveRequests::enter(&self.metrics)),
+                lanes_at_admission: u16::try_from(lives.len()).unwrap_or(u16::MAX),
+                session,
             });
         }
         Ok(lives)

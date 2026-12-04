@@ -1,12 +1,6 @@
 //! The one-lane dense step a previous boot measured, kept beside the package
 //! receipt.
 //!
-//! A `--mtp` boot has no dense sample when it admits its first request, so the
-//! arm policy serves that request dense (`calibration-dense`) even though the
-//! steady cell speculates: the C1 ladder's first request decoded at 146.3-147.0
-//! tok/s against 219.6-220.7. The record is
-//! the previous boot's one-lane dense window, keyed by the package's signed
-//! manifest bytes and by the card's model and compute capability.
 //!
 //! The record is a prior, never evidence. It only lets the first admission
 //! take the speculative arm, whose own rounds are the probe that re-measures
@@ -14,11 +8,6 @@
 //! boot replaces the window, and the first scheduled dense probe is not
 //! skipped. A missing, foreign, corrupt or out-of-bounds record is a cold
 //! boot, never an error.
-//!
-//! The sidecar is opt-in: `EMBER_MTP_CALIBRATION` names its path, and unset
-//! leaves the first one-lane request on today's dense calibration path. The
-//! default flips only with the Class B GPU receipt ARM
-//! CALIBRATION 2).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -50,10 +39,6 @@ pub(crate) const MIN_SAMPLES: usize = 3;
 /// boot.
 pub(crate) const WRITE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Plausible one-lane dense step rates, tokens per second. A record outside
-/// these bounds is corrupt or from another workload and is ignored. The dense
-/// arm always emits one token per lane, and the slowest serving cell in the
-/// records is far above 1 tok/s.
 const MIN_RATE: f64 = 1.0;
 const MAX_RATE: f64 = 10_000.0;
 
@@ -622,12 +607,11 @@ mod tests {
         let mut store = Store::new(dir.file(), "package-a", "card-a");
         let start = std::time::Instant::now();
         store.observe(3, 20_000, 3, start);
-        let first = std::fs::metadata(dir.file()).unwrap().modified().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let first = std::fs::read(dir.file()).unwrap();
         // A second window inside the interval updates the dirty state but not
         // the file.
         store.observe(9, 60_000, 9, start + std::time::Duration::from_secs(1));
-        let second = std::fs::metadata(dir.file()).unwrap().modified().unwrap();
+        let second = std::fs::read(dir.file()).unwrap();
         assert_eq!(
             first, second,
             "the record is not rewritten inside the interval"

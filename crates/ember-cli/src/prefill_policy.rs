@@ -55,8 +55,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The old avoidance, off by default. The package's own final rung is
-/// used unless the operator asks for the diagnostic cut.
 static AVOID_PREFILL256_FINAL: AtomicBool = AtomicBool::new(false);
 
 /// Enable (or disable) the diagnostic final-chunk cut. Set once at boot from
@@ -96,17 +94,19 @@ pub(crate) fn with_prefill256_avoidance<R>(avoid: bool, f: impl FnOnce() -> R) -
     f()
 }
 
-/// A rung whose final sampling launch is `prefill256`, the graph the
-/// diagnostic cut avoids.
 ///
-/// Match the name as well as the capacity: the narrow-capture
-/// package exports `prefill256` with a 133-row position buffer, so its
-/// captured capacity is 133, not 256. The measured 2026-11-12 DSV41 package
-/// signs the rung at 256 rows, so the name check is needed
-/// there too.
 #[must_use]
 pub(crate) fn is_prefill256(capacity: usize, name: &str) -> bool {
-    capacity == 256 || name == "prefill256" || name.starts_with("prefill256-")
+    capacity == 256 || prefill_rung_tail(name).is_some_and(|t| t == "256" || t.starts_with("256-"))
+}
+
+/// A prefill rung's name after its operation prefix: `prefill8192-pipe` ->
+/// `8192-pipe`, `terminal_prefill256-no-mtp` -> `256-no-mtp`. `None` for a
+/// name that is not a prefill rung.
+#[must_use]
+pub(crate) fn prefill_rung_tail(name: &str) -> Option<&str> {
+    name.strip_prefix("terminal_prefill")
+        .or_else(|| name.strip_prefix("prefill"))
 }
 
 /// Whether a prefill rung's name carries the exporter's piped marker.
@@ -118,7 +118,7 @@ pub(crate) fn is_prefill256(capacity: usize, name: &str) -> bool {
 /// today keeps the exact pre-change text selection.
 #[must_use]
 pub(crate) fn is_piped_prefill(name: &str) -> bool {
-    name.strip_prefix("prefill")
+    prefill_rung_tail(name)
         .and_then(|rest| rest.split('-').nth(1))
         .is_some_and(|segment| segment == "pipe")
 }
@@ -331,8 +331,6 @@ fn chunk_ladder_with(
 mod tests {
     use super::*;
 
-    /// DSV41's dense rung shapes, and the abi5 inspection: the
-    /// package declares no 32-token bucket and no rung above 4,096.
     fn dsv41_rungs() -> Vec<(usize, String)> {
         [128usize, 256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096]
             .into_iter()
@@ -449,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn chunk_selection_at_the_ticket_lengths() {
+    fn chunk_selection_across_prompt_lengths() {
         let rungs = dsv41_rungs();
         let plan = |prompt_len, chunk| chunk_ladder(prompt_len, chunk, &rungs);
 
@@ -642,10 +640,6 @@ mod tests {
 
     #[test]
     fn the_measured_launch_costs_bound_the_whole_prompt_estimate() {
-        // Issue the measured table (DSV41, one request at a time, 240 W):
-        // 128: 36 ms, 512: 64, 1024: 89, 2048: 139, 4096: 265. These are the
-        // launch costs the ladder arithmetic may use; there is no 34.35 ms 128
-        // row, and no eight-joiner scheduler in this branch.
         fn launch_us(name: &str) -> u64 {
             match name {
                 "prefill128" => 36_000,
@@ -688,11 +682,6 @@ mod tests {
             "the 5x target needs a wider rung than 4096; do not round 4.3x up"
         );
 
-        // This branch has no per-boundary joiner: it drains the whole ladder at
-        // admission, so the whole-prompt estimate above is its cost. If PR
-        // the one-launch-per-boundary joiner lands, one boundary stalls for
-        // the selected rung's measured cost: 36 ms here, 265 ms under the
-        // widest rung. The operator can lower that with --prefill-chunk.
         let worst = |chunks: &[Chunk]| -> u64 {
             chunks
                 .iter()

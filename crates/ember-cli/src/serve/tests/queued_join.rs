@@ -40,7 +40,7 @@ struct History {
 /// the widest rung, and each committed round moves its next choice.
 fn history() -> History {
     let catalog = mtp_seam_catalog();
-    let costs = RoundCosts::new().with_width_controller(true);
+    let costs = RoundCosts::new().with_ttl(Duration::MAX);
     let mut serving = replay_serving(false, &[], false);
     serving.rank = 0;
     serving.mtp = true;
@@ -92,12 +92,13 @@ fn record(lane: &Live, plan: &RoundPlan, frame: usize, queued: bool) -> StagedSp
         lengths: plan.lengths.clone(),
         slots: vec![usize::try_from(lane.slot).expect("a physical slot")],
         generations: vec![sidecar.lane.generation],
+        pages_len: lane.pages.len(),
         exec: 200 + frame as u64,
         staged: None,
         zeros: Vec::new(),
-        engram: None,
         ticket: None,
         upload_event: None,
+        upload_counts: Default::default(),
         stage_began: std::time::Instant::now(),
         launched_at: std::time::Instant::now(),
         plan_us: 0,
@@ -105,6 +106,16 @@ fn record(lane: &Live, plan: &RoundPlan, frame: usize, queued: bool) -> StagedSp
         builds_before: 0,
         queued,
         launch_us: 0,
+        build_us: 0,
+        gate_us: 0,
+        gate_ns: 0,
+        events: None,
+        events_ok: false,
+        wake_us: None,
+        board_wait_us: 0,
+        board_wake_us: 0,
+        fence_before: (0, 0),
+        split: None,
     }
 }
 
@@ -128,7 +139,7 @@ fn script_widest(history: &mut History, frame: usize) {
         .test_reads
         .push_back(SpecRoundRead {
             layout,
-            table: mtp_seam_record_table(layout, &[(frame, 0, row.clone())]),
+            table: mtp_seam_record_table(layout, &[(frame, 0, row.clone())]).into(),
             pending: row.sampled,
             confidence: None,
             survival: None,
@@ -143,7 +154,6 @@ fn joiner() -> Live {
     ladder.reports[0].sample = true;
     ladder.reports.push(crate::contract_stage::Report {
         graph: "prefill64".to_string(),
-        bytes: 64,
         skipped: Vec::new(),
         sample: true,
         pending_input: false,
@@ -328,10 +338,10 @@ fn fallback_after_two_rounds(queue: bool) -> (RoundPlan, Vec<u32>) {
     } else {
         Some(successor)
     };
-    let mut live = Vec::new();
+    let mut live = vec![history.lane];
     let done = history
         .serving
-        .settle_spec_round(history.lane, &mut live, 1, queue)
+        .settle_spec_round(&mut live, 1, queue)
         .expect("the running round commits");
     assert!(done.is_empty(), "the lane continues");
     history.serving.spec_staged = staged;
@@ -362,7 +372,7 @@ fn fallback_after_two_rounds(queue: bool) -> (RoundPlan, Vec<u32>) {
         .test_reads
         .push_back(SpecRoundRead {
             layout,
-            table: mtp_seam_record_table(layout, &[(1, 0, row.clone())]),
+            table: mtp_seam_record_table(layout, &[(1, 0, row.clone())]).into(),
             pending: row.sampled,
             confidence: None,
             survival: None,
@@ -374,14 +384,14 @@ fn fallback_after_two_rounds(queue: bool) -> (RoundPlan, Vec<u32>) {
             .decode_step_ready(&mut live, 2)
             .expect("the queued step commits the successor")
     } else {
-        let lane = live.pop().expect("the lane is live");
+        let lane = &live[0];
         assert_eq!(
-            history.serving.staged_boundary(&lane),
+            history.serving.staged_boundary(lane),
             StagedBoundary::Launch
         );
         let staged = history
             .serving
-            .take_staged_boundary(&lane)
+            .take_staged_boundary(lane)
             .expect("the staged boundary")
             .expect("the boundary launches the staged successor");
         // What the launch does to the previous round's post-sync tail.
@@ -395,7 +405,7 @@ fn fallback_after_two_rounds(queue: bool) -> (RoundPlan, Vec<u32>) {
         history.serving.spec_inflight_round = Some(staged);
         history
             .serving
-            .settle_spec_round(lane, &mut live, 2, false)
+            .settle_spec_round(&mut live, 2, false)
             .expect("the staged successor commits")
     };
     assert!(done.is_empty(), "the lane continues");

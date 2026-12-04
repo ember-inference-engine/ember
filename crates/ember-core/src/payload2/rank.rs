@@ -29,12 +29,12 @@ pub(super) fn plan_rank_view(
         }
     };
     let mut steps: Vec<MaterializeStep> = Vec::new();
-    let mut extents_map: BTreeMap<String, u64> = BTreeMap::new();
-    let mut directories: BTreeMap<String, u64> = BTreeMap::new();
+    let mut alloc_by_name: HashMap<&str, (&Allocation, u64)> =
+        HashMap::with_capacity(rank.allocations.len());
     for allocation in &rank.allocations {
         let extent = allocation_extent(allocation)?;
-        if directories
-            .insert(allocation.name.clone(), extent)
+        if alloc_by_name
+            .insert(allocation.name.as_str(), (allocation, extent))
             .is_some()
         {
             return Err(Error::Manifest(format!(
@@ -42,34 +42,38 @@ pub(super) fn plan_rank_view(
                 rank.rank, allocation.name
             )));
         }
-        extents_map.insert(allocation.name.clone(), extent);
     }
+    let mut initializers_by_alloc: HashMap<&str, Vec<&Initializer>> =
+        HashMap::with_capacity(rank.allocations.len());
     for init in &rank.initializers {
-        if !directories.contains_key(&init.allocation) {
+        if !alloc_by_name.contains_key(init.allocation.as_str()) {
             return Err(Error::Manifest(format!(
                 "rank {} initializer names allocation {:?} which the rank does not declare",
                 rank.rank, init.allocation
             )));
         }
+        initializers_by_alloc
+            .entry(init.allocation.as_str())
+            .or_default()
+            .push(init);
     }
 
-    let mut extents: BTreeMap<String, Vec<Extent>> = BTreeMap::new();
-    let mut storage: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut extents: HashMap<&str, Vec<Extent>> =
+        HashMap::with_capacity(initializers_by_alloc.len());
+    let mut storage: HashMap<&str, (String, u64)> =
+        HashMap::with_capacity(initializers_by_alloc.len());
     let mut storage_extents: Vec<RankStorageExtent> = Vec::new();
     for (index, allocation) in rank.allocations.iter().enumerate() {
-        let mut own: Vec<&Initializer> = rank
-            .initializers
-            .iter()
-            .filter(|initializer| initializer.allocation == allocation.name)
-            .collect();
-        if own.is_empty() {
+        let Some(raw_own) = initializers_by_alloc.get(allocation.name.as_str()) else {
             continue;
-        }
+        };
+        let mut own = raw_own.clone();
         own.sort_by_key(|initializer| initializer.destination_offset);
-        let mut extents_here = Vec::new();
+        let mut extents_here = Vec::with_capacity(own.len());
         let mut end = 0u64;
         let name = qual(format!("alloc-{index}-{}", allocation.name));
         let start = *offset;
+        let limit = alloc_by_name[allocation.name.as_str()].1;
         for init in own {
             let len = init.source.slice.nbytes;
             if len == 0 {
@@ -85,7 +89,6 @@ pub(super) fn plan_rank_view(
                     rank.rank, allocation.name, init.destination_offset
                 )));
             }
-            let limit = directories[&allocation.name];
             let init_end = init.destination_offset.checked_add(len).ok_or_else(|| {
                 Error::Manifest(format!(
                     "rank {} allocation {}: initializer destination {} (+{len} B) overflows u64",
@@ -132,8 +135,8 @@ pub(super) fn plan_rank_view(
             offset: start,
             size,
         });
-        extents.insert(allocation.name.clone(), extents_here);
-        storage.insert(allocation.name.clone(), (name, size));
+        extents.insert(allocation.name.as_str(), extents_here);
+        storage.insert(allocation.name.as_str(), (name, size));
     }
 
     let mut resource_files: Vec<(String, u64)> = Vec::new();
@@ -220,7 +223,13 @@ pub(super) fn plan_rank_view(
 
     let engram = match engram_wire {
         Some(engram) => Some(plan_engram(
-            engram, rank.rank, world, files, &mut steps, offset,
+            engram,
+            rank.rank,
+            world,
+            rank.execution.as_ref(),
+            files,
+            &mut steps,
+            offset,
         )?),
         None => None,
     };
@@ -261,11 +270,10 @@ pub(super) fn plan_rank_view(
         }
     }
     for (index, allocation) in rank.allocations.iter().enumerate() {
-        for init in rank
-            .initializers
-            .iter()
-            .filter(|initializer| initializer.allocation == allocation.name)
-        {
+        let Some(inits) = initializers_by_alloc.get(allocation.name.as_str()) else {
+            continue;
+        };
+        for init in inits {
             let name = format!(
                 "initializer:{index}:{}@{}",
                 allocation.name, init.destination_offset
@@ -348,17 +356,13 @@ pub(super) fn plan_rank_view(
             };
             let allocation_name = &reference.allocation;
             let offset = reference.offset.unwrap_or(0);
-            let allocation = rank
-                .allocations
-                .iter()
-                .find(|candidate| &candidate.name == allocation_name)
-                .ok_or_else(|| {
+            let &(allocation, extent) =
+                alloc_by_name.get(allocation_name.as_str()).ok_or_else(|| {
                     Error::Manifest(format!(
                         "rank {} buffer {} names allocation {} which the rank does not declare",
                         rank.rank, buffer.name, allocation_name
                     ))
                 })?;
-            let extent = extents_map[&allocation.name];
             let end = offset.checked_add(buffer.nbytes).ok_or_else(|| {
                 Error::Manifest(format!(
                     "rank {} buffer {} range overflows u64",
@@ -397,13 +401,18 @@ pub(super) fn plan_rank_view(
         }
     }
 
-    let mut graphs = Vec::new();
+    let mut graphs = Vec::with_capacity(rank.graphs.len());
     let execution = rank
         .execution
         .as_ref()
         .ok_or_else(|| Error::Manifest(format!("rank {} has no execution block", rank.rank)))?;
+    let mut exec_graph_by_name: HashMap<&str, &GraphExecution> =
+        HashMap::with_capacity(execution.graphs.len());
+    for item in &execution.graphs {
+        exec_graph_by_name.entry(item.name.as_str()).or_insert(item);
+    }
     for graph in &rank.graphs {
-        let descriptor = execution.graphs.iter().find(|item| item.name == graph.name);
+        let descriptor = exec_graph_by_name.get(graph.name.as_str()).copied();
         graphs.push(RankGraphBinding {
             name: graph.name.clone(),
             resource_id: rank
@@ -464,7 +473,7 @@ pub(super) fn plan_rank_view(
         .map(|allocation| RankAllocationBinding {
             name: allocation.name.clone(),
             address: allocation.address,
-            extent: extents_map[&allocation.name],
+            extent: alloc_by_name[allocation.name.as_str()].1,
             memory: match allocation.memory {
                 Memory::Device => 0,
                 Memory::MappedHost => 1,
@@ -475,10 +484,10 @@ pub(super) fn plan_rank_view(
         })
         .collect();
 
-    let mut devices = Vec::new();
+    let mut devices = Vec::with_capacity(rank.allocations.len());
     for allocation in &rank.allocations {
         let file = storage
-            .get(&allocation.name)
+            .get(allocation.name.as_str())
             .map(|(file, _)| file.clone())
             .unwrap_or_default();
         devices.push(Device {
@@ -486,7 +495,7 @@ pub(super) fn plan_rank_view(
             size: allocation.nbytes,
             size2: allocation.nbytes,
             storage: file,
-            extents: extents.remove(&allocation.name).unwrap_or_default(),
+            extents: extents.remove(allocation.name.as_str()).unwrap_or_default(),
             va: allocation.address.unwrap_or(0),
             memory: allocation.memory,
             relocations: allocation.relocations.len(),

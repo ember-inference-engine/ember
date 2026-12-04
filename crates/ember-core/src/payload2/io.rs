@@ -36,15 +36,20 @@ impl Payload2 {
                 "the synthetic image could not be materialized earlier: {failure}"
             )));
         }
-        // Steps were planned in image order; collect the ones the range
-        // intersects and require them to tile the requested range exactly.
-        let covering: Vec<usize> = self
+        // Steps were planned in image order; binary-search to the first step
+        // that can intersect `[offset, end)` and collect until `step.offset >= end`.
+        let first = self
             .steps
-            .iter()
-            .enumerate()
-            .filter(|(_, step)| step.offset < end && offset < step.offset + step.size)
-            .map(|(index, _)| index)
-            .collect();
+            .partition_point(|step| step.offset.saturating_add(step.size) <= offset);
+        let mut covering = Vec::new();
+        for (index, step) in self.steps.iter().enumerate().skip(first) {
+            if step.offset >= end {
+                break;
+            }
+            if offset < step.offset.saturating_add(step.size) {
+                covering.push(index);
+            }
+        }
         let mut covered_from = offset;
         for &index in &covering {
             let step = &self.steps[index];
@@ -88,6 +93,82 @@ impl Payload2 {
         }
         Ok(())
     }
+    /// Materialize a named frontend asset into the synthetic image if it has
+    /// not been published yet, returning its verified bytes directly on that
+    /// first materialization so [`crate::Package::read_asset`] avoids both the
+    /// temp-file readback and a duplicate SHA-256 pass. Returns `Ok(None)` when
+    /// the asset was already materialized earlier (so the caller reads and
+    /// re-verifies it from the synthetic image as before).
+    pub(crate) fn ensure_asset_and_read(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        self.require_authenticated()?;
+        let _foreground = self.pacing.enter();
+        let (asset_index, asset) = self
+            .assets
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.name == name)
+            .ok_or_else(|| Error::Container(format!("no asset {name} in the payload package")))?;
+        let first = self
+            .steps
+            .partition_point(|step| step.offset.saturating_add(step.size) <= asset.offset);
+        let Some(step) = self.steps.get(first) else {
+            self.ensure_range(asset.offset, asset.size)?;
+            return Ok(None);
+        };
+        if step.offset != asset.offset
+            || step.size != asset.size
+            || !matches!(step.op, MaterializeOp::Asset(idx) if idx == asset_index)
+        {
+            self.ensure_range(asset.offset, asset.size)?;
+            return Ok(None);
+        }
+        let mut image = self
+            .image
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(failure) = &image.failure {
+            return Err(Error::Container(format!(
+                "the synthetic image could not be materialized earlier: {failure}"
+            )));
+        }
+        self.check_read_stamps(&[first])?;
+        if image.done[first] {
+            return Ok(None);
+        }
+        let outcome = (|| -> Result<Vec<u8>> {
+            let plan = self
+                .asset_plans
+                .get(asset_index)
+                .ok_or_else(|| Error::Manifest("asset plan index is out of range".into()))?;
+            let mut sources = self.take_sources()?;
+            let bytes = self.verified_asset(plan, &mut sources)?;
+            if bytes.len() as u64 != step.size {
+                return Err(Error::Container(format!(
+                    "synthetic payload step {} wrote {} B but the signed layout declares {} B",
+                    step.file,
+                    bytes.len(),
+                    step.size
+                )));
+            }
+            if image.writer.is_none() {
+                image.writer = Some(OpenOptions::new().write(true).open(self.synthetic.path())?);
+            }
+            let writer = image.writer.as_mut().expect("opened above");
+            writer.seek(SeekFrom::Start(step.offset))?;
+            writer.write_all(&bytes)?;
+            writer.flush()?;
+            image.done[first] = true;
+            Ok(bytes)
+        })();
+        match outcome {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) => {
+                image.failure = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
     pub fn synthetic_path(&self) -> &Path {
         self.synthetic.path()
     }
@@ -175,8 +256,28 @@ impl Payload2 {
         referenced_tuning_graphs(&self.directory)
     }
 
-    /// Fail-closed preflight: tuned-binding catalog validation, semantic /
-    /// physical equality, and the refusal to execute startup tuning graphs.
+    /// Refuse a boot that will not run the startup pass. Only `ember serve`
+    /// launches the referenced producers (`ember-cli/src/serve/tuning.rs`)
+    /// before the first request; any other launcher would replay tuned graphs
+    /// against status and parameter buffers no producer has written.
+    pub fn refuse_startup_tuning(&self, rank: u32) -> Result<()> {
+        let referenced = referenced_tuning_graphs(&self.directory_for_rank(rank)?);
+        if referenced.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Unsupported {
+            feature: "tuning-graph",
+            detail: format!(
+                "startup tuning graphs are run only by ember serve (found {} referenced: {}); \
+                 serve this package, or re-export it without runtime collective tuning",
+                referenced.len(),
+                referenced.join(", ")
+            ),
+        })
+    }
+
+    /// Fail-closed preflight: tuned-binding catalog validation and semantic /
+    /// physical equality of the startup tuning declarations.
     pub fn preflight(&self) -> Result<()> {
         self.require_authenticated()?;
         self.preflight_directory(&self.directory)
@@ -187,8 +288,22 @@ impl Payload2 {
     /// tuning declarations.
     pub fn preflight_for_rank(&self, rank: u32) -> Result<()> {
         self.require_authenticated()?;
-        let directory = self.directory_for_rank(rank)?;
-        self.preflight_directory(&directory)
+        let view = self.rank_view(rank)?;
+        self.preflight_directory(&view.directory)
+    }
+
+    pub(crate) fn is_rank_verified(&self, rank: u32, key: &[u8; 32]) -> bool {
+        self.verified_ranks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&(rank, *key))
+    }
+
+    pub(crate) fn mark_rank_verified(&self, rank: u32, key: &[u8; 32]) {
+        self.verified_ranks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((rank, *key));
     }
 
     pub(super) fn preflight_directory(&self, directory: &Directory) -> Result<()> {

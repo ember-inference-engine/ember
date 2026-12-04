@@ -22,10 +22,6 @@ use super::*;
         );
     }
 
-    /// `ignore_eos`/`min_tokens` are vLLM-shaped request controls: the parser
-    /// must retain them (the serving gate decides whether they are honored) and
-    /// must refuse a wrongly typed or negative count instead of reading it as
-    /// the neutral default.
     #[test]
     fn completion_parses_ignore_eos_and_min_tokens() {
         let request = parse_completions(&json!({

@@ -87,86 +87,11 @@ where
 /// in the same index space (max edge index 1688 == 1595 + 90 + 5 - 1). A builder
 /// that assumed node indices would silently drop those 99 edges, so every record
 /// gets a graph node and the edge loop resolves through the record table.
-/// Diagnostic knobs shared by every graph build: a per-graph record limit and a
-/// list of kernel ordinals to drop. Read from the environment at each call so a
-/// caller can build the same graph with different limits.
-pub(crate) fn build_limits(name: &str) -> (usize, Vec<usize>) {
-    // EMBER_LIMIT_GRAPH=<name> EMBER_RECORD_LIMIT=<n> builds only the first n
-    // records of that graph, to localise a fault inside it.
-    let limit = std::env::var("EMBER_RECORD_LIMIT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|_| {
-            std::env::var("EMBER_LIMIT_GRAPH")
-                .map(|n| n == name)
-                .unwrap_or(false)
-        })
-        .unwrap_or(usize::MAX);
-    // EMBER_SKIP_KERNELS=2195,2207 drops those kernel ordinals from the graph;
-    // `Graph::bridges` keeps the order they carried. EMBER_SKIP_GRAPH=<name>
-    // scopes the list to one graph: another graph sharing an ordinal would break.
-    let skip: Vec<usize> = std::env::var("EMBER_SKIP_KERNELS")
-        .map(|v| {
-            v.split(',')
-                .filter_map(|s| s.trim().parse().ok())
-                .collect::<Vec<usize>>()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|_| {
-            std::env::var("EMBER_SKIP_GRAPH")
-                .map(|g| g == name)
-                .unwrap_or(true)
-        })
-        .collect();
-    (limit, skip)
-}
-
-pub(crate) fn split_spec(name: &str) -> Option<SplitSpec> {
-    let spec = std::env::var("EMBER_SPLIT").ok()?;
-    for part in spec.split(';').filter(|p| !p.trim().is_empty()) {
-        let mut it = part.split(':');
-        let g = it.next()?.trim();
-        if g != name {
-            continue;
-        }
-        let at: Vec<usize> = it
-            .next()
-            .unwrap_or("")
-            .split(',')
-            .filter_map(|v| v.trim().parse().ok())
-            .collect();
-        if at.is_empty() {
-            return None;
-        }
-        let mut pokes = Vec::new();
-        for item in it
-            .next()
-            .unwrap_or("")
-            .split(',')
-            .filter(|x| !x.trim().is_empty())
-        {
-            let Some((va, val)) = item.split_once('=') else {
-                continue;
-            };
-            let (Ok(va), Ok(val)) = (
-                u64::from_str_radix(va.trim().trim_start_matches("0x"), 16),
-                u64::from_str_radix(val.trim().trim_start_matches("0x"), 16),
-            ) else {
-                continue;
-            };
-            pokes.push((va, val));
-        }
-        return Some(SplitSpec { at, pokes });
-    }
-    None
-}
-
 /// Map the cache planes and install the publisher's patch records.
 ///
 /// The cache is not in the package: the runtime maps the planes the publisher
 /// maps and then writes the patch records it left behind, so the kernels find
-/// their cache. Shared by `infer` and `serve`.
+/// their cache.
 /// Whether a package's cache planes sit on the publisher's gb202 layout.
 ///
 /// The reference package names its planes starting at `cache::FIRST_BLOCK` with
@@ -210,7 +135,7 @@ pub(crate) struct Declared {
     /// `pages` is the narrowest plane's count, so the two need not come from the
     /// same plane.
     pub page_bytes: u64,
-    /// Every `[start, end` this call mapped. A caller that maps another region
+    /// Every `[start, end)` this call mapped. A caller that maps another region
     /// (the snapshot pool at `SNAPSHOT_BASE`) has to test against these: a package
     /// may place its own cache planes exactly there, and mapping the pool on top of
     /// them fails `cuMemMap` with `CUDA_ERROR_INVALID_VALUE` at boot.
@@ -263,14 +188,6 @@ impl Declared {
 
 /// Whether the explicit-budget region mapper still has work to do this boot.
 ///
-/// `map_declared_planes` is the one mapper for a package that names its cache
-/// planes: it splits the budget across them, maps each plane once and writes
-/// `memory_capacity` for the pages it mapped. A region mapper afterwards maps the
-/// same VAs a second time, which `cuMemMap` refuses with `CUDA_ERROR_INVALID_VALUE`
-///  - and its page arithmetic is different, so even a successful map would
-/// advertise a page count the mapping does not have. So the region mapper runs only
-/// on a boot where the declared-plane mapper did not: a VMM trace, or the reference
-/// (gb202) layout.
 pub(crate) fn explicit_region_mapper_runs(declared: Option<&Declared>) -> bool {
     declared.is_none()
 }
@@ -337,12 +254,217 @@ pub(crate) fn scratch_state_requirement(
 /// The scheduler buffer a KV plane is linked to.
 ///
 /// A package links a plane to its scheduler entry two ways: the buffer's
-/// `arena_selector` the packager shape: `kv-3-key` -> `cache.3.main_k_cache`,
+/// `arena_selector` (the packaged shape: `kv-3-key` -> `cache.3.main_k_cache`,
 /// 69 MB each) or the buffer name `cache.<alloc>` (the ignition shape:
 /// `layer3.key` -> `cache.layer3.key`). The selector is the authoritative one;
-/// guessing `cache.<alloc>` alone silently sized every packager plane at the
+/// guessing `cache.<alloc>` alone silently sized every packaged plane at the
 /// allocation's `declared` 2 MiB - 32 pages instead of 1,056 - so the cache
 /// looked fine and every long prompt would have run out of pages.
+#[derive(Default, Clone, Copy)]
+struct LayoutFxBuildHasher;
+
+struct LayoutFxHasher(u64);
+
+impl std::hash::BuildHasher for LayoutFxBuildHasher {
+    type Hasher = LayoutFxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        LayoutFxHasher(0)
+    }
+}
+
+impl std::hash::Hasher for LayoutFxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes(bytes[..8].try_into().expect("eight bytes"));
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u64::from(u32::from_ne_bytes(
+                bytes[..4].try_into().expect("four bytes"),
+            ));
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u64::from(u16::from_ne_bytes(
+                bytes[..2].try_into().expect("two bytes"),
+            ));
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+/// Pre-indexed `O(1)` lookup table for [`scheduler_plane`] across a `LoadPlan`,
+/// preserving exact selector-first then `cache.<alloc>` first-match semantics.
+struct PlaneLookup<'a> {
+    by_selector: std::collections::HashMap<
+        &'a str,
+        &'a ember_core::plan::BufferBinding,
+        LayoutFxBuildHasher,
+    >,
+    by_cache_name: std::collections::HashMap<
+        &'a str,
+        &'a ember_core::plan::BufferBinding,
+        LayoutFxBuildHasher,
+    >,
+    state_pool_bytes: u64,
+    page_table_total: u64,
+}
+
+impl<'a> PlaneLookup<'a> {
+    fn new(plan: &'a ember_core::LoadPlan) -> Self {
+        let mut by_selector = std::collections::HashMap::with_capacity_and_hasher(
+            plan.buffers.len(),
+            LayoutFxBuildHasher,
+        );
+        let mut by_cache_name = std::collections::HashMap::with_capacity_and_hasher(
+            plan.buffers.len(),
+            LayoutFxBuildHasher,
+        );
+        let mut state_cap = 0u64;
+        let mut found_state = false;
+        let mut page_table_buf: Option<&ember_core::plan::BufferBinding> = None;
+        for b in &plan.buffers {
+            if let Some(sel) = b.arena_selector.as_deref() {
+                by_selector.entry(sel).or_insert(b);
+            }
+            if let Some(tail) = b.name.strip_prefix("cache.") {
+                by_cache_name.entry(tail).or_insert(b);
+            }
+            if !found_state && b.name == "state_pool" {
+                state_cap = b.capacity;
+                found_state = true;
+            }
+            if page_table_buf.is_none() && b.name == "page_tables" {
+                page_table_buf = Some(b);
+            }
+        }
+        let page_table_total = match page_table_buf {
+            None => 1,
+            Some(table) => {
+                let width = ember_core::plan::dtype_width(&table.dtype);
+                if width == 4 {
+                    (table.capacity / width).max(1)
+                } else {
+                    page_table_reach(plan)
+                }
+            }
+        };
+        Self {
+            by_selector,
+            by_cache_name,
+            state_pool_bytes: state_cap.max(plan.state_pool_bytes),
+            page_table_total,
+        }
+    }
+
+    #[inline]
+    fn plane(&self, alloc_name: &str) -> Option<&'a ember_core::plan::BufferBinding> {
+        self.by_selector
+            .get(alloc_name)
+            .or_else(|| self.by_cache_name.get(alloc_name))
+            .copied()
+    }
+
+    #[inline]
+    fn page_width(&self, alloc_name: &str) -> u64 {
+        plane_page_width(self.plane(alloc_name))
+    }
+
+    #[inline]
+    fn kv_plane_bytes(&self, a: &ember_core::plan::Allocation, reach: u64, cap: u64) -> u64 {
+        let Some(plane) = self.plane(&a.name) else {
+            return a.declared.min(cap);
+        };
+        if plane.capacity == 0 {
+            a.declared.min(cap)
+        } else {
+            let page_bytes = plane_page_width(Some(plane));
+            plane
+                .capacity
+                .min(reach.saturating_mul(page_bytes))
+                .min(cap)
+        }
+    }
+
+    fn logical_page_cap(&self, plan: &ember_core::LoadPlan, cap: u64) -> u64 {
+        let mut total_width = 0u64;
+        let mut planes = 0u64;
+        let mut min_declared = u64::MAX;
+        for a in &plan.allocations {
+            if a.size != 0 || a.va == 0 || a.name == "continuations" {
+                continue;
+            }
+            let plane = self.plane(&a.name);
+            let width = plane_page_width(plane).max(1);
+            total_width = total_width.saturating_add(width);
+            planes += 1;
+            if let Some(p) = plane {
+                if p.capacity > 0 {
+                    min_declared = min_declared.min(p.capacity / width);
+                }
+            }
+        }
+        if total_width == 0 {
+            return 0;
+        }
+        let pages = (cap.saturating_mul(planes) / total_width).min(min_declared);
+        pages.min(self.page_table_total).max(1)
+    }
+
+    #[inline]
+    fn allocation_bytes_with_page_cap(
+        &self,
+        a: &ember_core::plan::Allocation,
+        entries: u64,
+        page_cap: u64,
+        width: u64,
+    ) -> u64 {
+        if a.name == "continuations" {
+            self.state_pool_bytes
+        } else {
+            let cap = page_cap.saturating_mul(width.max(1));
+            self.kv_plane_bytes(a, entries, cap)
+        }
+    }
+}
+
+#[inline]
+fn plane_page_width(plane: Option<&ember_core::plan::BufferBinding>) -> u64 {
+    let Some(plane) = plane else {
+        return MIN_PLANE_BYTES;
+    };
+    let Some(pages) = plane.shape.first().copied().filter(|n| *n > 0) else {
+        return MIN_PLANE_BYTES;
+    };
+    if plane.capacity == 0 {
+        return MIN_PLANE_BYTES;
+    }
+    plane.capacity.div_ceil(pages)
+}
+
+#[cfg(test)]
 pub(crate) fn scheduler_plane<'a>(
     plan: &'a ember_core::LoadPlan,
     a: &ember_core::plan::Allocation,
@@ -353,11 +475,12 @@ pub(crate) fn scheduler_plane<'a>(
         .or_else(|| {
             plan.buffers
                 .iter()
-                .find(|b| b.name == format!("cache.{}", a.name))
+                .find(|b| b.name.strip_prefix("cache.") == Some(a.name.as_str()))
         })
 }
 
 /// The scheduler capacity a KV plane is linked to, before the overall ceiling.
+#[cfg(test)]
 pub(crate) fn scheduler_plane_bytes(
     plan: &ember_core::LoadPlan,
     a: &ember_core::plan::Allocation,
@@ -367,11 +490,11 @@ pub(crate) fn scheduler_plane_bytes(
 
 /// Bytes one cache page occupies, from the scheduler entry's own geometry.
 ///
-/// A cache buffer's shape is `[pages,...per-page...]`: the first axis is the
+/// A cache buffer's shape is `[pages, ...per-page...]`: the first axis is the
 /// page count, while `capacity` is bytes. Therefore `capacity / shape[0]` is
 /// the page width, and it is the wire contract for both real shapes:
 ///
-/// - packager BF16 `[8208, 128, 2, 256]`, capacity 1,075,838,976 ->
+/// - packaged BF16 `[8208, 128, 2, 256]`, capacity 1,075,838,976 ->
 ///   `1,075,838,976 / 8,208 = 131,072` (the last axis, 256, is a head_dim);
 /// - flattened ignition `[24335, 131072]`, capacity `24335 * 131072` ->
 ///   131,072.
@@ -385,6 +508,7 @@ pub(crate) fn scheduler_plane_bytes(
 /// capacity is not an exact multiple of the page count, round the width up:
 /// that can only reduce the advertised page count, never exceed the mapped
 /// bytes.
+#[cfg(test)]
 pub(crate) fn scheduler_page_width(
     plan: &ember_core::LoadPlan,
     a: &ember_core::plan::Allocation,
@@ -406,7 +530,7 @@ pub(crate) fn scheduler_page_width(
 /// `BufferBinding::capacity` is bytes, never a page count: `plan.rs` says so and
 /// `write_page_table` stages `capacity / 4` int32 entries. The scheduler shape is
 /// `[rows, entries-per-row]`, so its last axis is the request reach. The reference
-/// and packager tables are int32 `[16, 4096]` (262,144 B), and the dense ignition
+/// and packaged tables are int32 `[16, 4096]` (262,144 B), and the dense ignition
 /// table is 2,048 entries; treating the byte capacity as a count overstated the
 /// reach 4x (262,144 instead of 65,536 int32 entries).
 ///
@@ -441,6 +565,7 @@ pub(crate) fn page_table_reach(plan: &ember_core::LoadPlan) -> u64 {
 /// on a boot's mapped pages, because a page id past it could not be staged into
 /// any row. `write_page_table_row` derives the row count from the same
 /// `capacity / (R * 4)` arithmetic, so a mapped page is always addressable.
+#[cfg(test)]
 pub(crate) fn page_table_total_entries(plan: &ember_core::LoadPlan) -> u64 {
     let Some(table) = plan.buffers.iter().find(|b| b.name == "page_tables") else {
         return 1;
@@ -455,6 +580,7 @@ pub(crate) fn page_table_total_entries(plan: &ember_core::LoadPlan) -> u64 {
 
 /// Bytes one KV plane maps at `cap`, bounded by the page ids the whole page
 /// table can address (`entries`, not one row's reach) and the byte ceiling.
+#[cfg(test)]
 pub(crate) fn kv_plane_bytes(
     plan: &ember_core::LoadPlan,
     a: &ember_core::plan::Allocation,
@@ -466,7 +592,7 @@ pub(crate) fn kv_plane_bytes(
         a.declared.min(cap)
     } else {
         // The reach bound and the advertised page count must use the scheduler
-        // page width, not `a.declared`: a selector-linked packager plane declares
+        // page width, not `a.declared`: a selector-linked packaged plane declares
         // 2 MiB while its page is 65,536 B. `reach` and `page_bytes` are both
         // package-controlled words, so their product saturates: a malformed shape with
         // a huge last axis would otherwise wrap in a release build and map *less* than
@@ -486,11 +612,13 @@ pub(crate) fn kv_plane_count(plan: &ember_core::LoadPlan) -> u64 {
 }
 
 /// Page widths of the KV planes, in plan order.
+#[cfg(test)]
 pub(crate) fn kv_plane_widths(plan: &ember_core::LoadPlan) -> Vec<u64> {
+    let lookup = PlaneLookup::new(plan);
     plan.allocations
         .iter()
         .filter(|a| a.size == 0 && a.va != 0 && a.name != "continuations")
-        .map(|a| scheduler_page_width(plan, a).max(1))
+        .map(|a| lookup.page_width(&a.name).max(1))
         .collect()
 }
 
@@ -505,29 +633,14 @@ pub(crate) fn kv_plane_widths(plan: &ember_core::LoadPlan) -> Vec<u64> {
 /// eight mixed-width planes yielded 29,127 pages instead of 75,403). The result
 /// is bounded by each plane's declared page capacity and by the whole page
 /// table's entries.
+#[cfg(test)]
 pub(crate) fn logical_page_cap(plan: &ember_core::LoadPlan, cap: u64) -> u64 {
-    let widths = kv_plane_widths(plan);
-    let total_width: u64 = widths.iter().sum();
-    if total_width == 0 {
-        return 0;
-    }
-    let planes = widths.len() as u64;
-    let mut pages = cap.saturating_mul(planes) / total_width;
-    for a in plan
-        .allocations
-        .iter()
-        .filter(|a| a.size == 0 && a.va != 0 && a.name != "continuations")
-    {
-        let plane = scheduler_plane_bytes(plan, a);
-        if plane > 0 {
-            pages = pages.min(plane / scheduler_page_width(plan, a).max(1));
-        }
-    }
-    pages.min(page_table_total_entries(plan)).max(1)
+    PlaneLookup::new(plan).logical_page_cap(plan, cap)
 }
 
 /// Bytes one allocation maps when the budget is expressed as a page count.
 /// Continuations is the state pool, not a KV plane.
+#[cfg(test)]
 pub(crate) fn allocation_bytes_with_page_cap(
     plan: &ember_core::LoadPlan,
     a: &ember_core::plan::Allocation,
@@ -549,8 +662,9 @@ pub(crate) fn natural_plane_bytes_with_state(
     cap: u64,
     state_bytes: u64,
 ) -> u64 {
-    let entries = page_table_total_entries(plan);
-    let page_cap = logical_page_cap(plan, cap);
+    let lookup = PlaneLookup::new(plan);
+    let entries = lookup.page_table_total;
+    let page_cap = lookup.logical_page_cap(plan, cap);
     plan.allocations
         .iter()
         .filter(|a| a.size == 0 && a.va != 0)
@@ -558,7 +672,8 @@ pub(crate) fn natural_plane_bytes_with_state(
             if a.name == "continuations" {
                 state_bytes
             } else {
-                allocation_bytes_with_page_cap(plan, a, entries, page_cap)
+                let width = lookup.page_width(&a.name);
+                lookup.allocation_bytes_with_page_cap(a, entries, page_cap, width)
             }
         })
         .fold(0u64, |total, bytes| total.saturating_add(bytes))
@@ -625,7 +740,7 @@ pub(crate) fn capped_plane_bytes_with_state(
     // An explicit `--cache-gib` is a KV-cache budget instead: it states how much KV
     // the caller wants, and the pools are mapped whole whatever it says - they cannot
     // be made smaller, so charging them to it only refuses a boot the card can serve.
-    // Measured: the packager Qwen3.5-0.8B declares a 15.34 GiB state pool, so
+    // Measured: the packaged Qwen3.5-0.8B declares a 15.34 GiB state pool, so
     // `--cache-gib 8` was refused outright even though 8 GiB of KV fits beside it.
     let kv_budget = if clamped {
         let reserve = reserved_pool_bytes_with_state(plan, state_bytes);
@@ -820,7 +935,7 @@ pub(crate) fn shared_cache_layout(
         .min(pool.shape[0])
         .min(backed_rows.max(execution_rows));
     let row_end = row_capacity.checked_mul(row_bytes)?.div_ceil(alignment) * alignment;
-    // The ring addresses `[fixed_bytes, row_end` inside the continuations
+    // The ring addresses `[fixed_bytes, row_end)` inside the continuations
     // allocation. `row_end` can exceed the state pool's exact bytes by less
     // than one mapping granule because the pool's rows are rounded up to the
     // granularity `cuMemMap` requires; every allocation is placed on that
@@ -954,20 +1069,44 @@ pub(crate) fn shared_cache_layout(
 /// earlier equal-byte split made the widest plane the limiter and silently
 /// shrank the whole pool (the 32-lane 128k refusal).
 pub(crate) fn declared_plane_layout(plan: &ember_core::LoadPlan, cap: u64) -> PlaneLayout {
-    let entries = page_table_total_entries(plan);
-    let page_cap = logical_page_cap(plan, cap);
+    let lookup = PlaneLookup::new(plan);
+    let entries = lookup.page_table_total;
+    let page_cap = lookup.logical_page_cap(plan, cap);
+    let mut mapped_allocs: Vec<(u64, u64)> = plan
+        .allocations
+        .iter()
+        .filter(|o| o.size > 0)
+        .map(|o| (o.va, o.va + o.size))
+        .collect();
+    if mapped_allocs.len() > 1 {
+        mapped_allocs.sort_unstable_by_key(|&(start, _)| start);
+        let mut write = 0usize;
+        for read in 1..mapped_allocs.len() {
+            let (start, end) = mapped_allocs[read];
+            if start <= mapped_allocs[write].1 {
+                mapped_allocs[write].1 = mapped_allocs[write].1.max(end);
+            } else {
+                write += 1;
+                mapped_allocs[write] = (start, end);
+            }
+        }
+        mapped_allocs.truncate(write + 1);
+    }
     let mut out = PlaneLayout::default();
     let mut declared_pages = u64::MAX;
     for a in &plan.allocations {
         if a.size != 0 || a.va == 0 {
             continue;
         }
-        let size = allocation_bytes_with_page_cap(plan, a, entries, page_cap);
-        let overlaps = size > 0
-            && plan
-                .allocations
-                .iter()
-                .any(|o| o.size > 0 && a.va < o.va + o.size && o.va < a.va + size);
+        let page_width = lookup.page_width(&a.name);
+        let size = lookup.allocation_bytes_with_page_cap(a, entries, page_cap, page_width);
+        let overlaps = if size > 0 && !mapped_allocs.is_empty() {
+            let end = a.va + size;
+            let pos = mapped_allocs.partition_point(|&(start, _)| start < end);
+            pos > 0 && mapped_allocs[pos - 1].1 > a.va
+        } else {
+            false
+        };
         let maps = size > 0 && !overlaps;
         if overlaps {
             out.declared.covered += 1;
@@ -977,7 +1116,7 @@ pub(crate) fn declared_plane_layout(plan: &ember_core::LoadPlan, cap: u64) -> Pl
             va: a.va,
             declared: a.declared,
             size,
-            unit_bytes: scheduler_page_width(plan, a),
+            unit_bytes: page_width,
             maps,
         });
         if !maps {
@@ -991,7 +1130,6 @@ pub(crate) fn declared_plane_layout(plan: &ember_core::LoadPlan, cap: u64) -> Pl
             // `capacity / shape[0]`, so a plane mapped to `size` bytes addresses
             // `size / page_width` pages. Sizing and pagination read the same
             // scheduler entry, so the advertised pages never exceed its backing.
-            let page_width = scheduler_page_width(plan, a);
             out.declared.page_bytes = page_width;
             let pages = size / page_width;
             out.declared.kv_planes.push(KvPlane {

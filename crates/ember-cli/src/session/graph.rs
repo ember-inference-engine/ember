@@ -1,5 +1,16 @@
 //! Graph construction and the decode/prefill kernel surface.
 use super::*;
+
+fn apply_launch_attributes(
+    slots: &[ember_core::graph::Slot],
+    mut set: impl FnMut(u64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    for slot in slots {
+        set(slot.index, &slot.blob)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn build_graph_with(
     s: &mut Session,
     g: &ember_core::Graph,
@@ -8,12 +19,9 @@ pub(crate) fn build_graph_with(
     skip: &[usize],
     start: usize,
 ) -> Result<u64> {
-    build_graph_with_attn(
-        s, g, name, limit, skip, start, false, None, false, None, false,
-    )
+    build_graph_with_attn(s, g, name, limit, skip, start, false, None, false, None)
 }
 
-/// The M22 decode-attention entry point, loaded at most once per session.
 ///
 /// The package's cubin carries no kernel that stages one K/V tile for several
 /// query heads, so this one ships as driver-JIT'ed PTX (`decode_attn`). A
@@ -23,7 +31,7 @@ pub(crate) fn build_graph_with(
 pub(crate) fn ember_decode_kernel(s: &mut Session) -> Option<ember_cuda::Function> {
     if !s.decode_heads_tried {
         s.decode_heads_tried = true;
-        // Integration-test seam for the earlier check's forced module failure: load an
+        // Integration-test seam for the review's forced module failure: load an
         // image the driver rejects with CUDA_ERROR_INVALID_IMAGE. Every node
         // must then stay on the package's own split/combine pair.
         let image = if std::env::var("EMBER_DECODE_HEADS_BAD_IMAGE").is_ok() {
@@ -50,7 +58,7 @@ pub(crate) fn ember_decode_kernel(s: &mut Session) -> Option<ember_cuda::Functio
 /// The phase-3 DSV41 FP8 GEMV entry point, loaded at most once per session.
 ///
 /// The kernel is device code the package's cubin does not carry, so it ships as
-/// driver-JIT'ed PTX `prefill_batch.ptx`, generated from packager's
+/// driver-JIT'ed PTX (`prefill_batch.ptx`, generated from packaged's
 /// `kernels/dsv41_fp8_gemv_phase3.cu`). A driver that will not load it leaves
 /// every `dsv41_fp8_gemv_kernel` node on the publisher's kernel: the fallback
 /// is the pre-change launch, never a broken one.
@@ -94,14 +102,7 @@ pub(crate) struct DecodeBatchKernels {
 pub(crate) fn ember_decode_batch_kernels(s: &mut Session) -> Option<DecodeBatchKernels> {
     if !s.decode_batch_tried {
         s.decode_batch_tried = true;
-        // Forced-failure seam: every decode node must stay on the package's
-        // own kernels when the module cannot be loaded.
-        let image = if std::env::var("EMBER_DECODE_BATCH_BAD_IMAGE").is_ok() {
-            b"not a PTX image\0".to_vec()
-        } else {
-            crate::decode_batch::image()
-        };
-        match s.cuda.load_module(&image) {
+        match s.cuda.load_module(&crate::decode_batch::image()) {
             Ok(module) => {
                 s.modules
                     .insert(crate::decode_batch::MODULE.to_string(), module);
@@ -136,7 +137,6 @@ pub(crate) fn ember_decode_batch_kernels(s: &mut Session) -> Option<DecodeBatchK
     })
 }
 
-/// Map (or grow) one dedicated partials band for M22.
 ///
 /// The package's own `attn_partials` band is exactly its baked 32-split plan
 /// for 8 rows; pointing a 128-split fold at it reads/writes 12.6 MB past the
@@ -214,7 +214,6 @@ pub(crate) fn decode_node_view<'a>(
     }
 }
 
-/// The M22 split/combine plan a graph would use at `final_pos`.
 ///
 /// Shared by `build_graph_with_attn` and the boot ladder so a cache hit runs
 /// the exact plan a cold build would have selected. An empty plan means every
@@ -251,7 +250,7 @@ pub(crate) fn decode_plan_for(
 ///
 /// A bucket's cache key names only the bucket, so the boot may seed it only
 /// when every position the bucket can receive selects the same plan. The range
-/// is `bucket / 2, bucket]` (position 0 belongs to bucket 1). The split count
+/// is `(bucket / 2, bucket]` (position 0 belongs to bucket 1). The split count
 /// is monotonic in position, so comparing the plan at both ends proves the
 /// whole range: equal endpoints mean every intermediate position agrees.
 pub(crate) fn decode_plan_geometries(
@@ -265,12 +264,38 @@ pub(crate) fn decode_plan_geometries(
     if ember_decode_kernel(s).is_none() {
         return vec![BucketPlan::Empty; buckets.len()];
     }
+    let mut splits = Vec::new();
+    let mut combines = Vec::new();
+    for record in &g.records {
+        let ember_core::Record::Node(node) = record else {
+            continue;
+        };
+        let Some(row) = s.dir.catalog.get(node.catalog as usize) else {
+            continue;
+        };
+        if row.function == "attn_split_kernel" {
+            splits.push(decode_node_view(node, row));
+        } else if row.function == "attn_combine_kernel" {
+            combines.push(decode_node_view(node, row));
+        }
+    }
+    let dtype_ok = decode_dtype_ok(s);
     buckets
         .iter()
         .map(|bucket| {
             let low = if *bucket <= 1 { 0 } else { bucket / 2 + 1 };
-            let low_plan = decode_plan_for(s, g, low);
-            let high_plan = decode_plan_for(s, g, *bucket);
+            let low_plan = crate::decode_attn::plan(
+                splits.iter().copied(),
+                combines.iter().copied(),
+                low,
+                dtype_ok,
+            );
+            let high_plan = crate::decode_attn::plan(
+                splits.iter().copied(),
+                combines.iter().copied(),
+                *bucket,
+                dtype_ok,
+            );
             crate::decode_ladder::bucket_plan(
                 (!low_plan.is_empty()).then_some(low_plan.geometry.as_str()),
                 (!high_plan.is_empty()).then_some(high_plan.geometry.as_str()),
@@ -279,15 +304,243 @@ pub(crate) fn decode_plan_geometries(
         .collect()
 }
 
+/// Session-wide cache of resolved CUDA kernel handles, parameter width
+/// tables, configured dynamic shared-memory ceilings, lane-attention kernel
+/// lookups, row-0 GEMV kernel lookup, and static device allocation addresses.
+///
+/// Package modules in `Session.modules` are loaded once at `Session::open`
+/// and never unloaded or replaced, and CUDA
+/// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` persists on each
+/// `CUfunction` for the lifetime of its module. Persisting this cache across
+/// all ~158+ graph builds replaces repeated `cuModuleGetFunction`,
+/// `cuFuncGetParamInfo`, and `cuFuncSetAttribute` driver calls with O(1)
+/// indexed lookups.
+pub(crate) struct KernelMetaCacheInner<F> {
+    funcs: Vec<Option<F>>,
+    widths: Vec<Option<std::sync::Arc<[usize]>>>,
+    smem: Vec<u32>,
+    lane_funcs: std::collections::HashMap<String, Option<F>>,
+    gemv_row0: Option<Option<F>>,
+    device_info: Option<std::collections::HashMap<String, (u64, bool)>>,
+}
+
+impl<F> Default for KernelMetaCacheInner<F> {
+    fn default() -> Self {
+        Self {
+            funcs: Vec::new(),
+            widths: Vec::new(),
+            smem: Vec::new(),
+            lane_funcs: std::collections::HashMap::new(),
+            gemv_row0: None,
+            device_info: None,
+        }
+    }
+}
+
+impl<F: Copy> KernelMetaCacheInner<F> {
+    pub(crate) fn new(catalog_len: usize) -> Self {
+        Self {
+            funcs: vec![None; catalog_len],
+            widths: vec![None; catalog_len],
+            smem: vec![0; catalog_len],
+            lane_funcs: std::collections::HashMap::new(),
+            gemv_row0: None,
+            device_info: None,
+        }
+    }
+
+    pub(crate) fn ensure_catalog_len(&mut self, len: usize) {
+        if self.funcs.len() < len {
+            self.funcs.resize(len, None);
+        }
+        if self.widths.len() < len {
+            self.widths.resize(len, None);
+        }
+        if self.smem.len() < len {
+            self.smem.resize(len, 0);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cached_func(&self, cat_idx: usize) -> Option<F> {
+        self.funcs.get(cat_idx).copied().flatten()
+    }
+
+    #[inline]
+    pub(crate) fn cache_func(&mut self, cat_idx: usize, func: F) {
+        if cat_idx >= self.funcs.len() {
+            self.funcs.resize(cat_idx + 1, None);
+        }
+        self.funcs[cat_idx] = Some(func);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_func_with<E>(
+        &mut self,
+        cat_idx: usize,
+        resolve: impl FnOnce() -> std::result::Result<F, E>,
+    ) -> std::result::Result<F, E> {
+        if let Some(f) = self.cached_func(cat_idx) {
+            return Ok(f);
+        }
+        let f = resolve()?;
+        self.cache_func(cat_idx, f);
+        Ok(f)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_widths_with(
+        &mut self,
+        cat_idx: usize,
+        resolve: impl FnOnce() -> Option<std::sync::Arc<[usize]>>,
+    ) -> Option<&[usize]> {
+        if cat_idx >= self.widths.len() {
+            self.widths.resize(cat_idx + 1, None);
+        }
+        if self.widths[cat_idx].is_none() {
+            self.widths[cat_idx] = resolve();
+        }
+        self.widths[cat_idx].as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn record_smem_if_needed<E>(
+        &mut self,
+        cat_idx: usize,
+        need: u32,
+        set: impl FnOnce(u32) -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
+        if cat_idx >= self.smem.len() {
+            self.smem.resize(cat_idx + 1, 0);
+        }
+        if self.smem[cat_idx] < need {
+            set(need)?;
+            self.smem[cat_idx] = need;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolve_lane_func_with(
+        &mut self,
+        module_name: &str,
+        resolve: impl FnOnce() -> Option<F>,
+    ) -> Option<F> {
+        if let Some(&cached) = self.lane_funcs.get(module_name) {
+            cached
+        } else {
+            let resolved = resolve();
+            self.lane_funcs.insert(module_name.to_string(), resolved);
+            resolved
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolve_gemv_row0_with(
+        &mut self,
+        resolve: impl FnOnce() -> Option<F>,
+    ) -> Option<F> {
+        if let Some(cached) = self.gemv_row0 {
+            cached
+        } else {
+            let resolved = resolve();
+            self.gemv_row0 = Some(resolved);
+            resolved
+        }
+    }
+
+    #[inline]
+    pub(crate) fn device_info(
+        &mut self,
+        devices: &[ember_core::Device],
+    ) -> &std::collections::HashMap<String, (u64, bool)> {
+        self.device_info.get_or_insert_with(|| {
+            let mut map = std::collections::HashMap::with_capacity(devices.len());
+            for d in devices {
+                map.entry(d.name.clone())
+                    .or_insert((d.va, d.memory == ember_core::Memory::Peer));
+            }
+            map
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_device_info(&self) -> bool {
+        self.device_info.is_some()
+    }
+}
+
+pub(crate) type KernelMetaCache = KernelMetaCacheInner<ember_cuda::Function>;
+
+/// A built uninstantiated `CUgraph` template ready for one or more
+/// `cuGraphInstantiate*` calls (so speculative twins instantiate directly from
+/// the primary speculative ladder's template without re-reading, re-lowering,
+/// or rebuilding the graph).
+pub(crate) struct BuiltCudaGraph {
+    pub(crate) graph: u64,
+    pub(crate) name: String,
+    pub(crate) peer_bind: bool,
+    pub(crate) all_binds_built: bool,
+    pub(crate) flags: Option<u64>,
+    pub(crate) keep_graph: bool,
+}
+
+/// Destroy a retained `CUgraph` template unless capture/profiler policy pins it.
+pub(crate) fn destroy_built_graph(cuda: &ember_cuda::Cuda, built: BuiltCudaGraph) {
+    if !built.keep_graph {
+        let _ = cuda.graph_destroy(built.graph);
+    }
+}
+
+/// Instantiate a built `CUgraph` template into an executable `CUgraphExec` and
+/// register its copy-order and capture metadata.
+pub(crate) fn instantiate_built_graph(s: &mut Session, built: &BuiltCudaGraph) -> Result<u64> {
+    let exec = match built.flags {
+        Some(flags) => s.cuda.graph_instantiate_with_flags(built.graph, flags)?,
+        None => s.cuda.graph_instantiate(built.graph)?,
+    };
+    s.cuda
+        .register_copy_graph(exec, &built.name, built.peer_bind, built.all_binds_built);
+    if built.peer_bind {
+        serve_out!(
+            "[    OK    ] Peer-copy graph.  {}: host DMA excluded across TP ranks",
+            built.name
+        );
+    }
+    if let Some(capture) = s.capture.as_ref() {
+        capture.register_exec(exec, built.graph);
+    }
+    Ok(exec)
+}
+
+/// Build and instantiate a plain graph, optionally returning its `CUgraph`
+/// template so a subsequent speculative twin can instantiate directly from it
+/// without re-building nodes, edges, or argument arenas.
+pub(crate) fn build_graph_with_template(
+    s: &mut Session,
+    g: &ember_core::Graph,
+    name: &str,
+    retain_template: bool,
+) -> Result<(u64, Option<BuiltCudaGraph>)> {
+    build_graph_with_attn_inner(
+        s,
+        g,
+        name,
+        usize::MAX,
+        &[],
+        0,
+        false,
+        None,
+        false,
+        None,
+        retain_template,
+    )
+}
+
 /// The full-input prefill attention the package's own cubin also exports.
 ///
-/// A package's module is one cubin containing every packager kernel; the
-/// catalog row the graph names is only the publisher's *choice*. For
-/// head_dim 512 the publisher's `attn_paged_kernel` fallback walks the causal
-/// range once per (row, head) with a block-wide reduction per key, while
-/// `attn_prefill_kernel` in the same cubin walks it once per 8 rows with a
-/// 32-position K/V tile in shared memory (measured 3.7-4.0x faster at
-/// 4k-131k keys,.
 ///
 /// The substitution is opt-in, text/media-free only, and never invented:
 /// unless the loaded module resolves `attn_prefill_kernel`, the catalog
@@ -306,18 +559,39 @@ pub(crate) fn build_graph_with_attn(
     decode: Option<crate::decode_attn::Request>,
     patch_gemv: bool,
     owned_decode: Option<&[crate::decode_batch::Row]>,
-    shift_state_base: bool,
 ) -> Result<u64> {
-    // One launch-flag policy for the whole boot, resolved before any node is
-    // recorded so an invalid EMBER_LAUNCH_FLAGS spelling fails here rather
-    // than after thousands of CUDA calls. The driver-side flags are read by
-    // the same resolver inside ember-cuda.
+    let (exec, _) = build_graph_with_attn_inner(
+        s,
+        g,
+        name,
+        limit,
+        skip,
+        start,
+        lane_attn,
+        decode,
+        patch_gemv,
+        owned_decode,
+        false,
+    )?;
+    Ok(exec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_graph_with_attn_inner(
+    s: &mut Session,
+    g: &ember_core::Graph,
+    name: &str,
+    limit: usize,
+    skip: &[usize],
+    start: usize,
+    lane_attn: bool,
+    decode: Option<crate::decode_attn::Request>,
+    patch_gemv: bool,
+    owned_decode: Option<&[crate::decode_batch::Row]>,
+    retain_template: bool,
+) -> Result<(u64, Option<BuiltCudaGraph>)> {
+    // The launch-flag policy for the whole boot.
     let launch_flags = ember_cuda::launch_flags()?;
-    // D2 every signed collective gets one departure-fence
-    // node after it. The plan is built below, after the logits-gather decision,
-    // so the record the fast chain replaces can be dropped from it. `full`
-    // refuses a truncated diagnostic build because the missing collectives
-    // would leave the world's counters at different heights.
     if crate::deterministic::is_full(s.deterministic)
         && (limit != usize::MAX || !skip.is_empty() || start != 0)
     {
@@ -327,47 +601,6 @@ pub(crate) fn build_graph_with_attn(
             skip.len()
         );
     }
-    // Dense state base: the signed `decodeN` attention addresses compact row
-    // `r` at `state_pool + layer_band + r * 0x2e7200`, while the concat writer
-    // fills the staged one-based row. Move every attention base by one row
-    // stride so row `r` reads the row the writer filled. This is one atomic
-    // decision over every `UnifiedDecodeKernel` node: a malformed node, a
-    // different stride or a base outside the state pool leaves the graph
-    // exactly as the package signed it.
-    let state_base = if shift_state_base {
-        match crate::decode_state::shiftable(name) {
-            Some(width) => match crate::decode_state::state_pool(&s.plan) {
-                Some(pool) => match crate::decode_state::select(g, &s.dir.catalog, pool, width) {
-                    Ok(patches) => {
-                        serve_out!(
-                            "[    OK    ] State base.  {name}: {} UnifiedDecodeKernel node(s) \
-                             read state row r+1 (+{:#x})",
-                            patches.len(),
-                            crate::decode_state::STATE_ROW_STRIDE
-                        );
-                        Some(patches)
-                    }
-                    Err(refusal) => {
-                        serve_err!(
-                            "[  warn  ] State base.  {name} keeps the signed state base: {}",
-                            refusal.reason()
-                        );
-                        None
-                    }
-                },
-                None => {
-                    serve_err!(
-                        "[  warn  ] State base.  {name} has no mapped state_pool; keeping the \
-                         signed state base"
-                    );
-                    None
-                }
-            },
-            None => None,
-        }
-    } else {
-        None
-    };
     // Phase-5: one selection per kernel class. Attention claims the phase-5
     // split/fold pair only when it validates; the final logits GEMV claims the
     // contiguous GEMV run at the graph's producer end only when it is the
@@ -466,12 +699,6 @@ pub(crate) fn build_graph_with_attn(
     } else {
         decode.filter(|request| !request.packed_rows())
     };
-    // M22: a decode graph's split-KV attention, planned once from its split and
-    // combine nodes. This is one atomic decision: the PTX module must load, the
-    // package's dtypes must match the ABI, a split and its fold must agree on
-    // geometry and split count, and the dedicated partials band must be mapped
-    // before any node is patched. If any step fails, `None` leaves every node on
-    // the package's original split/combine pair.
     let (decode_kernel, decode_plan, decode_band) = match decode_request {
         None => (None, None, None),
         Some(request) => match ember_decode_kernel(s) {
@@ -518,20 +745,17 @@ pub(crate) fn build_graph_with_attn(
             }
         },
     };
-    // M22: with exactly one live lane the decode graph's GEMVs compute the same
-    // row 8 times. The package's cubin also exports `bf16_gemv_row0_t64_kernel`,
-    // which walks row 0 once and broadcasts it to the graph's capacity rows: the
-    // same 8-argument ABI, the same grid, the same fp32 accumulation order per
-    // row, so row 0 is bit-identical and rows 1..7 are simply not stale garbage
-    // any more. `Request::row0` checks the actual live-row count and the node's
-    // `m`, and packed-row graphs are already excluded above.
     let gemv_row0 = decode_request
         .filter(|_| owned_plan.is_none())
         .filter(|request| crate::decode_attn::row0_allowed(name, request.live_rows(), false, 1))
         .and_then(|_| {
-            s.modules
-                .values()
-                .find_map(|m| s.cuda.function(m, "bf16_gemv_row0_t64_kernel").ok())
+            let cuda = &s.cuda;
+            let modules = &s.modules;
+            s.kernel_meta.resolve_gemv_row0_with(|| {
+                modules
+                    .values()
+                    .find_map(|m| cuda.function(m, "bf16_gemv_row0_t64_kernel").ok())
+            })
         });
     // The phase-3 DSV41 FP8 GEMV is one atomic selection over every
     // `dsv41_fp8_gemv_kernel` node in this graph: either every node has the
@@ -578,23 +802,20 @@ pub(crate) fn build_graph_with_attn(
     // for the one boot line; a site the chain does not cover keeps the signed
     // node.
     let gather_plan = if start == 0 && skip.is_empty() && limit == usize::MAX {
-        let devices: Vec<crate::logits_gather::DeviceRange<'_>> = s
-            .dir
-            .devices
-            .iter()
-            .map(|device| crate::logits_gather::DeviceRange {
-                name: &device.name,
-                va: device.va,
-            })
-            .collect();
-        let selection = crate::logits_gather::plan_for(
-            s.logits_gather_mode,
-            s.logits_gather.as_ref(),
-            g,
-            &s.dir.catalog,
-            &devices,
-            name,
-        );
+        let selection = if let Some(buffers) = s.logits_gather.as_ref() {
+            let devices: Vec<crate::logits_gather::DeviceRange<'_>> = s
+                .dir
+                .devices
+                .iter()
+                .map(|device| crate::logits_gather::DeviceRange {
+                    name: &device.name,
+                    va: device.va,
+                })
+                .collect();
+            crate::logits_gather::plan_for(Some(buffers), g, &s.dir.catalog, &devices, name)
+        } else {
+            Ok(None)
+        };
         match selection {
             Ok(Some(selection)) => {
                 for (site, refusal) in &selection.refusals {
@@ -606,9 +827,7 @@ pub(crate) fn build_graph_with_attn(
                 }
                 if selection.is_empty() {
                     crate::logits_gather::record(s, name, crate::logits_gather::Route::Package);
-                    if s.logits_gather_mode.fast()
-                        && s.logits_gather.is_some()
-                        && crate::logits_gather::covers(name, s.logits_gather.as_ref())
+                    if crate::logits_gather::covers(name, s.logits_gather.as_ref())
                         && selection.refusals.is_empty()
                     {
                         serve_err!(
@@ -643,10 +862,7 @@ pub(crate) fn build_graph_with_attn(
             }
             Ok(None) => {
                 crate::logits_gather::record(s, name, crate::logits_gather::Route::Package);
-                if s.logits_gather_mode.fast()
-                    && s.logits_gather.is_some()
-                    && crate::logits_gather::covers(name, s.logits_gather.as_ref())
-                {
+                if crate::logits_gather::covers(name, s.logits_gather.as_ref()) {
                     serve_err!(
                         "[  warn  ] Logits gather. {name} keeps the package's AllGatherHeads: \
                          no hot 38-argument gather with the graph's row count"
@@ -666,10 +882,6 @@ pub(crate) fn build_graph_with_attn(
     } else {
         None
     };
-    // D2's plan is built after the gather decision: each claimed fast gather
-    // replaces its `AllGatherHeadsLaunch` record, so every claimed record is
-    // dropped from the fence plan. The 1-row sampling broadcast and any site
-    // that kept the package node are fenced in place.
     let fence_plan = if crate::deterministic::is_full(s.deterministic) {
         let mut plan = crate::deterministic::plan(g, &s.dir.catalog, s.deterministic)?;
         if let Some((gathers, _)) = gather_plan.as_ref() {
@@ -687,14 +899,6 @@ pub(crate) fn build_graph_with_attn(
     } else {
         None
     };
-    // D3's fail-closed half, at the same seam as the fence plan: a `full`
-    // build must prove every MoE phase-2 node atom-free. The dynamic
-    // signature every prefill graph of this package binds scatters its routed
-    // experts with `REDG.E.ADD.BF16x2`, so its output is CTA-order-dependent
-    // — the one arithmetic hazard the D2 departure fence cannot cover, and
-    // the divergence the A1 re-run measured at the prefill sampling
-    // launch. The two-pass substitute is not built; the refusal is the
-    // designed behaviour, never a silent nondeterministic launch.
     if crate::deterministic::is_full(s.deterministic) {
         let moe = crate::deterministic::moe(g, &s.dir.catalog, s.deterministic)?;
         if !moe.is_empty() {
@@ -706,6 +910,29 @@ pub(crate) fn build_graph_with_attn(
     }
     let mut gemv_used = 0usize;
     let graph = s.cuda.graph_create()?;
+    // Release the uninstantiated `CUgraph` template once `cuGraphInstantiate*`
+    // has cloned it (and on any error unwind), freeing host/driver graph memory
+    // across all pre-instantiated graphs. Keep the template alive when
+    // `EMBER_CAPTURE` is active so `LiveCapture::graphs` handle keys cannot be
+    // reused by the driver, and on success under `EMBER_PROFILER_SAFE` so
+    // `cuGraphDestroy` never races another rank's CUPTI-traced build.
+    struct GraphTemplateGuard {
+        cuda: std::rc::Rc<ember_cuda::Cuda>,
+        graph: u64,
+        keep: bool,
+    }
+    impl Drop for GraphTemplateGuard {
+        fn drop(&mut self) {
+            if !self.keep {
+                let _ = self.cuda.graph_destroy(self.graph);
+            }
+        }
+    }
+    let mut graph_guard = GraphTemplateGuard {
+        cuda: std::rc::Rc::clone(&s.cuda),
+        graph,
+        keep: s.capture.is_some(),
+    };
     // One kernel and one argument block serve every fence in this graph: the
     // four published VAs, this rank and the spin bound are identical for every
     // site, and the counters (not the arguments) name the barrier instance.
@@ -731,28 +958,90 @@ pub(crate) fn build_graph_with_attn(
     // outgoing edges leave the last, so the chain is a single record with an
     // internal order and the graph's dependencies stay intact.
     let mut record_first: Vec<Option<u64>> = Vec::with_capacity(nn + nb + nm);
-    let mut arg_store: Vec<ember_cuda::AlignedArgs> = Vec::with_capacity(nn);
+    let mut arg_arena = ember_cuda::AlignedArgArena::with_node_hint(nn);
     let mut unresolved = 0usize;
     let mut nodes_added = 0usize;
+    let mut built_binds = 0;
+    let mut peer_bind = false;
     let mut skipped = Vec::new();
     let mut fences_added = 0usize;
     let mut attributes_applied = 0usize;
     let mut attribute_ids = std::collections::BTreeSet::new();
+    // Hoist per-graph environment switches and build O(1) lookup tables once
+    // before the record loop (up to ~10,700 nodes per graph).
+    let trace_heads = std::env::var("EMBER_TRACE_HEADS").is_ok();
+    let dump_node_ranges: Option<Vec<(usize, usize)>> =
+        std::env::var("EMBER_DUMP_NODE").ok().map(|v| {
+            v.split(',')
+                .filter_map(|p| {
+                    let p = p.trim();
+                    match p.split_once('-') {
+                        Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
+                        None => {
+                            let n: usize = p.parse().ok()?;
+                            Some((n, n))
+                        }
+                    }
+                })
+                .collect()
+        });
+    let dump_buffer: Option<String> = dump_node_ranges
+        .as_ref()
+        .and_then(|_| std::env::var("EMBER_DUMP_BUFFER").ok());
+    let skip_set: Option<std::collections::HashSet<usize>> =
+        (!skip.is_empty()).then(|| skip.iter().copied().collect());
+    let mut owned_split_by_idx: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    let mut owned_combine_by_idx: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    let mut owned_gemv_by_idx: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    if let Some((selection, _)) = owned_plan.as_ref() {
+        owned_split_by_idx.reserve(selection.split.len());
+        for (pos, patch) in selection.split.iter().enumerate() {
+            owned_split_by_idx.entry(patch.index).or_insert(pos);
+        }
+        owned_combine_by_idx.reserve(selection.combine.len());
+        for (pos, patch) in selection.combine.iter().enumerate() {
+            owned_combine_by_idx.entry(patch.index).or_insert(pos);
+        }
+        owned_gemv_by_idx.reserve(selection.gemv.len());
+        for (pos, patch) in selection.gemv.iter().enumerate() {
+            owned_gemv_by_idx.entry(patch.index).or_insert(pos);
+        }
+    }
+    let mut gather_plan_by_idx: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    let mut gather_consumer_idx: std::collections::HashSet<usize> =
+        std::collections::HashSet::new();
+    if let Some((plans, _)) = gather_plan.as_ref() {
+        for (pos, plan) in plans.iter().enumerate() {
+            gather_plan_by_idx.entry(plan.index).or_insert(pos);
+            for (idx, _) in &plan.consumers {
+                gather_consumer_idx.insert(*idx);
+            }
+        }
+    }
+    s.kernel_meta.ensure_catalog_len(s.dir.catalog.len());
+    let engram_ready_graph = s.engram_ready_graphs.contains(name);
 
     for r in &g.records {
         match r {
             ember_core::Record::Edge(_) => continue,
             ember_core::Record::Node(node) => {
                 let i = record_node.len();
-                // A suffix launch (EMBER_SPLIT_*) skips everything before `start`
-                // but still counts it, so kernel ordinals stay absolute.
+                // A suffix launch skips everything before `start` but still
+                // counts it, so kernel ordinals stay absolute.
                 if nodes_added < start {
                     record_node.push(None);
                     record_first.push(None);
                     nodes_added += 1;
                     continue;
                 }
-                if skip.contains(&nodes_added) {
+                if skip_set
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&nodes_added))
+                {
                     skipped.push(i);
                     record_node.push(None);
                     record_first.push(None);
@@ -768,25 +1057,25 @@ pub(crate) fn build_graph_with_attn(
                     record_first.push(None);
                     continue;
                 };
-                // A package's cubin carries every packager kernel, not only
+                // A package's cubin carries every packaged kernel, not only
                 // the function its catalog names. For a 512-wide full-attention
                 // prefill the lane kernel is the same computation with a shared
                 // K/V tile; use it when the module exports it. The paged
                 // fallback stays the answer for decode, sliding windows, and any
                 // package whose cubin lacks the lane entry point.
                 if let Some((plans, kernels)) = gather_plan.as_ref() {
-                    if let Some(plan) = plans.iter().find(|plan| plan.index == i) {
+                    if let Some(&plan_pos) = gather_plan_by_idx.get(&i) {
+                        let plan = &plans[plan_pos];
                         let mut previous: Option<u64> = None;
                         let mut first: Option<u64> = None;
                         for destination in 0..crate::logits_gather::WORLD {
                             let args = plan.dst_args(destination);
-                            let aligned = ember_cuda::AlignedArgs::new(&args)?;
-                            let deps: Vec<u64> = previous.into_iter().collect();
+                            let aligned = arg_arena.push(&args)?;
                             let id = s
                                 .cuda
-                                .graph_add_kernel(
+                                .graph_add_kernel_ref(
                                     graph,
-                                    &deps,
+                                    previous.as_slice(),
                                     &kernels.dst,
                                     [
                                         crate::logits_gather::DST_GRID[0] as u32,
@@ -799,39 +1088,36 @@ pub(crate) fn build_graph_with_attn(
                                         crate::logits_gather::DST_BLOCK[2] as u32,
                                     ],
                                     0,
-                                    &aligned,
+                                    aligned,
+                                    None,
                                 )
                                 .map_err(|e| {
                                     anyhow::anyhow!(
                                         "record {i} fast logits gather dst {destination}: {e}"
                                     )
                                 })?;
-                            // The driver has copied the parameter values; the
-                            // block itself must outlive the graph exec (see
-                            // `Session::graph_args`), so keep it in the store.
-                            arg_store.push(aligned);
                             if first.is_none() {
                                 first = Some(id);
                             }
                             previous = Some(id);
                         }
                         let args = plan.rendezvous_args();
-                        let aligned = ember_cuda::AlignedArgs::new(&args)?;
+                        let aligned = arg_arena.push(&args)?;
                         let last = s
                             .cuda
-                            .graph_add_kernel(
+                            .graph_add_kernel_ref(
                                 graph,
                                 previous.as_slice(),
                                 &kernels.rendezvous,
                                 crate::logits_gather::RENDEZVOUS_GRID.map(|n| n as u32),
                                 crate::logits_gather::RENDEZVOUS_BLOCK.map(|n| n as u32),
                                 0,
-                                &aligned,
+                                aligned,
+                                None,
                             )
                             .map_err(|e| {
                                 anyhow::anyhow!("record {i} fast logits gather rendezvous: {e}")
                             })?;
-                        arg_store.push(aligned);
                         let mut tail = crate::logits_gather::repeat_logits::arm_snapshot(
                             &s.cuda,
                             &mut s.logits_gather,
@@ -851,10 +1137,10 @@ pub(crate) fn build_graph_with_attn(
                                 else {
                                     bail!("record {i}: the verification gather did not resolve");
                                 };
-                                let aligned = ember_cuda::AlignedArgs::new(&node.args)?;
+                                let aligned = arg_arena.push(&node.args)?;
                                 let old_id = s
                                     .cuda
-                                    .graph_add_kernel(
+                                    .graph_add_kernel_ref(
                                         graph,
                                         &[tail],
                                         &old_func,
@@ -869,14 +1155,14 @@ pub(crate) fn build_graph_with_attn(
                                             node.block[2] as u32,
                                         ],
                                         node.shared as u32,
-                                        &aligned,
+                                        aligned,
+                                        None,
                                     )
                                     .map_err(|e| {
                                         anyhow::anyhow!(
                                             "record {i} verification package gather: {e}"
                                         )
                                     })?;
-                                arg_store.push(aligned);
                                 for slot in &node.slots {
                                     s.cuda.graph_set_kernel_attribute(
                                         old_id, slot.index, &slot.blob,
@@ -898,10 +1184,10 @@ pub(crate) fn build_graph_with_attn(
                                     (count as u32).to_le_bytes().to_vec(),
                                     plan.verify.to_le_bytes().to_vec(),
                                 ];
-                                let aligned = ember_cuda::AlignedArgs::new(&verify_args)?;
+                                let aligned = arg_arena.push(&verify_args)?;
                                 tail = s
                                     .cuda
-                                    .graph_add_kernel(
+                                    .graph_add_kernel_ref(
                                         graph,
                                         &[old_id],
                                         &compare,
@@ -916,14 +1202,14 @@ pub(crate) fn build_graph_with_attn(
                                             crate::logits_gather::DST_BLOCK[2] as u32,
                                         ],
                                         0,
-                                        &aligned,
+                                        aligned,
+                                        None,
                                     )
                                     .map_err(|e| {
                                         anyhow::anyhow!(
                                             "record {i} logits verification compare: {e}"
                                         )
                                     })?;
-                                arg_store.push(aligned);
                             }
                         }
                         record_first.push(first);
@@ -940,27 +1226,30 @@ pub(crate) fn build_graph_with_attn(
                 } else {
                     None
                 };
-                let lane_func =
-                    lane_shape.and_then(|_| s.cuda.function(module, "attn_prefill_kernel").ok());
+                let lane_func = lane_shape.and_then(|_| {
+                    let cuda = &s.cuda;
+                    s.kernel_meta
+                        .resolve_lane_func_with(row.module.as_str(), || {
+                            cuda.function(module, "attn_prefill_kernel").ok()
+                        })
+                });
                 let mut grid = node.grid;
                 let mut block = node.block;
                 let mut shared = node.shared;
                 let mut lane_args: Option<Vec<Vec<u8>>> = None;
                 let mut decode_args: Option<Vec<Vec<u8>>> = None;
+                let mut owned_decode_args: Option<&[Vec<u8>]> = None;
                 let mut decode_func = None;
-                let mut gemv_args: Option<Vec<Vec<u8>>> = None;
+                let mut gemv_args: Option<&[Vec<u8>]> = None;
                 let mut gemv_func = None;
-                let state_args: Option<Vec<Vec<u8>>> = state_base
-                    .as_ref()
-                    .and_then(|patches| patches.iter().find(|patch| patch.index == i))
-                    .map(|patch| patch.args.clone());
                 // A consumer of either claimed gather reads its replacement
                 // buffer at the same offset. Only whole 8-byte arguments are
                 // rewritten; the logits pointer is never inside a descriptor.
                 // A node that reads both outputs has each plan's rewrites
                 // merged: an argument a plan changed from the node's own value
                 // is that plan's relocated address.
-                let gather_consumer_args: Option<Vec<Vec<u8>>> =
+                let gather_consumer_args: Option<Vec<Vec<u8>>> = if gather_consumer_idx.contains(&i)
+                {
                     gather_plan.as_ref().and_then(|(plans, _)| {
                         let mut merged: Option<Vec<Vec<u8>>> = None;
                         for plan in plans {
@@ -981,36 +1270,27 @@ pub(crate) fn build_graph_with_attn(
                             }
                         }
                         merged
-                    });
-                if let Some(args) = state_args.as_ref() {
-                    if std::env::var("EMBER_TRACE_STATE_BASE").is_ok() {
-                        let before = u64::from_le_bytes(
-                            node.args[1].as_slice().try_into().unwrap_or([0u8; 8]),
-                        );
-                        let after =
-                            u64::from_le_bytes(args[1].as_slice().try_into().unwrap_or([0u8; 8]));
-                        serve_err!(
-                            "[ state base ] node {i} cat[{}] {} a1 {before:#x} -> {after:#x}",
-                            node.catalog,
-                            row.function
-                        );
-                    }
-                }
+                    })
+                } else {
+                    None
+                };
                 let owned = owned_plan.as_ref();
                 let owned_kernels = owned.map(|(_, kernels)| *kernels);
                 let owned_split = owned.and_then(|(selection, _)| {
-                    selection.split.iter().find(|patch| patch.index == i)
+                    owned_split_by_idx.get(&i).map(|&pos| &selection.split[pos])
                 });
                 let owned_combine = owned.and_then(|(selection, _)| {
-                    selection.combine.iter().find(|patch| patch.index == i)
+                    owned_combine_by_idx
+                        .get(&i)
+                        .map(|&pos| &selection.combine[pos])
                 });
                 let owned_gemv = owned.and_then(|(selection, _)| {
-                    selection.gemv.iter().find(|patch| patch.index == i)
+                    owned_gemv_by_idx.get(&i).map(|&pos| &selection.gemv[pos])
                 });
                 let view = decode_node_view(node, row);
                 if let (Some(kernels), Some(patch)) = (owned_kernels, owned_gemv) {
                     gemv_func = Some(kernels.gemv);
-                    gemv_args = Some(patch.args.clone());
+                    gemv_args = Some(patch.args.as_slice());
                     grid = patch.grid;
                     block = patch.block;
                     shared = u64::from(patch.shared);
@@ -1024,7 +1304,7 @@ pub(crate) fn build_graph_with_attn(
                         })?;
                         gemv_used += 1;
                         gemv_func = Some(*kernel);
-                        gemv_args = Some(patch.args.clone());
+                        gemv_args = Some(patch.args.as_slice());
                         grid = patch.grid;
                         block = patch.block;
                         shared = u64::from(patch.shared);
@@ -1036,13 +1316,13 @@ pub(crate) fn build_graph_with_attn(
                     grid = patch.grid;
                     block = patch.block;
                     shared = u64::from(patch.shared);
-                    decode_args = Some(patch.args.clone());
+                    owned_decode_args = Some(patch.args.as_slice());
                     kernels.split
                 } else if let (Some(kernels), Some(patch)) = (owned_kernels, owned_combine) {
                     grid = patch.grid;
                     block = patch.block;
                     shared = u64::from(patch.shared);
-                    decode_args = Some(patch.args.clone());
+                    owned_decode_args = Some(patch.args.as_slice());
                     kernels.combine
                 } else {
                     match (lane_shape, lane_func) {
@@ -1062,54 +1342,51 @@ pub(crate) fn build_graph_with_attn(
                             lane_args = Some(args);
                             f
                         }
-                        _ => match s.cuda.function(module, &row.function) {
-                            Ok(f) => {
-                                // The loaded cubin's parameter layout must equal
-                                // the signed catalog widths: `cuFuncLoad` and
-                                // `cuFuncGetParamInfo` in the official loader
-                                // (`helios/src/runtime_package/mod.rs:717-741`).
-                                // Only a package-resolved function is compared;
-                                // an Ember-owned substitute has its own ABI.
-                                // Checked once per catalog row.
-                                if s.abi_checked.insert(node.catalog) {
-                                    check_kernel_abi(
-                                        &row.kinds,
-                                        &row.module,
-                                        &row.function,
-                                        |index| s.cuda.func_param_info(&f, index),
-                                    )?;
-                                }
+                        _ => {
+                            let cat_idx = node.catalog as usize;
+                            if let Some(f) = s.kernel_meta.cached_func(cat_idx) {
                                 f
-                            }
-                            Err(e) => {
-                                unresolved += 1;
-                                if unresolved <= 3 {
-                                    serve_err!(
-                                        "  record {i}: {} {}: {e}",
-                                        row.module,
-                                        row.function
-                                    );
+                            } else {
+                                match s.cuda.function(module, &row.function) {
+                                    Ok(f) => {
+                                        // The loaded cubin's parameter layout must equal
+                                        // the signed catalog widths: `cuFuncLoad` and
+                                        // `cuFuncGetParamInfo` in the official loader
+                                        // (`helios/src/runtime_package/mod.rs:717-741`).
+                                        // Only a package-resolved function is compared;
+                                        // an Ember-owned substitute has its own ABI.
+                                        // Checked once per catalog row.
+                                        if s.abi_checked.insert(node.catalog) {
+                                            check_kernel_abi(
+                                                &row.kinds,
+                                                &row.module,
+                                                &row.function,
+                                                |index| s.cuda.func_param_info(&f, index),
+                                            )?;
+                                        }
+                                        s.kernel_meta.cache_func(cat_idx, f);
+                                        f
+                                    }
+                                    Err(e) => {
+                                        unresolved += 1;
+                                        if unresolved <= 3 {
+                                            serve_err!(
+                                                "  record {i}: {} {}: {e}",
+                                                row.module,
+                                                row.function
+                                            );
+                                        }
+                                        record_node.push(None);
+                                        record_first.push(None);
+                                        continue;
+                                    }
                                 }
-                                record_node.push(None);
-                                record_first.push(None);
-                                continue;
                             }
-                        },
+                        }
                     }
                 };
-                // M22 decode attention: the package's split-KV partial layout and
-                // split axis, with one K/V tile staged for every query head of
-                // the K/V head. The
-                // split and its fold are patched from the same atomic selection;
-                // if the module, geometry or band was rejected there is no plan
-                // and both halves stay exactly as the package shipped them.
-                // The phase-5 owned step owns the same two node names, so its
-                // selection excludes M22 entirely.
                 if owned_plan.is_none() {
-                    if decode_request.is_some()
-                        && decode_plan.is_none()
-                        && std::env::var("EMBER_TRACE_HEADS").is_ok()
-                    {
+                    if decode_request.is_some() && decode_plan.is_none() && trace_heads {
                         if row.function == "attn_split_kernel" {
                             serve_err!(
                                 "[ heads ] fallback split node {nodes_added}: grid {:?} splits {} \
@@ -1139,7 +1416,7 @@ pub(crate) fn build_graph_with_attn(
                             shared = crate::decode_attn::tile_bytes(entry.head_dim);
                             decode_func = decode_kernel;
                             decode_args = crate::decode_attn::patched_split(&node.args, band);
-                            if std::env::var("EMBER_TRACE_HEADS").is_ok() {
+                            if trace_heads {
                                 serve_err!(
                                     "[ heads ] node {nodes_added}: split grid {grid:?} smem \
                                      {shared}, head_dim {}, splits {}, {bytes} B",
@@ -1158,7 +1435,7 @@ pub(crate) fn build_graph_with_attn(
                             }
                             decode_args =
                                 crate::decode_attn::patched_combine(&node.args, entry.splits, band);
-                            if std::env::var("EMBER_TRACE_HEADS").is_ok() {
+                            if trace_heads {
                                 serve_err!(
                                     "[ heads ] node {nodes_added}: combine splits {} band {band:#x}",
                                     entry.splits
@@ -1170,33 +1447,40 @@ pub(crate) fn build_graph_with_attn(
                 let row0_this_node = decode_request.is_some_and(|request| {
                     crate::decode_attn::gemv_rows(&view).is_some_and(|m| request.row0(name, m))
                 });
+                let mut package_func = owned_gemv.is_none()
+                    && owned_split.is_none()
+                    && owned_combine.is_none()
+                    && !(lane_shape.is_some() && lane_func.is_some());
                 let func = match (gemv_func, gemv_row0, row.function.as_str()) {
-                    (Some(f), _, _) => f,
-                    (None, Some(f), "bf16_gemv_vec_t64_kernel") if row0_this_node => f,
-                    _ => decode_func.unwrap_or(func),
+                    (Some(f), _, _) => {
+                        package_func = false;
+                        f
+                    }
+                    (None, Some(f), "bf16_gemv_vec_t64_kernel") if row0_this_node => {
+                        package_func = false;
+                        f
+                    }
+                    _ => match decode_func {
+                        Some(f) => {
+                            package_func = false;
+                            f
+                        }
+                        None => func,
+                    },
                 };
                 // EMBER_DUMP_NODE=<ordinal>: resolve one node's arguments to
                 // allocation + buffer, which is how a faulting kernel is named.
-                let dump_hit = std::env::var("EMBER_DUMP_NODE").ok().is_some_and(|v| {
-                    v.split(',')
-                        .filter_map(|p| {
-                            let p = p.trim();
-                            match p.split_once('-') {
-                                Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
-                                None => {
-                                    let n: usize = p.parse().ok()?;
-                                    Some((n, n))
-                                }
-                            }
-                        })
-                        .any(|(a, b)| nodes_added >= a && nodes_added <= b)
+                let dump_hit = dump_node_ranges.as_ref().is_some_and(|ranges| {
+                    ranges
+                        .iter()
+                        .any(|&(a, b)| nodes_added >= a && nodes_added <= b)
                 });
                 // `EMBER_DUMP_BUFFER=<name>` narrows the same dump to the nodes that
                 // touch one buffer: a graph has hundreds of launches, and the answer to
                 // "who writes this word" is one of them.
                 let dump_hit = dump_hit
-                    && match std::env::var("EMBER_DUMP_BUFFER") {
-                        Ok(want) => node.args.iter().any(|arg| {
+                    && match dump_buffer.as_deref() {
+                        Some(want) => node.args.iter().any(|arg| {
                             let value = match arg.len() {
                                 8 => u64::from_le_bytes(arg.as_slice().try_into().unwrap()),
                                 4 => u32::from_le_bytes(arg.as_slice().try_into().unwrap()) as u64,
@@ -1215,7 +1499,7 @@ pub(crate) fn build_graph_with_attn(
                                     })
                             })
                         }),
-                        Err(_) => true,
+                        None => true,
                     };
                 if dump_hit {
                     serve_out!(
@@ -1261,7 +1545,11 @@ pub(crate) fn build_graph_with_attn(
                                 // machine's validity depends on these words, and a
                                 // correct address with a stale value looks identical.
                                 let mut peek = [0u8; 32];
-                                let words = match s.cuda.copy_dtoh(&mut peek, value) {
+                                let words = match s.readback().read(
+                                    readback::Site::GraphPeek,
+                                    &mut peek,
+                                    value,
+                                ) {
                                     Ok(()) => peek
                                         .as_chunks::<8>()
                                         .0
@@ -1283,26 +1571,45 @@ pub(crate) fn build_graph_with_attn(
                     }
                 }
                 if shared > 48 * 1024 {
-                    s.cuda.set_max_dynamic_smem(&func, shared as u32)?;
+                    let need = shared as u32;
+                    let cat_idx = node.catalog as usize;
+                    if package_func {
+                        let cuda = &s.cuda;
+                        s.kernel_meta
+                            .record_smem_if_needed(cat_idx, need, |bytes| {
+                                cuda.set_max_dynamic_smem(&func, bytes)
+                            })?;
+                    } else {
+                        s.cuda.set_max_dynamic_smem(&func, need)?;
+                    }
                 }
                 let args_ref: &[Vec<u8>] = gather_consumer_args
                     .as_deref()
-                    .or(gemv_args.as_deref())
+                    .or(gemv_args)
                     .or(lane_args.as_deref())
                     .or(decode_args.as_deref())
-                    .or(state_args.as_deref())
+                    .or(owned_decode_args)
                     .unwrap_or(node.args.as_slice());
-                let aligned = ember_cuda::AlignedArgs::new(args_ref)?;
+                let cached_widths = if package_func {
+                    let cat_idx = node.catalog as usize;
+                    let cuda = &s.cuda;
+                    s.kernel_meta
+                        .resolve_widths_with(cat_idx, || cuda.parameter_widths(&func).ok())
+                } else {
+                    None
+                };
+                let aligned = arg_arena.push(args_ref)?;
                 let id =
                     s.cuda
-                        .graph_add_kernel(
+                        .graph_add_kernel_ref(
                             graph,
                             &[],
                             &func,
                             [grid[0] as u32, grid[1] as u32, grid[2] as u32],
                             [block[0] as u32, block[1] as u32, block[2] as u32],
                             shared as u32,
-                            &aligned,
+                            aligned,
+                            cached_widths,
                         )
                         .map_err(|e| {
                             anyhow::anyhow!(
@@ -1310,25 +1617,13 @@ pub(crate) fn build_graph_with_attn(
                     node.catalog, row.module, row.function, node.grid, node.block, node.shared,
                     node.args.iter().map(|a| a.len()).collect::<Vec<_>>())
                         })?;
-                arg_store.push(aligned);
-                // Probe commit a6a98e3b applies the captured node attributes by
-                // default; `EMBER_LAUNCH_FLAGS=legacy` restores the pre-probe
-                // behaviour (no attributes, instantiate/stream flags 0).
-                // `EMBER_NO_LAUNCH_ATTRS` remains the narrow diagnostic guard
-                // the tier-1 width-8 table was measured with (attributes only).
-                if launch_flags.attributes_applied()
-                    && std::env::var_os("EMBER_NO_LAUNCH_ATTRS").is_none()
-                {
-                    for slot in &node.slots {
-                        s.cuda
-                            .graph_set_kernel_attribute(id, slot.index, &slot.blob)?;
-                        attributes_applied += 1;
-                        attribute_ids.insert(slot.index);
-                    }
-                }
-                let chained = gather_plan
-                    .as_ref()
-                    .is_some_and(|(plans, _)| plans.iter().any(|plan| plan.index == i));
+                apply_launch_attributes(&node.slots, |index, blob| {
+                    s.cuda.graph_set_kernel_attribute(id, index, blob)?;
+                    attributes_applied += 1;
+                    attribute_ids.insert(index);
+                    Ok(())
+                })?;
+                let chained = gather_plan_by_idx.contains_key(&i);
                 if !chained {
                     if let Some(capture) = s.capture.as_ref() {
                         capture.note_node(
@@ -1390,31 +1685,37 @@ pub(crate) fn build_graph_with_attn(
                 let relocation = gather_plan
                     .as_ref()
                     .map(|(plans, _)| crate::logits_gather::relocated(plans, i));
-                let src = match relocation.and_then(|entry| entry.src) {
-                    Some(src) => src,
-                    None => {
-                        va_named(&s.dir, &b.src).ok_or_else(|| {
-                            anyhow::anyhow!("record {i}: bind names unknown device {}", b.src)
-                        })? + b.src_offset
-                    }
+                let (src, src_peer, dst, dst_peer) = {
+                    let info = s.kernel_meta.device_info(&s.dir.devices);
+                    let endpoint = |allocation: &str,
+                                    offset: u64,
+                                    relocated: Option<u64>|
+                     -> Result<_> {
+                        let &(va, is_peer) = info.get(allocation).ok_or_else(|| {
+                            anyhow::anyhow!("record {i}: bind names unknown device {allocation}")
+                        })?;
+                        Ok((relocated.unwrap_or(va + offset), is_peer))
+                    };
+                    let (src, src_peer) =
+                        endpoint(&b.src, b.src_offset, relocation.and_then(|x| x.src))?;
+                    let (dst, dst_peer) =
+                        endpoint(&b.dst, b.dst_offset, relocation.and_then(|x| x.dst))?;
+                    (src, src_peer, dst, dst_peer)
                 };
-                let dst = match relocation.and_then(|entry| entry.dst) {
-                    Some(dst) => dst,
-                    None => {
-                        va_named(&s.dir, &b.dst).ok_or_else(|| {
-                            anyhow::anyhow!("record {i}: bind names unknown device {}", b.dst)
-                        })? + b.dst_offset
-                    }
-                };
+                peer_bind |= src_peer || dst_peer;
+                built_binds += 1;
                 let id = s.cuda.graph_add_memcpy(graph, &[], dst, src, b.size)?;
                 record_node.push(Some(id));
                 record_first.push(Some(id));
             }
             ember_core::Record::Memset(m) => {
                 let i = record_node.len();
-                let dst = va_named(&s.dir, &m.dst).ok_or_else(|| {
-                    anyhow::anyhow!("record {i}: memset names unknown device {}", m.dst)
-                })?;
+                let dst = {
+                    let info = s.kernel_meta.device_info(&s.dir.devices);
+                    info.get(m.dst.as_str()).map(|&(va, _)| va).ok_or_else(|| {
+                        anyhow::anyhow!("record {i}: memset names unknown device {}", m.dst)
+                    })?
+                };
                 let params = memset_params(m);
                 serve_out!(
                     "[    OK    ] Add memset record {i}: {} + {} = {:#x} <- {:#x} x {} B, pitch {}, height {}, {} B",
@@ -1440,13 +1741,12 @@ pub(crate) fn build_graph_with_attn(
                 // wait; every other graph keeps the legacy empty-node
                 // placeholder, so the PLE mailbox and diagnostic packages do
                 // not block on an event this process never records.
-                let honored = s.engram_ready_graphs.contains(name)
-                    && s.engram_ready_events.contains(&wait.event);
+                let honored = engram_ready_graph && s.engram_ready_events.contains(&wait.event);
                 let id = if honored {
                     let event = s.readiness_event(&wait.event)?;
                     s.cuda.graph_add_event_wait(graph, &[], event)?
                 } else {
-                    if s.engram_ready_graphs.contains(name) {
+                    if engram_ready_graph {
                         serve_err!(
                             "[  warn  ] Engram. graph {name} has a readiness wait for {} but it \
                              is not a catalog event; keeping an empty node",
@@ -1473,7 +1773,7 @@ pub(crate) fn build_graph_with_attn(
                 if index >= 2 && m.as_slice() == ember_core::Graph::SHADOW {
                     if let (Some(from), Some(to)) = (record_node[0], record_node[1]) {
                         // Ember's own ordering edge: the package has no tag for it.
-                        s.cuda.graph_add_dependency(graph, from, to, None)?;
+                        s.cuda.graph_add_dependency(graph, from, to)?;
                     }
                 }
             }
@@ -1486,9 +1786,8 @@ pub(crate) fn build_graph_with_attn(
     );
     serve_out!(
         "[    OK    ] Attributes.  {attributes_applied} cuGraphKernelNodeSetAttribute call(s), \
-         ids {:?}; {}={}",
+         ids {:?}; launch flags {}",
         attribute_ids.iter().copied().collect::<Vec<_>>(),
-        ember_cuda::LAUNCH_FLAGS_ENV,
         launch_flags.receipt()
     );
     if unresolved > 0 {
@@ -1504,61 +1803,70 @@ pub(crate) fn build_graph_with_attn(
             );
         }
     }
-    if let Some((_, args)) = fence {
-        arg_store.push(args);
-    }
+    let fence_args = fence.map(|(_, args)| args);
 
     let t = std::time::Instant::now();
-    let mut edges = 0usize;
+    let ordering = g.ordering(&skipped)?;
+    let mut from_nodes: Vec<u64> = Vec::with_capacity(ne + ordering.len());
+    let mut to_nodes: Vec<u64> = Vec::with_capacity(ne + ordering.len());
     let mut dangling = 0usize;
-    let typed = ember_cuda::typed_edges_enabled();
-    let mut annotated = 0usize;
-    let chain = ember_core::graph::chain_selected(name);
-    for e in g.edges().chain(&g.ordering(&skipped, chain)?) {
+    for e in g.edges().chain(&ordering) {
         match (
             record_node.get(e.from as usize).and_then(|x| *x),
             record_first.get(e.to as usize).and_then(|x| *x),
         ) {
             (Some(from), Some(to)) => {
-                s.cuda.graph_add_dependency(graph, from, to, Some(e.tag))?;
-                if typed && e.tag != [0; 8] {
-                    annotated += 1;
-                }
-                edges += 1;
+                from_nodes.push(from);
+                to_nodes.push(to);
             }
             _ => dangling += 1,
         }
     }
-    if typed {
-        serve_out!(
-            "[    OK    ] Add edges.  {edges}/{ne} ({dangling} dangling, {annotated} typed)  {:.1}s",
-            t.elapsed().as_secs_f32()
-        );
-    } else {
-        serve_out!(
-            "[    OK    ] Add edges.  {edges}/{ne} ({dangling} dangling)  {:.1}s",
-            t.elapsed().as_secs_f32()
-        );
+    let edges = from_nodes.len();
+    if !from_nodes.is_empty() {
+        s.cuda
+            .graph_add_dependencies(graph, &from_nodes, &to_nodes)?;
     }
+    serve_out!(
+        "[    OK    ] Add edges.  {edges}/{ne} ({dangling} dangling)  {:.1}s",
+        t.elapsed().as_secs_f32()
+    );
 
     // The graph's own instantiate flags: the signed `GraphIndex.flags` word,
     // passed verbatim as the official loader does
     // (`helios/src/runtime_package/mod.rs:1011-1014`). A carrier that does not
-    // model the word (format 4 and format 6) keeps the global policy, and
-    // `EMBER_LAUNCH_FLAGS=legacy` keeps its diagnostic zero.
-    let exec = match s.dir.graph(name).and_then(|row| row.flags) {
-        Some(flags) if matches!(launch_flags, ember_cuda::LaunchFlags::Current) => {
-            s.cuda.graph_instantiate_with_flags(graph, flags)?
-        }
-        _ => s.cuda.graph_instantiate(graph)?,
+    // model the word (format 4 and format 6) keeps the zero instantiate flags.
+    let flags = s.dir.graph(name).and_then(|row| row.flags);
+    let mut built = BuiltCudaGraph {
+        graph,
+        name: name.to_string(),
+        peer_bind,
+        all_binds_built: built_binds == nb,
+        flags,
+        keep_graph: s.capture.is_some(),
     };
-    if let Some(capture) = s.capture.as_ref() {
-        capture.register_exec(exec, graph);
+    let exec = instantiate_built_graph(s, &built)?;
+    if ember_cuda::profiler_safe_enabled() {
+        built.keep_graph = true;
+        graph_guard.keep = true;
     }
-    // Keep every argument block alive: the graph nodes point at them.
-    s.graph_args.append(&mut arg_store);
+    // Keep every argument slab alive: the graph nodes point into them.
+    s.graph_args.extend(arg_arena.into_retained());
+    if let Some(args) = fence_args {
+        s.graph_args.push(args);
+    }
     let _ = (nn, ne, nb, nm);
-    Ok(exec)
+    let kept_template = if retain_template
+        && !built.keep_graph
+        && s.capture.is_none()
+        && !ember_cuda::profiler_safe_enabled()
+    {
+        graph_guard.keep = true;
+        Some(built)
+    } else {
+        None
+    };
+    Ok((exec, kept_template))
 }
 
 /// The `CUDA_MEMSET_NODE_PARAMS` fields of one graph memset record.
@@ -1574,5 +1882,225 @@ pub(crate) fn memset_params(m: &ember_core::Memset) -> ember_cuda::MemsetParams 
         element_size: m.element_size,
         width: m.width,
         height: m.height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_core::graph::Slot;
+
+    #[test]
+    fn current_launch_passes_captured_slots_in_order_and_keeps_driver_flags() {
+        let flags = ember_cuda::launch_flags().unwrap();
+        assert_eq!(flags.graph_instantiate_flags(), 0x1);
+        assert_eq!(flags.stream_create_flags(), 0x1);
+        let slots = [
+            Slot {
+                index: 8,
+                blob: vec![0xfe, 0x03],
+            },
+            Slot {
+                index: 2,
+                blob: vec![0x7a],
+            },
+        ];
+        let mut calls = 0;
+        apply_launch_attributes(&slots, |index, blob| {
+            assert_eq!(index, slots[calls].index);
+            assert_eq!(blob, slots[calls].blob.as_slice());
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, slots.len());
+    }
+
+    #[test]
+    fn a_failed_launch_attribute_stops_the_node_and_returns_the_driver_error() {
+        let slots = [4, 5, 8].map(|index| Slot {
+            index,
+            blob: vec![0; 8],
+        });
+        let mut calls = 0;
+        let err = apply_launch_attributes(&slots, |id, _| {
+            calls += 1;
+            anyhow::ensure!(id != 5, "driver refused attribute 5");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert_eq!(err.to_string(), "driver refused attribute 5");
+    }
+
+    #[test]
+    fn kernel_meta_cache_persists_across_graphs_and_tracks_smem_high_water_mark() {
+        let mut cache: KernelMetaCacheInner<u64> = KernelMetaCacheInner::new(2);
+
+        // 1. Func resolution caches hits and never caches errors.
+        let mut func_calls = 0usize;
+        assert!(cache
+            .resolve_func_with(0, || {
+                func_calls += 1;
+                Err::<u64, _>("transient")
+            })
+            .is_err());
+        assert_eq!(func_calls, 1);
+        assert_eq!(
+            cache
+                .resolve_func_with(0, || {
+                    func_calls += 1;
+                    Ok::<u64, &str>(0xAA)
+                })
+                .unwrap(),
+            0xAA
+        );
+        assert_eq!(
+            cache
+                .resolve_func_with(0, || {
+                    func_calls += 1;
+                    Ok::<u64, &str>(0xBB)
+                })
+                .unwrap(),
+            0xAA
+        );
+        assert_eq!(func_calls, 2);
+
+        // 2. Dynamic catalog growth works cleanly.
+        cache.ensure_catalog_len(5);
+        assert_eq!(
+            cache.resolve_func_with(4, || Ok::<u64, ()>(0x44)).unwrap(),
+            0x44
+        );
+
+        // 3. Shared-memory ceiling is monotonic; failures do not advance it.
+        let mut smem_calls = Vec::new();
+        assert!(cache
+            .record_smem_if_needed(1, 65_536, |b| {
+                smem_calls.push(b);
+                Err::<(), _>("refused")
+            })
+            .is_err());
+        assert!(cache
+            .record_smem_if_needed(1, 65_536, |b| {
+                smem_calls.push(b);
+                Ok::<(), &str>(())
+            })
+            .unwrap());
+        assert!(!cache
+            .record_smem_if_needed(1, 49_152, |b| {
+                smem_calls.push(b);
+                Ok::<(), &str>(())
+            })
+            .unwrap());
+        assert!(!cache
+            .record_smem_if_needed(1, 65_536, |b| {
+                smem_calls.push(b);
+                Ok::<(), &str>(())
+            })
+            .unwrap());
+        assert!(cache
+            .record_smem_if_needed(1, 98_304, |b| {
+                smem_calls.push(b);
+                Ok::<(), &str>(())
+            })
+            .unwrap());
+        assert_eq!(smem_calls, vec![65_536, 65_536, 98_304]);
+
+        // 4. Parameter widths, lane funcs, gemv_row0, and device_info cache once.
+        let mut width_calls = 0usize;
+        let w1 = cache
+            .resolve_widths_with(0, || {
+                width_calls += 1;
+                Some(std::sync::Arc::from([8usize, 4, 8].as_slice()))
+            })
+            .unwrap()
+            .to_vec();
+        let w2 = cache
+            .resolve_widths_with(0, || {
+                width_calls += 1;
+                Some(std::sync::Arc::from([1usize].as_slice()))
+            })
+            .unwrap()
+            .to_vec();
+        assert_eq!(w1, vec![8, 4, 8]);
+        assert_eq!(w2, vec![8, 4, 8]);
+        assert_eq!(width_calls, 1);
+
+        let mut lane_calls = 0usize;
+        assert_eq!(
+            cache.resolve_lane_func_with("mod_a", || {
+                lane_calls += 1;
+                Some(0x11)
+            }),
+            Some(0x11)
+        );
+        assert_eq!(
+            cache.resolve_lane_func_with("mod_a", || {
+                lane_calls += 1;
+                Some(0x22)
+            }),
+            Some(0x11)
+        );
+        assert_eq!(
+            cache.resolve_lane_func_with("mod_b", || {
+                lane_calls += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            cache.resolve_lane_func_with("mod_b", || {
+                lane_calls += 1;
+                Some(0x33)
+            }),
+            None
+        );
+        assert_eq!(lane_calls, 2);
+
+        let mut row0_calls = 0usize;
+        assert_eq!(
+            cache.resolve_gemv_row0_with(|| {
+                row0_calls += 1;
+                Some(0x99)
+            }),
+            Some(0x99)
+        );
+        assert_eq!(
+            cache.resolve_gemv_row0_with(|| {
+                row0_calls += 1;
+                None
+            }),
+            Some(0x99)
+        );
+        assert_eq!(row0_calls, 1);
+
+        let devices = vec![
+            ember_core::Device {
+                name: "weights".into(),
+                size: 4096,
+                size2: 0,
+                storage: String::new(),
+                extents: Vec::new(),
+                va: 0x1000,
+                memory: ember_core::Memory::Device,
+                relocations: 0,
+            },
+            ember_core::Device {
+                name: "peer_buf".into(),
+                size: 4096,
+                size2: 0,
+                storage: String::new(),
+                extents: Vec::new(),
+                va: 0x2000,
+                memory: ember_core::Memory::Peer,
+                relocations: 0,
+            },
+        ];
+        assert!(!cache.has_device_info());
+        let info = cache.device_info(&devices);
+        assert_eq!(info.get("weights"), Some(&(0x1000, false)));
+        assert_eq!(info.get("peer_buf"), Some(&(0x2000, true)));
+        assert!(cache.has_device_info());
     }
 }

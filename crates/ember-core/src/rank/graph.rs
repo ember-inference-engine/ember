@@ -40,7 +40,7 @@
 //! This is executable validation, not a launcher. It opens no device, maps no
 //! peer, and starts no kernel. The GPU-only half remains scheduling and launch.
 
-use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
 
@@ -48,22 +48,53 @@ use crate::graph::{Edge, Graph, Record};
 use crate::manifest::{Device, Directory, GraphRow};
 use crate::mtp::SpecGraph;
 use crate::payload2::{RankGraphBinding, RankSpeculationBinding};
-use crate::rank::plan::{DeviceRange, RankTensorView, TensorStorage};
+use crate::rank::plan::{RankTensorView, TensorStorage};
 use crate::rank::schedule::{RankSchedule, ScheduleStep};
 use crate::rank::RankId;
 
-/// Whether a word lies inside one of a rank's declared VA reservations.
-///
-/// This is what separates an address-like word from a packed scalar: the DSV41
-/// graphs carry `(8 << 32) | 4` and `(20 << 32) | 3` in node arguments, both of
-/// which look like pointers but are far below every reservation the package
-/// declares (the lowest starts at 8.8 TB).
-fn in_reservation(directory: &Directory, value: u64) -> bool {
-    directory.reservations.iter().any(|reservation| {
-        reservation.size != 0
-            && value >= reservation.base
-            && value < reservation.base.saturating_add(reservation.size)
-    })
+/// Sorted, merged inclusive `[start, end_inclusive]` VA intervals so point
+/// membership is an O(1) bounds reject for scalars and O(log M) binary search
+/// for pointers.
+struct VaIntervals {
+    ranges: Vec<(u64, u64)>,
+    min_va: u64,
+    max_va: u64,
+}
+
+impl VaIntervals {
+    fn from_inclusive(mut ranges: Vec<(u64, u64)>) -> Self {
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end_inc) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1.saturating_add(1) {
+                    if end_inc > last.1 {
+                        last.1 = end_inc;
+                    }
+                    continue;
+                }
+            }
+            merged.push((start, end_inc));
+        }
+        let (min_va, max_va) = match (merged.first(), merged.last()) {
+            (Some(&(first, _)), Some(&(_, last))) => (first, last),
+            _ => (u64::MAX, 0),
+        };
+        Self {
+            ranges: merged,
+            min_va,
+            max_va,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, value: u64) -> bool {
+        if value < self.min_va || value > self.max_va {
+            return false;
+        }
+        let idx = self.ranges.partition_point(|&(start, _)| start <= value);
+        idx > 0 && value <= self.ranges[idx - 1].1
+    }
 }
 
 /// One rank-local graph blob, as loaded from the selected rank's signed
@@ -88,10 +119,18 @@ pub struct RankGraph {
 impl RankGraph {
     /// Parse the graph bytes, keeping rank and graph in the error.
     pub fn parse(&self) -> Result<Graph, RankGraphError> {
-        Graph::parse(&self.bytes).map_err(|error| RankGraphError::GraphParse {
-            rank: self.rank,
-            graph: self.name.clone(),
-            detail: error.to_string(),
+        self.parse_with_workers(usize::MAX)
+    }
+
+    /// Parse the graph bytes while capping inner parser worker threads to
+    /// `max_workers`.
+    pub fn parse_with_workers(&self, max_workers: usize) -> Result<Graph, RankGraphError> {
+        Graph::parse_with_workers(&self.bytes, max_workers).map_err(|error| {
+            RankGraphError::GraphParse {
+                rank: self.rank,
+                graph: self.name.clone(),
+                detail: error.to_string(),
+            }
         })
     }
 
@@ -364,52 +403,61 @@ pub enum RankGraphError {
     },
 }
 
-/// A directory clone whose zero-sized (runtime-sized) devices carry the extent
-/// the schedule maps. `size2` is the record's second length word, so the
-/// existing `device_extent` (max of the two) sees the mapped extent.
-fn with_scheduled_extents(dir: &Directory, extents: &[(String, u64)]) -> Directory {
-    let mut dir = dir.clone();
-    for device in &mut dir.devices {
-        if let Some((_, bytes)) = extents.iter().find(|(name, _)| name == &device.name) {
-            device.size2 = device.size2.max(*bytes);
-        }
-    }
-    dir
-}
-
 /// A record whose byte pattern is an edge with a default (`0`) endpoint, which
 /// protobuf omits. The same bytes occur as an opaque meta record in other
 /// packages, so the *signed* record census decides which reading is right.
 fn ambiguous_edge(body: &[u8]) -> Option<Edge> {
-    let fields = crate::pb::fields(body).ok()?;
-    let mut nums: Vec<u32> = fields.iter().map(|field| field.num).collect();
-    nums.sort_unstable();
-    nums.dedup();
-    let msg = crate::pb::Msg::new(body);
-    let tag = |msg: &crate::pb::Msg<'_>| -> Option<[u8; 8]> {
-        let bytes = msg.bytes(3).ok()??;
-        let mut tag = [0u8; 8];
-        for (index, byte) in bytes.iter().take(8).enumerate() {
-            tag[index] = *byte;
+    let mut mask: u8 = 0;
+    let mut has_other = false;
+    let mut all_varint = true;
+    let mut f1: Option<crate::pb::Field<'_>> = None;
+    let mut f2: Option<crate::pb::Field<'_>> = None;
+    let mut f3: Option<crate::pb::Field<'_>> = None;
+    for field in crate::pb::iter_fields(body) {
+        let field = field.ok()?;
+        if field.wire != 0 {
+            all_varint = false;
         }
-        Some(tag)
-    };
-    match nums.as_slice() {
-        [2, 3]
-            if fields
-                .iter()
-                .find(|f| f.num == 2)
-                .is_some_and(|f| f.wire == 0) =>
-        {
+        match field.num {
+            1 => {
+                mask |= 1 << 1;
+                if f1.is_none() {
+                    f1 = Some(field);
+                }
+            }
+            2 => {
+                mask |= 1 << 2;
+                if f2.is_none() {
+                    f2 = Some(field);
+                }
+            }
+            3 => {
+                mask |= 1 << 3;
+                if f3.is_none() {
+                    f3 = Some(field);
+                }
+            }
+            _ => has_other = true,
+        }
+    }
+    if has_other {
+        return None;
+    }
+    match mask {
+        0b0000_1100 if f2.is_some_and(|f| f.wire == 0) => {
+            let bytes = f3.and_then(|f| f.as_bytes())?;
+            let mut tag = [0u8; 8];
+            let copy = bytes.len().min(8);
+            tag[..copy].copy_from_slice(&bytes[..copy]);
             Some(Edge {
                 from: 0,
-                to: msg.u64_or(2, 0).ok()?,
-                tag: tag(&msg)?,
+                to: f2.and_then(|f| f.as_u64()).unwrap_or(0),
+                tag,
             })
         }
-        [1, 2] if fields.iter().all(|f| f.wire == 0) => Some(Edge {
-            from: msg.u64_or(1, 0).ok()?,
-            to: msg.u64_or(2, 0).ok()?,
+        0b0000_0110 if all_varint => Some(Edge {
+            from: f1.and_then(|f| f.as_u64()).unwrap_or(0),
+            to: f2.and_then(|f| f.as_u64()).unwrap_or(0),
             tag: [0u8; 8],
         }),
         _ => None,
@@ -434,43 +482,184 @@ fn reconcile_record_types(graph: &mut Graph, non_edge: u64, edge: u64) -> bool {
     if record_census_matches(graph, non_edge, edge) {
         return true;
     }
-    let candidates: Vec<usize> = graph
+    let candidates: Vec<(usize, Edge)> = graph
         .records
         .iter()
         .enumerate()
-        .filter(|(_, record)| match record {
-            Record::Meta(body) => ambiguous_edge(body).is_some(),
-            _ => false,
+        .filter_map(|(index, record)| match record {
+            Record::Meta(body) => ambiguous_edge(body).map(|parsed| (index, parsed)),
+            _ => None,
         })
-        .map(|(index, _)| index)
         .collect();
     if candidates.is_empty() {
         return false;
     }
-    let original = graph.records.clone();
-    // One ambiguous record is the common case; try a single conversion first.
-    for &index in &candidates {
-        let body = match &original[index] {
-            Record::Meta(body) => body.clone(),
-            _ => continue,
-        };
-        graph.records[index] = Record::Edge(ambiguous_edge(&body).expect("candidate"));
+    // One ambiguous record is the common case; try a single conversion first
+    // without cloning the whole graph.
+    for (index, parsed_edge) in &candidates {
+        let prev = std::mem::replace(
+            &mut graph.records[*index],
+            Record::Edge(parsed_edge.clone()),
+        );
         if record_census_matches(graph, non_edge, edge) {
             return true;
         }
-        graph.records[index] = Record::Meta(body);
+        graph.records[*index] = prev;
     }
     // Then all of them (a graph may carry several default-endpoint edges).
-    for &index in &candidates {
-        if let Record::Meta(body) = &original[index] {
-            graph.records[index] = Record::Edge(ambiguous_edge(body).expect("candidate"));
-        }
+    let mut saved: Vec<(usize, Record)> = Vec::with_capacity(candidates.len());
+    for (index, parsed_edge) in candidates {
+        let prev = std::mem::replace(&mut graph.records[index], Record::Edge(parsed_edge));
+        saved.push((index, prev));
     }
     if record_census_matches(graph, non_edge, edge) {
         return true;
     }
-    *graph = Graph { records: original };
+    for (index, prev) in saved {
+        graph.records[index] = prev;
+    }
     false
+}
+
+/// Precomputed per-rank validation and VA-audit tables reused across a batch of
+/// [`RankGraph`]s.
+///
+/// Building a [`LowerPlan`] validates `context.tensors` once, indexes
+/// `context.directory.devices` once for bind/memset checks, and builds the
+/// merged mapped/reservation VA interval tables once. Every [`Self::lower`]
+/// call is immutable (`Send + Sync`) and returns byte-identical graphs and
+/// [`OwnArgumentAudit`] receipts to [`lower_graph`].
+pub struct LowerPlan<'a> {
+    rank: RankId,
+    directory: &'a Directory,
+    device_extents: HashMap<&'a str, u64>,
+    mapped_intervals: VaIntervals,
+    reservation_intervals: VaIntervals,
+}
+
+impl<'a> LowerPlan<'a> {
+    /// Validate the rank's tensor views and precompute the reusable device and
+    /// VA-interval tables for all graphs belonging to `context.rank`.
+    pub fn new(context: &LowerContext<'a>) -> Result<Self, RankGraphError> {
+        validate_rank_tensors(context.rank, context.tensors)?;
+        let device_extents = build_device_extents(context.directory);
+        let (mapped_intervals, reservation_intervals) = build_audit_intervals(context);
+        Ok(Self {
+            rank: context.rank,
+            directory: context.directory,
+            device_extents,
+            mapped_intervals,
+            reservation_intervals,
+        })
+    }
+
+    /// Parse, validate and audit one graph using the precomputed rank tables.
+    pub fn lower(&self, graph: &RankGraph) -> Result<LoweredGraph, RankGraphError> {
+        self.lower_with_workers(graph, usize::MAX)
+    }
+
+    /// Parse, validate and audit one graph while capping inner parser worker
+    /// threads to `parse_workers`.
+    pub fn lower_with_workers(
+        &self,
+        graph: &RankGraph,
+        parse_workers: usize,
+    ) -> Result<LoweredGraph, RankGraphError> {
+        if graph.rank != self.rank {
+            return Err(RankGraphError::RankMismatch {
+                rank: self.rank,
+                graph: graph.name.clone(),
+                graph_rank: graph.rank,
+                context_rank: self.rank,
+            });
+        }
+        let mut parsed = graph.parse_with_workers(parse_workers)?;
+        reconcile_record_types(
+            &mut parsed,
+            graph.row.non_edge_records,
+            graph.row.edge_records,
+        );
+        validate_record_counts(graph, &parsed)?;
+        validate_catalog(graph, &parsed, self.directory)?;
+        validate_binds_and_memsets_with_extents(graph, &parsed, &self.device_extents)?;
+        validate_speculative_graph(graph)?;
+        let audit =
+            audit_own_arguments(&parsed, &self.mapped_intervals, &self.reservation_intervals);
+        Ok(LoweredGraph {
+            rank: graph.rank,
+            name: graph.name.clone(),
+            record_counts: parsed.counts(),
+            graph: parsed,
+            own_audit: audit,
+        })
+    }
+
+    /// Lower a batch of graphs in parallel across available cores while
+    /// preserving exact input order and per-graph error isolation.
+    pub fn lower_batch(&self, graphs: &[RankGraph]) -> Vec<Result<LoweredGraph, RankGraphError>> {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16);
+        self.lower_batch_with_max_workers(graphs, cpus)
+    }
+
+    /// Lower a batch of graphs in parallel using at most `max_workers` worker
+    /// threads, keeping total CPU concurrency bounded without inner parser
+    /// oversubscription.
+    pub fn lower_batch_with_max_workers(
+        &self,
+        graphs: &[RankGraph],
+        max_workers: usize,
+    ) -> Vec<Result<LoweredGraph, RankGraphError>> {
+        if graphs.is_empty() {
+            return Vec::new();
+        }
+        let budget = max_workers.max(1);
+        if graphs.len() == 1 || budget == 1 {
+            return graphs
+                .iter()
+                .map(|g| self.lower_with_workers(g, budget))
+                .collect();
+        }
+        let workers = budget.min(graphs.len());
+        let inner_workers = (budget / workers).max(1);
+        let chunk = graphs.len().div_ceil(workers);
+        let chunk_count = graphs.len().div_ceil(chunk);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk_count);
+            let mut buckets: Vec<Option<Vec<Result<LoweredGraph, RankGraphError>>>> =
+                (0..chunk_count).map(|_| None).collect();
+            for (worker_idx, slice) in graphs.chunks(chunk).enumerate() {
+                let run_chunk = move || -> Vec<Result<LoweredGraph, RankGraphError>> {
+                    slice
+                        .iter()
+                        .map(|g| self.lower_with_workers(g, inner_workers))
+                        .collect()
+                };
+                match std::thread::Builder::new().spawn_scoped(scope, run_chunk) {
+                    Ok(handle) => handles.push((worker_idx, slice, handle)),
+                    Err(_) => buckets[worker_idx] = Some(run_chunk()),
+                }
+            }
+            for (worker_idx, slice, handle) in handles {
+                let chunk_res = handle.join().unwrap_or_else(|_| {
+                    slice
+                        .iter()
+                        .map(|g| {
+                            Err(RankGraphError::GraphParse {
+                                rank: g.rank,
+                                graph: g.name.clone(),
+                                detail: "graph lower worker panicked".into(),
+                            })
+                        })
+                        .collect()
+                });
+                buckets[worker_idx] = Some(chunk_res);
+            }
+            buckets.into_iter().flatten().flatten().collect()
+        })
+    }
 }
 
 /// Validate `graph` for `context.rank` and audit its arguments.
@@ -506,21 +695,10 @@ pub fn lower_graph(
     validate_speculative_graph(graph)?;
 
     // Runtime-sized planes (the KV cache and the continuation pool) are
-    // declared at size 0; their extent lives in the rank schedule. Patch the
-    // directory clones used for this audit so every range test reads the same
-    // extent the schedule maps. Without it a cache-plane argument looks
-    // unmapped.
-    let scheduled = scheduled_extents(context.schedule);
-    let target_dir = with_scheduled_extents(context.directory, &scheduled);
-    let rank_zero_dir = with_scheduled_extents(context.rank_zero, &scheduled);
-    let context = LowerContext {
-        rank: context.rank,
-        directory: &target_dir,
-        rank_zero: &rank_zero_dir,
-        schedule: context.schedule,
-        tensors: context.tensors,
-    };
-    let peer_steps = collect_peer_steps(context.schedule);
+    // declared at size 0; their extent lives in the rank schedule. Build merged
+    // sorted VA interval tables directly over the borrowed directories and
+    // schedule without cloning either `Directory`.
+    let (mapped_intervals, reservation_intervals) = build_audit_intervals(context);
 
     // The rank's own signed argument bytes are the ones the official runtime
     // hands the driver once every allocation is mapped at its recorded VA. No
@@ -531,7 +709,7 @@ pub fn lower_graph(
     // memsets, speculative ladder), so a malformed graph is still refused. The
     // audit reads whole eight-byte arguments only: it counts address-like words
     // that no mapped allocation covers and never changes a byte.
-    let audit = audit_own_arguments(&parsed, &context, &peer_steps);
+    let audit = audit_own_arguments(&parsed, &mapped_intervals, &reservation_intervals);
     Ok(LoweredGraph {
         rank: graph.rank,
         name: graph.name.clone(),
@@ -541,28 +719,71 @@ pub fn lower_graph(
     })
 }
 
-/// The extents the schedule maps, as `(name, bytes)` for every allocation and
-/// peer mapping.
-fn scheduled_extents(schedule: &RankSchedule) -> Vec<(String, u64)> {
-    schedule
-        .steps
-        .iter()
-        .filter_map(|step| match step {
-            ScheduleStep::Allocate { allocation } | ScheduleStep::MapPeer { allocation } => {
-                Some((allocation.name.clone(), allocation.bytes))
+/// Build the merged VA interval tables for mapped allocations (this rank's
+/// devices, rank 0's devices, scheduled extents, and scheduled PEER mappings)
+/// and for declared VA reservations across both directories.
+fn build_audit_intervals(context: &LowerContext<'_>) -> (VaIntervals, VaIntervals) {
+    let mut scheduled: HashMap<&str, u64> = HashMap::new();
+    let mut mapped_ranges =
+        Vec::with_capacity(context.directory.devices.len() + context.rank_zero.devices.len() + 32);
+    for step in &context.schedule.steps {
+        match step {
+            ScheduleStep::Allocate { allocation } => {
+                scheduled
+                    .entry(allocation.name.as_str())
+                    .or_insert(allocation.bytes);
+            }
+            ScheduleStep::MapPeer { allocation } => {
+                scheduled
+                    .entry(allocation.name.as_str())
+                    .or_insert(allocation.bytes);
+                if allocation.bytes != 0 {
+                    mapped_ranges.push((
+                        allocation.va,
+                        allocation.va.saturating_add(allocation.bytes - 1),
+                    ));
+                }
             }
             ScheduleStep::Reserve { .. }
             | ScheduleStep::View { .. }
-            | ScheduleStep::ViewPayload { .. } => None,
-        })
-        .collect()
-}
-
-/// Whether `value` lies inside one of `directory`'s declared allocations.
-fn in_allocation(directory: &Directory, value: u64) -> bool {
-    directory.devices.iter().any(|device| {
-        device.va != 0 && value >= device.va && value - device.va < device_extent(device)
-    })
+            | ScheduleStep::ViewPayload { .. } => {}
+        }
+    }
+    for device in context
+        .directory
+        .devices
+        .iter()
+        .chain(context.rank_zero.devices.iter())
+    {
+        if device.va == 0 {
+            continue;
+        }
+        let scheduled_bytes = scheduled.get(device.name.as_str()).copied().unwrap_or(0);
+        let extent = device_extent(device).max(scheduled_bytes);
+        if extent != 0 {
+            mapped_ranges.push((device.va, device.va.saturating_add(extent - 1)));
+        }
+    }
+    let mut res_ranges = Vec::with_capacity(
+        context.directory.reservations.len() + context.rank_zero.reservations.len(),
+    );
+    for reservation in context
+        .directory
+        .reservations
+        .iter()
+        .chain(context.rank_zero.reservations.iter())
+    {
+        if reservation.size != 0 {
+            let end = reservation.base.saturating_add(reservation.size);
+            if end > reservation.base {
+                res_ranges.push((reservation.base, end - 1));
+            }
+        }
+    }
+    (
+        VaIntervals::from_inclusive(mapped_ranges),
+        VaIntervals::from_inclusive(res_ranges),
+    )
 }
 
 /// Count the eight-byte arguments of `graph` that look like addresses, and
@@ -576,8 +797,8 @@ fn in_allocation(directory: &Directory, value: u64) -> bool {
 /// a packed scalar.
 fn audit_own_arguments(
     graph: &Graph,
-    context: &LowerContext<'_>,
-    peer_steps: &[&DeviceRange],
+    mapped_intervals: &VaIntervals,
+    reservation_intervals: &VaIntervals,
 ) -> OwnArgumentAudit {
     let mut audit = OwnArgumentAudit::default();
     let mut node_index = 0usize;
@@ -591,17 +812,9 @@ fn audit_own_arguments(
             }
             audit.eight_byte_arguments += 1;
             let value = u64::from_le_bytes(arg.as_slice().try_into().expect("8 bytes"));
-            let mapped = in_allocation(context.directory, value)
-                || in_allocation(context.rank_zero, value)
-                || peer_steps.iter().any(|step| {
-                    let base = step.va;
-                    value >= base && value - base < step.bytes
-                });
-            if mapped {
+            if mapped_intervals.contains(value) {
                 audit.mapped += 1;
-            } else if in_reservation(context.directory, value)
-                || in_reservation(context.rank_zero, value)
-            {
+            } else if reservation_intervals.contains(value) {
                 audit.unmapped.push(OwnUnmappedArgument {
                     node: node_index,
                     arg: arg_index,
@@ -659,7 +872,7 @@ pub fn validate_graph_set(
     bindings: Option<&[RankGraphBinding]>,
     speculation: Option<&RankSpeculationBinding>,
 ) -> Result<(), RankGraphError> {
-    let mut names = BTreeSet::new();
+    let mut by_name: HashMap<&str, &RankGraph> = HashMap::with_capacity(graphs.len());
     for graph in graphs {
         if graph.rank != rank {
             return Err(RankGraphError::RankMismatch {
@@ -676,7 +889,7 @@ pub fn validate_graph_set(
                 detail: "an empty graph name never selects a signed graph".into(),
             });
         }
-        if !names.insert(graph.name.as_str()) {
+        if by_name.insert(graph.name.as_str(), graph).is_some() {
             return Err(RankGraphError::DuplicateGraph {
                 rank,
                 graph: graph.name.clone(),
@@ -687,7 +900,7 @@ pub fn validate_graph_set(
     }
 
     if let Some(bindings) = bindings {
-        let mut bound = BTreeSet::new();
+        let mut bound: HashSet<&str> = HashSet::with_capacity(bindings.len());
         for binding in bindings {
             if !bound.insert(binding.name.as_str()) {
                 return Err(RankGraphError::DuplicateGraph {
@@ -696,7 +909,7 @@ pub fn validate_graph_set(
                     name: binding.name.clone(),
                 });
             }
-            if !names.contains(binding.name.as_str()) {
+            if !by_name.contains_key(binding.name.as_str()) {
                 return Err(RankGraphError::GraphSetMismatch {
                     rank,
                     graph: binding.name.clone(),
@@ -726,8 +939,9 @@ pub fn validate_graph_set(
         .filter(|graph| is_speculative(graph))
         .collect();
     if let Some(speculation) = speculation {
+        let mut declared_spec: HashSet<&str> = HashSet::with_capacity(speculation.graphs.len());
         for name in &speculation.graphs {
-            let Some(graph) = graphs.iter().find(|graph| &graph.name == name) else {
+            let Some(&graph) = by_name.get(name.as_str()) else {
                 return Err(RankGraphError::GraphSetMismatch {
                     rank,
                     graph: name.clone(),
@@ -745,9 +959,10 @@ pub fn validate_graph_set(
                     ),
                 });
             }
+            declared_spec.insert(name.as_str());
         }
         for graph in &spec_graphs {
-            if !speculation.graphs.iter().any(|name| name == &graph.name) {
+            if !declared_spec.contains(graph.name.as_str()) {
                 return Err(RankGraphError::GraphSetMismatch {
                     rank,
                     graph: graph.name.clone(),
@@ -757,7 +972,7 @@ pub fn validate_graph_set(
                     ),
                 });
             }
-            let spec = SpecGraph::from_name(&graph.name).ok_or_else(|| {
+            let (_, spec) = SpecGraph::from_any_name(&graph.name).ok_or_else(|| {
                 RankGraphError::SpeculativeName {
                     rank,
                     graph: graph.name.clone(),
@@ -797,7 +1012,7 @@ fn validate_speculative_graph(graph: &RankGraph) -> Result<(), RankGraphError> {
     if !is_speculative(graph) {
         return Ok(());
     }
-    if SpecGraph::from_name(&graph.name).is_none() {
+    if SpecGraph::from_any_name(&graph.name).is_none() {
         return Err(RankGraphError::SpeculativeName {
             rank: graph.rank,
             graph: graph.name.clone(),
@@ -808,7 +1023,7 @@ fn validate_speculative_graph(graph: &RankGraph) -> Result<(), RankGraphError> {
 }
 
 fn is_speculative(graph: &RankGraph) -> bool {
-    graph.name.starts_with("speculative")
+    crate::mtp::is_any_speculative_name(&graph.name)
         || graph
             .binding
             .as_ref()
@@ -877,105 +1092,143 @@ fn validate_catalog(
     Ok(())
 }
 
+fn build_device_extents(directory: &Directory) -> HashMap<&str, u64> {
+    let mut map = HashMap::with_capacity(directory.devices.len());
+    for device in &directory.devices {
+        // Preserve `Directory::device(name)` first-match semantics.
+        map.entry(device.name.as_str())
+            .or_insert_with(|| device_extent(device));
+    }
+    map
+}
+
 fn validate_binds_and_memsets(
     graph: &RankGraph,
     parsed: &Graph,
     directory: &Directory,
 ) -> Result<(), RankGraphError> {
+    let mut extents: Option<HashMap<&str, u64>> = None;
     for (record_index, record) in parsed.records.iter().enumerate() {
         match record {
-            Record::Bind(bind) => {
-                validate_bind_side(
-                    graph,
-                    directory,
-                    record_index,
-                    "source",
-                    &bind.src,
-                    bind.src_offset,
-                    bind.size,
-                )?;
-                validate_bind_side(
-                    graph,
-                    directory,
-                    record_index,
-                    "destination",
-                    &bind.dst,
-                    bind.dst_offset,
-                    bind.size,
-                )?;
+            Record::Bind(_) | Record::Memset(_) => {
+                let map = extents.get_or_insert_with(|| build_device_extents(directory));
+                validate_bind_or_memset_record(graph, map, record_index, record)?;
             }
-            Record::Memset(memset) => {
-                let device = directory.device(&memset.dst).ok_or_else(|| {
-                    RankGraphError::MemsetUnknownAllocation {
-                        rank: graph.rank,
-                        graph: graph.name.clone(),
-                        record: record_index,
-                        name: memset.dst.clone(),
-                    }
-                })?;
-                let extent = device_extent(device);
-                // The official extent: `(height-1)*pitch + width*element_size`
-                // (`helios/src/runtime_package/format.rs:581-603`). A record
-                // whose dimensions describe no write cannot be lowered.
-                let bytes = memset.bytes();
-                if bytes == 0 {
-                    return Err(RankGraphError::MemsetInvalidDimensions {
-                        rank: graph.rank,
-                        graph: graph.name.clone(),
-                        record: record_index,
-                        name: memset.dst.clone(),
-                    });
-                }
-                let end = memset.dst_offset.checked_add(bytes).ok_or_else(|| {
-                    RankGraphError::MemsetOutOfRange {
-                        rank: graph.rank,
-                        graph: graph.name.clone(),
-                        record: record_index,
-                        name: memset.dst.clone(),
-                        offset: memset.dst_offset,
-                        bytes,
-                        extent,
-                    }
-                })?;
-                if end > extent {
-                    return Err(RankGraphError::MemsetOutOfRange {
-                        rank: graph.rank,
-                        graph: graph.name.clone(),
-                        record: record_index,
-                        name: memset.dst.clone(),
-                        offset: memset.dst_offset,
-                        bytes,
-                        extent,
-                    });
-                }
-            }
-            // An event wait names an external event, not an allocation, so
-            // there is no bind or memset destination to validate.
             Record::Node(_) | Record::Edge(_) | Record::EventWait(_) | Record::Meta(_) => {}
         }
     }
     Ok(())
 }
 
+fn validate_binds_and_memsets_with_extents(
+    graph: &RankGraph,
+    parsed: &Graph,
+    extents: &HashMap<&str, u64>,
+) -> Result<(), RankGraphError> {
+    for (record_index, record) in parsed.records.iter().enumerate() {
+        validate_bind_or_memset_record(graph, extents, record_index, record)?;
+    }
+    Ok(())
+}
+
+fn validate_bind_or_memset_record(
+    graph: &RankGraph,
+    map: &HashMap<&str, u64>,
+    record_index: usize,
+    record: &Record,
+) -> Result<(), RankGraphError> {
+    match record {
+        Record::Bind(bind) => {
+            validate_bind_side(
+                graph,
+                map,
+                record_index,
+                "source",
+                &bind.src,
+                bind.src_offset,
+                bind.size,
+            )?;
+            validate_bind_side(
+                graph,
+                map,
+                record_index,
+                "destination",
+                &bind.dst,
+                bind.dst_offset,
+                bind.size,
+            )?;
+        }
+        Record::Memset(memset) => {
+            let extent = map.get(memset.dst.as_str()).copied().ok_or_else(|| {
+                RankGraphError::MemsetUnknownAllocation {
+                    rank: graph.rank,
+                    graph: graph.name.clone(),
+                    record: record_index,
+                    name: memset.dst.clone(),
+                }
+            })?;
+            // The official extent: `(height-1)*pitch + width*element_size`
+            // (`helios/src/runtime_package/format.rs:581-603`). A record
+            // whose dimensions describe no write cannot be lowered.
+            let bytes = memset.bytes();
+            if bytes == 0 {
+                return Err(RankGraphError::MemsetInvalidDimensions {
+                    rank: graph.rank,
+                    graph: graph.name.clone(),
+                    record: record_index,
+                    name: memset.dst.clone(),
+                });
+            }
+            let end = memset.dst_offset.checked_add(bytes).ok_or_else(|| {
+                RankGraphError::MemsetOutOfRange {
+                    rank: graph.rank,
+                    graph: graph.name.clone(),
+                    record: record_index,
+                    name: memset.dst.clone(),
+                    offset: memset.dst_offset,
+                    bytes,
+                    extent,
+                }
+            })?;
+            if end > extent {
+                return Err(RankGraphError::MemsetOutOfRange {
+                    rank: graph.rank,
+                    graph: graph.name.clone(),
+                    record: record_index,
+                    name: memset.dst.clone(),
+                    offset: memset.dst_offset,
+                    bytes,
+                    extent,
+                });
+            }
+        }
+        // An event wait names an external event, not an allocation, so
+        // there is no bind or memset destination to validate.
+        Record::Node(_) | Record::Edge(_) | Record::EventWait(_) | Record::Meta(_) => {}
+    }
+    Ok(())
+}
+
 fn validate_bind_side(
     graph: &RankGraph,
-    directory: &Directory,
+    extents: &HashMap<&str, u64>,
     record: usize,
     side: &'static str,
     name: &str,
     offset: u64,
     bytes: u64,
 ) -> Result<(), RankGraphError> {
-    let device = directory
-        .device(name)
-        .ok_or_else(|| RankGraphError::BindUnknownAllocation {
-            rank: graph.rank,
-            graph: graph.name.clone(),
-            record,
-            side,
-            name: name.to_string(),
-        })?;
-    let extent = device_extent(device);
+    let extent =
+        extents
+            .get(name)
+            .copied()
+            .ok_or_else(|| RankGraphError::BindUnknownAllocation {
+                rank: graph.rank,
+                graph: graph.name.clone(),
+                record,
+                side,
+                name: name.to_string(),
+            })?;
     let end = offset
         .checked_add(bytes)
         .ok_or_else(|| RankGraphError::BindOutOfRange {
@@ -1001,17 +1254,6 @@ fn validate_bind_side(
         });
     }
     Ok(())
-}
-
-fn collect_peer_steps(schedule: &RankSchedule) -> Vec<&DeviceRange> {
-    schedule
-        .steps
-        .iter()
-        .filter_map(|step| match step {
-            ScheduleStep::MapPeer { allocation } => Some(allocation),
-            _ => None,
-        })
-        .collect()
 }
 
 fn device_extent(device: &Device) -> u64 {
@@ -1912,5 +2154,82 @@ mod tests {
             "{}",
             lowered.own_audit.receipt()
         );
+    }
+
+    #[test]
+    fn va_intervals_handles_adjacent_merge_nested_and_u64_max() {
+        let empty = VaIntervals::from_inclusive(Vec::new());
+        assert!(!empty.contains(0));
+        assert!(!empty.contains(u64::MAX));
+
+        let intervals = VaIntervals::from_inclusive(vec![
+            (10, 20),
+            (12, 15), // nested inside [10, 20]
+            (21, 30), // adjacent -> merges into [10, 30]
+            (100, 200),
+            (u64::MAX - 5, u64::MAX), // high boundary without overflow
+        ]);
+        assert!(!intervals.contains(9));
+        assert!(intervals.contains(10));
+        assert!(intervals.contains(20));
+        assert!(intervals.contains(21));
+        assert!(intervals.contains(30));
+        assert!(!intervals.contains(31));
+        assert!(!intervals.contains(99));
+        assert!(intervals.contains(100));
+        assert!(intervals.contains(200));
+        assert!(!intervals.contains(201));
+        assert!(!intervals.contains(u64::MAX - 6));
+        assert!(intervals.contains(u64::MAX - 5));
+        assert!(intervals.contains(u64::MAX));
+    }
+
+    #[test]
+    fn lower_plan_batch_matches_lower_graph_and_isolates_errors() {
+        let mut target = directory(vec![device(
+            "weights",
+            0x8_0000_0000,
+            0x1000,
+            Memory::Device,
+        )]);
+        target.reservations.push(Reservation {
+            base: 0x8_0000_0000,
+            size: 0x2000_0000,
+        });
+        let rank0 = directory(vec![device(
+            "weights",
+            0x7_0000_0000,
+            0x1000,
+            Memory::Device,
+        )]);
+        let schedule = empty_schedule(1);
+        let g1 = build_graph(vec![node(vec![
+            u64_arg(0x8_0000_0010), // mapped
+            u64_arg(0x8_0001_0000), // unmapped inside reservation
+            u64_arg(42),            // scalar outside reservation
+        ])]);
+        let g2 = build_graph(vec![node(vec![u64_arg(0x7_0000_0020)])]);
+        let rg1 = rank_graph("decode1", &g1);
+        let rg2 = rank_graph("decode2", &g2);
+        let mut bad_rank = rank_graph("decode3", &g1);
+        bad_rank.rank = 2;
+        let mut bad_bytes = rank_graph("decode4", &g1);
+        bad_bytes.bytes = vec![0xff, 0xff, 0xff, 0xff];
+
+        let context = LowerContext::new(1, &target, &rank0, &schedule, &[]);
+        let expected1 = rg1.lower(&context).expect("serial lower g1");
+        let expected2 = rg2.lower(&context).expect("serial lower g2");
+
+        let plan = LowerPlan::new(&context).expect("plan");
+        let batch = plan.lower_batch(&[rg1, bad_rank, rg2, bad_bytes]);
+        assert_eq!(batch.len(), 4);
+        let got1 = batch[0].as_ref().expect("batch g1");
+        assert_eq!(got1.graph.records, expected1.graph.records);
+        assert_eq!(got1.own_audit, expected1.own_audit);
+        assert!(matches!(batch[1], Err(RankGraphError::RankMismatch { .. })));
+        let got2 = batch[2].as_ref().expect("batch g2");
+        assert_eq!(got2.graph.records, expected2.graph.records);
+        assert_eq!(got2.own_audit, expected2.own_audit);
+        assert!(matches!(batch[3], Err(RankGraphError::GraphParse { .. })));
     }
 }

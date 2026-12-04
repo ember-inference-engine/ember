@@ -1,13 +1,5 @@
 //! Structured-output serving: the package capability, the HTTP surface and the
 //! live grammar state machine.
-//!
-//! The mask compiler is `ember_core::grammar` (llguidance over the package's own
-//! tokenizer). This module decides whether a package may advertise grammar, maps
-//! `response_format`, and owns the per-request mask that is staged on every
-//! sampling launch. The package contract is: an absent `Facts.f12` means
-//! "no claim" (unconstrained serving only, typed 400 for grammar requests); a
-//! claim requires the buffer trio and a real `grammar_mask_kernel` binding, and
-//! any malformed or unbacked claim refuses the boot.
 
 use std::collections::HashSet;
 
@@ -27,7 +19,6 @@ pub(crate) struct GrammarBoot {
     pub mask_words: usize,
 }
 
-/// A 400 refusal with a named code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GrammarRefusal {
     code: &'static str,
@@ -226,15 +217,23 @@ impl ToolPlan {
     }
 
     /// The `tools` array the package's own template receives. The OpenAI
-    /// envelope is preserved: both template families unwrap `function`
+    /// envelope is preserved: both shipped templates unwrap `function`
     /// themselves.
     ///
     /// `dsml` selects the DeepSeek production encoder's declaration: an
     /// absent `parameters` member is omitted there, and the encoder writes
     /// `{}`. The other native templates keep the historical
-    /// `{"type":"object"}` default, so their prompts do not change.
+    /// `{"type":"object"}` default and the full declaration list. Only DSML
+    /// renders a named choice with just the selected tool.
     pub fn declarations_json(&self, dsml: bool) -> Vec<Value> {
-        self.tools
+        let tools = match (dsml, self.choice) {
+            (true, Some(ToolChoicePlan::Only(i))) => self
+                .tools
+                .get(i)
+                .map_or(self.tools.as_slice(), std::slice::from_ref),
+            _ => self.tools.as_slice(),
+        };
+        tools
             .iter()
             .map(|decl| {
                 let mut function = serde_json::Map::new();
@@ -248,7 +247,10 @@ impl ToolPlan {
                 if let Some(strict) = decl.strict {
                     function.insert("strict".into(), json!(strict));
                 }
-                json!({"type": "function", "function": function})
+                Value::Object(serde_json::Map::from_iter([
+                    ("type".into(), Value::String("function".into())),
+                    ("function".into(), Value::Object(function)),
+                ]))
             })
             .collect()
     }
@@ -284,7 +286,13 @@ fn invalid_tools(index: usize, reason: impl std::fmt::Display) -> GrammarRefusal
 /// function keys a strict tool declaration carries. Unknown keys anywhere are
 /// refused rather than dropped, because a dropped field changes what the model
 /// is told the function accepts.
-fn parse_tool_entry(index: usize, entry: &Value) -> Result<ToolDecl, GrammarRefusal> {
+fn parse_tool_entry_opts(
+    index: usize,
+    entry: &Value,
+    validate_schema: bool,
+    include_description: bool,
+    include_parameters: bool,
+) -> Result<ToolDecl, GrammarRefusal> {
     let Some(object) = entry.as_object() else {
         return Err(invalid_tools(index, "must be an object"));
     };
@@ -332,7 +340,7 @@ fn parse_tool_entry(index: usize, entry: &Value) -> Result<ToolDecl, GrammarRefu
     }
     let description = match function.get("description") {
         None => None,
-        Some(Value::String(description)) => Some(description.clone()),
+        Some(Value::String(description)) => include_description.then(|| description.clone()),
         Some(_) => {
             return Err(invalid_tools(
                 index,
@@ -341,13 +349,13 @@ fn parse_tool_entry(index: usize, entry: &Value) -> Result<ToolDecl, GrammarRefu
         }
     };
     let parameters_declared = function.get("parameters").is_some();
-    let parameters = match function.get("parameters") {
-        None => json!({"type": "object"}),
+    let raw_parameters = match function.get("parameters") {
+        None => None,
         Some(parameters @ Value::Object(object)) => {
             if object.is_empty() {
-                json!({"type": "object"})
+                None
             } else {
-                parameters.clone()
+                Some(parameters)
             }
         }
         Some(_) => {
@@ -361,17 +369,21 @@ fn parse_tool_entry(index: usize, entry: &Value) -> Result<ToolDecl, GrammarRefu
     // is another JSON type at admission: the legacy grammar would otherwise
     // complete an array/string call that the parser must reject after
     // generation.
-    if parameters.get("type").and_then(Value::as_str) != Some("object") {
-        return Err(invalid_tools(
-            index,
-            "function.parameters must describe a JSON object (root type \"object\")",
-        ));
+    if let Some(parameters) = raw_parameters {
+        if parameters.get("type").and_then(Value::as_str) != Some("object") {
+            return Err(invalid_tools(
+                index,
+                "function.parameters must describe a JSON object (root type \"object\")",
+            ));
+        }
+        if validate_schema {
+            // Validated as its own document: a local `$ref` here is relative to this
+            // parameters root. `tool_grammar` rebases the refs when it embeds the
+            // document in the call wrapper.
+            grammar_schema::validate(parameters)
+                .map_err(|refusal| GrammarRefusal::unsupported_schema(&refusal))?;
+        }
     }
-    // Validated as its own document: a local `$ref` here is relative to this
-    // parameters root. `tool_grammar` rebases the refs when it embeds the
-    // document in the call wrapper.
-    grammar_schema::validate(&parameters)
-        .map_err(|refusal| GrammarRefusal::unsupported_schema(&refusal))?;
     let strict = match function.get("strict") {
         None => None,
         // `strict` is accepted in both spellings: the grammar is always
@@ -381,6 +393,14 @@ fn parse_tool_entry(index: usize, entry: &Value) -> Result<ToolDecl, GrammarRefu
         Some(_) => {
             return Err(invalid_tools(index, "function.strict must be a boolean"));
         }
+    };
+    let parameters = if include_parameters {
+        match raw_parameters {
+            Some(parameters) => parameters.clone(),
+            None => json!({"type": "object"}),
+        }
+    } else {
+        Value::Null
     };
     Ok(ToolDecl {
         name: name.to_string(),
@@ -447,6 +467,27 @@ pub(crate) fn non_empty_stop(req: &Value) -> bool {
 /// no stop string cutting the enforced JSON, no logprobs over a grammar lane,
 /// and one call only (`parallel_tool_calls: true`).
 pub(crate) fn tool_plan(req: &Value) -> Result<Option<ToolPlan>, GrammarRefusal> {
+    tool_plan_inner(req, true, true, true)
+}
+
+/// Post-admission variant of [`tool_plan`] for reply construction: `chat_input`
+/// has already validated every tool schema with `grammar_schema::validate`, so
+/// reply formatting skips re-running recursive JSON Schema validation and
+/// cloning unused `description` strings (and skips cloning `parameters` on
+/// non-native routes that only check declared tool names).
+pub(crate) fn tool_plan_admitted(
+    req: &Value,
+    include_parameters: bool,
+) -> Result<Option<ToolPlan>, GrammarRefusal> {
+    tool_plan_inner(req, false, false, include_parameters)
+}
+
+fn tool_plan_inner(
+    req: &Value,
+    validate_schema: bool,
+    include_description: bool,
+    include_parameters: bool,
+) -> Result<Option<ToolPlan>, GrammarRefusal> {
     let tools = req.get("tools").filter(|value| !value.is_null());
     let choice = req.get("tool_choice").filter(|value| !value.is_null());
     if tools.is_none() && choice.is_none() {
@@ -529,10 +570,21 @@ pub(crate) fn tool_plan(req: &Value) -> Result<Option<ToolPlan>, GrammarRefusal>
         )));
     }
     let mut declared: Vec<ToolDecl> = Vec::with_capacity(entries.len());
-    let mut names: HashSet<String> = HashSet::with_capacity(entries.len());
+    let mut names: HashSet<&str> = HashSet::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
-        let decl = parse_tool_entry(index, entry)?;
-        if !names.insert(decl.name.clone()) {
+        let decl = parse_tool_entry_opts(
+            index,
+            entry,
+            validate_schema,
+            include_description,
+            include_parameters,
+        )?;
+        let borrowed_name = entry
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .expect("validated function.name");
+        if !names.insert(borrowed_name) {
             return Err(invalid_tools(
                 index,
                 format!("duplicates the tool name {:?}", decl.name),
@@ -676,15 +728,11 @@ pub(crate) fn tool_request(req: &Value) -> bool {
         .is_some_and(|plan| plan.constraining())
 }
 
-/// Chat tools are served only on POST /v1/chat/completions; every other route
-/// keeps the refusal it already had for these controls.
+/// Only routes that project a generated call into their own wire format can offer tools.
 pub(crate) fn tool_route_refusal(path: &str) -> Option<GrammarRefusal> {
     let path = path.split('?').next().unwrap_or(path);
-    (path != "/v1/chat/completions").then(|| {
-        GrammarRefusal::invalid(
-            "tools are supported only by the chat completions route; this server does not \
-             execute tool calls on other routes",
-        )
+    (!matches!(path, "/v1/chat/completions" | "/v1/responses")).then(|| {
+        GrammarRefusal::invalid("tools require the chat completions route or /v1/responses")
     })
 }
 
@@ -923,8 +971,64 @@ impl GrammarLane {
 
 /// All-ones is the package's "grammar disabled" row. A capable package stages it
 /// for every unconstrained lane so a previous request's row can never leak.
+#[cfg(test)]
 pub(crate) fn disabled_mask(words: usize) -> Vec<u32> {
     vec![u32::MAX; words]
+}
+
+/// Direct all-ones `sampling_grammar_mask` write without allocating an
+/// intermediate `Vec<u32>` (`u32::MAX.to_le_bytes()` is `[0xFF; 4]`).
+pub(crate) fn disabled_mask_write(launch: usize, row: usize, words: usize) -> FrameWrite {
+    let byte_len = words * 4;
+    FrameWrite {
+        launch,
+        buffer: "sampling_grammar_mask".to_string(),
+        offset: (row * byte_len) as u64,
+        alloc: None,
+        data: Some(vec![0xFFu8; byte_len]),
+        len: byte_len,
+        addr: 0,
+        synchronous: false,
+        stream: None,
+    }
+}
+
+/// Pack `u32` mask words to little-endian bytes in a single unzeroed allocation.
+fn pack_mask_le_bytes(words: usize, mask: &[u32]) -> Vec<u8> {
+    assert_eq!(
+        mask.len(),
+        words,
+        "a grammar mask row has the declared width"
+    );
+    let byte_len = words * 4;
+    #[cfg(target_endian = "little")]
+    {
+        let mut data = Vec::<u8>::with_capacity(byte_len);
+        if byte_len != 0 {
+            // SAFETY: `mask` has exactly `words` initialized `u32` values
+            // (`byte_len` bytes) with no padding and little-endian byte order
+            // under `target_endian = "little"`. `data` is a freshly allocated
+            // buffer of capacity `>= byte_len`, non-overlapping with `mask`,
+            // and all `byte_len` bytes are initialized before `set_len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    mask.as_ptr().cast::<u8>(),
+                    data.as_mut_ptr(),
+                    byte_len,
+                );
+                data.set_len(byte_len);
+            }
+        }
+        data
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut data = Vec::with_capacity(byte_len);
+        for &word in mask {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        data
+    }
 }
 
 /// A mask write at one request row. `launch` is the frame block the write belongs
@@ -935,10 +1039,7 @@ pub(crate) fn mask_write(launch: usize, row: usize, words: usize, mask: &[u32]) 
         words,
         "a grammar mask row has the declared width"
     );
-    let mut data = Vec::with_capacity(words * 4);
-    for word in mask {
-        data.extend_from_slice(&word.to_le_bytes());
-    }
+    let data = pack_mask_le_bytes(words, mask);
     FrameWrite {
         launch,
         buffer: "sampling_grammar_mask".to_string(),
@@ -964,10 +1065,7 @@ pub(crate) fn admission_mask_write(
         words,
         "a grammar mask row has the declared width"
     );
-    let mut data = Vec::with_capacity(words * 4);
-    for word in mask {
-        data.extend_from_slice(&word.to_le_bytes());
-    }
+    let data = pack_mask_le_bytes(words, mask);
     FrameWrite {
         launch,
         buffer: "admission_grammar_mask".to_string(),
@@ -996,31 +1094,263 @@ pub(crate) fn admission_enabled_write(launch: usize, lane: usize, enabled: bool)
     }
 }
 
+/// Precompute which catalog indices name a `grammar_mask_kernel` so boot-time
+/// validation checks every sampling graph with an O(1) lookup instead of
+/// rescanning mangled symbol strings per node.
+fn grammar_catalog_flags(rows: &[ember_core::manifest::CatalogRow]) -> Vec<bool> {
+    rows.iter()
+        .map(|row| row.function.contains("grammar_mask_kernel"))
+        .collect()
+}
+
+fn graph_consumes_mask_indexed(
+    graph: &ember_core::Graph,
+    is_grammar_cat: &[bool],
+    mask_va_bytes: &[u8; 8],
+) -> bool {
+    graph.nodes().any(|node| {
+        is_grammar_cat
+            .get(node.catalog as usize)
+            .copied()
+            .unwrap_or(false)
+            && node.args.iter().any(|arg| arg.as_slice() == mask_va_bytes)
+    })
+}
+
+const DETECT_GRAPH_BATCH: usize = 16;
+
+fn scan_dims(bytes: &[u8]) -> ember_core::Result<()> {
+    let mut i = 0usize;
+    let mut k = 0usize;
+    while i < bytes.len() && k < 3 {
+        let _ = ember_core::pb::read_varint(bytes, &mut i)?;
+        k += 1;
+    }
+    Ok(())
+}
+
+/// Zero-allocation streaming scan of a canonical `NodeMsg` payload matching
+/// `ember_core::Graph::parse`'s `parse_node` + [`graph_consumes_mask_indexed`].
+/// Returns `Ok(None)` when field 5 precedes field 1 so the caller falls back to
+/// `Graph::parse` for that single record.
+fn scan_node_msg_for_mask(
+    buf: &[u8],
+    is_grammar_cat: &[bool],
+    mask_va_bytes: &[u8; 8],
+) -> ember_core::Result<Option<bool>> {
+    let mut seen_catalog = false;
+    let mut cat_matches = false;
+    let mut seen_grid = false;
+    let mut grid: &[u8] = &[];
+    let mut seen_block = false;
+    let mut block: &[u8] = &[];
+    let mut arg_matched = false;
+    for field in ember_core::pb::iter_fields(buf) {
+        let field = field?;
+        match field.num {
+            1 if !seen_catalog => {
+                seen_catalog = true;
+                let catalog = field.as_u64().unwrap_or(0);
+                cat_matches = is_grammar_cat
+                    .get(catalog as usize)
+                    .copied()
+                    .unwrap_or(false);
+            }
+            2 if !seen_grid => {
+                seen_grid = true;
+                if let Some(b) = field.as_bytes() {
+                    grid = b;
+                }
+            }
+            3 if !seen_block => {
+                seen_block = true;
+                if let Some(b) = field.as_bytes() {
+                    block = b;
+                }
+            }
+            5 => {
+                if let ember_core::pb::Val::Bytes(b) = field.value {
+                    if !seen_catalog {
+                        return Ok(None);
+                    }
+                    // Fast path for the common `{ 1: <bytes> }` argument wrapper
+                    // whose length is a single-byte varint covering the whole submessage.
+                    if b.len() >= 2 && b[0] == 0x0a {
+                        let b1 = b[1];
+                        if b1 < 0x80 && 2 + usize::from(b1) == b.len() {
+                            if cat_matches && !arg_matched && &b[2..] == mask_va_bytes {
+                                arg_matched = true;
+                            }
+                            continue;
+                        }
+                    }
+                    let mut f1: Option<ember_core::pb::Val<'_>> = None;
+                    for af in ember_core::pb::iter_fields(b) {
+                        let af = af?;
+                        if f1.is_none() && af.num == 1 {
+                            f1 = Some(af.value);
+                        }
+                    }
+                    if cat_matches && !arg_matched {
+                        match f1 {
+                            Some(ember_core::pb::Val::Bytes(bytes)) => {
+                                if bytes == mask_va_bytes {
+                                    arg_matched = true;
+                                }
+                            }
+                            Some(ember_core::pb::Val::Varint(v)) => {
+                                if v.to_le_bytes() == *mask_va_bytes {
+                                    arg_matched = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            6 => {
+                if let ember_core::pb::Val::Bytes(b) = field.value {
+                    for sf in ember_core::pb::iter_fields(b) {
+                        let _ = sf?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !grid.is_empty() {
+        scan_dims(grid)?;
+    }
+    if !block.is_empty() {
+        scan_dims(block)?;
+    }
+    Ok(Some(cat_matches && arg_matched))
+}
+
+/// Streaming zero-allocation equivalent of `Graph::parse(blob)` followed by
+/// [`graph_consumes_mask_indexed`]. Validates exact `[u32_le len][body]` framing
+/// and protobuf record structure, skipping AST allocation on canonical edges
+/// and kernel nodes while delegating rare non-canonical or non-node records to
+/// `Graph::parse` on the single record slice.
+fn blob_consumes_mask_indexed(
+    blob: &[u8],
+    is_grammar_cat: &[bool],
+    mask_va_bytes: &[u8; 8],
+) -> ember_core::Result<bool> {
+    let mut found = false;
+    let mut off = 0usize;
+    while off + 4 <= blob.len() {
+        let n = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap()) as usize;
+        if n == 0 || off + 4 + n > blob.len() {
+            return Err(ember_core::Error::Graph(format!(
+                "bad record length {n} at byte {off} (remaining {})",
+                blob.len() - off
+            )));
+        }
+        let end = off + 4 + n;
+        let body = &blob[off + 4..end];
+        // Fast path 1: canonical Edge `{ 1: from, 2: to, 3: 8-byte tag }`.
+        let mut handled = false;
+        if body.first() == Some(&0x08) {
+            let mut p = 1usize;
+            if ember_core::pb::read_varint(body, &mut p).is_ok() && body.get(p) == Some(&0x10) {
+                p += 1;
+                if ember_core::pb::read_varint(body, &mut p).is_ok()
+                    && body.len() == p + 10
+                    && body[p] == 0x1a
+                    && body[p + 1] == 0x08
+                {
+                    handled = true;
+                }
+            }
+        }
+        // Fast path 2: canonical Node wrapper `{ 1: NodeMsg }` covering all of `body`.
+        if !handled && body.first() == Some(&0x0a) {
+            let mut p = 1usize;
+            if let Ok(node_len) = ember_core::pb::read_varint(body, &mut p) {
+                if usize::try_from(node_len)
+                    .ok()
+                    .is_some_and(|len| p + len == body.len())
+                {
+                    if let Some(matched) =
+                        scan_node_msg_for_mask(&body[p..], is_grammar_cat, mask_va_bytes)?
+                    {
+                        found |= matched;
+                        handled = true;
+                    }
+                }
+            }
+        }
+        if !handled {
+            let rec_graph = ember_core::Graph::parse(&blob[off..end])?;
+            if !found {
+                found = graph_consumes_mask_indexed(&rec_graph, is_grammar_cat, mask_va_bytes);
+            }
+        }
+        off = end;
+    }
+    if off != blob.len() {
+        return Err(ember_core::Error::Graph(format!(
+            "{} trailing bytes after last record",
+            blob.len() - off
+        )));
+    }
+    Ok(found)
+}
+
+/// Scan a batch of graph blobs in parallel with [`blob_consumes_mask_indexed`],
+/// returning results in exact input index order (`Ok(false)` placeholder for
+/// slots whose fetch already returned `Err`, which the caller reports first).
+fn scan_blobs_consume_mask_parallel(
+    blobs: &[ember_core::Result<Vec<u8>>],
+    is_grammar_cat: &[bool],
+    mask_va_bytes: &[u8; 8],
+) -> Vec<ember_core::Result<bool>> {
+    let scan_one = |res: &ember_core::Result<Vec<u8>>| match res {
+        Ok(blob) => blob_consumes_mask_indexed(blob, is_grammar_cat, mask_va_bytes),
+        Err(_) => Ok(false),
+    };
+    let workers = if blobs.len() <= 1 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16)
+            .min(blobs.len())
+    };
+    if workers <= 1 {
+        return blobs.iter().map(scan_one).collect();
+    }
+    let chunk_len = blobs.len().div_ceil(workers);
+    let mut out = Vec::with_capacity(blobs.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in blobs.chunks(chunk_len) {
+            handles.push(scope.spawn(move || chunk.iter().map(scan_one).collect::<Vec<_>>()));
+        }
+        for handle in handles {
+            out.extend(handle.join().expect("grammar boot scan worker panicked"));
+        }
+    });
+    out
+}
+
 /// Whether a graph contains the real consumer: a `grammar_mask_kernel` node that
 /// binds the plan address of `sampling_grammar_mask` as one of its arguments.
+#[cfg(test)]
 fn graph_consumes_mask(
     graph: &ember_core::Graph,
     rows: &[ember_core::manifest::CatalogRow],
     mask_va: u64,
 ) -> bool {
-    graph.nodes().any(|node| {
-        rows.get(node.catalog as usize).is_some_and(|row| {
-            row.function.contains("grammar_mask_kernel")
-                && node
-                    .args
-                    .iter()
-                    .any(|arg| arg.as_slice() == mask_va.to_le_bytes())
-        })
-    })
+    let is_grammar_cat = grammar_catalog_flags(rows);
+    let mask_va_bytes = mask_va.to_le_bytes();
+    graph_consumes_mask_indexed(graph, &is_grammar_cat, &mask_va_bytes)
 }
 
 /// Decide the package's grammar support at boot.
 ///
-/// * no `Facts.f12` -> `None`: unconstrained serving only, grammar requests 400.
-/// * valid claim + trio + `mask_words` + a consumer node in **every** sampling
-///   graph -> `Some(engine)`.
-/// * malformed claim, missing trio, wrong width or missing consumer -> boot
-///   error, never a silent unconstrained boot.
 pub(crate) fn detect(
     session: &mut Session,
     contracts: &PackageContracts,
@@ -1032,12 +1362,20 @@ pub(crate) fn detect(
         return Ok(None);
     };
 
-    let sampling_graphs = contracts
-        .model
-        .graphs
-        .iter()
-        .filter(|graph| matches!(graph.kind, 4 | 5 | 8 | 12))
-        .count();
+    // A terminal export's encoder-only prefill samples nothing: it only runs
+    // before a terminal chunk, so it is not a sampling graph and is not
+    // required to bind the grammar mask (`is_ladder_prefill`).
+    let samples = |graph: &&ember_core::GraphContract| {
+        // A graph outside every served family is present/not used, so it is
+        // not a sampling graph the grammar claim must cover.
+        ember_core::is_served_graph_name(&graph.name)
+            && match graph.kind {
+                4 | 14 => crate::contract_stage::is_ladder_prefill(&contracts.model.graphs, graph),
+                5 | 8 | 12 => true,
+                _ => false,
+            }
+    };
+    let sampling_graphs = contracts.model.graphs.iter().filter(samples).count();
 
     // The pure validator owns every buffer and pinned-schema check. The graphs
     // are read only when the plan can back the mask address at all, so a plan
@@ -1054,29 +1392,53 @@ pub(crate) fn detect(
     };
     let missing_backing = mask_present && sampling_graphs > 0 && mask_va.is_none();
     let mut consumer_bound = mask_va.is_some();
-    let mut unbound_graph = None;
+    let mut unbound_graph: Option<String> = None;
     if let Some(mask_va) = mask_va {
-        for graph in contracts
+        let is_grammar_cat = grammar_catalog_flags(&session.dir.catalog);
+        let grammar_cat_indices: Vec<usize> = is_grammar_cat
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &matched)| matched.then_some(idx))
+            .collect();
+        let mask_va_bytes = mask_va.to_le_bytes();
+        let names: Vec<&str> = contracts
             .model
             .graphs
             .iter()
-            .filter(|graph| matches!(graph.kind, 4 | 5 | 8 | 12))
-        {
-            let parsed = session
-                .pkg
-                .graph(&meta, &session.pk, namespace, &graph.name)
-                .with_context(|| {
-                    format!(
-                        "reading sampling graph {} for the grammar claim",
-                        graph.name
-                    )
-                })?;
-            if !graph_consumes_mask(&parsed, &session.dir.catalog, mask_va) {
-                consumer_bound = false;
-                unbound_graph = Some(graph.name.as_str());
-                break;
+            .filter(samples)
+            .map(|graph| graph.name.as_str())
+            .collect();
+        let mut run_scan = || -> Result<(bool, Option<String>)> {
+            for chunk in names.chunks(DETECT_GRAPH_BATCH) {
+                let blobs = session
+                    .pkg
+                    .graph_blobs_batch(&meta, &session.pk, namespace, chunk)
+                    .with_context(|| {
+                        format!("reading sampling graph {} for the grammar claim", chunk[0])
+                    })?;
+                let scanned =
+                    scan_blobs_consume_mask_parallel(&blobs, &is_grammar_cat, &mask_va_bytes);
+                for ((&name, blob_res), scan_res) in chunk.iter().zip(blobs).zip(scanned) {
+                    let _blob = blob_res.with_context(|| {
+                        format!("reading sampling graph {name} for the grammar claim")
+                    })?;
+                    let consumes = scan_res.with_context(|| {
+                        format!("reading sampling graph {name} for the grammar claim")
+                    })?;
+                    if !consumes {
+                        return Ok((false, Some(name.to_string())));
+                    }
+                }
             }
-        }
+            Ok((true, None))
+        };
+        let (bound, missing) = if let Some(world) = crate::rank_group::installed() {
+            world.boot_grammar_consumer_scan(namespace, mask_va, &grammar_cat_indices, run_scan)?
+        } else {
+            run_scan()?
+        };
+        consumer_bound = bound;
+        unbound_graph = missing;
     }
 
     // The pinned schema is read only when the claim names one; a missing asset
@@ -1103,7 +1465,7 @@ pub(crate) fn detect(
         pinned_schema: pinned_schema.as_deref(),
     };
     grammar_claim::validate_claim(&view)
-        .map_err(|error| claim_boot_error(error, unbound_graph, missing_backing))?;
+        .map_err(|error| claim_boot_error(error, unbound_graph.as_deref(), missing_backing))?;
 
     let words = session
         .plan
@@ -1112,17 +1474,23 @@ pub(crate) fn detect(
         .find(|buffer| buffer.name == grammar_claim::SAMPLING_MASK)
         .map(|buffer| buffer.shape[1] as usize)
         .unwrap_or(0);
-    let tokenizer = session.pkg.read_blob("tokenizer")?;
-    let engine = GrammarEngine::from_package(&tokenizer, &contracts.eos_ids(), words)
-        .context("building the grammar engine from the package tokenizer")?;
+    let eos_ids = contracts.eos_ids();
+    let mut build_engine = || -> Result<GrammarEngine> {
+        let tokenizer = session.pkg.read_blob("tokenizer")?;
+        GrammarEngine::from_package(&tokenizer, &eos_ids, words)
+            .context("building the grammar engine from the package tokenizer")
+    };
+    let engine = if let Some(world) = crate::rank_group::installed() {
+        world.boot_grammar_engine(words, &eos_ids, build_engine)?
+    } else {
+        build_engine()?
+    };
     Ok(Some(GrammarBoot {
         engine,
         mask_words: words,
     }))
 }
 
-/// Map a validation verdict to the boot error, keeping the message
-/// text for the cases the runtime has always reported by name.
 fn claim_boot_error(
     error: GrammarClaimError,
     unbound_graph: Option<&str>,
@@ -1153,876 +1521,96 @@ fn claim_boot_error(
 }
 
 #[cfg(test)]
-mod tests {
+#[rustfmt::skip]
+mod tests;
+
+#[cfg(test)]
+mod admitted_parity_tests {
     use super::*;
-    use ember_core::manifest::CatalogRow;
-    use ember_core::{Graph, Node, Record};
-
-    fn catalog(function: &str) -> Vec<CatalogRow> {
-        vec![CatalogRow {
-            module: "m".into(),
-            function: function.into(),
-            kinds: vec![8],
-            attrs: Vec::new(),
-        }]
-    }
-
-    fn node(catalog: u64, arg: [u8; 8]) -> Graph {
-        Graph {
-            records: vec![Record::Node(Node {
-                catalog,
-                grid: [1, 1, 1],
-                block: [1, 1, 1],
-                shared: 0,
-                args: vec![arg.to_vec()],
-                slots: Vec::new(),
-            })],
-        }
-    }
 
     #[test]
-    fn response_format_maps_to_the_documented_schemas() {
-        assert_eq!(
-            response_format_schema(&json!({"response_format": {"type": "text"}})).unwrap(),
-            None
-        );
-        assert_eq!(
-            response_format_schema(&json!({"response_format": {"type": "json_object"}}))
-                .unwrap()
-                .unwrap(),
-            json!({"type": "object"})
-        );
-        assert_eq!(
-            response_format_schema(&json!({
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {"name": "x", "schema": {"type": "object", "properties": {"a": {"type": "string"}}}}
-                }
-            }))
-            .unwrap()
-            .unwrap()["properties"]["a"]["type"],
-            "string"
-        );
-        for bad in [
-            json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x"}}}),
-            json!({"response_format": {"type": "json_schema"}}),
-            json!({"response_format": {"type": "regex"}}),
-            json!({"response_format": {"type": "json_schema", "json_schema": {"schema": []}}}),
-            json!({"response_format": "json"}),
-        ] {
-            let err = response_format_schema(&bad).unwrap_err();
-            assert_eq!(err.code(), "invalid_request");
-        }
-    }
-
-    #[test]
-    fn the_consumer_node_must_bind_the_plan_mask_address() {
-        let mask_va = 0x8118_0000_0000u64;
-        let graph = node(0, mask_va.to_le_bytes());
-        assert!(graph_consumes_mask(
-            &graph,
-            &catalog("grammar_mask_kernel"),
-            mask_va
-        ));
-        assert!(!graph_consumes_mask(
-            &graph,
-            &catalog("sample_kernel"),
-            mask_va
-        ));
-        assert!(!graph_consumes_mask(
-            &graph,
-            &catalog("grammar_mask_kernel"),
-            mask_va + 8
-        ));
-    }
-
-    #[test]
-    fn mask_rows_are_lsb_first_and_bounded_by_words() {
-        let row = vec![0x0000_0020, 1, 0x8000_0000u32];
-        let write = mask_write(3, 2, 3, &row);
-        assert_eq!(write.buffer, "sampling_grammar_mask");
-        assert_eq!(write.offset, 2 * 3 * 4);
-        assert_eq!(write.launch, 3);
-        assert_eq!(
-            write.data.unwrap(),
-            [0x20, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x80]
-        );
-        assert_eq!(admission_mask_write(0, 1, 3, &row).offset, 3 * 4);
-        assert_eq!(admission_enabled_write(0, 1, true).offset, 4);
-        assert_eq!(disabled_mask(2), vec![u32::MAX, u32::MAX]);
-    }
-
-    fn function_tool(name: &str, parameters: Value) -> Value {
-        json!({
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": format!("the {name} function"),
-                "parameters": parameters,
-            },
-        })
-    }
-
-    fn weather(name: &str) -> Value {
-        function_tool(
-            name,
-            json!({
-                "type": "object",
-                "properties": {"city": {"type": "string"}},
-                "required": ["city"],
-            }),
-        )
-    }
-
-    fn city_tool(name: &str, city: &str) -> Value {
-        function_tool(
-            name,
-            json!({
-                "type": "object",
-                "$defs": {"city": {"type": "string", "enum": [city]}},
-                "properties": {"city": {"$ref": "#/$defs/city"}},
-                "required": ["city"],
-            }),
-        )
-    }
-
-    #[test]
-    fn tool_plan_ignores_thinking_on_a_tool_turn() {
-        // The pre-registered MT1 body carries `thinking: true` and a tool
-        // declaration. A tool-call turn is served without reasoning; it is not
-        // a request error.
-        let plan = tool_plan(&json!({"tools": [weather("a")], "thinking": true}))
-            .expect("thinking + tools is accepted");
-        assert!(plan.unwrap().constraining());
-    }
-
-    #[test]
-    fn tool_history_rejects_duplicate_and_unmatched_call_ids() {
-        let duplicate = json!({"messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": null, "tool_calls": [
-                {"id": "a", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
-                {"id": "a", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
-            ]},
-            {"role": "tool", "tool_call_id": "a", "content": "x"}
-        ]});
-        let error = validate_tool_history(&duplicate).unwrap_err();
-        assert_eq!(error.code(), "invalid_request");
-        assert!(error.message().contains("duplicates"));
-        assert!(error.message().contains("tool_call_id"));
-        assert!(error.message().contains("\"a\""));
-
-        let unmatched = json!({"messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": null, "tool_calls": [
-                {"id": "a", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
-            ]},
-            {"role": "tool", "tool_call_id": "missing", "content": "x"}
-        ]});
-        let error = validate_tool_history(&unmatched).unwrap_err();
-        assert_eq!(error.code(), "invalid_request");
-        assert!(error.message().contains("does not match"));
-        assert!(error.message().contains("\"missing\""));
-
-        let valid = json!({"messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": null, "tool_calls": [
-                {"id": "a", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
-            ]},
-            {"role": "tool", "tool_call_id": "a", "content": "x"},
-            {"role": "assistant", "content": null, "tool_calls": [
-                {"id": "b", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
-            ]},
-            {"role": "tool", "tool_call_id": "b", "content": "y"}
-        ]});
-        assert!(validate_tool_history(&valid).is_ok());
-    }
-
-    #[test]
-    fn a_tool_request_needs_a_nonempty_well_formed_declaration() {
-        let req = json!({"tools": [weather("weather")]});
-        assert!(tool_request(&req));
-        let plan = tool_plan(&req).unwrap().unwrap();
-        assert_eq!(plan.tools.len(), 1);
-        assert_eq!(plan.choice, Some(ToolChoicePlan::Any));
-
-        // Two tools, auto/required/absent, are all one constrained call.
-        let req = json!({"tools": [weather("a"), weather("b")], "tool_choice": "required"});
-        assert!(tool_request(&req));
-        let req = json!({"tools": [weather("a"), weather("b")], "tool_choice": "auto"});
-        assert!(tool_request(&req));
-        let req = json!({"tools": [weather("a"), weather("b")]});
-        assert_eq!(tool_plan(&req).unwrap().unwrap().tools.len(), 2);
-
-        // `tool_choice: none` declares but does not call: no grammar, no
-        // capability, no preamble.
-        let req = json!({"tools": [weather("a")], "tool_choice": "none"});
-        assert!(!tool_request(&req));
-        assert!(!tool_plan(&req).unwrap().unwrap().constraining());
-        assert!(tool_plan(&json!({})).unwrap().is_none());
-        let neutral = tool_plan(&json!({"tools": []})).unwrap().unwrap();
-        assert!(neutral.neutral());
-        assert!(!neutral.constraining());
-        assert!(!tool_request(&json!({"tools": []})));
-        assert!(tool_plan(&json!({"tools": [], "tool_choice": "auto"})).is_ok());
-        assert!(tool_plan(&json!({"tools": [], "tool_choice": "required"})).is_err());
-        // Without a `tools` array, every valid choice resolves to the neutral
-        // path, as the production converter does.
-        assert!(tool_plan(&json!({"tool_choice": "auto"}))
-            .unwrap()
-            .is_none());
-        assert!(tool_plan(&json!({"tool_choice": "required"}))
-            .unwrap()
-            .is_none());
-        assert!(tool_plan(&json!({"tool_choice": "none"}))
-            .unwrap()
-            .is_none());
-        assert!(tool_plan(
-            &json!({"tool_choice": {"type": "function", "function": {"name": "a"}}})
-        )
-        .unwrap()
-        .is_none());
-        assert!(tool_plan(&json!({"tool_choice": "sometimes"})).is_err());
-        let empty_parameters = tool_plan(&json!({"tools": [function_tool("a", json!({}))]}))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            empty_parameters.tools[0].parameters,
-            json!({"type": "object"}),
-            "an omitted/empty parameters document is normalized to an object schema"
-        );
-
-        // A named choice selects exactly that tool.
+    fn tool_plan_admitted_matches_tool_plan_structure_and_refusals() {
         let req = json!({
-            "tools": [weather("a"), weather("b")],
-            "tool_choice": {"type": "function", "function": {"name": "b"}},
-        });
-        assert!(tool_request(&req));
-        let plan = tool_plan(&req).unwrap().unwrap();
-        assert_eq!(
-            plan.callable().map(|d| d.name.as_str()).collect::<Vec<_>>(),
-            ["b"]
-        );
-
-        let too_many: Vec<Value> = (0..=MAX_TOOLS)
-            .map(|index| function_tool(&format!("t{index}"), json!({})))
-            .collect();
-        let error = tool_plan(&json!({"tools": too_many})).unwrap_err();
-        assert_eq!(error.code(), "invalid_request", "{error}");
-        assert!(error.message().contains("at most"), "{error}");
-
-        for (req, needle) in [
-            (json!({"tools": [{"type": "function"}]}), "function object"),
-            (
-                json!({"tools": [{"function": weather("a")["function"].clone()}]}),
-                "type",
-            ),
-            (
-                json!({"tools": [{"type": "function", "function": {"name": "a", "extra": 1}}]}),
-                "unknown key",
-            ),
-            (
-                json!({"tools": [{"type": "function", "function": {"name": "a"}, "extra": 1}]}),
-                "unknown key",
-            ),
-            (
-                json!({"tools": [function_tool("a b", json!({}))]}),
-                "must match",
-            ),
-            (
-                json!({"tools": [function_tool(&"a".repeat(65), json!({}))]}),
-                "must match",
-            ),
-            (
-                json!({"tools": [weather("dup"), weather("dup")]}),
-                "duplicates",
-            ),
-            (
-                json!({"tools": [function_tool("a", json!([]))]}),
-                "parameters must be an object",
-            ),
-            (
-                json!({"tools": [function_tool("a", json!({"type": "array"}))]}),
-                "must describe a JSON object",
-            ),
-            (
-                json!({"tools": [{"type": "custom", "function": {"name": "a"}}]}),
-                "only function",
-            ),
-            (
-                json!({
-                    "tools": [weather("a")],
-                    "tool_choice": {"type": "function", "function": {"name": "missing"}},
-                }),
-                "not a declared function",
-            ),
-            (
-                json!({"tools": [weather("a")], "tool_choice": {"type": "auto"}}),
-                "type: \"function\"",
-            ),
-            (
-                json!({"tools": [weather("a")], "tool_choice": "sometimes"}),
-                "not supported",
-            ),
-        ] {
-            let error = tool_plan(&req).expect_err(&format!("must refuse {req}"));
-            assert_eq!(error.code(), "invalid_request", "{req}: {error}");
-            assert!(error.message().contains(needle), "{req}: {error}");
-            assert!(
-                !tool_request(&req),
-                "a refused request is not a tool request"
-            );
-        }
-    }
-
-    #[test]
-    fn tool_parameters_are_gated_by_the_enforced_schema_subset() {
-        let req = json!({"tools": [function_tool(
-            "a",
-            json!({"type": "object", "properties": {"x": {"$ref": "#/nope"}}}),
-        )]});
-        let error = tool_plan(&req).unwrap_err();
-        assert_eq!(error.code(), "unsupported_schema", "{error}");
-        assert!(error.message().contains("keyword `$ref`"), "{error}");
-        assert!(
-            error.message().contains("`#/properties/x/$ref`"),
-            "the refusal names the path: {error}"
-        );
-
-        // The same gate now covers `response_format`.
-        let req = json!({
-            "response_format": {"type": "json_schema", "json_schema": {
-                "name": "x", "schema": {"type": "object", "unevaluatedProperties": false}
-            }}
-        });
-        let error = response_format_schema(&req).unwrap_err();
-        assert_eq!(error.code(), "unsupported_schema");
-        assert!(
-            error.message().contains("keyword `unevaluatedProperties`"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn an_absent_parameters_member_is_omitted_only_for_dsml() {
-        let plan = tool_plan(&json!({"tools": [{
-            "type": "function",
-            "function": {"name": "ping", "description": "Ping."},
-        }]}))
-        .unwrap()
-        .unwrap();
-        let native = plan.declarations_json(false);
-        assert_eq!(
-            native[0]["function"]["parameters"],
-            json!({"type": "object"}),
-            "the other native templates keep their historical default"
-        );
-        let dsml = plan.declarations_json(true);
-        assert!(
-            dsml[0]["function"].get("parameters").is_none(),
-            "the DSML encoder writes {{}} for an absent member"
-        );
-
-        let declared = tool_plan(&json!({"tools": [{
-            "type": "function",
-            "function": {"name": "ping", "parameters": {}},
-        }]}))
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            declared.declarations_json(true)[0]["function"]["parameters"],
-            json!({"type": "object"}),
-            "an explicitly declared empty schema is still a member"
-        );
-    }
-
-    #[test]
-    fn tools_are_one_grammar_and_one_call() {
-        for (extra, needle) in [
-            (
-                json!({"response_format": {"type": "json_object"}}),
-                "response_format",
-            ),
-            (json!({"logprobs": true}), "logprobs"),
-            (json!({"top_logprobs": 2}), "logprobs"),
-        ] {
-            let mut req = json!({"tools": [weather("a")]});
-            req.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            let error = tool_plan(&req).expect_err(&format!("must refuse {req}"));
-            assert_eq!(error.code(), "invalid_request", "{req}: {error}");
-            assert!(error.message().contains(needle), "{req}: {error}");
-        }
-        for extra in [
-            json!({"stop": ["END"]}),
-            json!({"stop": "END"}),
-            json!({"parallel_tool_calls": true}),
-            json!({"thinking": true}),
-        ] {
-            let mut req = json!({"tools": [weather("a")]});
-            req.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            assert!(tool_plan(&req).is_ok(), "now accepted at plan level: {req}");
-        }
-        // Neutral spellings stay accepted.
-        for extra in [
-            json!({"response_format": null}),
-            json!({"stop": []}),
-            json!({"logprobs": false}),
-            json!({"top_logprobs": 0}),
-            json!({"thinking": false}),
-            json!({"parallel_tool_calls": false}),
-        ] {
-            let mut req = json!({"tools": [weather("a")], "tool_choice": "none"});
-            req.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            assert!(tool_plan(&req).is_ok(), "{req}");
-        }
-        // `strict` is accepted in both spellings; the grammar is always on.
-        for strict in [json!(true), json!(false)] {
-            let req = json!({"tools": [{
-                "type": "function",
-                "function": {"name": "a", "strict": strict, "parameters": {"type": "object"}},
-            }]});
-            let plan = tool_plan(&req).unwrap().unwrap();
-            let declarations = plan.declarations_json(false);
-            assert_eq!(
-                declarations[0]["function"]["strict"], strict,
-                "the accepted declaration is preserved for the template"
-            );
-        }
-    }
-
-    #[test]
-    fn tool_grammar_is_one_call_object_or_an_anyof_of_tools() {
-        let single = tool_plan(&json!({"tools": [weather("a")]}))
-            .unwrap()
-            .unwrap();
-        let schema = tool_grammar(&single);
-        assert_eq!(schema["type"], "object");
-        assert_eq!(schema["properties"]["name"], json!({"const": "a"}));
-        assert_eq!(schema["properties"]["arguments"]["type"], "object");
-        assert_eq!(schema["required"], json!(["name", "arguments"]));
-        assert_eq!(schema["additionalProperties"], false);
-        assert!(schema.get("anyOf").is_none());
-
-        let multi = tool_plan(&json!({"tools": [weather("a"), weather("b")]}))
-            .unwrap()
-            .unwrap();
-        let schema = tool_grammar(&multi);
-        let alternatives = schema["anyOf"].as_array().expect("anyOf for two tools");
-        assert_eq!(alternatives.len(), 2);
-        assert_eq!(alternatives[0]["properties"]["name"], json!({"const": "a"}));
-        assert_eq!(alternatives[1]["properties"]["name"], json!({"const": "b"}));
-        // Every alternative is validated by the same subset gate.
-        grammar_schema::validate(&schema).expect("the tool grammar is a valid subset schema");
-
-        let named = tool_plan(&json!({
-            "tools": [weather("a"), weather("b")],
-            "tool_choice": {"type": "function", "function": {"name": "b"}},
-        }))
-        .unwrap()
-        .unwrap();
-        let schema = tool_grammar(&named);
-        assert_eq!(schema["properties"]["name"], json!({"const": "b"}));
-        assert!(schema.get("anyOf").is_none());
-    }
-
-    #[test]
-    fn tool_parameters_local_refs_resolve_in_the_wrapper() {
-        let single = tool_plan(&json!({"tools": [city_tool("a", "Paris")]}))
-            .unwrap()
-            .unwrap();
-        let schema = tool_grammar(&single);
-        assert_eq!(
-            schema["properties"]["arguments"]["properties"]["city"]["$ref"],
-            json!("#/properties/arguments/$defs/city")
-        );
-        assert_eq!(
-            schema["properties"]["arguments"]["$defs"]["city"]["enum"],
-            json!(["Paris"])
-        );
-        grammar_schema::validate(&schema).expect("single tool resolves its local ref");
-
-        let multi = tool_plan(&json!({
-            "tools": [city_tool("a", "Paris"), city_tool("b", "Rome")]
-        }))
-        .unwrap()
-        .unwrap();
-        let schema = tool_grammar(&multi);
-        let alternatives = schema["anyOf"].as_array().expect("anyOf for two tools");
-        for (index, city) in ["Paris", "Rome"].iter().enumerate() {
-            let prefix = format!("#/anyOf/{index}/properties/arguments");
-            assert_eq!(
-                alternatives[index]["properties"]["arguments"]["properties"]["city"]["$ref"],
-                json!(format!("{prefix}/$defs/city"))
-            );
-            assert_eq!(
-                alternatives[index]["properties"]["arguments"]["$defs"]["city"]["enum"],
-                json!([city])
-            );
-        }
-        grammar_schema::validate(&schema).expect("each alternative resolves its own $defs");
-
-        // Construction is pure: the stored plan is not mutated.
-        assert_eq!(tool_grammar(&multi), tool_grammar(&multi));
-    }
-
-    #[test]
-    fn const_values_that_contain_ref_keys_are_not_rewritten() {
-        let parameters = json!({
-            "type": "object",
-            "$defs": {"city": {"type": "string", "enum": ["Paris"]}},
-            "properties": {
-                "payload": {"const": {"$ref": "#/$defs/city"}},
-                "city": {"$ref": "#/$defs/city"},
-            },
-            "required": ["payload", "city"],
-        });
-        let plan = tool_plan(&json!({"tools": [function_tool("a", parameters)]}))
-            .unwrap()
-            .unwrap();
-        let schema = tool_grammar(&plan);
-        assert_eq!(
-            schema["properties"]["arguments"]["properties"]["payload"]["const"],
-            json!({"$ref": "#/$defs/city"}),
-            "const data is not a schema position"
-        );
-        assert_eq!(
-            schema["properties"]["arguments"]["properties"]["city"]["$ref"],
-            json!("#/properties/arguments/$defs/city")
-        );
-        grammar_schema::validate(&schema).expect("literal data does not affect resolution");
-    }
-
-    #[test]
-    fn local_refs_compile_in_the_tool_grammar() {
-        const TOKENIZER: &str = r#"{
-            "decoder": {"type": "ByteLevel"},
-            "model": {"vocab": {
-                "{": 0, "}": 1, "\"": 2, ":": 3, ",": 4,
-                "a": 5, "b": 6, "c": 7
-            }},
-            "added_tokens": [{"id": 8, "content": "<|end|>", "special": true}]
-        }"#;
-        let engine = GrammarEngine::from_tokenizer_json(TOKENIZER.as_bytes(), 8, 1)
-            .expect("fixture tokenizer");
-        for tools in [
-            vec![city_tool("a", "a")],
-            vec![city_tool("a", "a"), city_tool("b", "b")],
-        ] {
-            let plan = tool_plan(&json!({"tools": tools})).unwrap().unwrap();
-            let mut request = engine
-                .request(tool_grammar(&plan))
-                .expect("local refs resolve in the compiled wrapper");
-            match request.step().expect("the first mask") {
-                GrammarStep::Tokens(row) => assert!(
-                    ember_ref::grammar::allows(&row, 0),
-                    "an object must open with `{{`: {row:?}"
-                ),
-                GrammarStep::Complete => panic!("a tool call cannot be empty"),
-            }
-        }
-    }
-
-    #[test]
-    fn the_tool_preamble_states_the_call_contract_and_the_tools() {
-        let multi = tool_plan(&json!({"tools": [weather("a"), weather("b")]}))
-            .unwrap()
-            .unwrap();
-        let preamble = tool_preamble(&multi);
-        assert!(
-            preamble.contains("{\"name\":<function name>,\"arguments\":<JSON arguments>}"),
-            "the exact call shape is stated: {preamble}"
-        );
-        assert!(preamble.contains("the a function"), "{preamble}");
-        assert!(preamble.contains("the b function"), "{preamble}");
-        assert!(
-            preamble.contains("\"city\""),
-            "the parameters travel: {preamble}"
-        );
-
-        // The selection narrows what the preamble asks for.
-        let named = tool_plan(&json!({
-            "tools": [weather("a"), weather("b")],
-            "tool_choice": {"type": "function", "function": {"name": "b"}},
-        }))
-        .unwrap()
-        .unwrap();
-        let preamble = tool_preamble(&named);
-        assert!(preamble.contains("the b function"), "{preamble}");
-        assert!(!preamble.contains("the a function"), "{preamble}");
-
-        // `tool_choice: none` declares without constraining, and the call site
-        // only materializes a preamble for a constraining plan.
-        let none = tool_plan(&json!({"tools": [weather("a")], "tool_choice": "none"}))
-            .unwrap()
-            .unwrap();
-        assert!(!none.constraining());
-    }
-
-    #[test]
-    fn the_tool_preamble_joins_an_existing_system_turn_or_leads() {
-        let mut messages = vec![
-            ember_core::Message::user("hi"),
-            ember_core::Message::assistant("hello"),
-        ];
-        apply_tool_preamble(&mut messages, "PREAMBLE");
-        assert_eq!(messages.len(), 3);
-        assert_eq!(messages[0].role, "system");
-        assert_eq!(messages[0].content, "PREAMBLE");
-        assert_eq!(messages[1].content, "hi");
-
-        let mut messages = vec![
-            ember_core::Message::system("be brief"),
-            ember_core::Message::user("hi"),
-        ];
-        apply_tool_preamble(&mut messages, "PREAMBLE");
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].content, "be brief\n\nPREAMBLE");
-        assert_eq!(messages[1].content, "hi");
-    }
-
-    #[test]
-    fn tool_history_is_refused_rather_than_dropped() {
-        for req in [
-            json!({"messages": [{"role": "tool", "content": "42"}]}),
-            json!({"messages": [{"role": "assistant", "content": null, "tool_calls": [{"id": "c"}]}]}),
-            json!({"messages": [{"role": "tool", "tool_call_id": "c", "content": "42"}]}),
-        ] {
-            let refusal = tool_history_refusal(&req).expect("tool history is refused");
-            assert_eq!(refusal.code(), "invalid_request");
-            assert!(refusal.message().contains("tool history"), "{refusal}");
-        }
-        assert!(tool_history_refusal(&json!({
-            "messages": [{"role": "user", "content": "hi"}]
-        }))
-        .is_none());
-    }
-
-    #[test]
-    fn tools_are_routed_to_chat_completions_only() {
-        assert!(tool_route_refusal("/v1/chat/completions?trace=1").is_none());
-        assert!(tool_route_refusal("/v1/chat/completions").is_none());
-        assert!(tool_route_refusal("/v1/chat/completions").is_none());
-        for path in [
-            "/v1/messages",
-            "/v1/completions",
-            "/v1/responses",
-            "/api/chat",
-        ] {
-            let refusal = tool_route_refusal(path).expect(path);
-            assert_eq!(refusal.code(), "invalid_request");
-            assert!(refusal.message().contains("chat completions"), "{refusal}");
-        }
-    }
-
-    #[test]
-    fn a_tool_call_is_one_object_of_exactly_a_declared_name_and_arguments() {
-        let plan = tool_plan(&json!({"tools": [weather("weather")]}))
-            .unwrap()
-            .unwrap();
-        let call = parse_tool_call(&plan, r#"{"name":"weather","arguments":{"city":"Paris"}}"#)
-            .expect("a valid call parses");
-        assert_eq!(call.name, "weather");
-        assert_eq!(call.arguments, r#"{"city":"Paris"}"#);
-        // Whitespace in the arguments is not preserved: the wire string is the
-        // compact serialization.
-        let call = parse_tool_call(
-            &plan,
-            " {\"arguments\": { \"city\": \"Paris\" }, \"name\": \"weather\"} ",
-        )
-        .expect("a non-canonical call still parses");
-        assert_eq!(call.arguments, r#"{"city":"Paris"}"#);
-
-        for (answer, why) in [
-            (r#"{"name":"other","arguments":{}}"#, "wrong name"),
-            (
-                r#"{"name":"weather","arguments":{},"extra":1}"#,
-                "extra key",
-            ),
-            (r#"{"name":"weather"}"#, "missing arguments"),
-            (
-                r#"{"name":"weather","arguments":{},"arguments2":{}}"#,
-                "third key",
-            ),
-            (r#"[{"name":"weather","arguments":{}}]"#, "non-object"),
-            (r#"{"name":"weather","arguments":{}"#, "truncated JSON"),
-            (r#"Sure! {"name":"weather","arguments":{}}"#, "prose"),
-        ] {
-            assert!(parse_tool_call(&plan, answer).is_none(), "{why}: {answer}");
-        }
-
-        // A named choice only admits its own tool.
-        let only = tool_plan(&json!({
-            "tools": [weather("a"), weather("b")],
-            "tool_choice": {"type": "function", "function": {"name": "b"}},
-        }))
-        .unwrap()
-        .unwrap();
-        assert!(parse_tool_call(&only, r#"{"name":"a","arguments":{}}"#).is_none());
-        assert!(parse_tool_call(&only, r#"{"name":"b","arguments":{}}"#).is_some());
-
-        // `arguments` must be a JSON object. An array is not a call.
-        assert!(
-            parse_tool_call(&plan, r#"{"name":"weather","arguments":[1, 2]}"#).is_none(),
-            "a non-object arguments value is refused"
-        );
-    }
-
-    #[test]
-    fn a_tool_grammar_accepts_a_real_call_and_the_lane_parses_it() {
-        // A compact ByteLevel vocabulary for the exact call below. Single-byte
-        // pieces keep the mask row one word and make the chosen id per target
-        // character unambiguous.
-        const TOKENIZER: &str = r#"{
-            "decoder": {"type": "ByteLevel"},
-            "model": {"vocab": {
-                "{": 0, "}": 1, "\"": 2, ":": 3, ",": 4,
-                "a": 5, "c": 6, "e": 7, "g": 8, "h": 9, "i": 10, "m": 11,
-                "n": 12, "r": 13, "s": 14, "t": 15, "u": 16, "w": 17,
-                "y": 18, "P": 19, "x": 20
-            }},
-            "added_tokens": [{"id": 21, "content": "<|end|>", "special": true}]
-        }"#;
-        let engine = GrammarEngine::from_tokenizer_json(TOKENIZER.as_bytes(), 21, 1)
-            .expect("fixture tokenizer builds an engine");
-        let plan = tool_plan(&json!({"tools": [weather("weather")]}))
-            .unwrap()
-            .unwrap();
-        let target = r#"{"name":"weather","arguments":{"city":"Paris"}}"#;
-        let id_of = |ch: char| -> u32 {
-            match ch {
-                '{' => 0,
-                '}' => 1,
-                '"' => 2,
-                ':' => 3,
-                ',' => 4,
-                'a' => 5,
-                'c' => 6,
-                'e' => 7,
-                'g' => 8,
-                'h' => 9,
-                'i' => 10,
-                'm' => 11,
-                'n' => 12,
-                'r' => 13,
-                's' => 14,
-                't' => 15,
-                'u' => 16,
-                'w' => 17,
-                'y' => 18,
-                'P' => 19,
-                'x' => 20,
-                other => panic!("no fixture token for {other:?}"),
-            }
-        };
-
-        let mut lane = GrammarLane::new(&engine, tool_grammar(&plan)).expect("tool lane");
-        for ch in target.chars() {
-            let token = id_of(ch);
-            assert!(
-                ember_ref::grammar::allows(lane.launch_mask(), token),
-                "the tool grammar must admit {ch:?} ({token}) at this position"
-            );
-            lane.advance(&[token])
-                .unwrap_or_else(|e| panic!("the tool grammar rejected {ch:?}: {e}"));
-        }
-        assert!(lane.complete, "the complete call ends the grammar");
-        let call = parse_tool_call(&plan, target).expect("the lane's bytes are one parsed call");
-        assert_eq!(call.name, "weather");
-        assert_eq!(call.arguments, r#"{"city":"Paris"}"#);
-    }
-
-    #[test]
-    fn an_empty_or_recursive_grammar_is_refused_at_admission() {
-        const TOKENIZER: &str = r#"{
-            "decoder": {"type": "ByteLevel"},
-            "model": {"vocab": {"{": 0, "}": 1}},
-            "added_tokens": [{"id": 2, "content": "<|end|>", "special": true}]
-        }"#;
-        let engine = GrammarEngine::from_tokenizer_json(TOKENIZER.as_bytes(), 2, 1)
-            .expect("fixture tokenizer");
-        // A normal object grammar still admits `{`.
-        assert!(GrammarLane::new(&engine, json!({"type": "object"})).is_ok());
-
-        for (schema, empty_grammar) in [
-            (json!({"$ref": "#"}), true),
-            (
-                json!({"$ref": "#/$defs/x", "$defs": {"x": {"$ref": "#/$defs/x"}}}),
-                true,
-            ),
-            (json!(false), false),
-        ] {
-            let error = GrammarLane::new(&engine, schema)
-                .err()
-                .expect("an empty grammar is refused at admission");
-            assert_eq!(error.code(), "invalid_request", "{error}");
-            if empty_grammar {
-                assert!(
-                    error.message().contains("admits no token"),
-                    "the refusal names the cause: {error}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_multi_tool_grammar_compiles_as_an_anyof_and_opens_with_a_brace() {
-        const TOKENIZER: &str = r#"{
-            "decoder": {"type": "ByteLevel"},
-            "model": {"vocab": {
-                "{": 0, "}": 1, "\"": 2, ":": 3, ",": 4,
-                "a": 5, "b": 6, "c": 7
-            }},
-            "added_tokens": [{"id": 8, "content": "<|end|>", "special": true}]
-        }"#;
-        let engine = GrammarEngine::from_tokenizer_json(TOKENIZER.as_bytes(), 8, 1)
-            .expect("fixture tokenizer");
-        let plan = tool_plan(&json!({
-            "tools": [function_tool("a", json!({})), function_tool("b", json!({}))],
-            "tool_choice": "required",
-        }))
-        .unwrap()
-        .unwrap();
-        let schema = tool_grammar(&plan);
-        assert_eq!(schema["anyOf"].as_array().unwrap().len(), 2);
-        let mut req = engine
-            .request(schema)
-            .expect("the anyOf tool grammar compiles");
-        match req.step().expect("the first mask") {
-            GrammarStep::Tokens(row) => assert!(
-                ember_ref::grammar::allows(&row, 0),
-                "an object must open with `{{`: {row:?}"
-            ),
-            GrammarStep::Complete => panic!("a tool call cannot be empty"),
-        }
-    }
-
-    #[test]
-    fn a_tool_call_message_carries_a_null_content_and_the_call() {
-        let call = ToolCall {
-            name: "weather".into(),
-            arguments: r#"{"city":"Paris"}"#.into(),
-        };
-        let message = tool_call_message(&call, "call-1");
-        assert_eq!(
-            message,
-            json!({
-                "role": "assistant",
-                "content": Value::Null,
-                "tool_calls": [{
-                    "id": "call-1",
+            "tools": [
+                {
                     "type": "function",
                     "function": {
-                        "name": "weather",
-                        "arguments": "{\"city\":\"Paris\"}",
-                    },
-                }],
-            })
+                        "name": "lookup",
+                        "description": "Long description text",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"q": {"type": "string"}},
+                            "required": ["q"]
+                        },
+                        "strict": true
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "ping",
+                        "parameters": {}
+                    }
+                }
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+            "parallel_tool_calls": false
+        });
+        let full = tool_plan(&req).unwrap().unwrap();
+        let with_params = tool_plan_admitted(&req, true).unwrap().unwrap();
+        let no_params = tool_plan_admitted(&req, false).unwrap().unwrap();
+
+        assert_eq!(with_params.choice, full.choice);
+        assert_eq!(with_params.parallel, full.parallel);
+        assert_eq!(with_params.required, full.required);
+        assert_eq!(with_params.tools.len(), full.tools.len());
+        for (a, b) in with_params.tools.iter().zip(&full.tools) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.parameters, b.parameters);
+            assert_eq!(a.parameters_declared, b.parameters_declared);
+            assert_eq!(a.strict, b.strict);
+            assert!(a.description.is_none());
+        }
+        assert_eq!(no_params.tools[0].name, "lookup");
+        assert_eq!(no_params.tools[0].parameters, Value::Null);
+        assert_eq!(no_params.tools[1].parameters, Value::Null);
+
+        // Duplicate name and non-object root refusals remain identical.
+        let dup = json!({
+            "tools": [
+                {"type": "function", "function": {"name": "dup"}},
+                {"type": "function", "function": {"name": "dup"}}
+            ]
+        });
+        assert_eq!(
+            tool_plan_admitted(&dup, true).unwrap_err().message,
+            tool_plan(&dup).unwrap_err().message
         );
+        let bad_root = json!({
+            "tools": [
+                {"type": "function", "function": {"name": "bad", "parameters": {"type": "array"}}}
+            ]
+        });
+        assert_eq!(
+            tool_plan_admitted(&bad_root, false).unwrap_err().message,
+            tool_plan(&bad_root).unwrap_err().message
+        );
+    }
+
+    #[test]
+    fn pack_mask_le_bytes_matches_word_to_le_bytes() {
+        for words in [0usize, 1, 7, 64, 4096] {
+            let mask: Vec<u32> = (0..words)
+                .map(|i| (i as u32).wrapping_mul(0x9e37_79b9) ^ 0xa5a5_5a5a)
+                .collect();
+            let expected: Vec<u8> = mask.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let w1 = mask_write(0, 3, words, &mask);
+            assert_eq!(w1.data.as_deref(), Some(expected.as_slice()));
+            assert_eq!(w1.len, expected.len());
+            assert_eq!(w1.offset, (3 * expected.len()) as u64);
+            let w2 = admission_mask_write(1, 2, words, &mask);
+            assert_eq!(w2.data.as_deref(), Some(expected.as_slice()));
+            assert_eq!(w2.offset, (2 * expected.len()) as u64);
+        }
     }
 }

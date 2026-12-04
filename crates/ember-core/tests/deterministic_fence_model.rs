@@ -1,5 +1,4 @@
-//! CPU-only executable model of the D2 collective departure fence
-//! .
+//! CPU-only executable model of the collective departure fence.
 //!
 //! The local-order argument is exhaustive over the horizon that matters: a
 //! four-rank world, 86 collectives per launch, two launches per step and three
@@ -17,14 +16,6 @@
 //! the package horizon, and the pure plan fixtures (fence sites and the
 //! unhandled-collective refusal); the counter state machine under test is the
 //! crate's real one.
-//!
-//! The old two-slot fence is modelled exactly as the withdrawn first draft
-//! wrote it: a rank increments `slots[seq % 2]`, the fourth arriver stores
-//! `generation = seq`, and a rank passes when it observed the fourth arrival or
-//! when `generation` equals `seq`. `seq` is the graph ordinal `call % 86`, which
-//! repeats on every launch, so the old fence both reuses a slot after two
-//! collectives and aliases barrier instances across launches.
-//!
 //! GPU memory ordering (`release`/`acquire` pairs), the single-CTA assumption
 //! and the clock bound for the spin are specified in the doc. They are not
 //! modelled here: this model assumes sequentially consistent atomics and that
@@ -912,13 +903,6 @@ fn a_collective_outside_the_allow_list_refuses() {
     let host = FencePlan::build(&graph, &catalog, false).expect("host mode does not scan");
     assert!(host.is_empty());
 }
-
-/// The payload's own PCIe DMA pair, verbatim from the plan table (catalogs
-/// 54/56 and 55,
-/// `rank0-plan.tsv.zst`): cross-rank — the C32 profile counts both among the
-/// step's collectives — but no `AllGather`/`AllReduce`/`AllToAll`/
-/// `ReduceScatter` substring appears in either name, so the scan must key on
-/// the `commpcie` namespace to refuse them.
 #[test]
 fn the_payloads_pcie_dma_collectives_refuse() {
     fn node(catalog: u64) -> Record {

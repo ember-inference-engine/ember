@@ -1,0 +1,10 @@
+# Every device-to-host read on the serving path goes through
+# `session::readback` (sentinel-filled pinned staging, bounded recopy, logged by
+# site). A raw copy here fails `cargo clippy -- -D warnings`; the primitive and
+# the offline `ember run` paths carry a reasoned `#[allow]`.
+disallowed-methods = [
+    { path = "ember_cuda::Cuda::copy_dtoh", reason = "read through session::readback::Device at a named Site" },
+    { path = "ember_cuda::Cuda::copy_dtoh_async", reason = "read through session::readback::Device at a named Site" },
+    { path = "ember_cuda::Cuda::copy_dtoh_in_context", reason = "read through session::readback::Device at a named Site" },
+    { path = "ember_cuda::Cuda::copy_dtoh_on", reason = "read through session::readback::Device at a named Site" },
+]

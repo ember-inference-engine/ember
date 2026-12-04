@@ -31,6 +31,8 @@ impl Serving {
     /// state. This rebuilds a read-only index from the chain each entry already
     /// holds, so it cannot drift: a dropped or stale index costs a linear scan,
     /// never a wrong hit. `None` when `--session-cache` is off.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn session_index_view(&mut self) -> Option<crate::session_cache::SessionIndex> {
         if !self.session_cache {
             return None;
@@ -90,7 +92,7 @@ impl Serving {
     ///   the row past the advertised span;
     /// * the finalizer will run `prefix_finish_hit_session` (the multi-choice
     ///   completions group finalizes with `prefix_finish_hit`, which never
-    ///   extends, so that route keeps its fresh destination row;
+    ///   extends, so that route keeps its fresh destination row);
     /// * the request's prefill arm is the entry's arm: the row is rewritten by
     ///   this request's own split snapshot, and a row staged by the other arm
     ///   is what `extend_prefix_in_place` refuses (`arm`). An `--mtp` boot
@@ -139,6 +141,9 @@ impl Serving {
             // checkpoint into the child (a single-child compaction) and lose the
             // earlier boundary a fork or replay of that turn needs.
             && !entry.in_chain()
+            // An overflow row is not a graph destination: the hit takes a
+            // package row and restores through it (`stage_overflow_restore`).
+            && !self.overflow_virtual(entry.slot)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -193,8 +198,8 @@ impl Serving {
         // No accepted checkpoint, no entry. `cache_boundary == 0` is the
         // ladder's "this turn has no checkpoint" value: either no snapshot was
         // launched, or one was and its row was refused, and
-        // `apply_state_transfer_decision` cleared the boundary
-        // . The legacy `--prefix-cache`
+        // `apply_state_transfer_decision` cleared the boundary (on every rank
+        // of a cross-rank world). The legacy `--prefix-cache`
         // rule below derives its span from the prompt length rather than from
         // the boundary, so without this gate it still advertised a
         // `snapshot_slot` that no accepted row holds.
@@ -208,9 +213,18 @@ impl Serving {
         // prefix could restore KV conditioned on media it never supplied. An
         // MTP lane is not a gate: its resume ladder stages a page-boundary
         // snapshot before the suffix, exactly like the dense session ladder.
-        let session_tokens =
+        let session_span =
             if self.session_cache && images.is_empty() && !audio && cache_boundary > 0 {
-                session_store_tokens(ids, cache_boundary, session_boundary, self.page_tokens)
+                session_store_span_at(
+                    ids.len(),
+                    cache_boundary,
+                    session_boundary,
+                    self.page_tokens,
+                    // The ladder snapshotted an unaligned prompt end only for
+                    // a request whose render evidence held, so the store
+                    // accepts every boundary this boot's policy can produce.
+                    self.prefix_exact(true),
+                )
             } else {
                 None
             };
@@ -220,7 +234,7 @@ impl Serving {
         // advertise a span the row does not hold, and a restore would prefill
         // from a state that already consumed those tokens.
         // `--prefix-cache` without the session switch keeps the legacy rule.
-        if self.session_cache && session_tokens.is_none() {
+        if self.session_cache && session_span.is_none() {
             let reason = if !images.is_empty() || audio {
                 "not_storable"
             } else {
@@ -228,8 +242,8 @@ impl Serving {
             };
             return self.suppress_session_store(snapshot_slot, reason);
         }
-        let (usable, stored_tokens) = match session_tokens {
-            Some(tokens) => (tokens.len(), tokens),
+        let (usable, stored_tokens): (usize, &[u32]) = match session_span {
+            Some(span) => (span, &ids[..span]),
             None => {
                 let Some(usable) = storable_span(
                     self.prefix_cache,
@@ -254,13 +268,15 @@ impl Serving {
                 if self.mtp && usable != cache_boundary {
                     return self.suppress_session_store(snapshot_slot, "not_the_checkpoint");
                 }
-                (usable, Vec::new())
+                (usable, &[])
             }
         };
         let Some(boot) = self.prefix_boot.as_ref() else {
             return self.suppress_session_store(snapshot_slot, "no_boot");
         };
-        let stored_pages = usable.div_ceil(self.page_tokens.max(1));
+        // Whole pages only: an exact-end span's partial tail page lives in
+        // its row and goes back to the pool with the request's lease.
+        let stored_pages = usable / self.page_tokens.max(1);
         // A pooled entry keeps exactly the first `stored_pages` ids of the
         // request's lease. A short list, a missing lease, or a list that is not
         // the lease's prefix is refused before insertion; `insert_prefix`
@@ -292,29 +308,17 @@ impl Serving {
         let store_ids: &[u32] = if stored_tokens.is_empty() {
             ids
         } else {
-            &stored_tokens
+            stored_tokens
         };
         let Some(key) = store_key(boot, store_ids, reasoning_expected, &self.render, usable) else {
             return self.suppress_session_store(snapshot_slot, "key");
         };
-        // Each entry owns disjoint ids and a snapshot row. The row's previous
-        // owner is an ownership invalidation, not a policy eviction.
-        // An **exact-span** store would replace a resident entry with the same
-        // token span and no new reusable boundary: the old entry already serves
-        // every future turn the new one would. Suppress it instead of churning
-        // `replaced` and the ring row (this also covers a repeated full-prefill
-        // miss of a conversation whose entry is still exactly as long). A
-        // shorter store beside a longer entry is a new boundary a replay of an
-        // earlier turn can restore, so it is kept: the old `>=` test hid the
-        // shorter checkpoint whenever a later turn's entry was still resident
-        // (C4 `client-05#t2` after `client-05#t3`). The arm is part of "serves every
-        // future turn": a dense store can read either arm's row, while a
-        // speculative store needs a speculative-staged span.
         if self.session_cache && !stored_tokens.is_empty() {
             let redundant = self.cached.iter().position(|entry| {
-                same_session_lineage(entry, &key, &stored_tokens)
+                !entry.poisoned
                     && entry.key.span() == stored_tokens.len()
                     && (entry.arm == arm || arm == StateArm::Dense)
+                    && same_session_lineage(entry, &key, stored_tokens)
             });
             if let Some(index) = redundant {
                 // The store is redundant, not the request: the conversation
@@ -327,6 +331,7 @@ impl Serving {
             }
         }
         let mut released = Vec::new();
+        let mut victims = Vec::new();
         let evictions_before = self.prefix_hook.metrics().evictions;
         // A pooled `--session-cache` boot keeps a parent-linked chain: the
         // longest shorter checkpoint of this conversation becomes the parent
@@ -358,10 +363,20 @@ impl Serving {
                 lineage_saved = take_lineage_predecessors(&mut self.cached, &positions);
                 lineage_positions = positions;
             }
+            let prebuilt_chain = parent.is_none().then(|| {
+                self.prompt_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .chain_for(
+                        key.prefix.tokens.as_slice(),
+                        self.page_tokens.max(1),
+                        key.domain_digest(),
+                    )
+            });
             let lease_offset = parent
                 .and_then(|slot| self.cached.iter().find(|entry| entry.slot == slot))
                 .map_or(0, |entry| entry.stored_pages);
-            insert_checkpoint_releasing(
+            insert_checkpoint_releasing_with_victims_and_chain(
                 &mut self.cached,
                 self.page_tokens,
                 boot.capacity_pages,
@@ -379,6 +394,8 @@ impl Serving {
                 &mut self.prefix_seq,
                 &mut self.prefix_hook,
                 &mut released,
+                &mut victims,
+                prebuilt_chain,
             )
         } else {
             // Move a same-lineage predecessor aside for capacity, but do not
@@ -388,7 +405,7 @@ impl Serving {
             // served the next turn. The replacement counters move only on a
             // committed store.
             if self.session_cache && !stored_tokens.is_empty() {
-                match session_lineage_predecessors(&self.cached, &key, &stored_tokens) {
+                match session_lineage_predecessors(&self.cached, &key, stored_tokens) {
                     Ok(positions) => {
                         lineage_saved = take_lineage_predecessors(&mut self.cached, &positions);
                         lineage_positions = positions;
@@ -398,7 +415,17 @@ impl Serving {
                     }
                 }
             }
-            insert_prefix_releasing_at(
+            let prebuilt_chain = self.session_cache.then(|| {
+                self.prompt_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .chain_for(
+                        key.prefix.tokens.as_slice(),
+                        self.page_tokens.max(1),
+                        key.domain_digest(),
+                    )
+            });
+            insert_prefix_releasing_at_with_victims_and_chain(
                 &mut self.cached,
                 self.page_tokens,
                 boot.capacity_pages,
@@ -413,9 +440,16 @@ impl Serving {
                 &mut self.prefix_seq,
                 &mut self.prefix_hook,
                 &mut released,
+                &mut victims,
+                prebuilt_chain,
             )
         };
         let stored = outcome == StoreOutcome::Stored;
+        // The row account for what this store released under pressure
+        // (capacity victims, budget retires, a replaced same-row owner),
+        // before the lineage predecessors below join the release list.
+        self.note_row_releases(&victims);
+        self.note_row_releases(&released);
         if !stored {
             self.note_session_store_suppressed(snapshot_slot, outcome.code());
         }
@@ -425,26 +459,27 @@ impl Serving {
                 self.metrics.session_replaced += lineage_saved.len() as u64;
                 released.append(&mut lineage_saved);
             }
-            // Claim the row before clearing the released entries: a same-slot
-            // replacement frees the old owner, but this store's entry now names
-            // the alias those bytes belong to. Clearing first would zero the
-            // row this request just wrote (B4.1).
             let alias = self.snapshot_alias(snapshot_slot);
             claim_prefix_snapshot(&mut self.cached, snapshot_slot, alias);
+            // The row account's stamps: this checkpoint's age zero is now.
+            if let Some(link) = self
+                .cached
+                .iter_mut()
+                .find(|entry| entry.slot == snapshot_slot)
+                .and_then(|entry| entry.link.as_mut())
+            {
+                link.stored_alloc = self.ring_alloc_clock;
+                link.stored_turns = self.turn_clock;
+            }
         } else {
             restore_lineage_predecessors(&mut self.cached, &lineage_positions, lineage_saved);
         }
-        self.clear_released_entries(released);
+        self.park_policy_victims(&mut victims);
+        self.clear_released_entries_caused(victims, "capacity");
+        self.clear_released_entries_caused(released, "budget");
         if self.session_cache {
             self.metrics.session_evictions +=
                 self.prefix_hook.metrics().evictions - evictions_before;
-        }
-        // Behind the request: the committed checkpoint is read back here (the
-        // device context is current on this thread) and its file is encoded
-        // and written by the store's worker. A refused or dropped enqueue
-        // never changes the store outcome the caller sees.
-        if stored {
-            self.persist_entry(snapshot_slot);
         }
         stored
     }
@@ -486,7 +521,7 @@ impl Serving {
         has_media: bool,
         arm: StateArm,
         dense_structural: bool,
-    ) {
+    ) -> bool {
         // Defence in depth: a media request cannot admit a text prefix, but the
         // extension must not become a second store path if that rule is ever
         // bypassed. The session key has no image/audio identity. An MTP hit
@@ -497,19 +532,31 @@ impl Serving {
             && !has_media
             && cache_boundary > prefix_len
             && self.snapshot_row_in_ring(snapshot_slot);
+        // A hit restored from a reply leaf (`--reply-continue`): once this
+        // turn's exact end is its child, the leaf folds into it.
+        let continued_reply = self
+            .cached
+            .iter()
+            .any(|entry| entry.slot == prefix_slot && entry.is_reply());
+        let mut extended = false;
         if attempted {
-            let tokens =
-                session_store_tokens(ids, cache_boundary, session_boundary, self.page_tokens);
+            let store_span = session_store_span_at(
+                ids.len(),
+                cache_boundary,
+                session_boundary,
+                self.page_tokens,
+                self.prefix_exact(true),
+            );
             // Read the clock before the extension borrows the cache, the
             // sequence and the hook mutably.
             let now_ms = self.cache_now_ms();
             let extension = if self.kv_pool.is_some() {
-                match (tokens, self.prefix_boot.as_ref()) {
-                    (Some(tokens), Some(boot)) => {
-                        let span = tokens.len();
-                        let key = boot.key(tokens, prefix_render(reasoning_expected, &self.render));
+                match (store_span, self.prefix_boot.as_ref()) {
+                    (Some(span), Some(boot)) => {
+                        let render = prefix_render(reasoning_expected, &self.render);
                         let alias = self.snapshot_alias(snapshot_slot).unwrap_or(0..0);
                         let mut released = Vec::new();
+                        let mut victims = Vec::new();
                         let source_chained = self
                             .cached
                             .iter()
@@ -521,6 +568,7 @@ impl Serving {
                             // and the old checkpoint cannot stay advertised. A
                             // chain hit always takes a fresh row and adds a
                             // child below.
+                            let key = boot.key(ids[..span].to_vec(), render);
                             extend_prefix_in_place_with_dense(
                                 &mut self.cached,
                                 self.page_tokens,
@@ -548,6 +596,7 @@ impl Serving {
                             let parent_pages = prefix_len / page;
                             let stored_pages = span / page;
                             let tail_tokens = span.saturating_sub(prefix_len);
+                            let meta_key = boot.key(Vec::new(), render);
                             // A replay can reach a boundary this cache already
                             // advertises (its first play stored it, or a sibling
                             // session sent the same tokens). Inserting a second
@@ -562,11 +611,7 @@ impl Serving {
                                     && !entry.poisoned
                                     && entry.key.span() == span
                                     && (entry.arm == arm || arm == StateArm::Dense)
-                                    && same_session_lineage(
-                                        entry,
-                                        &key,
-                                        key.prefix.tokens.as_slice(),
-                                    )
+                                    && same_session_lineage(entry, &meta_key, &ids[..span])
                             });
                             if duplicate {
                                 ExtensionOutcome::refused("equal_span")
@@ -575,42 +620,63 @@ impl Serving {
                                 // the prompt boundary; the checkpoint names only
                                 // its own span.
                                 match pages.get(..stored_pages) {
-                                    Some(span_pages) => match insert_checkpoint_releasing(
-                                        &mut self.cached,
-                                        self.page_tokens,
-                                        boot.capacity_pages,
-                                        now_ms,
-                                        key,
-                                        snapshot_slot,
-                                        Some(prefix_slot),
-                                        // A pooled source's window is an id list,
-                                        // and the hit's own suffix lease starts at
-                                        // the parent's span (`compose_pool_window`).
-                                        pages.first().map_or(0, |first| i64::from(*first)),
-                                        span_pages.to_vec(),
-                                        lease,
-                                        0,
-                                        pages.len(),
-                                        arm,
-                                        CHECKPOINTS_PER_CONVERSATION,
-                                        &mut self.prefix_seq,
-                                        &mut self.prefix_hook,
-                                        &mut released,
-                                    ) {
-                                        StoreOutcome::Stored => ExtensionOutcome {
-                                            extended: true,
-                                            pages: stored_pages.saturating_sub(parent_pages),
-                                            tokens: tail_tokens,
-                                            reason: "extended",
-                                        },
-                                        other => ExtensionOutcome::refused(other.code()),
-                                    },
+                                    Some(span_pages) => {
+                                        let key = boot.key(ids[..span].to_vec(), render);
+                                        match insert_checkpoint_releasing_with_victims(
+                                            &mut self.cached,
+                                            self.page_tokens,
+                                            boot.capacity_pages,
+                                            now_ms,
+                                            key,
+                                            snapshot_slot,
+                                            Some(prefix_slot),
+                                            // A pooled source's window is an id list,
+                                            // and the hit's own suffix lease starts at
+                                            // the parent's span (`compose_pool_window`).
+                                            pages.first().map_or(0, |first| i64::from(*first)),
+                                            span_pages.to_vec(),
+                                            lease,
+                                            0,
+                                            pages.len(),
+                                            arm,
+                                            CHECKPOINTS_PER_CONVERSATION,
+                                            &mut self.prefix_seq,
+                                            &mut self.prefix_hook,
+                                            &mut released,
+                                            &mut victims,
+                                        ) {
+                                            StoreOutcome::Stored => ExtensionOutcome {
+                                                extended: true,
+                                                pages: stored_pages.saturating_sub(parent_pages),
+                                                tokens: tail_tokens,
+                                                reason: "extended",
+                                            },
+                                            other => ExtensionOutcome::refused(other.code()),
+                                        }
+                                    }
                                     None => ExtensionOutcome::refused("page_window"),
                                 }
                             }
                         };
+                        // The row account: the pressure this extension's
+                        // store released, then the new row's age zero.
+                        self.note_row_releases(&victims);
+                        self.note_row_releases(&released);
+                        if outcome.extended {
+                            if let Some(link) = self
+                                .cached
+                                .iter_mut()
+                                .find(|entry| entry.slot == snapshot_slot)
+                                .and_then(|entry| entry.link.as_mut())
+                            {
+                                link.stored_alloc = self.ring_alloc_clock;
+                                link.stored_turns = self.turn_clock;
+                            }
+                        }
                         let replaced = released.len();
-                        self.clear_released_entries(released);
+                        self.park_policy_victims(&mut victims);
+                        self.clear_released_entries_caused(victims, "capacity");
+                        self.clear_released_entries_caused(released, "budget");
                         if replaced > 0 {
                             self.prefix_hook.invalidated(replaced as u64);
                             self.metrics.session_replaced += replaced as u64;
@@ -622,15 +688,11 @@ impl Serving {
             } else {
                 ExtensionOutcome::refused("not_pooled")
             };
+            extended = extension.extended;
             if extension.extended {
                 self.metrics.session_extensions += 1;
                 self.metrics.session_extension_tokens += extension.tokens as u64;
                 self.metrics.session_extension_pages += extension.pages as u64;
-                // A committed extension is a new checkpoint: persist the entry
-                // that now owns its row before `prefix_finish_hit` returns the
-                // source pin. A chain hit's child and a grow-in-place source
-                // are both re-slotted to `snapshot_slot`.
-                self.persist_entry(snapshot_slot);
             } else {
                 self.metrics.session_extension_refusals += 1;
                 // A hit that reused its entry's own row (`hit_reuses_entry_row`)
@@ -663,6 +725,10 @@ impl Serving {
             );
         }
         self.prefix_finish_hit(ticket, prefix_len, prefix_slot, snapshot_slot);
+        if continued_reply && extended {
+            self.fold_continued_reply(prefix_slot);
+        }
+        extended
     }
 
     /// Drop a source entry whose pages failed their launch-time tag check.
@@ -742,6 +808,12 @@ impl Serving {
                 removed.len(),
                 if removed.len() == 1 { "y" } else { "ies" }
             );
+        }
+        // Not cleared (the bytes may belong to a new owner), but released.
+        self.note_reply_releases(&removed, "invalidated");
+        let replies = removed.iter().filter(|entry| entry.is_reply()).count();
+        if replies > 0 {
+            self.prefix_hook.reply_released(replies as u64);
         }
         drop(removed);
     }

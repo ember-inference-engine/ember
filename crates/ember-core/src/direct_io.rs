@@ -280,6 +280,97 @@ impl DirectReader {
         read_buffered(&self.buffered, offset, out)
     }
 
+    /// Positional zero-copy read of up to `max_len` bytes starting at `offset`,
+    /// borrowing this reader's aligned scratch buffer directly.
+    ///
+    /// Uses `O_DIRECT` + `pread` when available (reading up to `self.chunk_len()`
+    /// aligned bytes and stopping on a block boundary after an unaligned start so
+    /// subsequent chunks are block-aligned without re-reading boundary blocks),
+    /// falling back to buffered `pread` under the same policy as
+    /// [`Self::read_exact_at`]. Returns `UnexpectedEof` if EOF is reached before
+    /// satisfying the requested chunk length.
+    pub fn read_chunk_at(&mut self, offset: u64, max_len: usize) -> io::Result<&[u8]> {
+        check_span(offset, max_len as u64)?;
+        if max_len == 0 {
+            return Ok(&[]);
+        }
+        let chunk = self.chunk_len();
+        let want = max_len.min(chunk);
+
+        #[cfg(unix)]
+        {
+            let block = self.block;
+            let mask = (block - 1) as u64;
+            let align_start = offset & !mask;
+            let want_end = offset + want as u64;
+            let align_end = match want_end.checked_add(mask) {
+                Some(end) => end & !mask,
+                None => return Err(eof_error()),
+            };
+            let read_len = (align_end - align_start).min(chunk as u64) as usize;
+            let src = (offset - align_start) as usize;
+
+            let direct_outcome = if let Some(file) = self.direct.as_ref() {
+                let buf = self.scratch.slice(read_len);
+                Some(pread(file, buf, align_start))
+            } else {
+                None
+            };
+            if let Some(result) = direct_outcome {
+                match result {
+                    Ok(n) => {
+                        debug_assert!(n <= read_len);
+                        self.stats.fetched += n as u64;
+                        let have_end = align_start + n as u64;
+                        let take = if have_end > offset {
+                            ((have_end - offset) as usize).min(want)
+                        } else {
+                            0
+                        };
+                        if take == 0 || (take < want && n < read_len) {
+                            return Err(eof_error());
+                        }
+                        self.stats.requested += take as u64;
+                        return Ok(&self.scratch.slice(read_len)[src..src + take]);
+                    }
+                    Err(e) if is_unsupported(&e) => {
+                        if self.mode == DirectIoMode::Required {
+                            return Err(e);
+                        }
+                        self.direct = None;
+                        let reason = e.to_string();
+                        warn_auto_fallback(&self.path, &reason);
+                        self.fallback_reason = Some(reason);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        let buf = self.scratch.slice(want);
+        read_buffered(&self.buffered, offset, buf)?;
+        self.stats.requested += want as u64;
+        self.stats.fetched += want as u64;
+        Ok(&self.scratch.slice(want)[..want])
+    }
+
+    /// Positional buffered read that accounts into [`Self::io_stats`].
+    ///
+    /// Used for executable-resource spans (compressed cubins and graphs, which
+    /// already stream through [`Self::buffered`] and pack thousands of small
+    /// spans into one container tensor) so reading each cubin hits the OS page
+    /// cache instead of issuing a separate unaligned `O_DIRECT` block transfer
+    /// per span. Weight uploads continue to use [`Self::read_exact_at`].
+    pub fn read_buffered_exact_at(&mut self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        check_span(offset, out.len() as u64)?;
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.stats.requested += out.len() as u64;
+        self.stats.fetched += out.len() as u64;
+        read_buffered(&self.buffered, offset, out)
+    }
+
     /// Copies `len` bytes at `offset` into `out`, writing exactly `len` bytes.
     pub fn copy_to(&mut self, offset: u64, len: u64, out: &mut File) -> io::Result<()> {
         use std::io::Write;
@@ -778,6 +869,17 @@ mod tests {
         let stats = reader.io_stats();
         assert_eq!(stats.requested, 4099);
         assert_eq!(stats.fetched, 4099, "buffered reads count the request once");
+
+        let mut buf_out = vec![0u8; 1024];
+        reader.read_buffered_exact_at(513, &mut buf_out).unwrap();
+        assert_eq!(buf_out, &data[513..513 + 1024]);
+        let stats_after = reader.io_stats();
+        assert_eq!(stats_after.requested, 4099 + 1024);
+        assert_eq!(stats_after.fetched, 4099 + 1024);
+        let eof = reader
+            .read_buffered_exact_at(data.len() as u64 - 16, &mut buf_out)
+            .unwrap_err();
+        assert_eq!(eof.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
@@ -950,5 +1052,64 @@ mod tests {
         let mut handle = reader.buffered();
         handle.read_to_end(&mut through_handle).unwrap();
         assert_eq!(through_handle, data);
+    }
+
+    #[test]
+    fn read_chunk_at_matches_read_exact_at_across_unaligned_offsets_and_eof() {
+        let len = 5 * 4096 + 777;
+        let (tmp, data) = fixture("read-chunk-at", len);
+        for mode in [DirectIoMode::Auto, DirectIoMode::Off] {
+            let mut reader = DirectReader::open_with_mode(tmp.path(), mode).unwrap();
+            let spans = [
+                (0u64, len),
+                (1, len - 1),
+                (37, 4096 * 2 + 19),
+                (4095, 4098),
+                (4096, 4096),
+                (4097, len - 4097),
+                (len as u64 - 1, 1),
+            ];
+            let mut expected_requested = 0u64;
+            for &(offset, span_len) in &spans {
+                let mut collected = Vec::with_capacity(span_len);
+                let mut done = 0usize;
+                while done < span_len {
+                    let want = (span_len - done).min(8192);
+                    let chunk = reader.read_chunk_at(offset + done as u64, want).unwrap();
+                    assert!(!chunk.is_empty());
+                    assert!(chunk.len() <= want);
+                    collected.extend_from_slice(chunk);
+                    done += chunk.len();
+                }
+                assert_eq!(
+                    collected,
+                    data[offset as usize..offset as usize + span_len],
+                    "mode={mode:?} offset={offset} span_len={span_len}"
+                );
+                expected_requested += span_len as u64;
+            }
+            assert!(reader.read_chunk_at(0, 0).unwrap().is_empty());
+            let stats = reader.io_stats();
+            assert_eq!(stats.requested, expected_requested);
+            assert!(stats.fetched >= stats.requested);
+
+            // Reads crossing EOF must fail with UnexpectedEof.
+            let eof = len as u64;
+            for &(offset, want) in &[(eof - 1, 2usize), (eof, 1), (0, len + 1)] {
+                let err = reader
+                    .read_chunk_at(offset, want)
+                    .expect_err("read past EOF must fail");
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::UnexpectedEof,
+                    "mode={mode:?} offset={offset} want={want}"
+                );
+            }
+            // Offset overflow must fail with InvalidInput.
+            let err = reader
+                .read_chunk_at(u64::MAX, 2)
+                .expect_err("overflow must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 }

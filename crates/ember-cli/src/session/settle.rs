@@ -22,8 +22,8 @@
 //! the emitted count and token vector behind it are still the previous copy's.
 //! The header check passes, but the row no longer decodes, and the reader turns
 //! it into an empty publication. The table predicates here therefore also
-//! require the row to decode ([`row_is_whole`]), so such a copy is copied again
-//! too.
+//! require the row to decode (`ember_core::completion::inspect_header_and_row`),
+//! so such a copy is copied again too.
 use super::*;
 
 /// How many more copies a reader takes after a stale one before it hands the
@@ -63,13 +63,47 @@ pub(crate) fn settle_read<T>(
     Ok(read)
 }
 
-/// Whether row `(frame, slot)` decodes as the reader will decode it: a
-/// header-only row, a record that passes `Record::check`, or the fail-closed
-/// sampler's no-sample row. A row that fails is one whose body does not match
-/// its header; the readers would publish no token for it.
-pub(crate) fn row_is_whole(table: &[u8], layout: &RecordLayout, frame: usize, slot: usize) -> bool {
-    layout.words() <= RECORD_HEADER_WORDS
-        || ember_core::completion::read_record_or_no_sample(table, layout, frame, slot).is_ok()
+/// In-place variant of [`settle_read`] that reuses caller-owned buffers across
+/// the initial read and any recopies.
+pub(crate) fn settle_read_in_place<T>(
+    site: &str,
+    state: &mut T,
+    mut copy: impl FnMut(&mut T) -> Result<()>,
+    stale: impl Fn(&T) -> usize,
+) -> Result<()> {
+    copy(state)?;
+    let rows = stale(state);
+    if rows == 0 {
+        return Ok(());
+    }
+    let mut left = rows;
+    let mut recopies = 0u32;
+    while left > 0 && recopies < RECOPY_LIMIT {
+        copy(state)?;
+        recopies += 1;
+        left = stale(state);
+    }
+    serve_err!(
+        "[readback] site={site} stale_rows={rows} recopies={recopies} settled={}",
+        if left == 0 { "yes" } else { "no" }
+    );
+    Ok(())
+}
+
+/// Whether a one-row header read failed because the copied header does not
+/// decode (`RecordHeader::check`: a non-positive generation, a negative
+/// counter, a status outside `0..=3` or a non-zero reserved word).
+///
+/// A waited copy that still holds older bytes (the zero-filled destination, or
+/// the staging buffer's previous copy) fails exactly this check, so a reader
+/// that copies a row whose facts it would refuse copies this one again too. A
+/// device or layout error (`ReadFault::NoRow`, a failed `cuMemcpyDtoH`) is not
+/// a copy hazard and is not copied again.
+pub(crate) fn header_does_not_decode(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ember_core::completion::ReadFault>(),
+        Some(ember_core::completion::ReadFault::Record(_))
+    )
 }
 
 /// Whether row `(frame, slot)` of a copied table is a speculative round's
@@ -85,9 +119,9 @@ pub(crate) fn round_row_follows(
     generation: i64,
     after: Option<i64>,
 ) -> bool {
-    ember_core::completion::read_header(table, layout, frame, slot).is_ok_and(|header| {
+    ember_core::completion::inspect_header_and_row(table, layout, frame, slot, |header| {
         header.generation == generation && after.is_none_or(|last| header.sequence > last)
-    }) && row_is_whole(table, layout, frame, slot)
+    }) == ember_core::completion::RowCheck::WholeMatch
 }
 
 /// Whether row `(frame, slot)` is the one a dense launch with `sequence` wrote
@@ -101,9 +135,9 @@ pub(crate) fn step_row_is(
     generation: i64,
     sequence: i64,
 ) -> bool {
-    ember_core::completion::read_header(table, layout, frame, slot)
-        .is_ok_and(|header| header.generation == generation && header.sequence == sequence)
-        && row_is_whole(table, layout, frame, slot)
+    ember_core::completion::inspect_header_and_row(table, layout, frame, slot, |header| {
+        header.generation == generation && header.sequence == sequence
+    }) == ember_core::completion::RowCheck::WholeMatch
 }
 
 /// Whether some frame of `slot` holds request `generation`'s row for the
@@ -119,16 +153,12 @@ pub(crate) fn slot_attributed(
 ) -> bool {
     let mut attributed = false;
     for frame in 0..layout.frames() {
-        let names =
-            ember_core::completion::read_header(table, layout, frame, slot).is_ok_and(|header| {
-                header.generation == generation
-                    && (header.sequence == sequence || header.sequence == 0)
-            });
-        if names {
-            if !row_is_whole(table, layout, frame, slot) {
-                return false;
-            }
-            attributed = true;
+        match ember_core::completion::inspect_header_and_row(table, layout, frame, slot, |header| {
+            header.generation == generation && (header.sequence == sequence || header.sequence == 0)
+        }) {
+            ember_core::completion::RowCheck::NoMatch => {}
+            ember_core::completion::RowCheck::TornMatch => return false,
+            ember_core::completion::RowCheck::WholeMatch => attributed = true,
         }
     }
     attributed

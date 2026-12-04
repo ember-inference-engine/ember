@@ -3,25 +3,14 @@ name = "ember-capture"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Record, replay and diff one real kernel launch from an Ember session"
-
-[features]
-default = []
-cuda = ["ember-cuda/cuda"]
+description = "Capture the arguments of a kernel launch during serving"
 
 [dependencies]
-ember-core = { path = "../ember-core" }
-ember-cuda = { path = "../ember-cuda" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true
 sha2.workspace = true
-clap.workspace = true
-
-[dev-dependencies]
-ember-core = { path = "../ember-core" }
-hex.workspace = true
 
 [lints]
 workspace = true

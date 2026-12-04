@@ -12,16 +12,16 @@
 //! multi-byte integer and every scalar is little-endian. The layout is:
 //!
 //! ```text
-//! offset size field
-//! 0 8 magic, exactly b"EMBER-TF"
-//! 8 2 frame protocol version, u16 = 1
-//! 10 1 dtype tag, u8 (0=f32, 1=f64, 2=i32, 3=i64)
-//! 11 1 tensor rank, u8 (number of shape dimensions)
-//! 12 4 sender rank, u32
-//! 16 8 element count, u64 (the checked shape product)
-//! 24 8 payload length in bytes, u64
-//! 32 8 * rank shape dimensions, each u64
-//! 32 + 8 * rank payload_len payload bytes, element-wise little-endian
+//! offset              size        field
+//! 0                   8           magic, exactly b"EMBER-TF"
+//! 8                   2           frame protocol version, u16 = 1
+//! 10                  1           dtype tag, u8 (0=f32, 1=f64, 2=i32, 3=i64)
+//! 11                  1           tensor rank, u8 (number of shape dimensions)
+//! 12                  4           sender rank, u32
+//! 16                  8           element count, u64 (the checked shape product)
+//! 24                  8           payload length in bytes, u64
+//! 32                  8 * rank    shape dimensions, each u64
+//! 32 + 8 * rank       payload_len payload bytes, element-wise little-endian
 //! ```
 //!
 //! A scalar tensor has rank 0 and one element: the header is followed
@@ -903,6 +903,8 @@ struct Deadline {
 
 impl Deadline {
     fn new(budget: Duration) -> Result<Self, FrameError> {
+        #[cfg(test)]
+        use super::test_clock as Instant;
         let end = Instant::now()
             .checked_add(budget)
             .ok_or(FrameError::InvalidConfig {
@@ -912,6 +914,8 @@ impl Deadline {
     }
 
     fn remaining(&self, peer: RankId, phase: FramePhase) -> Result<Duration, FrameError> {
+        #[cfg(test)]
+        use super::test_clock as Instant;
         let remaining = self.end.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(FrameError::Timeout {
@@ -958,6 +962,8 @@ fn read_exact_frame(
 ) -> Result<(), FrameError> {
     let mut filled = 0usize;
     while filled < buf.len() {
+        #[cfg(test)]
+        super::test_clock::before_read(phase, filled);
         let remaining = deadline.remaining(peer, phase)?;
         stream
             .set_read_timeout(Some(remaining.max(MIN_IO_TIMEOUT)))
@@ -979,6 +985,8 @@ fn read_exact_frame(
             Ok(read) => filled = filled.saturating_add(read),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if is_timeout(&error) => {
+                #[cfg(test)]
+                super::test_clock::assert_not_scripted("frame read");
                 if error.kind() == io::ErrorKind::WouldBlock {
                     std::thread::sleep(remaining.min(MIN_IO_TIMEOUT));
                 }
@@ -1016,6 +1024,8 @@ fn write_all_frame(
             Ok(wrote) => written = written.saturating_add(wrote),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if is_timeout(&error) => {
+                #[cfg(test)]
+                super::test_clock::assert_not_scripted("frame write");
                 if error.kind() == io::ErrorKind::WouldBlock {
                     std::thread::sleep(remaining.min(MIN_IO_TIMEOUT));
                 }
@@ -1653,7 +1663,7 @@ mod tests {
     fn tensor_transport_refuses_an_oversized_tensor_before_writing() {
         let (rank0, rank1) = two_links("tensor-oversized-send");
         let tensor = Tensor::f32(vec![1024], vec![0.0; 1024]).expect("oversized tensor");
-        let error = send_tensor(&rank0, 1, &tensor, limits(64), Duration::from_millis(150))
+        let error = send_tensor(&rank0, 1, &tensor, limits(64), FIXTURE_BUDGET)
             .expect_err("oversized tensor must be refused");
         assert!(
             matches!(
@@ -1665,13 +1675,20 @@ mod tests {
             ),
             "unexpected error: {error}"
         );
-        // No header was written: the peer sees silence, not a partial frame.
-        let error = recv_tensor(&rank1, 0, limits(64), None, Duration::from_millis(150))
-            .expect_err("peer must see no frame");
+        // End the stream after the synchronous refusal. Only an empty header
+        // read reports Closed; even one byte would give a different error.
+        rank0
+            .peer(1)
+            .unwrap()
+            .stream()
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        let error = recv_tensor(&rank1, 0, limits(64), None, FIXTURE_BUDGET)
+            .expect_err("peer must see EOF without a frame");
         assert!(
             matches!(
                 error,
-                FrameError::Timeout {
+                FrameError::Closed {
                     peer: 0,
                     phase: FramePhase::Header,
                     ..
@@ -1738,10 +1755,8 @@ mod tests {
         let prior_read = stream.read_timeout().expect("read timeout");
         let prior_write = stream.write_timeout().expect("write timeout");
         let budget = Duration::from_millis(150);
-        let start = Instant::now();
         let error = recv_tensor(&rank1, 0, limits(256), None, budget)
             .expect_err("silent peer must time out");
-        let elapsed = start.elapsed();
         assert!(
             matches!(
                 error,
@@ -1752,10 +1767,6 @@ mod tests {
                 } if reported == budget
             ),
             "unexpected error: {error}"
-        );
-        assert!(
-            elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(30),
-            "timeout took {elapsed:?}"
         );
         assert_eq!(
             stream.read_timeout().expect("read timeout"),
@@ -1772,38 +1783,34 @@ mod tests {
     #[test]
     fn tensor_transport_deadline_bounds_a_trickling_peer() {
         let (rank0, rank1) = two_links("tensor-trickle");
-        let budget = Duration::from_millis(150);
-        let writer = thread::spawn(move || {
-            let peer = rank0.peer(1).expect("rank 0 sees rank 1");
-            let mut stream = peer.stream();
-            // A complete header trickled at 25 ms per byte would take 800 ms,
-            // well past the receiver's 150 ms frame deadline.
-            for byte in raw_header(FRAME_VERSION, 0, 1, 0, 1, 4) {
-                if stream.write_all(&[byte]).is_err() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-        });
-        let start = Instant::now();
-        let error = recv_tensor(&rank1, 0, limits(256), None, budget)
-            .expect_err("trickling peer must time out");
-        let elapsed = start.elapsed();
+        let budget = FIXTURE_BUDGET;
+        let mut writer = rank0.peer(1).expect("rank 0 sees rank 1").stream();
+        writer.write_all(&FRAME_MAGIC[..1]).expect("first byte");
+        writer
+            .shutdown(std::net::Shutdown::Write)
+            .expect("end of input");
+        // Spend half the budget on the first byte, then half waiting for
+        // another. A deadline reset after progress would read EOF instead.
+        use crate::rank::test_clock::{self, Event};
+        let error = test_clock::with(
+            |_, event| match event {
+                Event::Read(FramePhase::Header, 0 | 1) => FIXTURE_BUDGET / 2,
+                _ => Duration::ZERO,
+            },
+            || recv_tensor(&rank1, 0, limits(256), None, budget),
+        )
+        .expect_err("trickling peer must time out");
         assert!(
             matches!(
                 error,
                 FrameError::Timeout {
                     phase: FramePhase::Header,
-                    ..
-                }
+                    peer: 0,
+                    budget: reported,
+                } if reported == budget
             ),
             "unexpected error: {error}"
         );
-        assert!(
-            elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(30),
-            "deadline did not bound the trickle: {elapsed:?}"
-        );
-        writer.join().expect("trickle writer thread");
     }
 
     #[test]

@@ -188,9 +188,6 @@ fn off_keeps_the_base_clear_gates_and_boot_forces_them_on() {
     assert!(!zero_arenas_for(KvHygiene::Off, true));
     assert!(zero_arenas_for(KvHygiene::Boot, true));
 
-    assert!(zero_reference_cache_for(KvHygiene::Off, true));
-    assert!(!zero_reference_cache_for(KvHygiene::Off, false));
-    assert!(zero_reference_cache_for(KvHygiene::Strict, false));
 }
 
 #[test]
@@ -292,7 +289,6 @@ fn the_scratch_pass_clears_a_non_zero_free_range_with_end_minus_start() {
         &dev,
         &[stored_allocation("weights", 0x3000)],
         &extents,
-        None,
         false,
     )
     .unwrap();
@@ -315,7 +311,6 @@ fn the_official_placement_clears_a_not_fully_covered_allocation_in_full() {
         &dev,
         &[stored_allocation("weights", 0x3000)],
         &extents,
-        None,
         true,
     )
     .unwrap();
@@ -341,7 +336,6 @@ fn a_fully_covered_allocation_and_excluded_blocks_are_never_cleared() {
             stored_allocation("zero-size", 0),
         ],
         &extents,
-        None,
         true,
     )
     .unwrap();
@@ -350,24 +344,180 @@ fn a_fully_covered_allocation_and_excluded_blocks_are_never_cleared() {
 }
 
 #[test]
-fn ember_zero_only_narrows_the_pass_to_the_named_allocation() {
-    let rows = vec![
-        ("weights".to_string(), vec![extent(0, 0x800)]),
-        ("other".to_string(), vec![extent(0, 0x800)]),
+fn clear_kv_page_ids_coalesces_contiguous_runs_and_preserves_exact_bytes() {
+    struct SpanRecorder {
+        inner: RecordingClear,
+        calls: std::cell::RefCell<Vec<(u64, usize)>>,
+    }
+    impl KvClearDevice for SpanRecorder {
+        fn clear_bytes(&self, va: u64, len: usize) -> Result<()> {
+            self.calls.borrow_mut().push((va, len));
+            self.inner.clear_bytes(va, len)
+        }
+        fn fence_stream(&self, stream: u64) -> Result<()> {
+            self.inner.fence_stream(stream)
+        }
+    }
+    let wide_planes = [
+        KvPlane {
+            va: 0x10_0000,
+            page_bytes: 0x100,
+            pages: 32,
+        },
+        KvPlane {
+            va: 0x20_0000,
+            page_bytes: 0x200,
+            pages: 32,
+        },
     ];
-    let extents = extents_map(&rows);
-    let dev = ScratchRecorder::default();
-    let (bytes, cleared) = clear_scratch(
-        &dev,
-        &[
-            stored_allocation("weights", 0x1000),
-            stored_allocation("other", 0x1000),
+    let rec = SpanRecorder {
+        inner: RecordingClear::new(0x10_0000..0x20_4000),
+        calls: std::cell::RefCell::new(Vec::new()),
+    };
+    // Unsorted with duplicates: two maximal contiguous runs [10..13) and [20..22).
+    let cleared = clear_kv_page_ids_with(&rec, &wide_planes, &[12, 10, 11, 11, 21, 20]).unwrap();
+    assert_eq!(cleared, 5);
+    assert_eq!(
+        *rec.calls.borrow(),
+        vec![
+            (0x10_0000 + 10 * 0x100, 3 * 0x100),
+            (0x10_0000 + 20 * 0x100, 2 * 0x100),
+            (0x20_0000 + 10 * 0x200, 3 * 0x200),
+            (0x20_0000 + 20 * 0x200, 2 * 0x200),
         ],
-        &extents,
-        Some("other"),
-        true,
-    )
-    .unwrap();
-    assert_eq!(*dev.clears.borrow(), vec![(0x1_0000, 0x1000)]);
-    assert_eq!((bytes, cleared), (0x1000, 1));
+        "5 pages in 2 runs across 2 planes coalesce to 4 clear_bytes calls"
+    );
+    assert!(rec
+        .inner
+        .zeroed(0x10_0000 + 10 * 0x100..0x10_0000 + 13 * 0x100));
+    assert!(rec
+        .inner
+        .zeroed(0x10_0000 + 20 * 0x100..0x10_0000 + 22 * 0x100));
+    assert!(rec.inner.untouched(0x10_0000..0x10_0000 + 10 * 0x100));
+    assert!(rec
+        .inner
+        .untouched(0x10_0000 + 13 * 0x100..0x10_0000 + 20 * 0x100));
+    assert!(rec
+        .inner
+        .zeroed(0x20_0000 + 10 * 0x200..0x20_0000 + 13 * 0x200));
+    assert!(rec
+        .inner
+        .zeroed(0x20_0000 + 20 * 0x200..0x20_0000 + 22 * 0x200));
+}
+
+#[test]
+fn clear_kv_page_ids_validates_all_planes_before_writing_any_byte() {
+    let dev = buffer();
+    let mixed_planes = [
+        KvPlane {
+            va: PLANE_LO,
+            page_bytes: 0x100,
+            pages: 8,
+        },
+        KvPlane {
+            va: PLANE_HI,
+            page_bytes: 0x200,
+            pages: 4,
+        },
+    ];
+    // Pages 0 and 1 fit both planes, page 4 fits plane 0 but fails plane 1:
+    // no byte in either plane may be written.
+    let err = clear_kv_page_ids_with(&dev, &mixed_planes, &[0, 5, 4, 1]).unwrap_err();
+    assert!(
+        err.to_string().contains("names page 4") && err.to_string().contains("backs 4 page(s)"),
+        "{err}"
+    );
+    assert!(dev.untouched(PLANE_LO..PLANE_HI + PLANE_HI_BYTES));
+}
+
+#[test]
+fn page_table_row_bytes_matches_page_table_row_le_encoding() {
+    let full_4096: Vec<i32> = (0..4096i32).map(|i| i * 3 - 5).collect();
+    for (pages, entries) in [
+        (&[][..], 0usize),
+        (&[][..], 8usize),
+        (&[0, 1, 2, 3][..], 8usize),
+        (&[10, 20, 30, 40, 50][..], 4usize),
+        (&[-1, 0, i32::MIN, i32::MAX, 42][..], 64usize),
+        (&full_4096[..], 4096usize),
+        (&full_4096[..2048], 4096usize),
+    ] {
+        let row = page_table_row(pages, entries);
+        let mut expected = Vec::with_capacity(entries * 4);
+        for v in &row {
+            expected.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(page_table_row_bytes(pages, entries), expected);
+    }
+}
+
+#[test]
+fn clear_kv_page_ids_on_with_routes_to_stream_and_validates_all_planes() {
+    struct AsyncSpanRecorder {
+        inner: RecordingClear,
+        async_calls: std::cell::RefCell<Vec<(u64, u64, usize)>>,
+        sync_calls: std::cell::RefCell<Vec<(u64, usize)>>,
+    }
+    impl KvClearDevice for AsyncSpanRecorder {
+        fn clear_bytes(&self, va: u64, len: usize) -> Result<()> {
+            self.sync_calls.borrow_mut().push((va, len));
+            self.inner.clear_bytes(va, len)
+        }
+        fn fence_stream(&self, stream: u64) -> Result<()> {
+            self.inner.fence_stream(stream)
+        }
+        fn supports_async_clear(&self) -> bool {
+            true
+        }
+        fn clear_bytes_on(&self, stream: u64, va: u64, len: usize) -> Result<()> {
+            self.async_calls.borrow_mut().push((stream, va, len));
+            self.inner.clear_bytes(va, len)
+        }
+    }
+
+    let mixed_planes = [
+        KvPlane {
+            va: PLANE_LO,
+            page_bytes: 0x100,
+            pages: 8,
+        },
+        KvPlane {
+            va: PLANE_HI,
+            page_bytes: 0x200,
+            pages: 4,
+        },
+    ];
+    let rec = AsyncSpanRecorder {
+        inner: RecordingClear::new(PLANE_LO..PLANE_HI + PLANE_HI_BYTES),
+        async_calls: std::cell::RefCell::new(Vec::new()),
+        sync_calls: std::cell::RefCell::new(Vec::new()),
+    };
+
+    // Contiguous strictly-ascending fast path: OOB on plane 1 must write zero bytes to plane 0.
+    let err = clear_kv_page_ids_on_with(&rec, 9, &mixed_planes, &[2, 3, 4, 5]).unwrap_err();
+    assert!(
+        err.to_string().contains("names page 4") && err.to_string().contains("backs 4 page(s)"),
+        "{err}"
+    );
+    assert!(rec.async_calls.borrow().is_empty());
+    assert!(rec.inner.untouched(PLANE_LO..PLANE_HI + PLANE_HI_BYTES));
+
+    // Span variant: OOB on plane 1 must also refuse before touching plane 0.
+    let err = clear_kv_page_span_on_with(&rec, 9, &mixed_planes, 2, 3).unwrap_err();
+    assert!(err.to_string().contains("backs 4"), "{err}");
+    assert!(rec.async_calls.borrow().is_empty());
+    assert!(rec.inner.untouched(PLANE_LO..PLANE_HI + PLANE_HI_BYTES));
+
+    // Valid contiguous strictly-ascending fast path routes to `clear_bytes_on` on stream 9.
+    let cleared = clear_kv_page_ids_on_with(&rec, 9, &mixed_planes, &[1, 2]).unwrap();
+    assert_eq!(cleared, 2);
+    assert!(rec.sync_calls.borrow().is_empty());
+    assert_eq!(
+        *rec.async_calls.borrow(),
+        vec![(9, PLANE_LO + 0x100, 0x200), (9, PLANE_HI + 0x200, 0x400)]
+    );
+    assert!(rec.inner.zeroed(PLANE_LO + 0x100..PLANE_LO + 0x300));
+    assert!(rec.inner.zeroed(PLANE_HI + 0x200..PLANE_HI + 0x600));
+    assert!(rec.inner.untouched(PLANE_LO..PLANE_LO + 0x100));
+    assert!(rec.inner.untouched(PLANE_HI..PLANE_HI + 0x200));
 }

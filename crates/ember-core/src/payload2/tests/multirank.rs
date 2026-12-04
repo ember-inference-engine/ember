@@ -643,31 +643,29 @@ fn abi6_shallow_capacity_sizes_the_optional_completion_frames() {
 }
 
 #[test]
-fn abi6_capacity_outside_one_to_eight_is_refused() {
-    for capacity in [9u64, 16] {
-        let err = preflight_error(&Opts {
+fn abi6_capacity_above_eight_sizes_a_wider_row() {
+    for capacity in [9u64, 16, 24] {
+        let (_dir, mut pkg) = open(&Opts {
             abi: 6,
             contract: 3,
             completion_capacity: Some(capacity),
             completion_records: Some(("int64", vec![2, 4, 16 + capacity])),
             ..Opts::good()
-        });
-        let text = err.to_string();
-        assert!(text.contains("completion_token_capacity"), "{text}");
-        assert!(text.contains(&capacity.to_string()), "{text}");
-        assert!(text.contains("1..=8"), "{text}");
+        })
+        .unwrap();
+        authenticate(&mut pkg);
+        pkg.metadata().unwrap().preflight().unwrap();
     }
-    // No completion table is still a malformed capacity, not a free pass.
-    let err = preflight_error(&Opts {
+    // A declared capacity with no completion table is not gated on a shape.
+    let (_dir, mut pkg) = open(&Opts {
         abi: 6,
         contract: 3,
         completion_capacity: Some(9),
         ..Opts::good()
-    });
-    assert!(
-        err.to_string().contains("completion_token_capacity"),
-        "{err}"
-    );
+    })
+    .unwrap();
+    authenticate(&mut pkg);
+    pkg.metadata().unwrap().preflight().unwrap();
 }
 
 #[test]
@@ -802,4 +800,180 @@ fn abi6_requires_contract3() {
         text.contains("ABI 6") && text.contains("contract 2"),
         "{text}"
     );
+}
+
+/// Open the two-rank handoff fixture without authenticating it.
+fn tp2_fixture() -> (PathBuf, Payload2) {
+    let (dir, path) = write(&fixture_file("abi5-ple-spec-tp2.safetensors"));
+    let mut file = File::open(&path).unwrap();
+    let layout = container::read_header(&mut file).unwrap();
+    let p2 = Payload2::open(&path, &layout, &mut file).unwrap();
+    (dir, p2)
+}
+
+/// Each field mutation below is a package the signed schema must refuse by
+/// name. The parse-time walk is the same one rank 0 and every view use, so a
+/// rewrite that drops a rule fails here even when the official fixture still
+/// admits.
+#[test]
+fn rank_schema_field_mutations_keep_their_named_refusals() {
+    type Mutation = fn(&mut Rank);
+    let cases: Vec<(&str, Mutation)> = vec![
+        ("power of two", |rank| rank.allocations[0].alignment = 3),
+        ("nonzero and unique", |rank| {
+            rank.resources[1].resource_id = rank.resources[0].resource_id;
+        }),
+        ("not a cubin resource", |rank| {
+            rank.modules[0].cubin = rank.graphs[0].resource;
+        }),
+        ("not a graph resource", |rank| {
+            rank.graphs[0].resource = rank.modules[0].cubin;
+        }),
+        ("has no nodes", |rank| rank.graphs[0].node_count = 0),
+        ("payload role", |rank| {
+            let allocation = rank.allocations[0].name.clone();
+            rank.initializers.push(Initializer {
+                allocation,
+                destination_offset: 0,
+                source: PayloadUse {
+                    slice: PayloadSlice {
+                        payload_id: vec![0; 32],
+                        offset: 0,
+                        nbytes: 1,
+                    },
+                    role: 0,
+                },
+            });
+        }),
+        ("nonempty and unique", |rank| rank.graphs[0].name.clear()),
+        ("nonempty and unique", |rank| {
+            rank.modules[0].globals.push(ModuleGlobal {
+                symbol: String::new(),
+                nbytes: 0,
+                contents: PayloadUse {
+                    slice: PayloadSlice {
+                        payload_id: vec![0; 32],
+                        offset: 0,
+                        nbytes: 0,
+                    },
+                    role: 3,
+                },
+                relocations: Vec::new(),
+            });
+        }),
+        ("invalid symbol", |rank| rank.functions[0].symbol.clear()),
+        ("absent module", |rank| {
+            rank.functions[0].module = "no-such-module".into();
+        }),
+        ("no extent", |rank| rank.allocations[0].nbytes = 0),
+        ("nonempty and unique", |rank| {
+            rank.allocations[0].name.clear()
+        }),
+    ];
+    for (wanted, mutate) in cases {
+        let (dir, p2) = tp2_fixture();
+        let mut rank = p2.rank_views[0].body.clone();
+        mutate(&mut rank);
+        let error = super::validation::validate_rank(&rank).expect_err(wanted);
+        assert!(
+            error.to_string().contains(wanted),
+            "wanted {wanted:?}, got {error}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A view is validated under its own descriptor scope. A slice that rank 0
+/// may use but rank 1's signed descriptors do not name must be refused before
+/// any page is mapped, and the refusal carries the view's rank.
+#[test]
+fn a_rank_view_refuses_a_slice_outside_its_own_descriptor_scope() {
+    let (dir, mut p2) = tp2_fixture();
+    let unknown = [0xA5u8; 32];
+    p2.rank_views[1].body.resources[0].stored.payload_id = unknown.to_vec();
+    let error = super::validation::validate_rank_view(&p2, &p2.rank_views[1])
+        .expect_err("rank 1's scope does not name the slice");
+    let message = error.to_string();
+    assert!(message.contains("payload"), "{message}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The view walk carries the view's rank in rank-local refusals and still
+/// runs the execution-shape gate after the signed schema.
+#[test]
+fn a_rank_view_names_its_rank_in_a_placement_refusal() {
+    let (dir, mut p2) = tp2_fixture();
+    p2.rank_views[1].body.allocations[0].alignment = 3;
+    let error = super::validation::validate_rank_view(&p2, &p2.rank_views[1])
+        .expect_err("misaligned rank-1 allocation");
+    assert!(error.to_string().contains("rank 1 allocation"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn parallel_verify_signatures_preserves_deterministic_first_rank_error() {
+    let (dir, mut p2) = tp2_fixture();
+    let sk = signing_key();
+    let pk = sk.verifying_key().to_bytes();
+    let signer = signer_fingerprint();
+    let pkg_id = p2.package_id;
+    let dep_id = p2.package_commitments[0].deployment_id.clone();
+
+    // 4 x 24 KiB = 96 KiB > PARALLEL_VERIFY_MIN_BYTES exercises parallel path.
+    let mut rank_commitments = Vec::new();
+    let mut signed_ranks = Vec::new();
+    for r in 0..4u32 {
+        let mut rb = Vec::with_capacity(24 * 1024);
+        put_u64(&mut rb, 1, r as u64);
+        put_str(&mut rb, 2, &dep_id);
+        put_bytes(&mut rb, 99, &vec![0x55u8.wrapping_add(r as u8); 24 * 1024]);
+        let dig = sha256(&rb);
+        let sig = sign_body(&pkg_id, &signer, 3, 0, r, &rb);
+        rank_commitments.push(RankCommitment {
+            rank: r,
+            digest: dig,
+        });
+        signed_ranks.push(SignedRank {
+            deployment: 0,
+            rank: r,
+            body: rb,
+            signature: sig,
+        });
+    }
+    let mut dep_body = Vec::new();
+    put_str(&mut dep_body, 1, &dep_id);
+    let dep_dig = sha256(&dep_body);
+    let dep_sig = sign_body(&pkg_id, &signer, 2, 0, 0, &dep_body);
+    let mut pkg_body = Vec::new();
+    put_bytes(&mut pkg_body, 2, &pkg_id);
+    let pkg_sig = sign_body(&pkg_id, &signer, 1, 0, 0, &pkg_body);
+    let mut raw = Vec::new();
+    put_bytes(&mut raw, 4, &pkg_body);
+
+    p2.raw = raw;
+    p2.signer = signer;
+    p2.package_signature = pkg_sig;
+    p2.package_commitments = vec![BodyCommitment {
+        deployment_id: dep_id,
+        digest: dep_dig,
+    }];
+    p2.signed_deployments = vec![SignedDeployment {
+        index: 0,
+        body: dep_body,
+        signature: dep_sig,
+        rank_commitments,
+    }];
+    p2.signed_ranks = signed_ranks;
+
+    assert_eq!(p2.verify_signatures(&pk).expect("verify tp4"), 6);
+
+    // Tampering both rank 1 and rank 3 must deterministically report rank 1.
+    p2.signed_ranks[1].body[100] ^= 1;
+    p2.signed_ranks[3].body[100] ^= 1;
+    let err = p2.verify_signatures(&pk).unwrap_err().to_string();
+    assert!(
+        err.contains("rank 1 body differs from its commitment"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

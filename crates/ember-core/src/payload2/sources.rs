@@ -10,7 +10,7 @@ pub(super) struct Source {
     /// inside the reader for zstd streaming and for filesystems that refuse
     /// `O_DIRECT`.
     reader: crate::direct_io::DirectReader,
-    layout: Layout,
+    layout: Arc<Layout>,
     /// File length at open time, so a structural check of a million planned
     /// steps costs hash lookups rather than a million metadata syscalls.
     len: u64,
@@ -19,9 +19,19 @@ pub(super) struct Source {
 impl Source {
     pub(super) fn open(path: &Path) -> Result<Self> {
         let mut file = File::open(path)?;
-        let layout = container::read_header(&mut file)?;
+        let layout = Arc::new(container::read_header(&mut file)?);
         let len = file.metadata()?.len();
         let reader = crate::direct_io::DirectReader::open(path)?;
+        Ok(Source {
+            reader,
+            layout,
+            len,
+        })
+    }
+
+    pub(super) fn open_with_layout(path: &Path, layout: Arc<Layout>) -> Result<Self> {
+        let reader = crate::direct_io::DirectReader::open(path)?;
+        let len = reader.buffered().metadata()?.len();
         Ok(Source {
             reader,
             layout,
@@ -32,6 +42,18 @@ impl Source {
     pub(super) fn read_exact_at(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
         self.reader
             .read_exact_at(offset, out)
+            .map_err(|error| Error::Container(format!("payload read at {offset}: {error}")))
+    }
+
+    pub(super) fn read_chunk_at(&mut self, offset: u64, max_len: usize) -> Result<&[u8]> {
+        self.reader
+            .read_chunk_at(offset, max_len)
+            .map_err(|error| Error::Container(format!("payload read at {offset}: {error}")))
+    }
+
+    pub(super) fn read_buffered_exact_at(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.reader
+            .read_buffered_exact_at(offset, out)
             .map_err(|error| Error::Container(format!("payload read at {offset}: {error}")))
     }
 }
@@ -51,18 +73,244 @@ impl Source {
 pub(super) struct PayloadDigests {
     pub(super) state: Mutex<PayloadDigestState>,
     pub(super) ready: Condvar,
+    /// Signals that a reader actually found an in-flight foreground owner.
+    #[cfg(test)]
+    pub(super) on_wait: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
     /// Whole-payload hash calls started. A boot must start one per payload no
     /// matter how many module spans it serves (asserted by
     /// `module_spans_hash_the_shared_payload_once`).
     pub(super) hashes: AtomicUsize,
 }
 
+/// Maximum reusable streaming I/O buffer size per [`Sources`] handle set.
+const IO_BUF_MAX: usize = 1 << 20;
+
+/// Compressed resources up to this size are read once into [`Sources::scratch`],
+/// chunk-authenticated in memory and zstd-decoded from that slice without a
+/// second file read. Larger resources fall back to bounded streaming.
+const SINGLE_PASS_RESOURCE_LIMIT: u64 = 16 << 20;
+
+/// Cap on retained [`Sources::scratch`] capacity when a handle set returns to
+/// the idle pool.
+const IDLE_SCRATCH_CAP: usize = 2 << 20;
+
+/// Reusable zstd streaming decoder context (`ZSTD_DCtx`), reset per frame with
+/// `Operation::reinit()` so decoding thousands of module cubins allocates one
+/// context per reader instead of one per resource.
+struct ZstdDecoder(zstd::stream::raw::Decoder<'static>);
+
+impl std::fmt::Debug for ZstdDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ZstdDecoder(..)")
+    }
+}
+
+fn ensure_io_buf(io_buf: &mut Vec<u8>, needed: usize) -> &mut [u8] {
+    let target = needed.clamp(1, IO_BUF_MAX);
+    if io_buf.len() < target {
+        io_buf.resize(target, 0);
+    }
+    &mut io_buf[..target]
+}
+
+fn read_buffered_up_to(
+    buffered: &mut &File,
+    dst: &mut [u8],
+    pacing: Option<&VerifyPacing>,
+    resource_id: u64,
+) -> Result<usize> {
+    let mut got = 0usize;
+    while got < dst.len() {
+        let take = (dst.len() - got).min(IO_BUF_MAX);
+        let lease = pacing.map(|p| p.background_lease());
+        let read = buffered.read(&mut dst[got..got + take]);
+        drop(lease);
+        match read {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(Error::Container(format!(
+                    "executable resource {resource_id} does not decode: {e}"
+                )));
+            }
+        }
+    }
+    Ok(got)
+}
+
+fn decode_zstd_slice(
+    zstd_slot: &mut Option<ZstdDecoder>,
+    io_buf: &mut Vec<u8>,
+    pacing: Option<&VerifyPacing>,
+    resource: &Resource,
+    compressed: &[u8],
+    mut sink: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    use zstd::stream::raw::{DParameter, Decoder, InBuffer, Operation, OutBuffer};
+    let decoder = match zstd_slot.as_mut() {
+        Some(existing) => {
+            existing.0.reinit().map_err(|e| {
+                Error::Container(format!(
+                    "executable resource {} is not a zstd frame: {e}",
+                    resource.resource_id
+                ))
+            })?;
+            &mut existing.0
+        }
+        None => {
+            let created = Decoder::new().map_err(|e| {
+                Error::Container(format!(
+                    "executable resource {} is not a zstd frame: {e}",
+                    resource.resource_id
+                ))
+            })?;
+            &mut zstd_slot.insert(ZstdDecoder(created)).0
+        }
+    };
+    decoder
+        .set_parameter(DParameter::WindowLogMax(23))
+        .map_err(|e| {
+            Error::Container(format!(
+                "executable resource {} declares a zstd window larger than 8 MiB: {e}",
+                resource.resource_id
+            ))
+        })?;
+    let out_buf = ensure_io_buf(io_buf, IO_BUF_MAX);
+    let mut input = InBuffer::around(compressed);
+    let mut decoded = 0u64;
+    let mut overlong = false;
+    let mut finished_frame = false;
+    while !overlong {
+        let (hint, count) = {
+            let mut output = OutBuffer::around(&mut out_buf[..]);
+            let lease = pacing.map(|p| p.background_lease());
+            let res = decoder.run(&mut input, &mut output);
+            drop(lease);
+            let hint = res.map_err(|e| {
+                Error::Container(format!(
+                    "executable resource {} does not decode: {e}",
+                    resource.resource_id
+                ))
+            })?;
+            (hint, output.pos())
+        };
+        if count > 0 {
+            if let Some(p) = pacing {
+                p.pace(count as u64);
+            }
+            decoded = decoded.saturating_add(count as u64);
+            if decoded > resource.decoded_nbytes {
+                overlong = true;
+            }
+            sink(&out_buf[..count])?;
+        }
+        if hint == 0 {
+            finished_frame = true;
+            break;
+        }
+        if count == 0 && input.pos() == compressed.len() {
+            let mut empty = OutBuffer::around(&mut out_buf[..]);
+            decoder.finish(&mut empty, false).map_err(|e| {
+                Error::Container(format!(
+                    "executable resource {} does not decode: {e}",
+                    resource.resource_id
+                ))
+            })?;
+            break;
+        }
+    }
+    if !overlong && !finished_frame {
+        return Err(Error::Container(format!(
+            "executable resource {} does not decode: incomplete frame",
+            resource.resource_id
+        )));
+    }
+    if decoded != resource.decoded_nbytes {
+        return Err(Error::Container(format!(
+            "executable resource {} decodes to {} B; the manifest declares {} B",
+            resource.resource_id,
+            decoded.min(resource.decoded_nbytes + 1),
+            resource.decoded_nbytes
+        )));
+    }
+    Ok(())
+}
+
+/// Witness window width in bytes (`crate::content::WITNESS_BYTES`).
+const WITNESS_LEN: usize = crate::content::WITNESS_BYTES as usize;
+
+/// Captures the v2.1 4 KiB prefix and suffix witnesses of a byte stream in a
+/// single streaming pass so neither `verify_descriptor` nor full v2.1 slice
+/// hashing needs to re-read the slice edges from disk.
+pub(super) struct WitnessRing {
+    prefix: [u8; WITNESS_LEN],
+    prefix_len: usize,
+    suffix: [u8; WITNESS_LEN],
+    suffix_pos: usize,
+    total: u64,
+}
+
+impl WitnessRing {
+    pub(super) fn new() -> Self {
+        Self {
+            prefix: [0u8; WITNESS_LEN],
+            prefix_len: 0,
+            suffix: [0u8; WITNESS_LEN],
+            suffix_pos: 0,
+            total: 0,
+        }
+    }
+
+    pub(super) fn update(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.prefix_len < WITNESS_LEN {
+            let take = (WITNESS_LEN - self.prefix_len).min(chunk.len());
+            self.prefix[self.prefix_len..self.prefix_len + take].copy_from_slice(&chunk[..take]);
+            self.prefix_len += take;
+        }
+        if chunk.len() >= WITNESS_LEN {
+            self.suffix
+                .copy_from_slice(&chunk[chunk.len() - WITNESS_LEN..]);
+            self.suffix_pos = 0;
+        } else {
+            let first = (WITNESS_LEN - self.suffix_pos).min(chunk.len());
+            self.suffix[self.suffix_pos..self.suffix_pos + first].copy_from_slice(&chunk[..first]);
+            let rem = chunk.len() - first;
+            if rem > 0 {
+                self.suffix[..rem].copy_from_slice(&chunk[first..]);
+            }
+            self.suffix_pos = (self.suffix_pos + chunk.len()) % WITNESS_LEN;
+        }
+        self.total = self.total.saturating_add(chunk.len() as u64);
+    }
+
+    /// Finalize the `(prefix, suffix)` SHA-256 pair, reusing the already
+    /// computed whole-stream `digest` when `total <= WITNESS_BYTES` (where
+    /// prefix, suffix and whole slice are the exact same bytes).
+    pub(super) fn finish_with_digest(&self, digest: [u8; 32]) -> ([u8; 32], [u8; 32]) {
+        if self.total <= WITNESS_LEN as u64 {
+            return (digest, digest);
+        }
+        let prefix = sha256(&self.prefix);
+        let mut suffix_hasher = Sha256::new();
+        suffix_hasher.update(&self.suffix[self.suffix_pos..]);
+        suffix_hasher.update(&self.suffix[..self.suffix_pos]);
+        (prefix, suffix_hasher.finalize().into())
+    }
+}
+
+/// Optional cached `(prefix, suffix)` v2.1 witness pair captured during a
+/// whole-payload verification pass.
+pub(super) type WitnessPair = ([u8; 32], [u8; 32]);
+
 #[derive(Debug, Default)]
 pub(super) struct PayloadDigestState {
-    /// `(descriptor id, declared length)` pairs whose bytes were hashed and
-    /// matched. The length is part of the key because two rank scopes may
-    /// describe one id with different sizes; each size must be proved.
-    verified: HashSet<(Vec<u8>, u64)>,
+    /// `descriptor id -> (verified declared length, optional v2.1 witness)`.
+    /// Keying by `Vec<u8>` lets cache hits probe with `&[u8]` without allocating.
+    verified: HashMap<Vec<u8>, Vec<(u64, Option<WitnessPair>)>>,
     /// Keys a reader is currently hashing, and whether that owner is a
     /// foreground reader. Only a foreground owner can be waited on: it reads
     /// without the deferred pass's I/O lease and pacing, so it always makes
@@ -92,17 +340,18 @@ impl Drop for InFlightOwner<'_> {
 }
 
 impl PayloadDigests {
-    /// True when this exact `(descriptor id, declared length)` payload has
-    /// been hashed and matched in this process.
-    pub(super) fn is_verified(&self, id: &[u8], size: u64) -> bool {
+    /// Look up a verified `(descriptor id, declared length)` entry and return
+    /// its cached v2.1 witness pair (if captured during the streaming pass).
+    pub(super) fn verified_witness(&self, id: &[u8], size: u64) -> Option<Option<WitnessPair>> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .verified
-            .contains(&(id.to_vec(), size))
+            .get(id)
+            .and_then(|entries| entries.iter().find(|(s, _)| *s == size).map(|(_, w)| *w))
     }
 
-    /// Run `hash` once for `key` and share the verdict.
+    /// Run `hash` once for `(id, size)` and share the verdict.
     ///
     /// A foreground reader waits for another foreground owner (it cannot be
     /// blocked behind the waiter). A paced (deferred-pass) owner is never
@@ -115,44 +364,84 @@ impl PayloadDigests {
     /// A failed hash is not recorded: a waiter that takes over re-runs it and
     /// returns its own error, so a corrupt payload is refused on every read
     /// rather than becoming readable after the first refusal.
+    /// Back-compat test wrapper taking an owned `(id, size)` tuple.
+    #[cfg(test)]
     pub(super) fn verify_once(
         &self,
         key: (Vec<u8>, u64),
         foreground: bool,
         hash: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        self.verify_once_ref(&key.0, key.1, foreground, || hash().map(|()| None))
+    }
+
+    pub(super) fn verify_once_ref(
+        &self,
+        id: &[u8],
+        size: u64,
+        foreground: bool,
+        hash: impl FnOnce() -> Result<Option<WitnessPair>>,
+    ) -> Result<()> {
         enum Role {
             Owner,
             CoOwner,
         }
+        let mut key: Option<(Vec<u8>, u64)> = None;
         let role = loop {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.verified.contains(&key) {
+            if state
+                .verified
+                .get(id)
+                .is_some_and(|entries| entries.iter().any(|(s, _)| *s == size))
+            {
                 return Ok(());
             }
-            match state.in_flight.get(&key).copied() {
+            let owned = key.get_or_insert_with(|| (id.to_vec(), size));
+            match state.in_flight.get(owned).copied() {
                 None => {
-                    state.in_flight.insert(key.clone(), foreground);
+                    state.in_flight.insert(owned.clone(), foreground);
                     break Role::Owner;
                 }
-                Some(true) => drop(self.ready.wait(state)),
+                Some(true) => {
+                    #[cfg(test)]
+                    if let Some(tx) = &self.on_wait {
+                        let _ = tx.send(std::thread::current().id());
+                    }
+                    drop(self.ready.wait(state));
+                }
                 Some(false) => break Role::CoOwner,
             }
         };
-        let owner = matches!(role, Role::Owner)
-            .then(|| InFlightOwner {
-                digests: self,
-                key: key.clone(),
-            });
+        let key = key.expect("set before leaving the wait loop");
+        let owner = matches!(role, Role::Owner).then(|| InFlightOwner {
+            digests: self,
+            key: key.clone(),
+        });
         self.hashes.fetch_add(1, Ordering::Relaxed);
         let result = hash();
-        if result.is_ok() {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.verified.insert(key);
-            self.ready.notify_all();
+        match result {
+            Ok(witness) => {
+                {
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let entries = state.verified.entry(key.0).or_default();
+                    match entries.iter_mut().find(|(s, _)| *s == key.1) {
+                        Some((_, slot)) => {
+                            if slot.is_none() {
+                                *slot = witness;
+                            }
+                        }
+                        None => entries.push((key.1, witness)),
+                    }
+                    self.ready.notify_all();
+                }
+                drop(owner);
+                Ok(())
+            }
+            Err(error) => {
+                drop(owner);
+                Err(error)
+            }
         }
-        drop(owner);
-        result
     }
 }
 
@@ -167,6 +456,17 @@ pub(super) struct Sources {
     /// The owning package's whole-payload digest memo. `None` for a bare
     /// handle set that no package owns; then every descriptor check hashes.
     pub(super) digests: Option<Arc<PayloadDigests>>,
+    /// The owning package's prebuilt `payload_id -> locations index` map.
+    location_index: Option<Arc<HashMap<Vec<u8>, usize>>>,
+    /// Per-reader memo of whole-payload digests already verified under
+    /// [`Self::digests`]; avoids locking the shared mutex on every module span.
+    local_verified: HashMap<Vec<u8>, Vec<u64>>,
+    /// Reusable streaming I/O and decode-output buffer (capped at 1 MiB).
+    io_buf: Vec<u8>,
+    /// Reusable compressed-resource buffer for single-pass verify + decode.
+    scratch: Vec<u8>,
+    /// Reusable zstd decoder context, lazily created on first decode.
+    zstd: Option<ZstdDecoder>,
     /// Reads made by a worker handle set that a parallel pass later folded
     /// into its parent: the pass reports every byte it actually requested,
     /// not just the bytes the parent handle set read.
@@ -176,31 +476,53 @@ pub(super) struct Sources {
 impl Sources {
     /// A bare handle set with no package-owned digest memo. Tests build one to
     /// check a single verification; every package reader uses
-    /// [`Sources::new_with_digests`].
+    /// [`Sources::new_with_digests_and_locations`].
     #[cfg(test)]
     pub(super) fn new(primary: &Path) -> Result<Self> {
-        Self::open(primary, None, None)
+        Self::open(primary, None, None, None, None)
     }
 
-    /// A foreground handle set that shares its package's payload digests.
-    pub(super) fn new_with_digests(primary: &Path, digests: Arc<PayloadDigests>) -> Result<Self> {
-        Self::open(primary, None, Some(digests))
+    /// A foreground handle set that shares its package's payload digests,
+    /// location index and primary container layout.
+    pub(super) fn new_with_digests_and_locations(
+        primary: &Path,
+        primary_layout: Arc<Layout>,
+        digests: Arc<PayloadDigests>,
+        location_index: Arc<HashMap<Vec<u8>, usize>>,
+    ) -> Result<Self> {
+        Self::open(
+            primary,
+            Some(primary_layout),
+            None,
+            Some(digests),
+            Some(location_index),
+        )
     }
 
     /// A handle set for the deferred pass: same reads, but every chunk yields
     /// to foreground boot/request I/O and is rate-limited.
     pub(super) fn new_background(
         primary: &Path,
+        primary_layout: Arc<Layout>,
         pacing: Arc<VerifyPacing>,
         digests: Arc<PayloadDigests>,
+        location_index: Arc<HashMap<Vec<u8>, usize>>,
     ) -> Result<Self> {
-        Self::open(primary, Some(pacing), Some(digests))
+        Self::open(
+            primary,
+            Some(primary_layout),
+            Some(pacing),
+            Some(digests),
+            Some(location_index),
+        )
     }
 
     pub(super) fn open(
         primary: &Path,
+        primary_layout: Option<Arc<Layout>>,
         pacing: Option<Arc<VerifyPacing>>,
         digests: Option<Arc<PayloadDigests>>,
+        location_index: Option<Arc<HashMap<Vec<u8>, usize>>>,
     ) -> Result<Self> {
         let root = primary
             .parent()
@@ -212,13 +534,28 @@ impl Sources {
             files: HashMap::new(),
             pacing,
             digests,
+            location_index,
+            local_verified: HashMap::new(),
+            io_buf: Vec::new(),
+            scratch: Vec::new(),
+            zstd: None,
             extra: crate::direct_io::IoStats::default(),
         };
-        out.files.insert(String::new(), Source::open(primary)?);
+        let source = match primary_layout {
+            Some(layout) => Source::open_with_layout(primary, layout)?,
+            None => Source::open(primary)?,
+        };
+        out.files.insert(String::new(), source);
         Ok(out)
     }
 
-    pub(super) fn source(&mut self, name: &str) -> Result<&mut Source> {
+    pub(super) fn trim_idle_buffers(&mut self) {
+        if self.scratch.capacity() > IDLE_SCRATCH_CAP {
+            self.scratch = Vec::new();
+        }
+    }
+
+    fn ensure_source(&mut self, name: &str) -> Result<()> {
         if !self.files.contains_key(name) {
             if name.is_empty() {
                 return Err(Error::Container("empty payload source".into()));
@@ -232,7 +569,82 @@ impl Sources {
                 .map_err(|e| Error::Container(format!("payload file {name}: {e}")))?;
             self.files.insert(name.to_owned(), source);
         }
+        Ok(())
+    }
+
+    pub(super) fn source(&mut self, name: &str) -> Result<&mut Source> {
+        self.ensure_source(name)?;
         Ok(self.files.get_mut(name).unwrap())
+    }
+
+    pub(super) fn tensor_abs(&mut self, name: &str, tensor: &str) -> Result<Option<(u64, u64)>> {
+        Ok(self.source(name)?.layout.tensor_abs(tensor))
+    }
+
+    fn find_location<'a>(&self, id: &[u8], locations: &'a [Location]) -> Option<&'a Location> {
+        if let Some(index) = self.location_index.as_ref() {
+            if let Some(&pos) = index.get(id) {
+                if let Some(location) = locations.get(pos) {
+                    if location.id == id {
+                        return Some(location);
+                    }
+                }
+            }
+        }
+        locations.iter().find(|l| l.id == id)
+    }
+
+    pub(super) fn resolve_slice<'a>(
+        &mut self,
+        slice: &PayloadSlice,
+        descriptors: &BTreeMap<Vec<u8>, u64>,
+        locations: &'a [Location],
+    ) -> Result<(&'a str, u64, u64)> {
+        let size = descriptors.get(&slice.payload_id).ok_or_else(|| {
+            Error::Manifest(format!(
+                "payload slice names {} which no descriptor describes",
+                hex::encode(&slice.payload_id)
+            ))
+        })?;
+        let end = slice
+            .offset
+            .checked_add(slice.nbytes)
+            .ok_or_else(|| Error::Manifest("payload slice range overflows u64".into()))?;
+        if end > *size {
+            return Err(Error::Manifest(format!(
+                "payload slice {} +{} (+{} B) exceeds the described {size} B",
+                hex::encode(&slice.payload_id),
+                slice.offset,
+                slice.nbytes
+            )));
+        }
+        let location = self
+            .find_location(&slice.payload_id, locations)
+            .ok_or_else(|| {
+                Error::Manifest(format!(
+                    "payload {} has no location",
+                    hex::encode(&slice.payload_id)
+                ))
+            })?;
+        let source = self.source(&location.file)?;
+        let (offset, len) = source.layout.tensor_abs(&location.tensor).ok_or_else(|| {
+            Error::Container(format!(
+                "payload {} names tensor {:?} which the container does not hold",
+                hex::encode(&slice.payload_id),
+                location.tensor
+            ))
+        })?;
+        if end > len {
+            return Err(Error::Container(format!(
+                "payload {} slice ends at {end} B but tensor {:?} holds {len} B",
+                hex::encode(&slice.payload_id),
+                location.tensor
+            )));
+        }
+        let absolute = offset
+            .checked_add(slice.offset)
+            .ok_or_else(|| Error::Container("payload slice offset overflows u64".into()))?;
+        Ok((location.file.as_str(), absolute, source.len))
     }
 
     /// Read one absolute physical span from a named source. This is the raw
@@ -262,89 +674,79 @@ impl Sources {
         self.extra.fetched += stats.fetched;
     }
 
-    /// The SHA-256 of a whole stored payload, when this handle set already
-    /// proved it. The descriptor id is that digest, so a caller that would
-    /// otherwise re-read the whole slice for the content id can frame the id
-    /// instead.
+    /// The SHA-256 (and optional cached v2.1 witness pair) of a whole stored
+    /// payload, when this handle set already proved it. The descriptor id is
+    /// that digest, so a caller that would otherwise re-read the whole slice
+    /// for the content id can reuse both the digest and witness directly.
     ///
     /// Only a slice that covers exactly the descriptor (offset 0, full
     /// length) qualifies: a partial slice does not hash to the descriptor id.
     /// A memo miss returns `None` and the caller streams the bytes.
-    pub(super) fn verified_whole_payload(
+    pub(super) fn verified_whole_payload_with_witness(
         &self,
         slice: &PayloadSlice,
         descriptors: &BTreeMap<Vec<u8>, u64>,
-    ) -> Option<[u8; 32]> {
+    ) -> Option<([u8; 32], Option<WitnessPair>)> {
         let digests = self.digests.as_ref()?;
         let size = *descriptors.get(&slice.payload_id)?;
         if slice.offset != 0 || slice.nbytes != size {
             return None;
         }
-        if !digests.is_verified(&slice.payload_id, size) {
-            return None;
-        }
-        slice.payload_id.as_slice().try_into().ok()
+        let witness = digests.verified_witness(&slice.payload_id, size)?;
+        let digest = slice.payload_id.as_slice().try_into().ok()?;
+        Some((digest, witness))
     }
 
+    /// Count how many slices in `slices` will require disk I/O during a full
+    /// (no-table) v2.1 recomputation, taking one lock on [`PayloadDigests`].
+    pub(super) fn uncached_v21_slice_count<'a>(
+        &self,
+        slices: impl IntoIterator<Item = &'a PayloadSlice>,
+        descriptors: &BTreeMap<Vec<u8>, u64>,
+    ) -> usize {
+        let Some(digests) = self.digests.as_ref() else {
+            return slices.into_iter().count();
+        };
+        let state = digests
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slices
+            .into_iter()
+            .filter(|slice| {
+                let Some(&size) = descriptors.get(&slice.payload_id) else {
+                    return true;
+                };
+                if slice.offset != 0 || slice.nbytes != size || slice.payload_id.len() != 32 {
+                    return true;
+                }
+                !state.verified.get(&slice.payload_id).is_some_and(|entries| {
+                    entries.iter().any(|(s, w)| *s == size && w.is_some())
+                })
+            })
+            .count()
+    }
+
+    #[cfg(test)]
     pub(super) fn locate(
         &mut self,
         slice: &PayloadSlice,
         descriptors: &BTreeMap<Vec<u8>, u64>,
         locations: &[Location],
     ) -> Result<(String, u64)> {
-        let size = descriptors.get(&slice.payload_id).ok_or_else(|| {
-            Error::Manifest(format!(
-                "payload slice names {} which no descriptor describes",
-                hex::encode(&slice.payload_id)
-            ))
-        })?;
-        let end = slice
-            .offset
-            .checked_add(slice.nbytes)
-            .ok_or_else(|| Error::Manifest("payload slice range overflows u64".into()))?;
-        if end > *size {
-            return Err(Error::Manifest(format!(
-                "payload slice {} +{} (+{} B) exceeds the described {size} B",
-                hex::encode(&slice.payload_id),
-                slice.offset,
-                slice.nbytes
-            )));
-        }
-        let location = locations
-            .iter()
-            .find(|l| l.id == slice.payload_id)
-            .ok_or_else(|| {
-                Error::Manifest(format!(
-                    "payload {} has no location",
-                    hex::encode(&slice.payload_id)
-                ))
-            })?;
-        let source = self.source(&location.file)?;
-        let (offset, len) = source.layout.tensor_abs(&location.tensor).ok_or_else(|| {
-            Error::Container(format!(
-                "payload {} names tensor {:?} which the container does not hold",
-                hex::encode(&slice.payload_id),
-                location.tensor
-            ))
-        })?;
-        if end > len {
-            return Err(Error::Container(format!(
-                "payload {} slice ends at {end} B but tensor {:?} holds {len} B",
-                hex::encode(&slice.payload_id),
-                location.tensor
-            )));
-        }
-        Ok((location.file.clone(), offset + slice.offset))
+        let (file, offset, _) = self.resolve_slice(slice, descriptors, locations)?;
+        Ok((file.to_owned(), offset))
     }
 
     /// Validate a descriptor's declared extent against the container header and
-    /// the file's real length. No payload byte is read.
+    /// the file's real length, returning the declared byte length. No payload
+    /// byte is read.
     pub(super) fn check_descriptor_layout(
         &mut self,
         id: &[u8],
         descriptors: &BTreeMap<Vec<u8>, u64>,
         locations: &[Location],
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let size = *descriptors.get(id).ok_or_else(|| {
             Error::Manifest(format!(
                 "payload slice names {} which no descriptor describes",
@@ -357,7 +759,7 @@ impl Sources {
                 hex::encode(id)
             )));
         }
-        let location = locations.iter().find(|l| l.id == id).ok_or_else(|| {
+        let location = self.find_location(id, locations).ok_or_else(|| {
             Error::Manifest(format!("payload {} has no location", hex::encode(id)))
         })?;
         let source = self.source(&location.file)?;
@@ -386,7 +788,7 @@ impl Sources {
                 location.file, location.tensor
             )));
         }
-        Ok(())
+        Ok(size)
     }
 
     /// Validate one slice's range against its descriptor, tensor and the real
@@ -397,9 +799,7 @@ impl Sources {
         descriptors: &BTreeMap<Vec<u8>, u64>,
         locations: &[Location],
     ) -> Result<()> {
-        let (name, absolute) = self.locate(slice, descriptors, locations)?;
-        let source = self.source(&name)?;
-        let file_len = source.len;
+        let (name, absolute, file_len) = self.resolve_slice(slice, descriptors, locations)?;
         let end = absolute.checked_add(slice.nbytes).ok_or_else(|| {
             Error::Container("payload slice ends past the file address space".into())
         })?;
@@ -412,19 +812,28 @@ impl Sources {
         Ok(())
     }
 
-    /// Validate an executable resource's chunked stored span without hashing
-    /// it. The chunk count, decoded bound and payload descriptor are signed
-    /// declarations, so a truncated or misaligned resource is still refused
-    /// before admission.
-    pub(super) fn check_resource_layout(
-        &mut self,
-        resource: &Resource,
-        descriptors: &BTreeMap<Vec<u8>, u64>,
-        locations: &[Location],
+    /// Validate one slice against a descriptor whose layout was already proved
+    /// by [`Self::check_descriptor_layout`]: because `size <= tensor_len` and
+    /// `tensor_offset + tensor_len <= file_len` already hold, checking
+    /// `slice.offset + slice.nbytes <= size` proves the slice lies inside both
+    /// the tensor and the backing file.
+    pub(super) fn check_slice_against_checked_descriptor(
+        slice: &PayloadSlice,
+        described_size: u64,
     ) -> Result<()> {
-        self.resource_bounds(resource)?;
-        self.check_descriptor_layout(&resource.stored.payload_id, descriptors, locations)?;
-        self.check_slice_layout(&resource.stored, descriptors, locations)
+        let end = slice
+            .offset
+            .checked_add(slice.nbytes)
+            .ok_or_else(|| Error::Manifest("payload slice range overflows u64".into()))?;
+        if end > described_size {
+            return Err(Error::Manifest(format!(
+                "payload slice {} +{} (+{} B) exceeds the described {described_size} B",
+                hex::encode(&slice.payload_id),
+                slice.offset,
+                slice.nbytes
+            )));
+        }
+        Ok(())
     }
 
     /// Copy a sub-range of one stored slice into `out`: the direct read path,
@@ -447,12 +856,52 @@ impl Sources {
                 slice.nbytes
             )));
         }
-        let (name, absolute) = self.locate(slice, descriptors, locations)?;
-        let source = self.source(&name)?;
+        let (name, absolute, _) = self.resolve_slice(slice, descriptors, locations)?;
+        let source = self.source(name)?;
         let start = absolute
             .checked_add(delta)
             .ok_or_else(|| Error::Manifest("payload slice offset overflows u64".into()))?;
         source.read_exact_at(start, out)
+    }
+
+    /// Copy a small sub-range of one stored slice into `out` via the buffered
+    /// handle while accounting into [`Self::io_stats`] and obeying background
+    /// pacing. Used for 4 KiB v2.1 witness windows (matching the buffered span
+    /// read in [`Self::verify_and_decode_resource`]) so read-only admission
+    /// hits the page cache instead of issuing two unaligned `O_DIRECT` block
+    /// transfers per slice.
+    pub(super) fn copy_slice_range_buffered(
+        &mut self,
+        slice: &PayloadSlice,
+        descriptors: &BTreeMap<Vec<u8>, u64>,
+        locations: &[Location],
+        delta: u64,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let out_len = out.len() as u64;
+        let end = delta
+            .checked_add(out_len)
+            .ok_or_else(|| Error::Manifest("payload slice sub-range overflows u64".into()))?;
+        if end > slice.nbytes {
+            return Err(Error::Manifest(format!(
+                "payload slice sub-range +{delta} (+{out_len} B) exceeds the slice's {} B",
+                slice.nbytes
+            )));
+        }
+        let (name, absolute, _) = self.resolve_slice(slice, descriptors, locations)?;
+        self.ensure_source(name)?;
+        let start = absolute
+            .checked_add(delta)
+            .ok_or_else(|| Error::Manifest("payload slice offset overflows u64".into()))?;
+        let pacing = self.pacing.as_deref();
+        let source = self.files.get_mut(name).unwrap();
+        let lease = pacing.map(|pacing| pacing.background_lease());
+        source.read_buffered_exact_at(start, out)?;
+        drop(lease);
+        if let Some(pacing) = pacing {
+            pacing.pace(out_len);
+        }
+        Ok(())
     }
 
     /// Re-hash one complete stored payload and compare it with its signed
@@ -478,14 +927,23 @@ impl Sources {
                 hex::encode(id)
             ))
         })?;
-        let location = locations.iter().find(|l| l.id == id).ok_or_else(|| {
+        // Fast path: this reader already observed `(id, size)` proved under the
+        // owning package's monotonic `PayloadDigests` memo. Only validate the
+        // location exists (O(1)) without locking `PayloadDigests` or re-reading.
+        if self.digests.is_some()
+            && self
+                .local_verified
+                .get(id)
+                .is_some_and(|sizes| sizes.contains(&size))
+            && self.find_location(id, locations).is_some()
+        {
+            return Ok(());
+        }
+        let location = self.find_location(id, locations).ok_or_else(|| {
             Error::Manifest(format!("payload {} has no location", hex::encode(id)))
         })?;
-        // Cloned before the mutable source borrow, so the memo is usable while
-        // the streaming read holds one source.
-        let digests = self.digests.clone();
-        let pacing = self.pacing.clone();
-        let source = self.source(&location.file)?;
+        self.ensure_source(&location.file)?;
+        let source = self.files.get_mut(&location.file).unwrap();
         let (offset, len) = source.layout.tensor_abs(&location.tensor).ok_or_else(|| {
             Error::Container(format!(
                 "payload {} names tensor {:?} which the container does not hold",
@@ -500,19 +958,24 @@ impl Sources {
                 location.tensor
             )));
         }
-        let hash = |source: &mut Source| -> Result<()> {
+        let pacing = self.pacing.as_deref();
+        let hash = |source: &mut Source| -> Result<WitnessPair> {
             let mut hasher = Sha256::new();
-            let mut buf = vec![0u8; 1 << 20];
+            let mut witness = WitnessRing::new();
             let mut remaining = size;
             while remaining > 0 {
-                let take = (remaining as usize).min(buf.len());
-                let lease = pacing.as_ref().map(|pacing| pacing.background_lease());
-                source.read_exact_at(offset + (size - remaining), &mut buf[..take])?;
+                let want = usize::try_from(remaining)
+                    .unwrap_or(usize::MAX)
+                    .min(IO_BUF_MAX);
+                let lease = pacing.map(|pacing| pacing.background_lease());
+                let chunk = source.read_chunk_at(offset + (size - remaining), want)?;
                 drop(lease);
-                if let Some(pacing) = &pacing {
+                let take = chunk.len();
+                hasher.update(chunk);
+                witness.update(chunk);
+                if let Some(pacing) = pacing {
                     pacing.pace(take as u64);
                 }
-                hasher.update(&buf[..take]);
                 remaining -= take as u64;
             }
             let actual: [u8; 32] = hasher.finalize().into();
@@ -523,16 +986,24 @@ impl Sources {
                     hex::encode(actual)
                 )));
             }
-            Ok(())
+            Ok(witness.finish_with_digest(actual))
         };
-        match digests {
+        match self.digests.as_ref() {
             Some(digests) => {
                 // A handle set with pacing belongs to the deferred pass; only
                 // it can be parked behind a boot/request foreground hold.
                 let foreground = pacing.is_none();
-                digests.verify_once((id.to_vec(), size), foreground, || hash(source))
+                digests.verify_once_ref(id, size, foreground, || hash(source).map(Some))?;
+                let sizes = self.local_verified.entry(id.to_vec()).or_default();
+                if !sizes.contains(&size) {
+                    sizes.push(size);
+                }
+                Ok(())
             }
-            None => hash(source),
+            None => {
+                hash(source)?;
+                Ok(())
+            }
         }
     }
 
@@ -543,8 +1014,8 @@ impl Sources {
         locations: &[Location],
         out: &mut File,
     ) -> Result<()> {
-        let (name, absolute) = self.locate(slice, descriptors, locations)?;
-        let source = self.source(&name)?;
+        let (name, absolute, _) = self.resolve_slice(slice, descriptors, locations)?;
+        let source = self.source(name)?;
         source
             .reader
             .copy_to(absolute, slice.nbytes, out)
@@ -558,9 +1029,10 @@ impl Sources {
         locations: &[Location],
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        let (name, absolute) = self.locate(slice, descriptors, locations)?;
-        let pacing = self.pacing.clone();
-        let source = self.source(&name)?;
+        let (name, absolute, _) = self.resolve_slice(slice, descriptors, locations)?;
+        self.ensure_source(name)?;
+        let pacing = self.pacing.as_deref();
+        let source = self.files.get_mut(name).unwrap();
         let len = usize::try_from(slice.nbytes).map_err(|_| {
             Error::Container("payload slice is wider than the host address space".into())
         })?;
@@ -568,10 +1040,10 @@ impl Sources {
             Error::Container(format!("cannot allocate {len} B for a payload asset: {e}"))
         })?;
         out.resize(len, 0);
-        let lease = pacing.as_ref().map(|pacing| pacing.background_lease());
+        let lease = pacing.map(|pacing| pacing.background_lease());
         source.read_exact_at(absolute, out)?;
         drop(lease);
-        if let Some(pacing) = &pacing {
+        if let Some(pacing) = pacing {
             pacing.pace(len as u64);
         }
         Ok(())
@@ -622,65 +1094,76 @@ impl Sources {
         locations: &[Location],
         mut sink: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        let (name, absolute) = self.locate(slice, descriptors, locations)?;
-        let pacing = self.pacing.clone();
-        let source = self.source(&name)?;
-        let mut buffer = vec![0u8; 1 << 20];
+        let (name, absolute, _) = self.resolve_slice(slice, descriptors, locations)?;
+        self.ensure_source(name)?;
+        let pacing = self.pacing.as_deref();
+        let source = self.files.get_mut(name).unwrap();
         let mut remaining = slice.nbytes;
         while remaining > 0 {
-            let take = (remaining as usize).min(buffer.len());
-            let lease = pacing.as_ref().map(|pacing| pacing.background_lease());
-            source.read_exact_at(absolute + (slice.nbytes - remaining), &mut buffer[..take])?;
+            let want = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(IO_BUF_MAX);
+            let lease = pacing.map(|pacing| pacing.background_lease());
+            let chunk = source.read_chunk_at(absolute + (slice.nbytes - remaining), want)?;
             drop(lease);
-            if let Some(pacing) = &pacing {
+            let take = chunk.len();
+            sink(chunk)?;
+            if let Some(pacing) = pacing {
                 pacing.pace(take as u64);
             }
-            sink(&buffer[..take])?;
             remaining -= take as u64;
         }
         Ok(())
     }
 
     /// Authenticate one executable resource's stored bytes by streaming:
-    /// every compressed chunk digest, then the signed payload descriptor the
-    /// chain must bind to. No byte is retained and nothing is decoded here.
-    pub(super) fn verify_resource_stored(
+    /// every compressed chunk digest, then (when `verify_whole_payload` or
+    /// the resource spans the entire descriptor) the signed payload descriptor
+    /// the chain must bind to. No byte is retained and nothing is decoded here.
+    fn verify_resource_stored(
         &mut self,
         resource: &Resource,
         descriptors: &BTreeMap<Vec<u8>, u64>,
         locations: &[Location],
+        verify_whole_payload: bool,
     ) -> Result<()> {
         self.resource_bounds(resource)?;
-        // The whole-payload digest is accumulated over the same streamed
-        // chunk reads when the chain covers exactly one descriptor. A partial
-        // span asks the package-wide memo to hash the complete payload once;
-        // every later module span reuses that verdict, so the digest costs one
-        // pass per boot instead of one pass per module.
         let whole = descriptors
             .get(&resource.stored.payload_id)
             .copied()
             .unwrap_or(0);
         let whole_payload = resource.stored.offset == 0 && whole == resource.stored.nbytes;
-        let mut whole_hasher = whole_payload.then(Sha256::new);
+        let single_chunk_whole = whole_payload && resource.chunk_sha256.len() == 1;
+        let mut whole_hasher = (whole_payload && !single_chunk_whole).then(Sha256::new);
+        let mut first_chunk_digest = [0u8; 32];
+        let (name, base_absolute, _) =
+            self.resolve_slice(&resource.stored, descriptors, locations)?;
+        self.ensure_source(name)?;
         let mut cursor = 0usize;
         for (index, expected) in resource.chunk_sha256.iter().enumerate() {
             let count = (resource.stored.nbytes as usize - cursor).min(MAX_CHUNK);
             let mut chunk_hasher = Sha256::new();
-            let slice = PayloadSlice {
-                payload_id: resource.stored.payload_id.clone(),
-                offset: resource.stored.offset + cursor as u64,
-                nbytes: count as u64,
-            };
-            let mut read = 0usize;
-            self.for_each_slice_chunk(&slice, descriptors, locations, |bytes| {
-                chunk_hasher.update(bytes);
+            let chunk_start = base_absolute
+                .checked_add(cursor as u64)
+                .ok_or_else(|| Error::Container("payload slice offset overflows u64".into()))?;
+            let pacing = self.pacing.as_deref();
+            let source = self.files.get_mut(name).unwrap();
+            let mut remaining = count;
+            while remaining > 0 {
+                let want = remaining.min(IO_BUF_MAX);
+                let lease = pacing.map(|pacing| pacing.background_lease());
+                let chunk = source.read_chunk_at(chunk_start + (count - remaining) as u64, want)?;
+                drop(lease);
+                let take = chunk.len();
+                chunk_hasher.update(chunk);
                 if let Some(hasher) = whole_hasher.as_mut() {
-                    hasher.update(bytes);
+                    hasher.update(chunk);
                 }
-                read += bytes.len();
-                Ok(())
-            })?;
-            debug_assert_eq!(read, count, "the chunk walker covers one chunk per call");
+                if let Some(pacing) = pacing {
+                    pacing.pace(take as u64);
+                }
+                remaining -= take;
+            }
             let actual: [u8; 32] = chunk_hasher.finalize().into();
             if actual != *expected {
                 return Err(Error::Container(format!(
@@ -691,10 +1174,17 @@ impl Sources {
                     hex::encode(actual)
                 )));
             }
+            if single_chunk_whole {
+                first_chunk_digest = actual;
+            }
             cursor += count;
         }
         if whole_payload {
-            let actual: [u8; 32] = whole_hasher.expect("set above").finalize().into();
+            let actual = if single_chunk_whole {
+                first_chunk_digest
+            } else {
+                whole_hasher.expect("set above").finalize().into()
+            };
             if actual.as_slice() != resource.stored.payload_id.as_slice() {
                 return Err(Error::Crypto(format!(
                     "payload {} content verification failed: stored bytes hash to {}",
@@ -702,7 +1192,7 @@ impl Sources {
                     hex::encode(actual)
                 )));
             }
-        } else {
+        } else if verify_whole_payload {
             self.verify_descriptor(&resource.stored.payload_id, descriptors, locations)?;
         }
         Ok(())
@@ -719,15 +1209,39 @@ impl Sources {
         mut sink: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         self.resource_bounds(resource)?;
-        let (name, absolute) = self.locate(&resource.stored, descriptors, locations)?;
-        let pacing = self.pacing.clone();
-        let source = self.source(&name)?;
+        let (name, absolute, _) = self.resolve_slice(&resource.stored, descriptors, locations)?;
+        self.ensure_source(name)?;
         // One complete frame, bounded back-reference window (upstream's
         // COMPRESSION_LEVEL/window_log contract). Concatenated frames and
         // oversized windows are decoder errors rather than accepted input.
-        // zstd's decoder needs a `Read`, so this one path uses the buffered
-        // handle; executable resources are bounded at 1 GiB and are not on the
-        // weight-upload path.
+        // Uses the buffered handle (never advancing DirectReader's io_stats)
+        // and reuses `self.scratch` + `self.zstd` for resources up to 16 MiB.
+        if resource.stored.nbytes <= SINGLE_PASS_RESOURCE_LIMIT {
+            let stored_len = resource.stored.nbytes as usize;
+            self.scratch.resize(stored_len, 0);
+            let got = {
+                let pacing = self.pacing.as_deref();
+                let source = self.files.get_mut(name).unwrap();
+                let mut buffered = source.reader.buffered();
+                buffered.seek(SeekFrom::Start(absolute))?;
+                read_buffered_up_to(
+                    &mut buffered,
+                    &mut self.scratch[..stored_len],
+                    pacing,
+                    resource.resource_id,
+                )?
+            };
+            return decode_zstd_slice(
+                &mut self.zstd,
+                &mut self.io_buf,
+                self.pacing.as_deref(),
+                resource,
+                &self.scratch[..got],
+                sink,
+            );
+        }
+        let pacing = self.pacing.as_deref();
+        let source = self.files.get_mut(name).unwrap();
         let mut buffered = source.reader.buffered();
         buffered.seek(SeekFrom::Start(absolute))?;
         let reader = (&mut buffered).take(resource.stored.nbytes);
@@ -744,22 +1258,17 @@ impl Sources {
                 resource.resource_id
             ))
         })?;
-        let mut buffer = vec![0u8; 1 << 20];
-        // The in-memory reader caps its read at decoded+1 bytes, so a frame
-        // that decodes longer is named by that bound, not by its full length.
+        let buffer = ensure_io_buf(&mut self.io_buf, IO_BUF_MAX);
         let mut decoded = 0u64;
         let mut overlong = false;
         while !overlong {
-            // The lease covers one decoded chunk, not the whole frame. Holding
-            // it across a 1 GiB resource made a first request wait for the
-            // verifier's complete decode before it could read a weight.
-            let lease = pacing.as_ref().map(|pacing| pacing.background_lease());
-            let read = decoder.read(&mut buffer);
+            let lease = pacing.map(|pacing| pacing.background_lease());
+            let read = decoder.read(buffer);
             drop(lease);
             match read {
                 Ok(0) => break,
                 Ok(count) => {
-                    if let Some(pacing) = &pacing {
+                    if let Some(pacing) = pacing {
                         pacing.pace(count as u64);
                     }
                     decoded = decoded.saturating_add(count as u64);
@@ -787,6 +1296,111 @@ impl Sources {
         Ok(())
     }
 
+    /// Single-pass verify + decode for an executable resource: reads stored
+    /// bytes once into [`Self::scratch`] via `read_exact_at`, verifies every
+    /// compressed chunk digest and the signed payload descriptor, then decodes
+    /// the single zstd frame from memory using the reused decoder context.
+    fn verify_and_decode_resource(
+        &mut self,
+        resource: &Resource,
+        descriptors: &BTreeMap<Vec<u8>, u64>,
+        locations: &[Location],
+        verify_whole_payload: bool,
+        sink: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if resource.stored.nbytes > SINGLE_PASS_RESOURCE_LIMIT {
+            self.verify_resource_stored(resource, descriptors, locations, verify_whole_payload)?;
+            return self.decode_resource_chunks(resource, descriptors, locations, sink);
+        }
+        self.resource_bounds(resource)?;
+        let (name, absolute, _) = self.resolve_slice(&resource.stored, descriptors, locations)?;
+        self.ensure_source(name)?;
+        let stored_len = resource.stored.nbytes as usize;
+        self.scratch.resize(stored_len, 0);
+        let whole = descriptors
+            .get(&resource.stored.payload_id)
+            .copied()
+            .unwrap_or(0);
+        let whole_payload = resource.stored.offset == 0 && whole == resource.stored.nbytes;
+        let single_chunk_whole = whole_payload && resource.chunk_sha256.len() == 1;
+        let mut whole_hasher = (whole_payload && !single_chunk_whole).then(Sha256::new);
+        let mut first_chunk_digest = [0u8; 32];
+        let mut cursor = 0usize;
+        for (index, expected) in resource.chunk_sha256.iter().enumerate() {
+            let count = (stored_len - cursor).min(MAX_CHUNK);
+            {
+                let pacing = self.pacing.as_deref();
+                let source = self.files.get_mut(name).unwrap();
+                let chunk_dst = &mut self.scratch[cursor..cursor + count];
+                if let Some(pacing) = pacing {
+                    let mut chunk_pos = 0usize;
+                    while chunk_pos < count {
+                        let take = (count - chunk_pos).min(IO_BUF_MAX);
+                        let pos = absolute
+                            .checked_add((cursor + chunk_pos) as u64)
+                            .ok_or_else(|| {
+                                Error::Container("payload read offset overflows u64".into())
+                            })?;
+                        let lease = pacing.background_lease();
+                        source.read_buffered_exact_at(
+                            pos,
+                            &mut chunk_dst[chunk_pos..chunk_pos + take],
+                        )?;
+                        drop(lease);
+                        pacing.pace(take as u64);
+                        chunk_pos += take;
+                    }
+                } else {
+                    let pos = absolute.checked_add(cursor as u64).ok_or_else(|| {
+                        Error::Container("payload read offset overflows u64".into())
+                    })?;
+                    source.read_buffered_exact_at(pos, chunk_dst)?;
+                }
+            }
+            let chunk = &self.scratch[cursor..cursor + count];
+            let actual = sha256(chunk);
+            if actual != *expected {
+                return Err(Error::Container(format!(
+                    "executable resource {}: chunk {index} sha256 mismatch \
+                     (expected {}, got {})",
+                    resource.resource_id,
+                    hex::encode(expected),
+                    hex::encode(actual)
+                )));
+            }
+            if single_chunk_whole {
+                first_chunk_digest = actual;
+            } else if let Some(hasher) = whole_hasher.as_mut() {
+                hasher.update(chunk);
+            }
+            cursor += count;
+        }
+        if whole_payload {
+            let actual = if single_chunk_whole {
+                first_chunk_digest
+            } else {
+                whole_hasher.expect("set above").finalize().into()
+            };
+            if actual.as_slice() != resource.stored.payload_id.as_slice() {
+                return Err(Error::Crypto(format!(
+                    "payload {} content verification failed: stored bytes hash to {}",
+                    hex::encode(&resource.stored.payload_id),
+                    hex::encode(actual)
+                )));
+            }
+        } else if verify_whole_payload {
+            self.verify_descriptor(&resource.stored.payload_id, descriptors, locations)?;
+        }
+        decode_zstd_slice(
+            &mut self.zstd,
+            &mut self.io_buf,
+            self.pacing.as_deref(),
+            resource,
+            &self.scratch[..stored_len],
+            sink,
+        )
+    }
+
     /// Authenticate one executable resource end to end — stored chunk chain,
     /// signed payload descriptor, single zstd frame and decoded length —
     /// without retaining a byte. This is the streaming equivalent of
@@ -797,8 +1411,7 @@ impl Sources {
         descriptors: &BTreeMap<Vec<u8>, u64>,
         locations: &[Location],
     ) -> Result<()> {
-        self.verify_resource_stored(resource, descriptors, locations)?;
-        self.decode_resource_chunks(resource, descriptors, locations, |_| Ok(()))
+        self.verify_and_decode_resource(resource, descriptors, locations, true, |_| Ok(()))
     }
 
     pub(super) fn decompress_resource(
@@ -807,16 +1420,17 @@ impl Sources {
         descriptors: &BTreeMap<Vec<u8>, u64>,
         locations: &[Location],
     ) -> Result<Vec<u8>> {
-        self.verify_resource_stored(resource, descriptors, locations)?;
-        self.decode_resource_plain(resource, descriptors, locations)
+        self.decompress_resource_checked(resource, descriptors, locations, true)
     }
 
-    pub(super) fn decode_resource_plain(
+    pub(super) fn decompress_resource_checked(
         &mut self,
         resource: &Resource,
         descriptors: &BTreeMap<Vec<u8>, u64>,
         locations: &[Location],
+        verify_whole_payload: bool,
     ) -> Result<Vec<u8>> {
+        self.resource_bounds(resource)?;
         let mut plain = Vec::new();
         plain
             .try_reserve_exact(resource.decoded_nbytes as usize)
@@ -826,10 +1440,16 @@ impl Sources {
                     resource.decoded_nbytes, resource.resource_id
                 ))
             })?;
-        self.decode_resource_chunks(resource, descriptors, locations, |bytes| {
-            plain.extend_from_slice(bytes);
-            Ok(())
-        })?;
+        self.verify_and_decode_resource(
+            resource,
+            descriptors,
+            locations,
+            verify_whole_payload,
+            |bytes| {
+                plain.extend_from_slice(bytes);
+                Ok(())
+            },
+        )?;
         Ok(plain)
     }
 }

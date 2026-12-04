@@ -14,15 +14,6 @@ pub(crate) const UNTAGGED_WAVE: u64 = u64::MAX;
 /// Whether a cohort at `generation` may enter a rank world's ordered launch
 /// stream.
 ///
-/// A multi-rank world has one ordered stream of tagged cohorts: the world front
-/// stamps every wave it forms (`X-Ember-Wave-Id`) and every rank enters that
-/// wave's launches in the same order. A cohort that reached one rank's own port
-/// without a tag carries [`UNTAGGED_WAVE`]; its launch identities can never pair
-/// with a tagged wave's, so its gate entry parks until the deadline, poisons the
-/// gate for every rank and stops the world. The earlier replay died exactly there: two
-/// ranks left wave 30 and voted an untagged cohort at generation `u64::MAX`,
-/// entry 5203, while their peers were still in the wave at entry 5202
-/// .
 ///
 /// A one-rank world is the exception: its gate has no peer to pair with, so
 /// `degree == 1` releases on arrival and an untagged cohort is just a direct
@@ -180,14 +171,6 @@ impl WaveTag {
 }
 
 /// How many lane requests of one world wave this rank's front has handled.
-///
-/// The world front writes every lane of a wave to every rank before it reads
-/// any response (`world_proxy::send_wave`), but the writes are separate
-/// connections and the rank's poll front takes them as they become readable.
-/// The admission hold is a *batching* window, not a lane-delivery deadline: a
-/// rank that treated `oldest + hold` as proof a lane was lost aborted the
-/// world on a handoff spread of a few milliseconds
-/// .
 ///
 /// The front records every lane it disposes of, whether or not the request
 /// reaches the admission channel. A handoff is counted under the same lock as
@@ -523,28 +506,102 @@ pub(crate) enum BatchFailure {
 /// was answered on its own socket and the wave's launches completed, so it is
 /// not a world failure; only a wave that could not launch or complete is.
 ///
-/// A [`crate::launch_plan::PlanTimeout`] is the one wave failure that is not a
+/// A [`crate::launch_plan::PlanTimeout`] is one wave failure that is not a
 /// desync: the board drops the undecided round, records the key, and every
 /// rank fails that same wave typed while the next key is a fresh round. The
 /// continuous front must keep serving; aborting the world here is what turned
 /// one late rank into `continuous front stopped`. A consume-phase timeout
 /// still aborts through `PlanBoard::aborted` (some rank already read the plan),
 /// so this exception cannot paper over a real divergence.
+///
+/// A wave-scoped [`ember_cuda::LaunchGateError`] is the other: a shape or
+/// graph disagreement found at one shared barrier before any rank launched
+/// that entry. The gate keeps that generation open until every rank took the
+/// same error and then skips it, so every rank abandons the same wave at the
+/// same ordinal and the next wave opens a fresh barrier. A gate timeout, an
+/// abort, and an entry at another wave or ordinal stay world aborts.
+///
+/// A wave-scoped [`crate::launch_plan::StepFailure`] is the third: the one
+/// shared plan refused the step (no agreed cover, prefill turn or wide
+/// partition). Every rank consumed the same plan and fails the same step
+/// before any launch of it, so the wave ends on every rank at the same point
+/// and the next wave plans from fresh reports. Ending the world for it turned
+/// one unplannable boundary into a fleet restart. A
+/// report-mode disagreement is a desync and still aborts.
+///
+/// A completion-header read fault on a planner-backed MTP restore is not a
+/// fourth exception here: the batch validates the restore with the world's
+/// shared boolean AND before any suffix, and a false result retires only that
+/// lane through the existing `RestoreRefused` fact. A board timeout is a
+/// [`PlanTimeout`](crate::launch_plan::PlanTimeout), already covered above. A
+/// caller outside that batch keeps the read fault terminal and never reaches
+/// this function with it.
 pub(crate) fn wave_failure_aborts_world(failure: &BatchFailure) -> bool {
     match failure {
         BatchFailure::Lane(_) => false,
-        BatchFailure::Wave(error) => {
-            error
-                .downcast_ref::<crate::launch_plan::PlanTimeout>()
-                .is_none()
-                // An untagged cohort never entered the world's gate or plan
-                // board, so no rank is waiting on it: it is a refused request,
-                // not a desync. The dispatch seam answers it before this point;
-                // the rendezvous guards are the defence in depth.
-                && error.downcast_ref::<UntaggedCohort>().is_none()
-        }
+        BatchFailure::Wave(error) => wave_error_aborts_world(error),
     }
 }
+
+/// The reason a symmetric pre-launch wave failure records for the front.
+///
+/// This is the exact complement of the wave-scoped exceptions in
+/// [`wave_failure_aborts_world`]: a [`PlanTimeout`](crate::launch_plan::PlanTimeout),
+/// a wave-scoped [`ember_cuda::LaunchGateError`](ember_cuda::LaunchGateError)
+/// and a wave-scoped [`StepFailure`](crate::launch_plan::StepFailure) were
+/// detected at a shared lockstep point, so every rank failed this wave
+/// without launching a lane its peers did not. The front may answer that
+/// wave typed instead of aborting on rank-local body text. Every other wave
+/// failure (a gate timeout, an abort, an untagged cohort, a report-mode
+/// disagreement, a generic staging fault) returns `None` and keeps the
+/// terminal abort path.
+pub(crate) fn wave_failure_record(failure: &BatchFailure) -> Option<String> {
+    let BatchFailure::Wave(error) = failure else {
+        return None;
+    };
+    if error
+        .downcast_ref::<crate::launch_plan::PlanTimeout>()
+        .is_some()
+        || error
+            .downcast_ref::<ember_cuda::LaunchGateError>()
+            .is_some_and(ember_cuda::LaunchGateError::wave_scoped)
+        || error
+            .downcast_ref::<crate::launch_plan::StepFailure>()
+            .is_some_and(crate::launch_plan::StepFailure::wave_scoped)
+    {
+        Some(format!("{error:#}"))
+    } else {
+        None
+    }
+}
+
+/// The error-level half of [`wave_failure_aborts_world`]. The decode seam
+/// holds an `anyhow::Error` after the `BatchFailure` was unwrapped; it must
+/// make the same decision, so both share one implementation.
+pub(crate) fn wave_error_aborts_world(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::launch_plan::PlanTimeout>()
+        .is_none()
+        && !error
+            .downcast_ref::<ember_cuda::LaunchGateError>()
+            .is_some_and(ember_cuda::LaunchGateError::wave_scoped)
+        && !error
+            .downcast_ref::<crate::launch_plan::StepFailure>()
+            .is_some_and(crate::launch_plan::StepFailure::wave_scoped)
+        // An untagged cohort never entered the world's gate or plan board, so
+        // no rank is waiting on it: it is a refused request, not a desync. The
+        // dispatch seam answers it before this point; the rendezvous guards
+        // are the defence in depth.
+        && error.downcast_ref::<UntaggedCohort>().is_none()
+}
+
+/// The typed refusal a failed continuous wave records for an announced join
+/// cohort it could not promote (a lane was already adopted, canceled or
+/// stale-refused) and the reason a rank gives when it promotes a wholly
+/// unadopted one. The front answers the former; the latter is never written
+/// to a client.
+pub(crate) const WAVE_ENDED_JOIN_REASON: &str =
+    "the running wave ended before this join could be admitted";
 
 /// Whether a rank's own boundary view says its continuous wave may end.
 ///
@@ -665,6 +722,10 @@ pub(crate) struct WaveCandidate {
     /// The front's identity for this lane; ids and timestamps are minted from
     /// it when the lane is admitted.
     pub(crate) stamp: RequestStamp,
+    /// The client's agent-session header, read by the wave planner from the
+    /// row's own headers. A candidate that does not carry it (a test, or a
+    /// deferred row served by `handle`) logs `session: null`.
+    pub(crate) session: Option<String>,
     pub(crate) conn: NetConn,
     pub(crate) req: serde_json::Value,
     /// The wire shape this lane answers with (and the PX3 route its admission
@@ -689,6 +750,21 @@ pub(crate) struct WaveAdmissionFailure {
     pub(crate) error: anyhow::Error,
     pub(crate) unadmitted: Vec<WaveCandidate>,
     pub(crate) lives: Vec<Live>,
+}
+
+/// Test-only cause for a rank's next cohort admission refusal.
+///
+/// The two ranks of the `survive_wave` admission test refuse the same wave for
+/// different local reasons (`PageLeaseBusy` on one rank, `SnapshotCapacity` on
+/// another). The real paths depend on a package's mapped window and snapshot
+/// ring, which a CPU replay does not have; the seam stops at the same typed
+/// error `admit_wave` returns and touches no resource, so the world-state
+/// digest after the failed wave must equal the one before it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForcedAdmissionRefusal {
+    PageLeaseBusy,
+    SnapshotCapacity,
 }
 
 /// The snapshot ring had no row for a wave lane. The whole cohort is answered
@@ -875,7 +951,13 @@ pub(crate) static ADMISSION_WAITED_US_MAX: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// Count one dispatched wave: its lanes and the oldest job's wait at launch.
-pub(crate) fn record_admission_wave(lanes: usize, waited: std::time::Duration) {
+pub(crate) fn record_admission_wave(internal: bool, lanes: usize, waited: std::time::Duration) {
+    // The boot self-test's internal waves are boot work: they warm the
+    // dispatch path but must not move the process-wide admission gauges a
+    // client reads at /metrics.
+    if internal {
+        return;
+    }
     use std::sync::atomic::Ordering::Relaxed;
     let micros = waited.as_micros() as u64;
     ADMISSION_WAVES.fetch_add(1, Relaxed);
@@ -896,6 +978,7 @@ pub(crate) fn record_admission_wave(lanes: usize, waited: std::time::Duration) {
 /// and is informational; the hold bound is not applied to it. Returns the
 /// oldest admitted job's wait.
 pub(crate) fn trace_continuous_cohort(
+    internal: bool,
     lanes: usize,
     admitted: usize,
     queued: usize,
@@ -919,13 +1002,13 @@ pub(crate) fn trace_continuous_cohort(
     }
     // Count only the new lanes: the survivors are already in the outer launch's
     // count, and a metric that counted them twice would overstate admissions.
-    record_admission_wave(admitted, waited);
+    record_admission_wave(internal, admitted, waited);
     waited
 }
 
 /// A transport read failure whose request line was already parsed, so the
 /// reader can answer in the route's own envelope (an oversized Ollama body is
-/// `{"error":...}` rather than OpenAI-shaped.
+/// `{"error": ...}` rather than OpenAI-shaped).
 #[derive(Debug)]
 pub(crate) struct MalformedRead {
     pub(crate) path: String,
@@ -1031,23 +1114,25 @@ pub(crate) fn tag_wave(job: &mut Job) {
 /// reader-channel jobs never passed through `ingest_job`, so they must be
 /// tagged here or the boundary sees an empty wave and never joins them.
 ///
-/// `keep_initial` is the wave the front announced as the **next initial wave**.
-/// It is not this wave's membership: its lanes were written while this wave was
-/// still running, and only `enter_wave` may adopt them. Pulling them into
-/// `held` made a failed wave answer them (its abort owns every held job) and
-/// left the front's `await_initial_started` waiting for a wave no rank could
-/// enter — a 600 s stall with no abort reason. They stay in the admission
-/// queue, in arrival order, for `take_queued_wave` after this wave ends.
+/// `keep_initial` is every wave the front announced as an **initial wave** and
+/// no rank has started. None is this wave's membership: its lanes were written
+/// while this wave was still running, and only `enter_wave` may adopt them.
+/// Pulling them into `held` made a failed wave answer them (its abort owns
+/// every held job) and left the front's `await_initial_started` waiting for a
+/// wave no rank could enter — a 600 s stall with no abort reason. They stay in
+/// the admission queue, in arrival order, for `take_queued_wave` after this
+/// wave ends. The set has more than one member when a failed wave promoted
+/// announced join cohorts behind an explicit next initial.
 pub(crate) fn pull_held_jobs(
     held: &mut std::collections::VecDeque<Job>,
     queue: &mut crate::admission::Queue<Job>,
     work: &std::sync::mpsc::Receiver<Job>,
-    keep_initial: Option<u64>,
+    keep_initial: &std::collections::BTreeSet<u64>,
 ) {
     let mut kept = Vec::new();
     let route = |mut job: Job, held: &mut std::collections::VecDeque<Job>, kept: &mut Vec<Job>| {
         tag_wave(&mut job);
-        if job.wave.is_some_and(|tag| Some(tag.id) == keep_initial) {
+        if job.wave.is_some_and(|tag| keep_initial.contains(&tag.id)) {
             kept.push(job);
         } else {
             held.push_back(job);
@@ -1131,6 +1216,45 @@ pub(crate) fn take_queued_wave(queue: &mut crate::admission::Queue<Job>) -> Opti
     })
 }
 
+/// Take the wave this rank must start next, preferring the coordinator's
+/// announced initial wave over the oldest tagged group.
+///
+/// A failed continuous wave promotes its unadopted join cohorts to the next
+/// initial waves. Every rank must start that exact wave next — never an older
+/// joined cohort that happens to be queued first — or `enter_wave` sees two
+/// initial waves and poisons the world. The preferred wave is therefore taken
+/// even when another tagged group has been queued longer; while its lanes are
+/// missing, this returns `Short` so the caller waits for the front's announced
+/// set exactly as it does for any wave.
+///
+/// `None` (no initial announced) keeps the pre-change oldest-wave order.
+pub(crate) fn take_queued_wave_preferred(
+    queue: &mut crate::admission::Queue<Job>,
+    preferred: Option<(u64, usize)>,
+) -> Option<QueuedWave> {
+    let Some((id, lanes)) = preferred else {
+        return take_queued_wave(queue);
+    };
+    let tag = WaveTag { id, lane: 0, lanes };
+    let arrived = queue
+        .oldest_matching(|job| job.wave.filter(|wave| wave.id == id))
+        .map(|(arrived, _)| arrived)
+        .unwrap_or_else(std::time::Instant::now);
+    let Some(mut group) = queue.take_group(id, lanes, |job| job.wave.map(|wave| wave.id)) else {
+        return Some(QueuedWave::Short {
+            tag,
+            arrived,
+            present: queue.group_len(id, |job| job.wave.map(|wave| wave.id)),
+        });
+    };
+    group.sort_by_key(|(_, job)| job.wave.map_or(0, |wave| wave.lane));
+    Some(QueuedWave::Complete {
+        tag,
+        arrived,
+        jobs: group.into_iter().map(|(_, job)| job).collect(),
+    })
+}
+
 /// Wait for the rest of a wave the world front announced.
 ///
 /// The caller has just found `tag` short in `queue`. Every lane of a front
@@ -1159,7 +1283,10 @@ pub(crate) fn await_announced_wave(
     // only fails when its bytes stop arriving. `activity` is monotonic, so a
     // change extends the bound without any extra wakeup.
     let mut activity = delivery.activity(tag.id);
-    let mut deadline = std::time::Instant::now() + stall;
+    let start = std::time::Instant::now();
+    #[cfg(test)]
+    let start = sample_clock::stamp(start);
+    let mut deadline = start + stall;
     loop {
         for job in work.try_iter() {
             ingest_job(queue, metrics, job);
@@ -1175,6 +1302,8 @@ pub(crate) fn await_announced_wave(
         // abort check. Both take a mutex; a front parked while holding one
         // must not make this loop unreachable.
         let now = std::time::Instant::now();
+        #[cfg(test)]
+        let now = sample_clock::stamp(now);
         if let Some(latest) = delivery.activity(tag.id) {
             if Some(latest) != activity {
                 activity = Some(latest);
@@ -1223,6 +1352,8 @@ pub(crate) fn await_announced_wave(
 pub(crate) enum IdleWake {
     /// One request reached the rank's reader channel.
     Job(Job),
+    /// The boot self-test's state moved; the caller re-runs its loop top.
+    Poll,
     /// An announced wave stopped delivering bytes; `reason` names it.
     Stalled(String),
     /// SIGINT was requested: drain the queue and return `Ok`.
@@ -1245,16 +1376,32 @@ pub(crate) enum IdleWake {
 /// The same poll observes [`shutdown::requested`]: neither a wave nor an idle
 /// front is a reason to ignore a SIGINT, and the channel can stay connected
 /// behind a pipelined reader until its `--http-read-timeout` expires.
+#[cfg(test)]
 pub(crate) fn wait_for_idle_job(
     work: &std::sync::mpsc::Receiver<Job>,
     delivery: &WaveDelivery,
     stall: std::time::Duration,
+) -> IdleWake {
+    wait_for_idle_job_wake(work, delivery, stall, &|| false)
+}
+
+/// [`wait_for_idle_job`] with a predicate checked on every idle poll. The
+/// boot self-test uses it so a rank that is idling in `recv_timeout` still
+/// reaches its dispatch-loop top when the window opens, closes or fails.
+pub(crate) fn wait_for_idle_job_wake(
+    work: &std::sync::mpsc::Receiver<Job>,
+    delivery: &WaveDelivery,
+    stall: std::time::Duration,
+    wake: &dyn Fn() -> bool,
 ) -> IdleWake {
     let poll = stall.min(WAVE_IDLE_POLL);
     loop {
         match work.recv_timeout(poll) {
             Ok(job) => return IdleWake::Job(job),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if wake() {
+                    return IdleWake::Poll;
+                }
                 // SIGINT is checked on every timeout, before the wave-stall
                 // witness: a stop is not a stalled front, and the sender a
                 // pipelined reader holds may keep the channel connected for up

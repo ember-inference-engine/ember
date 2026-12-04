@@ -19,6 +19,19 @@ pub fn default_ladder_publisher(
     budget: u32,
     split: usize,
 ) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+    publisher_ladder(pkg, prompt_len, split, Some(budget))
+}
+
+/// The publisher ladder through its prompt-end snapshot. `tail_budget` then
+/// appends the speculative rounds and the closing snapshot; `None` stops at
+/// the prefill cut [`mtp_prefill_ladder`] stages, so no per-token tail is built
+/// only to be discarded.
+fn publisher_ladder(
+    pkg: &PackageContracts,
+    prompt_len: usize,
+    split: usize,
+    tail_budget: Option<u32>,
+) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
     let model = &pkg.model;
     let graphs = &model.graphs;
     let init = smallest_twin(graphs, kind::INIT)
@@ -36,7 +49,7 @@ pub fn default_ladder_publisher(
             .filter(|(capacity, _)| *capacity > 0)
             .ok_or_else(|| anyhow::anyhow!("no prefill bucket for {remaining}"))
     };
-    // `chunks` appends one launch per chunk covering [from, to.
+    // `chunks` appends one launch per chunk covering [from, to).
     let chunks = |ladder: &mut Vec<String>,
                   windows: &mut Vec<Option<(usize, usize)>>,
                   from: usize,
@@ -78,7 +91,7 @@ pub fn default_ladder_publisher(
         if let Some(index) = ladder.iter().rposition(|name| {
             graphs
                 .iter()
-                .any(|graph| graph.name == *name && graph.kind == kind::PREFILL)
+                .any(|graph| graph.name == *name && kind::is_prefill(graph.kind))
         }) {
             if let Some(Some((start, end))) = windows.get(index).copied() {
                 let len = end.saturating_sub(start);
@@ -89,7 +102,7 @@ pub fn default_ladder_publisher(
                 {
                     let mut guard_buckets: Vec<(usize, String)> = graphs
                         .iter()
-                        .filter(|graph| graph.kind == kind::PREFILL)
+                        .filter(|graph| is_ladder_prefill(graphs, graph))
                         .filter_map(|graph| {
                             capacity_of(&graph.name).map(|cap| (cap, graph.name.clone()))
                         })
@@ -120,10 +133,26 @@ pub fn default_ladder_publisher(
             }
         }
     }
-    let spec = smallest_twin(graphs, kind::SPECULATIVE).ok_or_else(|| {
+    let spec = smallest_twin_where(graphs, kind::SPECULATIVE, |graph| {
+        ember_core::mtp::is_speculative_name(&graph.name)
+    })
+    .ok_or_else(|| {
         anyhow::anyhow!("the package declares no speculative graph, so it has no MTP ladder")
     })?;
-    for _ in 0..budget.max(1) {
+    let Some(tail_budget) = tail_budget else {
+        // The prefill cut stages no speculative rung, but it keeps the
+        // publisher's eligibility rule: `is_speculative_name` admits the
+        // packed spelling too, while the cut only ever named a rung beginning
+        // `speculative`. A packed-only catalogue has no such rung and was
+        // refused; keep that refusal here instead of silently staging a
+        // prefill for a lane the old plan rejected.
+        anyhow::ensure!(
+            spec.starts_with("speculative"),
+            "the publisher ladder has no speculative launch"
+        );
+        return Ok((ladder, windows));
+    };
+    for _ in 0..tail_budget.max(1) {
         ladder.push(spec.clone());
         windows.push(None);
     }
@@ -134,42 +163,32 @@ pub fn default_ladder_publisher(
 
 /// The publisher ladder an MTP prefill actually stages.
 ///
-/// The ladder stops at its first speculative launch: the speculative rounds are
-/// launched by the step plan, not by this prefill. The trailing state launch is
-/// then subject to the rule every dense ladder already follows: a snapshot is
-/// only launched when something can restore it.
+/// The ladder is built only through its prefill cut: the speculative rounds are
+/// launched by the step plan, not by this prefill, so the publisher's
+/// per-output-token speculative tail is never built here. The trailing state
+/// launch is then subject to the rule every dense ladder already follows: a
+/// snapshot is only launched when something can restore it.
 ///
-/// A fresh lane that may store a prefix keeps the store-boundary snapshot
-/// [`default_ladder_publisher_resume`] left for it. A fresh lane with
-/// `store_boundary == 0` has no page-rounded endpoint the cache can advertise,
-/// so its prompt-end snapshot writes a row no later request may restore: it is
-/// the 196 ms first-use instantiation measured on the boot's first speculative
-/// request, and the dense session ladder drops the
-/// same launch at split 0. A hit has already had its prompt-end snapshot
-/// dropped by the resume builder, so this changes only the fresh non-storing
-/// shape.
 pub fn mtp_prefill_ladder(
     pkg: &PackageContracts,
     prompt_len: usize,
-    budget: u32,
     prefix_len: usize,
     store_boundary: usize,
     split: usize,
 ) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
-    let (all_names, all_windows) = if prefix_len > 0 || store_boundary > 0 {
-        default_ladder_publisher_resume(pkg, prefix_len, prompt_len, budget, store_boundary)?
-    } else {
-        default_ladder_publisher(pkg, prompt_len, budget, split)?
-    };
-    let spec_at = all_names
-        .iter()
-        .position(|name| name.starts_with("speculative"))
-        .ok_or_else(|| anyhow::anyhow!("the publisher ladder has no speculative launch"))?;
-    if spec_at == 0 {
-        anyhow::bail!("the MTP prefill ladder is empty");
+    // A full hit (`--exact-resume`) restores the prompt-end checkpoint and
+    // samples with the resume graph; it has no prefill and no snapshot. The
+    // hit appends no decode launches, so the builder's budget is unused.
+    if prefix_len > 0 && prefix_len == prompt_len {
+        return default_ladder_full_hit(pkg, 1, false);
     }
-    let mut names: Vec<String> = all_names[..spec_at].to_vec();
-    let mut windows: Vec<Option<(usize, usize)>> = all_windows[..spec_at].to_vec();
+    // Build only the rungs this prefill stages; the speculative tail belongs
+    // to the step plan.
+    let (mut names, mut windows) = if prefix_len > 0 || store_boundary > 0 {
+        publisher_resume_ladder(pkg, prefix_len, prompt_len, store_boundary, None)?
+    } else {
+        publisher_ladder(pkg, prompt_len, split, None)?
+    };
     if prefix_len == 0
         && store_boundary == 0
         && names
@@ -180,6 +199,30 @@ pub fn mtp_prefill_ladder(
         windows.pop();
     }
     Ok((names, windows))
+}
+
+pub fn mtp_ladder_closes_after_snapshot(pkg: &PackageContracts, names: &[String]) -> bool {
+    names
+        .iter()
+        .position(|name| is_snapshot_graph(pkg, name))
+        .is_some_and(|at| {
+            names[at + 1..]
+                .iter()
+                .any(|name| crate::prefill_policy::prefill_rung_tail(name).is_some())
+        })
+}
+
+/// Full publisher-frame variant used by the resume contract tests. Serving
+/// builds only the prefix through the store boundary and remaining prefill.
+#[cfg(test)]
+pub(super) fn default_ladder_publisher_resume(
+    pkg: &PackageContracts,
+    prefix_len: usize,
+    prompt_len: usize,
+    budget: u32,
+    store_boundary: usize,
+) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+    publisher_resume_ladder(pkg, prefix_len, prompt_len, store_boundary, Some(budget))
 }
 
 /// The publisher ladder for a request that continues a cached prefix.
@@ -201,12 +244,12 @@ pub fn mtp_prefill_ladder(
 /// `prefix_len`) means this request may not store a new prefix: the ladder has
 /// no snapshot and the finalizer keeps the admitted boundary. A hit whose
 /// suffix is too short for another page is the common case.
-pub fn default_ladder_publisher_resume(
+fn publisher_resume_ladder(
     pkg: &PackageContracts,
     prefix_len: usize,
     prompt_len: usize,
-    budget: u32,
     store_boundary: usize,
+    tail_budget: Option<u32>,
 ) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
     anyhow::ensure!(
         prefix_len < prompt_len,
@@ -217,22 +260,36 @@ pub fn default_ladder_publisher_resume(
     // zero is the no-store shape; otherwise the store boundary must stay below
     // the local prompt end so the fresh builder leaves a snapshot before the
     // suffix and another at the end.
-    let local_store = store_boundary
-        .min(prompt_len.saturating_sub(1))
-        .saturating_sub(prefix_len);
-    let (mut ladder, mut windows) = default_ladder_publisher(pkg, local_len, budget, local_store)?;
-    let spec_at = ladder
-        .iter()
-        .position(|name| name.starts_with("speculative"))
-        .ok_or_else(|| anyhow::anyhow!("the publisher ladder has no speculative launch"))?;
+    // An exact-end store (`store_boundary == prompt_len`, `--exact-resume`)
+    // keeps the fresh builder's own prompt-end snapshot instead: it is the
+    // checkpoint, the row's consumed count is the whole prompt, and the next
+    // identical prompt restores it and samples with the resume graph.
+    let exact_end = store_boundary == prompt_len && store_boundary > prefix_len;
+    let local_store = if exact_end {
+        0
+    } else {
+        store_boundary
+            .min(prompt_len.saturating_sub(1))
+            .saturating_sub(prefix_len)
+    };
+    let (mut ladder, mut windows) = publisher_ladder(pkg, local_len, local_store, tail_budget)?;
+    let spec_at = match tail_budget {
+        Some(_) => ladder
+            .iter()
+            .position(|name| name.starts_with("speculative"))
+            .ok_or_else(|| anyhow::anyhow!("the publisher ladder has no speculative launch"))?,
+        None => ladder.len(),
+    };
     // Drop the prompt-end snapshot the fresh ladder closes its prefill with.
     // The store snapshot, when present, is the last snapshot before it.
-    if let Some(at) = ladder[..spec_at]
-        .iter()
-        .rposition(|name| is_snapshot_graph(pkg, name))
-    {
-        ladder.remove(at);
-        windows.remove(at);
+    if !exact_end {
+        if let Some(at) = ladder[..spec_at]
+            .iter()
+            .rposition(|name| is_snapshot_graph(pkg, name))
+        {
+            ladder.remove(at);
+            windows.remove(at);
+        }
     }
     // A fresh request has nothing to restore: it stages `init` and keeps the
     // store-boundary snapshot the fresh ladder left. Only a hit enters the
@@ -259,4 +316,45 @@ pub fn default_ladder_publisher_resume(
         }
     }
     Ok((ladder, windows))
+}
+
+/// The MTP prefill ladder for a request with images, on the speculative arm.
+///
+/// A package with no dense decode graph has no ladder that decodes after a
+/// media prefill: its dense media ladder is `init -> vision -> prefill ->
+/// snapshot` with no decode launch, so the request would end after the
+/// prefill's own sampled token. This is that ladder's prefill half (the media
+/// rules: serial rungs under the media chunk cap, one tower launch per image
+/// before the first prefill), cut where the speculative rounds take over. A
+/// media request never restores or stores a prefix, so the prompt-end snapshot
+/// is dropped like the fresh no-store publisher ladder's
+/// ([`mtp_prefill_ladder`]).
+pub fn mtp_media_prefill_ladder(
+    pkg: &PackageContracts,
+    prompt_len: usize,
+    images: &[ember_core::VisionInputs],
+) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+    anyhow::ensure!(
+        !images.is_empty(),
+        "the MTP media prefill ladder needs an image"
+    );
+    // A budget of one plans no decode launch and no closing snapshot.
+    let mut names = ladder_with_vision(pkg, prompt_len, 1, images.iter(), None)?;
+    if names
+        .last()
+        .is_some_and(|name| is_snapshot_graph(pkg, name))
+    {
+        names.pop();
+    }
+    anyhow::ensure!(
+        names.last().is_some_and(|name| {
+            pkg.model
+                .graphs
+                .iter()
+                .any(|graph| graph.name == *name && kind::is_prefill(graph.kind))
+        }),
+        "the MTP media prefill ladder does not end in its sampling prefill: {names:?}"
+    );
+    let windows = vec![None; names.len()];
+    Ok((names, windows))
 }

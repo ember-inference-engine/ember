@@ -85,7 +85,7 @@ impl CompletionPlan {
 pub(crate) fn forced_decode_plan(
     plan: &CompletionPlan,
     enabled: bool,
-    mtp: bool,
+    speculation: Speculation,
     geometry: Option<&LogprobGeometry>,
     surface: Option<&crate::logprobs_claim::SurfaceError>,
     vocabulary: impl FnOnce() -> anyhow::Result<u32>,
@@ -100,10 +100,20 @@ pub(crate) fn forced_decode_plan(
              --diagnostic-forced-decode",
         ));
     }
-    if mtp {
-        return Err(ProtocolError::bad_request(
-            "forced_tokens is not supported with the speculative boot; restart ember serve with --no-mtp",
-        ));
+    match speculation {
+        Speculation::Off => {}
+        Speculation::On => {
+            return Err(ProtocolError::bad_request(
+                "forced_tokens is not supported with the speculative serving path",
+            ));
+        }
+        Speculation::Only => {
+            return Err(ProtocolError::bad_request(
+                "forced_tokens is not supported with the speculative boot, and this package \
+                 has no dense decode graphs to serve it (it was exported for speculative \
+                 decoding only)",
+            ));
+        }
     }
     if plan.request.stream {
         return Err(ProtocolError::bad_request(
@@ -207,17 +217,15 @@ pub(crate) fn completion_plan(
     // Pure unit seam: the historical route refused every logprob control here.
     // The live handler calls `completion_plan_with`, which validates against the
     // package capability instead.
-    completion_plan_with(tokenizer, body, false, true, false, None, None)
+    completion_plan_with(tokenizer, body, false, true, None, None)
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn completion_plan_with(
     tokenizer: &ember_core::Tokenizer,
     body: &serde_json::Value,
     allow_logprobs: bool,
     contract: bool,
-    mtp: bool,
     geometry: Option<&LogprobGeometry>,
     surface: Option<&crate::logprobs_claim::SurfaceError>,
 ) -> Result<CompletionPlan, ProtocolError> {
@@ -226,7 +234,6 @@ pub(crate) fn completion_plan_with(
         body,
         allow_logprobs,
         contract,
-        mtp,
         geometry,
         surface,
         false,
@@ -238,13 +245,11 @@ pub(crate) fn completion_plan_with(
 /// pins; the live handler calls `completion_plan_with_eos_gate_stamped` with
 /// `serving.allow_ignore_eos` and the request's stamp.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn completion_plan_with_eos_gate(
     tokenizer: &ember_core::Tokenizer,
     body: &serde_json::Value,
     allow_logprobs: bool,
     contract: bool,
-    mtp: bool,
     geometry: Option<&LogprobGeometry>,
     surface: Option<&crate::logprobs_claim::SurfaceError>,
     allow_ignore_eos: bool,
@@ -254,7 +259,6 @@ pub(crate) fn completion_plan_with_eos_gate(
         body,
         allow_logprobs,
         contract,
-        mtp,
         geometry,
         surface,
         allow_ignore_eos,
@@ -269,7 +273,6 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
     body: &serde_json::Value,
     allow_logprobs: bool,
     contract: bool,
-    mtp: bool,
     geometry: Option<&LogprobGeometry>,
     surface: Option<&crate::logprobs_claim::SurfaceError>,
     allow_ignore_eos: bool,
@@ -289,7 +292,7 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
     if request.n > 128 {
         return Err(ProtocolError::bad_request("n must be at most 128"));
     }
-    // The official string-stop rules (`helios/src/server/stops.rs:63-90`).
+    // The official string-stop rules.
     // The control lists below refuse token stops and every other control the
     // route cannot apply; the string rules are validated here, before any
     // prompt work.
@@ -343,13 +346,6 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
                 "invalid_request",
                 "generation logprobs require contract serving; restart ember serve with \
                  --contract",
-            ));
-        }
-        if mtp {
-            return Err(ProtocolError::bad_request_code(
-                "invalid_request",
-                "generation logprobs are not supported with the speculative boot; restart ember \
-                 serve with --no-mtp for this request",
             ));
         }
         // `/v1/completions` has one prompt x one choice on the single lane path.
@@ -501,7 +497,7 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
         canonical["stop"] = serde_json::json!(request.stop);
     }
     // Token stops are request-owned controls on every generation route
-    // (`helios/src/server/protocol/decode.rs:434-443`); carry them into the
+    //; carry them into the
     // canonical body so the chat admission validates and applies one policy.
     for key in ["stop_token_ids", "stop_token_sequences"] {
         if body.get(key).is_some_and(|value| !value.is_null()) {
@@ -991,6 +987,13 @@ pub(crate) trait CompletionLaneOps {
         group: &std::rc::Rc<std::cell::RefCell<CompletionGroupState>>,
     ) -> Result<()>;
     fn release_completion(&mut self, lanes: &mut [Live]);
+    /// Release a group the client cancelled. A lane whose prompt checkpoint
+    /// completed and verified keeps it; every other lane releases its
+    /// admission. The default is the failure release (no publication), so a
+    /// regression host that models no cache keeps the old behavior.
+    fn release_completion_cut(&mut self, lanes: &mut [Live]) {
+        self.release_completion(lanes);
+    }
     fn note_completion_offline(&mut self, id: &str, tokens: usize);
 }
 
@@ -1060,6 +1063,10 @@ impl CompletionLaneOps for Serving {
         self.release_completion_lanes(lanes);
     }
 
+    fn release_completion_cut(&mut self, lanes: &mut [Live]) {
+        self.release_completion_cut_lanes(lanes);
+    }
+
     fn note_completion_offline(&mut self, id: &str, tokens: usize) {
         note_offline_completion(&mut self.metrics, id, tokens);
     }
@@ -1070,6 +1077,12 @@ impl CompletionLaneOps for Serving {
 /// lane regression implements it over the same production ring, ticket and
 /// lease helpers so only stage/prepare/decode are stubbed.
 pub(crate) trait CompletionLaneHost {
+    /// Whether a client cut may settle a completed prompt checkpoint on this
+    /// host. A failed completion fence, a dead device context or a requested
+    /// stop is a release: the state that would be stored is not trustworthy.
+    fn completion_cut_publishable(&self) -> bool {
+        true
+    }
     fn completion_model_id(&self) -> &str;
     /// The state row this lane's compact slot addresses (`Live::state_slot`).
     fn completion_live_state_row(&self, slot: i64) -> i64;
@@ -1117,6 +1130,11 @@ pub(crate) trait CompletionLaneHost {
     ) -> Result<()>;
     fn completion_lane_page_ceiling(&self, slot: usize) -> Option<u64>;
     fn completion_active(&mut self) -> Option<ActiveRequests>;
+    /// Generation requests already active when this lane is admitted. Only the
+    /// JSONL log reads it; a host without counters reports zero.
+    fn completion_lanes_at_admission(&self) -> u16 {
+        0
+    }
     fn completion_tokenizer(&self) -> &ember_core::Tokenizer;
     fn completion_finish_hit(
         &mut self,
@@ -1125,21 +1143,7 @@ pub(crate) trait CompletionLaneHost {
         prefix_slot: i64,
         snapshot_slot: i64,
     );
-    #[allow(clippy::too_many_arguments)]
-    fn completion_store(
-        &mut self,
-        ids: &[u32],
-        cache_boundary: usize,
-        session_boundary: usize,
-        reasoning_expected: bool,
-        snapshot_slot: i64,
-        page_base: i64,
-        pages: &[i32],
-        lease: Option<&mut ember_core::PageLease>,
-        page_count: usize,
-        arm: StateArm,
-        store_prefix: bool,
-    ) -> bool;
+    fn completion_store(&mut self, lane: &mut Live, arm: StateArm, store_prefix: bool) -> bool;
     fn completion_finish_miss(&mut self, ticket: Option<Ticket>, stored: bool, snapshot_slot: i64);
     /// Close a hit ticket whose restore this lane refused after the replacement
     /// full prefill completed: a release plus the admitted source unpin.
@@ -1150,13 +1154,25 @@ pub(crate) trait CompletionLaneHost {
         snapshot_slot: i64,
     );
     fn completion_abandon(&mut self, ticket: Option<Ticket>, prefix_slot: i64, snapshot_slot: i64);
-    fn completion_record_answer(&mut self, prompt: usize, completion: usize, cached: usize);
+    /// Move this choice's answer counters; `token` is the name that
+    /// authenticated the request, for the per-token `/metrics` series.
+    fn completion_record_answer(
+        &mut self,
+        prompt: usize,
+        completion: usize,
+        cached: usize,
+        token: Option<&std::sync::Arc<str>>,
+    );
     /// Wait for a prefetched launch that still stages `lane` before the lane's
     /// lease is split or returned. The CPU host has no launch and does nothing.
     fn completion_fence_lane(&mut self, lane: &Live);
 }
 
 impl CompletionLaneHost for Serving {
+    fn completion_cut_publishable(&self) -> bool {
+        self.can_keep_cut_checkpoint()
+    }
+
     fn completion_model_id(&self) -> &str {
         &self.model_id
     }
@@ -1254,6 +1270,10 @@ impl CompletionLaneHost for Serving {
         Some(ActiveRequests::enter(&self.metrics))
     }
 
+    fn completion_lanes_at_admission(&self) -> u16 {
+        active_lanes(&self.metrics)
+    }
+
     fn completion_tokenizer(&self) -> &ember_core::Tokenizer {
         &self.tokenizer
     }
@@ -1268,35 +1288,30 @@ impl CompletionLaneHost for Serving {
         self.prefix_finish_hit(ticket, prefix_len, prefix_slot, snapshot_slot);
     }
 
-    fn completion_store(
-        &mut self,
-        ids: &[u32],
-        cache_boundary: usize,
-        session_boundary: usize,
-        reasoning_expected: bool,
-        snapshot_slot: i64,
-        page_base: i64,
-        pages: &[i32],
-        lease: Option<&mut ember_core::PageLease>,
-        page_count: usize,
-        arm: StateArm,
-        store_prefix: bool,
-    ) -> bool {
-        store_prefix
+    fn completion_store(&mut self, lane: &mut Live, arm: StateArm, store_prefix: bool) -> bool {
+        let stored = store_prefix
             && self.prefix_store(
-                ids,
-                cache_boundary,
-                session_boundary,
-                reasoning_expected,
-                snapshot_slot,
-                page_base,
-                pages,
-                lease,
-                page_count,
+                &lane.ids,
+                lane.cache_boundary,
+                lane.session_boundary,
+                lane.reasoning_expected,
+                lane.resume.snapshot_slot,
+                lane.resume.page_base,
+                &lane.pages,
+                lane.pool_lease.as_mut(),
+                lane.pages.len(),
                 arm,
                 &[],
                 false,
-            )
+            );
+        if stored {
+            self.stamp_snapshot_writer(
+                lane.resume.snapshot_slot,
+                lane.slot,
+                lane.resume.generation,
+            );
+        }
+        stored
     }
 
     fn completion_finish_miss(&mut self, ticket: Option<Ticket>, stored: bool, snapshot_slot: i64) {
@@ -1316,8 +1331,14 @@ impl CompletionLaneHost for Serving {
         self.prefix_abandon(ticket, prefix_slot, snapshot_slot);
     }
 
-    fn completion_record_answer(&mut self, prompt: usize, completion: usize, cached: usize) {
-        record_answer(&mut self.metrics, prompt, completion, cached, 0);
+    fn completion_record_answer(
+        &mut self,
+        prompt: usize,
+        completion: usize,
+        cached: usize,
+        token: Option<&std::sync::Arc<str>>,
+    ) {
+        record_answer(&mut self.metrics, prompt, completion, cached, 0, token);
     }
 
     fn completion_fence_lane(&mut self, lane: &Live) {
@@ -1346,10 +1367,6 @@ pub(crate) fn admit_completion_lane_with(
     choice_index: usize,
 ) -> Result<Live, CompletionGroupRefusal> {
     let budget = input.budget.max(1) as u32;
-    // `(prompt_index * n + choice_index)` is the official per-generation
-    // index; `prepare_inference` adds it to the request seed so every choice
-    // starts a different stream (`helios/src/server/request.rs:314-315`,
-    // commit `18b16e17`).
     let mut sampling = input.sampling;
     sampling.seed = sampling.seed.wrapping_add(index as u64);
     if let Some(message) = host.completion_context_message(input.ids.len(), input.budget, slot) {
@@ -1473,6 +1490,8 @@ pub(crate) fn admit_completion_lane_with(
         gone: false,
         cache_boundary: resume.prefix_len,
         session_boundary: input.session_boundary,
+        // A literal completion prompt has no rendered assistant marker.
+        exact_end_ok: false,
         resume,
         prefix_ticket,
         hit_refused: false,
@@ -1498,6 +1517,8 @@ pub(crate) fn admit_completion_lane_with(
         reasoning_sent: 0,
         stream_keepalive: std::time::Duration::ZERO,
         include_usage: plan.request.include_usage,
+        continuous_usage_stats: plan.request.continuous_usage_stats,
+        stream_usage_sent: 0,
         completion: Some(CompletionLane {
             group: std::rc::Rc::clone(group),
             index,
@@ -1509,16 +1530,70 @@ pub(crate) fn admit_completion_lane_with(
         }),
         generated: 0,
         prefill: None,
-        per_request: RequestTiming::default(),
+        per_request: RequestTiming {
+            cache_owner: admission.cache_owner,
+            ..RequestTiming::default()
+        },
         mtp: None,
         mtp_launches: 0,
         mtp_prefill: None,
         state_arm: StateArm::Dense,
         checkpoint_arm: admission.checkpoint_arm,
+        host_origin: admission.host_origin,
         prefill_cohort: 1,
         failure: None,
+        lanes_at_admission: host.completion_lanes_at_admission(),
+        session: None,
         active: host.completion_active(),
     })
+}
+
+/// Close one completion lane's prefix admission the way a finished choice does.
+///
+/// A restore confirms a hit, a full prefill may store its completed prompt
+/// span, and every ticket closes exactly once with the lane's own prefill arm.
+/// The normal finish and a client cut share this body: the cut adds no new
+/// cache policy, it only reaches the same settlement without the answer.
+/// `store_prefix` still selects the one eligible choice of a distinct prompt,
+/// so a multi-choice cancellation cannot create a second entry.
+pub(crate) fn settle_completion_prefix(host: &mut dyn CompletionLaneHost, lane: &mut Live) {
+    if lane.resume.prefix_len > 0 {
+        host.completion_finish_hit(
+            lane.prefix_ticket.take(),
+            lane.resume.prefix_len,
+            lane.resume.prefix_slot,
+            lane.resume.snapshot_slot,
+        );
+    } else {
+        let store_prefix = lane
+            .completion
+            .as_ref()
+            .is_some_and(|choice| choice.store_prefix);
+        let arm = lane_state_arm(lane);
+        let stored = host.completion_store(lane, arm, store_prefix);
+        if lane.hit_refused {
+            // The admitted ticket was a hit and the replacement full prefill is
+            // what completed: release it and unpin the admitted source slot.
+            host.completion_finish_refused(
+                lane.prefix_ticket.take(),
+                lane.resume.prefix_slot,
+                lane.resume.snapshot_slot,
+            );
+        } else {
+            host.completion_finish_miss(
+                lane.prefix_ticket.take(),
+                stored,
+                lane.resume.snapshot_slot,
+            );
+        }
+    }
+}
+
+impl Serving {
+    /// [`settle_completion_prefix`] over the real serving cache.
+    pub(crate) fn settle_completion_prefix(&mut self, lane: &mut Live) {
+        settle_completion_prefix(self, lane);
+    }
 }
 
 /// Render and release one finished completion choice through the production
@@ -1558,11 +1633,21 @@ pub(crate) fn finish_completion_lane_with(
         return Err(error);
     }
     if lane.gone || group.borrow().cancelled {
-        host.completion_abandon(
-            lane.prefix_ticket.take(),
-            lane.resume.prefix_slot,
-            lane.resume.snapshot_slot,
-        );
+        // A cancelled group has no wire: the choices' sockets are already
+        // gone. The prompt prefill is a separate product. A lane that completed
+        // and verified its prompt checkpoint settles it through the same
+        // completion prefix path a finished choice uses (hit confirmation, or
+        // a completed miss that may store); a lane still prefilling, refused
+        // or failed releases its admission. The answer itself is never stored.
+        if lane.cut_keeps_checkpoint() && host.completion_cut_publishable() {
+            settle_completion_prefix(host, &mut lane);
+        } else {
+            host.completion_abandon(
+                lane.prefix_ticket.take(),
+                lane.resume.prefix_slot,
+                lane.resume.snapshot_slot,
+            );
+        }
         return Ok(());
     }
     let (text, finish) = match completion_choice_text(host.completion_tokenizer(), &lane) {
@@ -1577,52 +1662,7 @@ pub(crate) fn finish_completion_lane_with(
         }
     };
     trace_completion(&lane.chunk.id, &lane.out);
-    // The prefix bookkeeping is the same contract the chat lane uses: a restore
-    // confirms a hit, a full prefill may store a completed span, and every
-    // ticket closes exactly once.
-    if lane.resume.prefix_len > 0 {
-        host.completion_finish_hit(
-            lane.prefix_ticket.take(),
-            lane.resume.prefix_len,
-            lane.resume.prefix_slot,
-            lane.resume.snapshot_slot,
-        );
-    } else {
-        let pages = lane.pages.clone();
-        let store_prefix = lane
-            .completion
-            .as_ref()
-            .is_some_and(|choice| choice.store_prefix);
-        let arm = lane_state_arm(&lane);
-        let stored = host.completion_store(
-            &lane.ids,
-            lane.cache_boundary,
-            lane.session_boundary,
-            lane.reasoning_expected,
-            lane.resume.snapshot_slot,
-            lane.resume.page_base,
-            &pages,
-            lane.pool_lease.as_mut(),
-            lane.pages.len(),
-            arm,
-            store_prefix,
-        );
-        if lane.hit_refused {
-            // The admitted ticket was a hit and the replacement full prefill is
-            // what completed: release it and unpin the admitted source slot.
-            host.completion_finish_refused(
-                lane.prefix_ticket.take(),
-                lane.resume.prefix_slot,
-                lane.resume.snapshot_slot,
-            );
-        } else {
-            host.completion_finish_miss(
-                lane.prefix_ticket.take(),
-                stored,
-                lane.resume.snapshot_slot,
-            );
-        }
-    }
+    settle_completion_prefix(host, &mut lane);
     let shared = lane.completion.as_ref().map_or_else(
         || std::rc::Rc::clone(group),
         |choice| std::rc::Rc::clone(&choice.group),
@@ -1630,7 +1670,7 @@ pub(crate) fn finish_completion_lane_with(
     if let Some((prompt, completion, cached)) =
         publish_completion_choice(conn, &mut lane, &shared, text, finish)
     {
-        host.completion_record_answer(prompt, completion, cached);
+        host.completion_record_answer(prompt, completion, cached, conn.token.as_ref());
     }
     Ok(())
 }
@@ -1644,6 +1684,21 @@ pub(crate) fn finish_completion_lane_with(
 /// `Serving` supplies the real engine operations. The CPU test engine supplies
 /// deterministic lane transitions over the same driver, so wave replacement,
 /// early finish and cleanup are executable without CUDA.
+/// Map each prompt index in `prompts[..count]` to the earliest index carrying
+/// an equal prompt in O(P * L) time instead of O(P^2 * L) pairwise scans.
+pub(crate) fn prompt_first_indices(
+    prompts: &[protocols::CompletionPrompt],
+    count: usize,
+) -> Vec<usize> {
+    let mut seen: std::collections::HashMap<&protocols::CompletionPrompt, usize> =
+        std::collections::HashMap::with_capacity(count);
+    let mut first_prompt_for = Vec::with_capacity(count);
+    for (index, prompt) in prompts.iter().take(count).enumerate() {
+        first_prompt_for.push(*seen.entry(prompt).or_insert(index));
+    }
+    first_prompt_for
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_completion_group(
     ops: &mut dyn CompletionLaneOps,
@@ -1653,14 +1708,7 @@ pub(crate) fn drive_completion_group(
     group: &std::rc::Rc<std::cell::RefCell<CompletionGroupState>>,
     max_batch: usize,
 ) -> Result<(), CompletionGroupFailure> {
-    let mut first_prompt_for = Vec::with_capacity(plan.prompts.len());
-    for index in 0..plan.prompts.len() {
-        first_prompt_for.push(
-            (0..index)
-                .find(|prior| plan.request.prompts[*prior] == plan.request.prompts[index])
-                .unwrap_or(index),
-        );
-    }
+    let first_prompt_for = prompt_first_indices(&plan.request.prompts, plan.prompts.len());
     let mut pending: std::collections::VecDeque<(usize, usize, usize)> =
         std::collections::VecDeque::with_capacity(plan.choices());
     for (prompt_index, _) in plan.prompts.iter().enumerate() {
@@ -1679,7 +1727,7 @@ pub(crate) fn drive_completion_group(
             return Ok(());
         }
         // A stop abandons the whole group before another wave is admitted
-        // . A later wave would stage a fresh cohort and
+        //. A later wave would stage a fresh cohort and
         // launch a step after the flag, which is the same hazard the batch
         // driver's loop-top check closes: on the world-less path nothing else
         // fails the step. `release_completion` is this driver's terminal
@@ -1711,6 +1759,7 @@ pub(crate) fn drive_completion_group(
             // request's socket: the grant recorded for the parent is the one
             // this lane's writer must carry.
             let mut lane_conn = NetConn::new(stream);
+            lane_conn.direct = conn.direct.clone();
             lane_conn.cors_origin = conn.cors_origin.clone();
             match ops.admit_completion(
                 lane_conn,
@@ -1760,7 +1809,7 @@ pub(crate) fn drive_completion_group(
             }
             if lost {
                 group.borrow_mut().cancelled = true;
-                ops.release_completion(&mut lanes);
+                ops.release_completion_cut(&mut lanes);
                 ops.note_completion_offline(&plan.id, 0);
                 return Ok(());
             }
@@ -1770,10 +1819,12 @@ pub(crate) fn drive_completion_group(
         // the timer is paused before the decode/finish path writes a frame, so
         // the two never write at once.
         let keepalive = if plan.request.stream {
-            match conn.stream.try_clone() {
-                Ok(socket) => {
-                    StreamKeepAlive::spawn(socket, conn.keepalive_interval, SSE_KEEPALIVE_FRAME)
-                }
+            match conn.clone_writer() {
+                Ok(socket) => StreamKeepAlive::spawn_writer(
+                    socket,
+                    conn.keepalive_interval,
+                    SSE_KEEPALIVE_FRAME,
+                ),
                 Err(_) => StreamKeepAlive::disabled(),
             }
         } else {
@@ -1803,7 +1854,7 @@ pub(crate) fn drive_completion_group(
                 break;
             }
             // The batch driver's loop-top check, at this driver's inner seam
-            // . Without it a stop that lands in
+            //. Without it a stop that lands in
             // `finish_completion` leaves the group decoding: `finish_completion`
             // -> `fence_prefetch_naming` abandons the armed successor (and may
             // clear `dense_inflight`), then the next `decode_completion` stages
@@ -1834,7 +1885,7 @@ pub(crate) fn drive_completion_group(
             }
         }
         if group.borrow().cancelled {
-            ops.release_completion(&mut lives);
+            ops.release_completion_cut(&mut lives);
             return Ok(());
         }
     }
@@ -1856,5 +1907,28 @@ pub(crate) fn completion_refusal_error(refusal: CompletionGroupRefusal) -> anyho
             anyhow::anyhow!("completion admission capacity: {message}")
         }
         CompletionGroupRefusal::Server(error) => error,
+    }
+}
+
+#[cfg(test)]
+mod prompt_dedup_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_first_indices_matches_pairwise_oracle_for_text_and_tokens() {
+        let prompts = vec![
+            protocols::CompletionPrompt::Text("alpha".into()),
+            protocols::CompletionPrompt::Tokens(vec![1, 2, 3]),
+            protocols::CompletionPrompt::Text("alpha".into()),
+            protocols::CompletionPrompt::Text("beta".into()),
+            protocols::CompletionPrompt::Tokens(vec![1, 2, 3]),
+            protocols::CompletionPrompt::Tokens(vec![1, 2, 4]),
+            protocols::CompletionPrompt::Text("beta".into()),
+        ];
+        let want: Vec<usize> = (0..prompts.len())
+            .map(|i| (0..i).find(|&p| prompts[p] == prompts[i]).unwrap_or(i))
+            .collect();
+        assert_eq!(prompt_first_indices(&prompts, prompts.len()), want);
+        assert_eq!(prompt_first_indices(&prompts, 4), &want[..4]);
     }
 }

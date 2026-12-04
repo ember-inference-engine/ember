@@ -5,10 +5,14 @@
 //! On a work disagreement (or any `Unavailable`) a second round compares the
 //! exact dense inputs: equal inputs make the dense step the same computation on
 //! every rank, so all ranks run it; every other difference fails the world
-//! closed before a launch. The raw launch gate stays strict.
+//! closed before a launch. On a package with no dense decode graphs that step
+//! is the width-one cover (`speculative{B}x1`), which keeps every sidecar. The
+//! raw launch gate stays strict. A round that times out is a wave failure
+//! ([`PlanTimeout`]) exactly as the step plan's is: the board drops the
+//! undecided round and the world keeps serving.
 
 use super::RankWorld;
-use crate::launch_plan::{CoverGroup, PlanBoard};
+use crate::launch_plan::{CoverGroup, PlanBoard, PlanTimeout};
 use ember_cuda::BatchFingerprint;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -31,6 +35,9 @@ pub(crate) enum StageWork {
 impl StageWork {
     fn label(&self, dense: Option<&DenseInputs>) -> String {
         let dense = || {
+            if dense.is_some_and(|inputs| inputs.width_one) {
+                return "width-one cover".to_string();
+            }
             dense
                 .filter(|inputs| !inputs.dense_cover.is_empty())
                 .map(|inputs| {
@@ -95,6 +102,63 @@ pub(crate) struct StageIntent {
     pub rows: Vec<(i64, i64)>,
     pub dense_fingerprint: BatchFingerprint,
     pub work: StageWork,
+    /// Why this rank did not ask to pipeline its lone speculative round, if it
+    /// refused. Not compared: it explains a [`DegradeReason::PipelineSplit`]
+    /// on the degrade line, which names the refusing rank's code.
+    pub pipeline_refusal: Option<crate::serve::QueueRefusal>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DegradeReason {
+    /// The same lone-lane round, pipelined on one rank and serial on another.
+    PipelineSplit,
+    /// The same kind of speculative work with a different round or partition.
+    RoundSplit,
+    /// A rank had no executable speculative plan for the step.
+    NoSpeculativeRound,
+    /// Different kinds of work (wide, legacy, lone-lane or dense).
+    WorkSplit,
+}
+
+impl DegradeReason {
+    /// Every reason; the metrics exporter emits each one.
+    pub(crate) const ALL: [Self; 4] = [
+        Self::PipelineSplit,
+        Self::RoundSplit,
+        Self::NoSpeculativeRound,
+        Self::WorkSplit,
+    ];
+
+    /// The stable, whitespace-free token the degrade line, the request record
+    /// and the per-reason counter carry.
+    pub(crate) fn token(self) -> &'static str {
+        match self {
+            Self::PipelineSplit => "pipeline_split",
+            Self::RoundSplit => "round_split",
+            Self::NoSpeculativeRound => "no_speculative_round",
+            Self::WorkSplit => "work_split",
+        }
+    }
+
+    fn of(reference: &StageWork, other: &StageWork) -> Self {
+        match (reference, other) {
+            (StageWork::Unavailable, _) | (_, StageWork::Unavailable) => Self::NoSpeculativeRound,
+            (
+                StageWork::Single {
+                    plan: left,
+                    pipeline: left_pipeline,
+                },
+                StageWork::Single {
+                    plan: right,
+                    pipeline: right_pipeline,
+                },
+            ) if left == right && left_pipeline != right_pipeline => Self::PipelineSplit,
+            (StageWork::Wide(_), StageWork::Wide(_))
+            | (StageWork::Legacy(_), StageWork::Legacy(_))
+            | (StageWork::Single { .. }, StageWork::Single { .. }) => Self::RoundSplit,
+            _ => Self::WorkSplit,
+        }
+    }
 }
 
 /// The exact dense staging facts, built only when the fast vote cannot launch.
@@ -104,6 +168,7 @@ pub(crate) struct DenseInputs {
     pub submission: i64,
     pub mode: crate::serve::DecodeWave,
     pub dense_cover: Vec<CoverGroup>,
+    pub width_one: bool,
 }
 
 /// One rank's report for one agreement round. The board clones the `Arc`, never
@@ -115,12 +180,25 @@ pub(super) enum StageReport {
         intent: Arc<StageIntent>,
         inputs: Arc<DenseInputs>,
     },
+    /// One rank's verdict on the completion header of the MTP restore named by
+    /// `key`. Every rank submits the same key; the reducer returns the AND.
+    /// The variant is checked before [`StageReport::intent`] so a restore round
+    /// can never be read as a decode intent.
+    Restore {
+        key: super::RestoreVoteKey,
+        valid: bool,
+    },
 }
 
 impl StageReport {
     fn intent(&self) -> &Arc<StageIntent> {
         match self {
             Self::Intent(intent) | Self::Dense { intent, .. } => intent,
+            // Every caller checks the variant first; reaching this is a bug in
+            // the reducer, not a rank-local input.
+            Self::Restore { .. } => {
+                unreachable!("a restore validation report carries no decode intent")
+            }
         }
     }
 }
@@ -130,7 +208,9 @@ impl StageReport {
 pub(super) enum StageVerdict {
     Launch,
     NeedDense,
-    Dense,
+    Dense(DegradeReason),
+    /// The world's AND on one restore header's validity.
+    Restore(bool),
     Conflict(String),
 }
 
@@ -142,8 +222,37 @@ pub(super) fn decide_stage(reports: &[StageReport]) -> StageVerdict {
     match reports.first() {
         Some(StageReport::Intent(_)) => decide_fast(reports),
         Some(StageReport::Dense { .. }) => decide_dense(reports),
+        Some(StageReport::Restore { .. }) => decide_restore(reports),
         None => StageVerdict::Conflict("decode stage agreement: no rank reported".into()),
     }
+}
+
+/// Reduce one restore-header round: every rank must name the same restore
+/// identity and the verdict is the conjunction of their local `valid` bits.
+/// A mixed round or a key mismatch is a terminal conflict; the callers fail the
+/// stage board closed rather than pairing different restores.
+fn decide_restore(reports: &[StageReport]) -> StageVerdict {
+    let Some(StageReport::Restore {
+        key: reference_key, ..
+    }) = reports.first()
+    else {
+        unreachable!("decide_restore is called only for a restore round");
+    };
+    let mut readable = true;
+    for (rank, report) in reports.iter().enumerate() {
+        let StageReport::Restore { key, valid } = report else {
+            return StageVerdict::Conflict(format!(
+                "restore header agreement: rank {rank} reported a decode stage, not the restore"
+            ));
+        };
+        if key != reference_key {
+            return StageVerdict::Conflict(format!(
+                "restore header agreement: rank {rank} validated {key:?}, expected {reference_key:?}"
+            ));
+        }
+        readable &= valid;
+    }
+    StageVerdict::Restore(readable)
 }
 
 fn same_shape(left: &StageIntent, right: &StageIntent) -> bool {
@@ -206,23 +315,47 @@ fn decide_dense(reports: &[StageReport]) -> StageVerdict {
         .iter()
         .position(|report| !report.intent().work.same(&reference.work))
         .unwrap_or(0);
+    let other = reports[other_rank].intent();
+    let reason = DegradeReason::of(&reference.work, &other.work);
+    // On a pipelining split, name the serial side's refusal code: that is the
+    // rank-local decision its peers did not take.
+    let refusal = match (reason, &reference.work) {
+        (
+            DegradeReason::PipelineSplit,
+            StageWork::Single {
+                pipeline: false, ..
+            },
+        ) => Some((0, reference.pipeline_refusal)),
+        (DegradeReason::PipelineSplit, _) => Some((other_rank, other.pipeline_refusal)),
+        _ => None,
+    }
+    .map(|(rank, code)| {
+        format!(
+            " refusal=rank{rank}:{}",
+            code.map_or("none", crate::serve::QueueRefusal::token)
+        )
+    })
+    .unwrap_or_default();
     ember_core::log::line(
         ember_core::log::Stream::Err,
         format_args!(
             "[  warn  ] Gate degrade.  wave {} step {} entry {}: rank 0 intended '{}', rank {} \
-             intended '{}'; every rank launches the dense step",
+             intended '{}'; every rank launches the {} reason={}{refusal}",
             reference.wave,
             reference.step,
             reference.ordinal,
             reference.work.label(Some(reference_inputs)),
             other_rank,
-            reports[other_rank]
-                .intent()
-                .work
-                .label(Some(reference_inputs))
+            other.work.label(Some(reference_inputs)),
+            if reference_inputs.width_one {
+                "width-one cover"
+            } else {
+                "dense step"
+            },
+            reason.token(),
         ),
     );
-    StageVerdict::Dense
+    StageVerdict::Dense(reason)
 }
 
 fn dense_matches_rows(intent: &StageIntent, inputs: &DenseInputs) -> bool {
@@ -235,14 +368,21 @@ fn dense_matches_rows(intent: &StageIntent, inputs: &DenseInputs) -> bool {
 }
 
 impl RankWorld {
-    /// Agree one decode step before any rank stages it. `true` means every rank
-    /// must run the dense step; a mismatch aborts the world closed.
+    /// Agree one decode step before any rank stages it. `Some(reason)` means
+    /// every rank must run the dense step, for the same counted reason; a
+    /// work, row or dense-input mismatch aborts the world closed.
+    ///
+    /// A board round timeout is not a mismatch: nothing is staged yet, and the
+    /// board keeps the timed-out key as a wave-scoped [`PlanTimeout`], so that
+    /// error is returned typed (with context) instead of aborting. The caller
+    /// classifies it through `serve::admission::wave_failure_aborts_world`,
+    /// which exempts `PlanTimeout` exactly as it does for the step plan.
     pub(crate) fn agree_decode_step<F>(
         &self,
         rank: usize,
         intent: StageIntent,
         dense_inputs: F,
-    ) -> anyhow::Result<bool>
+    ) -> anyhow::Result<Option<DegradeReason>>
     where
         F: FnOnce() -> anyhow::Result<DenseInputs>,
     {
@@ -254,15 +394,19 @@ impl RankWorld {
         let key = self.next_stage_key(rank);
         match self.stage_agreement.report(rank, key, report) {
             Ok(verdict) => match verdict.as_ref() {
-                StageVerdict::Launch => return Ok(false),
+                StageVerdict::Launch => return Ok(None),
                 StageVerdict::NeedDense => {}
                 StageVerdict::Conflict(reason) => return self.fail_stage(rank, reason.clone()),
-                StageVerdict::Dense => {
+                StageVerdict::Dense(_) => {
                     return self.fail_stage(rank, "fast round decided dense".into());
+                }
+                StageVerdict::Restore(_) => {
+                    return self
+                        .fail_stage(rank, "a decode round returned a restore verdict".into());
                 }
             },
             Err(error) => {
-                return self.fail_stage(rank, format!("decode stage agreement: {error:#}"));
+                return self.stage_error(rank, "decode stage agreement", error);
             }
         }
 
@@ -277,13 +421,53 @@ impl RankWorld {
         let key = self.next_stage_key(rank);
         match self.stage_agreement.report(rank, key, report) {
             Ok(verdict) => match verdict.as_ref() {
-                StageVerdict::Dense => Ok(true),
+                StageVerdict::Dense(reason) => Ok(Some(*reason)),
                 StageVerdict::Conflict(reason) => self.fail_stage(rank, reason.clone()),
                 StageVerdict::Launch | StageVerdict::NeedDense => {
                     self.fail_stage(rank, "dense round returned a non-dense verdict".into())
                 }
+                StageVerdict::Restore(_) => {
+                    self.fail_stage(rank, "a dense round returned a restore verdict".into())
+                }
             },
-            Err(error) => self.fail_stage(rank, format!("decode stage agreement: {error:#}")),
+            Err(error) => self.stage_error(rank, "decode stage agreement", error),
+        }
+    }
+
+    /// Agree one MTP restore's completion-header validity before its suffix.
+    ///
+    /// This is the existing stage board, not a second synchronisation
+    /// algorithm: every rank submits [`StageReport::Restore`] under its
+    /// contiguous stage key, the reducer requires one identical restore
+    /// identity and returns the conjunction of the local `valid` bits. A
+    /// mismatched variant or identity is a terminal conflict (`fail_stage`);
+    /// a missing rank is the board's existing wave-scoped [`PlanTimeout`].
+    ///
+    /// A false result is not an error and not a world abort: every rank learns
+    /// the same false answer before its next graph, stops that lane's ladder,
+    /// and the next step plan retires only that lane through `RestoreRefused`.
+    pub(crate) fn agree_restore_header(
+        &self,
+        rank: usize,
+        key: super::RestoreVoteKey,
+        valid: bool,
+    ) -> anyhow::Result<bool> {
+        if rank >= self.degree() {
+            anyhow::bail!("rank {rank} is outside the {}-rank world", self.degree());
+        }
+        let report = StageReport::Restore { key, valid };
+        let key = self.next_stage_key(rank);
+        match self.stage_agreement.report(rank, key, report) {
+            Ok(verdict) => match verdict.as_ref() {
+                StageVerdict::Restore(valid) => Ok(*valid),
+                StageVerdict::Conflict(reason) => self.fail_stage(rank, reason.clone()),
+                StageVerdict::Launch | StageVerdict::NeedDense | StageVerdict::Dense(_) => self
+                    .fail_stage(
+                        rank,
+                        "a restore-header round returned a decode verdict".into(),
+                    ),
+            },
+            Err(error) => self.stage_error(rank, "restore header agreement", error),
         }
     }
 
@@ -294,6 +478,10 @@ impl RankWorld {
     /// [`StageWork::Unavailable`] and no rank queues. A rank that queued alone
     /// would wait in the strict launch gate while its peers wait for it in the
     /// next step's agreement, so the decision is the world's or nobody's.
+    ///
+    /// A board round timeout is wave-scoped: it is returned typed, not turned
+    /// into a world abort, so the caller can fence the pending round and fail
+    /// only that wave.
     pub(crate) fn agree_queued_launch(
         &self,
         rank: usize,
@@ -309,19 +497,46 @@ impl RankWorld {
                 StageVerdict::Launch => Ok(true),
                 StageVerdict::NeedDense => Ok(false),
                 StageVerdict::Conflict(reason) => self.fail_stage(rank, reason.clone()),
-                StageVerdict::Dense => self.fail_stage(rank, "fast round decided dense".into()),
+                StageVerdict::Dense(_) => self.fail_stage(rank, "fast round decided dense".into()),
+                StageVerdict::Restore(_) => self.fail_stage(
+                    rank,
+                    "a queued-launch round returned a restore verdict".into(),
+                ),
             },
-            Err(error) => self.fail_stage(rank, format!("queued launch agreement: {error:#}")),
+            Err(error) => self.stage_error(rank, "queued launch agreement", error),
         }
     }
 
     /// All ranks advance their own counter by one per round, so the board sees
     /// contiguous keys; the real identity travels in the report.
     fn next_stage_key(&self, rank: usize) -> u64 {
-        self.stage_keys[rank].fetch_add(1, Ordering::Relaxed) + 1
+        self.stage_keys[rank].0.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    fn fail_stage(&self, rank: usize, reason: String) -> anyhow::Result<bool> {
+    /// One failed [`PlanBoard::report`] on the stage board. A [`PlanTimeout`]
+    /// is the board's wave-scoped answer, not a desync: it dropped the
+    /// undecided round and hands the same typed failure to every rank that
+    /// reaches the key. Return it (context preserves the downcast) so the
+    /// caller's `serve::admission::wave_failure_aborts_world` fails only the
+    /// wave, matching the step plan. Every other board error, including the
+    /// consume-phase abort already recorded in `PlanBoard::aborted`, still
+    /// fails the world closed through [`Self::fail_stage`].
+    fn stage_error<T>(
+        &self,
+        rank: usize,
+        what: &'static str,
+        error: anyhow::Error,
+    ) -> anyhow::Result<T> {
+        if error.downcast_ref::<PlanTimeout>().is_some() {
+            return Err(error.context(what));
+        }
+        self.fail_stage(rank, format!("{what}: {error:#}"))
+    }
+
+    /// Fail the stage board and the world: a verdict conflict, a mismatched
+    /// dense round, an error building dense inputs, or a board abort that is
+    /// not a wave-scoped [`PlanTimeout`].
+    fn fail_stage<T>(&self, rank: usize, reason: String) -> anyhow::Result<T> {
         self.abort(rank, reason.as_str());
         anyhow::bail!(
             "the rank world aborted: {}",
@@ -345,6 +560,7 @@ mod tests {
             rows: slots.iter().map(|slot| (*slot, 1)).collect(),
             dense_fingerprint: BatchFingerprint::new_with_slots(rows, &[rows], &slots),
             work,
+            pipeline_refusal: None,
         }
     }
 
@@ -374,11 +590,48 @@ mod tests {
                 .collect(),
             submission: 1,
             mode: crate::serve::DecodeWave::Cover,
+            width_one: false,
             dense_cover: vec![CoverGroup {
                 slots: (0..rows as i64).collect(),
                 width: rows,
             }],
         }
+    }
+
+    /// Equal dense inputs degrade every rank for the same counted reason: a
+    /// rank without an executable speculative plan is not a work split.
+    #[test]
+    fn a_degrade_carries_the_same_reason_to_every_rank() {
+        let world = RankWorld::with_gate_timeout(vec![0, 1, 2, 3], Duration::from_secs(5))
+            .expect("a world");
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4usize)
+                .map(|rank| {
+                    let world = Arc::clone(&world);
+                    scope.spawn(move || {
+                        let work = if rank == 3 {
+                            StageWork::Unavailable
+                        } else {
+                            StageWork::Dense
+                        };
+                        world.agree_decode_step(rank, intent(9, 1, 30, 2, work), || {
+                            Ok(dense_inputs(2))
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a rank thread"))
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Ok(Some(DegradeReason::NoSpeculativeRound)))),
+            "{results:?}"
+        );
+        assert!(world.abort_reason().is_none());
     }
 
     #[test]
@@ -499,5 +752,145 @@ mod tests {
         let (split, abort) = vote(|_| StageWork::Dense, |rank| 1 + rank % 2);
         assert!(split.iter().all(Result::is_err), "{split:?}");
         assert!(abort.expect("the world aborts").contains("ordered rows"));
+    }
+
+    /// A decode-stage round nobody completes is a wave failure, not a world
+    /// abort. Rank 0 reports key 1 alone; the board's no-progress deadline
+    /// drops the undecided round and rank 0 answers a typed `PlanTimeout`.
+    /// Ranks 1-3 reach the same key (each advanced its `next_stage_key`
+    /// exactly once) and answer the same typed failure. Key 2 is then a fresh
+    /// round: all four ranks report together and every rank reads `Launch`.
+    ///
+    /// Before the fix every `Err` from `stage_agreement.report` went through
+    /// `fail_stage` -> `RankWorld::abort`, so rank 0's timeout aborted the
+    /// world: the first error did not downcast to `PlanTimeout`, the abort
+    /// reason was set, and key 2 could never stage. The test fails on the
+    /// first `PlanTimeout` downcast assertion.
+    #[test]
+    fn a_stage_timeout_fails_one_wave_and_the_next_round_stages() {
+        let world = RankWorld::new(vec![0, 1, 2, 3]).expect("a four-rank test world");
+        world.stage_agreement.expire_progress_deadline_at(1);
+        let timed_out = world
+            .agree_decode_step(0, intent(9, 1, 30, 2, StageWork::Dense), || {
+                panic!("a timed-out fast round must not build dense inputs")
+            })
+            .expect_err("ranks 1-3 never reach stage round 1");
+        assert_eq!(
+            timed_out.downcast_ref::<PlanTimeout>().map(|err| err.key),
+            Some(1),
+            "{timed_out:#}"
+        );
+        assert!(
+            world.abort_reason().is_none(),
+            "a stage wave timeout must not abort the world: {:?}",
+            world.abort_reason()
+        );
+        for rank in 1..4usize {
+            let late = world
+                .agree_decode_step(rank, intent(9, 1, 30, 2, StageWork::Dense), || {
+                    panic!("the failed stage round must not ask for dense inputs")
+                })
+                .expect_err("the stage round already failed");
+            assert_eq!(
+                late.downcast_ref::<PlanTimeout>().map(|err| err.key),
+                Some(1),
+                "{late:#}"
+            );
+            assert_eq!(
+                late.to_string(),
+                timed_out.to_string(),
+                "every rank answers the same bytes for one stage wave"
+            );
+        }
+        assert!(world.abort_reason().is_none());
+
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4usize)
+                .map(|rank| {
+                    let world = Arc::clone(&world);
+                    scope.spawn(move || {
+                        world.agree_decode_step(rank, intent(9, 2, 30, 2, StageWork::Dense), || {
+                            panic!("key 2 launches on the fast vote")
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a rank thread"))
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            results.iter().all(|result| matches!(result, Ok(None))),
+            "every rank stages key 2: {results:?}"
+        );
+        assert!(world.abort_reason().is_none());
+    }
+
+    /// The queued-launch vote follows the same rule: a wave-scoped stage
+    /// timeout is answered typed and does not abort the world. Rank 0 reports
+    /// key 1 alone and times out; ranks 1-3 take the same key and the same
+    /// `PlanTimeout`; key 2 then queues on every rank (`Ok(true)`).
+    ///
+    /// Before the fix the timed-out report was formatted into `fail_stage`,
+    /// which called `RankWorld::abort`: rank 0 aborted the world, the late
+    /// ranks read "the rank world aborted" instead of a timeout, and key 2
+    /// could not queue. The test fails on the first `PlanTimeout` downcast.
+    #[test]
+    fn a_stage_timeout_fails_one_queued_wave_and_the_next_round_queues() {
+        let world = RankWorld::new(vec![0, 1, 2, 3]).expect("a four-rank test world");
+        // Rank 0 checks this deadline only after submitting its key-1 report.
+        // The recovery vote uses the same board with the normal serving deadline.
+        world.stage_agreement.expire_progress_deadline_at(1);
+        let timed_out = world
+            .agree_queued_launch(0, intent(9, 1, 30, 1, StageWork::Dense))
+            .expect_err("ranks 1-3 never reach queued round 1");
+        assert_eq!(
+            timed_out.downcast_ref::<PlanTimeout>().map(|err| err.key),
+            Some(1),
+            "{timed_out:#}"
+        );
+        assert!(
+            world.abort_reason().is_none(),
+            "a queued wave timeout must not abort the world: {:?}",
+            world.abort_reason()
+        );
+        let expected = format!("{timed_out:#}");
+        for rank in 1..4usize {
+            let late = world
+                .agree_queued_launch(rank, intent(9, 1, 30, 1, StageWork::Dense))
+                .expect_err("the queued round already failed");
+            assert_eq!(
+                late.downcast_ref::<PlanTimeout>().map(|err| err.key),
+                Some(1),
+                "{late:#}"
+            );
+            assert_eq!(
+                format!("{late:#}"),
+                expected,
+                "every rank answers the same bytes for one queued wave"
+            );
+        }
+        assert!(world.abort_reason().is_none());
+
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4usize)
+                .map(|rank| {
+                    let world = Arc::clone(&world);
+                    scope.spawn(move || {
+                        world.agree_queued_launch(rank, intent(9, 2, 30, 1, StageWork::Dense))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a rank thread"))
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            results.iter().all(|result| matches!(result, Ok(true))),
+            "every rank queues key 2: {results:?}"
+        );
+        assert!(world.abort_reason().is_none());
     }
 }

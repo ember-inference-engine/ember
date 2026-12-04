@@ -362,7 +362,7 @@ fn engram_scales_become_resident_while_weight_planes_are_mapped() {
     let p2 = pkg.payload2_shared().expect("payload-2 view");
     p2.authenticate(&key()).expect("fixture authenticates");
     let catalog =
-        ember_core::engram::EngramCatalog::from_payload2(p2.as_ref()).expect("Engram catalog");
+        ember_core::engram::EngramCatalog::from_payload2(p2.as_ref(), 0).expect("Engram catalog");
     let table = &catalog.tables[0];
     let (weight_row, scale_row) = table.row_geometry();
     assert_eq!(table.scales.bytes, 24 * 8);
@@ -395,11 +395,17 @@ fn engram_scales_become_resident_while_weight_planes_are_mapped() {
     // Supply the memory input so the plan's admission is deterministic: a
     // roomy host plans exactly the weight plane, and a short one refuses with
     // the memory token (never a silent skip).
-    let roomy = ember_core::engram::resident::plan_with_memory(
+    let host = |available: Option<u64>| {
+        move || ember_core::engram::resident::HostMemory {
+            available,
+            ..ember_core::engram::resident::HostMemory::read()
+        }
+    };
+    let roomy = ember_core::engram::resident::plan_with_host(
         p2.as_ref(),
         &catalog,
         &boot.sources,
-        Some(64 << 30),
+        host(Some(64 << 30)),
     )
     .expect("roomy plan");
     match roomy {
@@ -410,9 +416,13 @@ fn engram_scales_become_resident_while_weight_planes_are_mapped() {
         ),
         other => panic!("a roomy host must plan the warm, got {other:?}"),
     }
-    let short =
-        ember_core::engram::resident::plan_with_memory(p2.as_ref(), &catalog, &boot.sources, None)
-            .expect("short plan");
+    let short = ember_core::engram::resident::plan_with_host(
+        p2.as_ref(),
+        &catalog,
+        &boot.sources,
+        host(None),
+    )
+    .expect("short plan");
     assert!(
         matches!(short, ember_core::engram::WarmPlan::Skipped("memory")),
         "a host with no MemAvailable must refuse with memory, got {short:?}"
@@ -464,6 +474,48 @@ fn engram_scales_become_resident_while_weight_planes_are_mapped() {
             &expected_scales[..]
         );
     }
+}
+
+/// A same-process rank world opens one Engram source per rank: each must stage
+/// its own rank's span and shard bytes, never rank 0's.
+#[test]
+fn each_rank_stages_its_own_engram_shard() {
+    let _env_lock = ENGRAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env = pin_engram_env();
+    let mut pkg = open("abi5-ple-spec-tp2.safetensors");
+    let p2 = pkg.payload2_shared().expect("payload-2 view");
+    p2.authenticate(&key()).expect("fixture authenticates");
+    let rows = [0u64, 23];
+    let mut staged = Vec::new();
+    for rank in [0u32, 1] {
+        let catalog = ember_core::engram::EngramCatalog::from_payload2(p2.as_ref(), rank)
+            .expect("Engram catalog");
+        let table = &catalog.tables[0];
+        assert_eq!(
+            table.selected,
+            ember_core::engram::SelectedSpan {
+                rank,
+                first_row: 24 * u64::from(rank),
+                rows: 24,
+            }
+        );
+        let mut boot = ember_core::engram::EngramBootSources::open(p2.as_ref(), &catalog)
+            .expect("boot sources");
+        let (weights, scales) = boot.sources[0].stage(&rows).expect("stage rows");
+        let signed = PleTable::from_payload2_rank(p2.as_ref(), None, rank)
+            .expect("rank plan")
+            .fetch_rows(&mut pkg, &[rows.to_vec()])
+            .expect("signed rows");
+        assert_eq!(
+            (&weights, &scales),
+            (&signed.0, &signed.1),
+            "rank {rank} stages its own shard"
+        );
+        staged.push(weights);
+    }
+    assert_ne!(staged[0], staged[1], "the two ranks hold different rows");
 }
 
 #[test]
@@ -867,4 +919,70 @@ fn graph_loading_authenticates_before_it_reads_a_rank_directory() {
         "expected a signature refusal, got {error}"
     );
     assert!(!meta.as_payload2().expect("payload-2").is_authenticated());
+}
+
+#[test]
+fn shared_engram_planes_deduplicate_scale_reads_and_weight_mappings_across_ranks() {
+    let _env_lock = ENGRAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _env = pin_engram_env();
+    let pkg = open("abi5-ple-spec-tp2.safetensors");
+    let p2 = pkg.payload2_shared().expect("payload-2 view");
+    p2.authenticate(&key()).expect("fixture authenticates");
+    let catalog =
+        ember_core::engram::EngramCatalog::from_payload2(p2.as_ref(), 0).expect("Engram catalog");
+    let table = &catalog.tables[0];
+
+    let mut unshared =
+        ember_core::engram::EngramBootSources::open(p2.as_ref(), &catalog).expect("unshared open");
+    let sample_rows: Vec<u64> = (0..table.selected.rows).collect();
+    let (expected_w, expected_s) = unshared.sources[0]
+        .stage(&sample_rows)
+        .expect("unshared stage");
+
+    let shared = std::sync::Arc::new(ember_core::engram::SharedEngramPlanes::default());
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut boots: Vec<ember_core::engram::EngramBootSources> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p2 = std::sync::Arc::clone(&p2);
+            let catalog = &catalog;
+            let shared = std::sync::Arc::clone(&shared);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                ember_core::engram::EngramBootSources::open_shared(
+                    p2.as_ref(),
+                    catalog,
+                    Some(&shared),
+                )
+                .expect("shared boot sources")
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut total_disk_bytes = 0u64;
+    let first_map = boots[0].sources[0]
+        .mapped_weights()
+        .expect("mapped weights");
+    for boot in &mut boots {
+        assert_eq!(boot.scale_bytes_read, table.scales.bytes);
+        assert_eq!(boot.weight_bytes_read, 0);
+        assert_eq!(boot.mapped_weight_bytes, table.weights.bytes);
+        total_disk_bytes += boot.sources[0].stats.bytes_read;
+        let map = boot.sources[0].mapped_weights().expect("mapped weights");
+        assert!(
+            first_map.same_mapping(&map),
+            "ranks sharing an Engram extent must share the exact same Arc<MappedPlane>"
+        );
+        let (w, s) = boot.sources[0].stage(&sample_rows).expect("shared stage");
+        assert_eq!(w, expected_w);
+        assert_eq!(s, expected_s);
+    }
+    assert_eq!(
+        total_disk_bytes, table.scales.bytes,
+        "four concurrent ranks must read the shared scale plane from disk exactly once"
+    );
 }

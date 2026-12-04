@@ -1,7 +1,66 @@
 //! The loaded plan, page geometry and MTP arm accessors; moved out of
 //! `serve.rs` unchanged (wave 1).
 use super::*;
+
+/// The facts the automatic exact-checkpoint chain asks
+/// of a boot.
+///
+/// [`Serving`] answers from its fields. The boot resolves the same predicate
+/// before the serving cache exists, because the automatic 256-row overflow
+/// default applies only where reply rows can actually be kept.
+/// One definition, so the boot's answer and the cache's cannot drift.
+#[derive(Clone, Copy)]
+pub(crate) struct ExactCacheFacts {
+    pub(crate) exact_resume: bool,
+    pub(crate) exact_continue: bool,
+    pub(crate) prefix_cache: bool,
+    pub(crate) session_cache: bool,
+    pub(crate) kv_pool: bool,
+    pub(crate) restore_graph: bool,
+    pub(crate) resume_graph: bool,
+}
+
+impl ExactCacheFacts {
+    /// Whether a request whose whole prompt is a resident checkpoint may be
+    /// served by `restore` + `resume`.
+    pub(crate) fn full_hit_allowed(&self) -> bool {
+        self.exact_resume
+            && self.prefix_cache
+            && self.session_cache
+            && self.kv_pool
+            && self.restore_graph
+            && self.resume_graph
+    }
+
+    /// Whether this boot may checkpoint and restore spans that end inside a
+    /// page.
+    pub(crate) fn continue_allowed(&self) -> bool {
+        self.exact_continue && self.full_hit_allowed()
+    }
+
+    /// Whether this boot keeps decode-end reply rows. It needs
+    /// the whole exact-continue chain and a speculative boot: only an MTP
+    /// lane's sidecar names the exact fed endpoint a finish-time snapshot can
+    /// write.
+    pub(crate) fn reply_continue_allowed(&self, reply_continue: bool, mtp: bool) -> bool {
+        reply_continue && mtp && self.continue_allowed()
+    }
+}
+
 impl Serving {
+    /// This boot's [`ExactCacheFacts`].
+    pub(super) fn exact_cache_facts(&self) -> ExactCacheFacts {
+        ExactCacheFacts {
+            exact_resume: self.exact_resume,
+            exact_continue: self.exact_continue,
+            prefix_cache: self.prefix_cache,
+            session_cache: self.session_cache,
+            kv_pool: self.kv_pool.is_some(),
+            restore_graph: self.prefix_restore_graph_declared(),
+            resume_graph: crate::contract_stage::resume_graph_name(&self.contracts.model).is_some(),
+        }
+    }
+
     /// The loaded plan, or the CPU replay's stand-in for an audio admission
     /// test. Production has no override.
     pub(super) fn load_plan(&self) -> &ember_core::LoadPlan {
@@ -118,7 +177,7 @@ impl Serving {
     /// keeps the passed estimate.
     pub(super) fn arm_from(
         &self,
-        costs: crate::mtp_serve::DenseFallbackPolicy,
+        costs: &crate::mtp_serve::DenseFallbackPolicy,
         acceptance: crate::mtp_serve::AcceptanceEstimate,
         cohort: usize,
     ) -> Option<(crate::mtp_serve::SpecArm, crate::mtp_serve::ArmReason)> {
@@ -141,25 +200,55 @@ impl Serving {
         &self,
         cohort: usize,
     ) -> Option<(crate::mtp_serve::SpecArm, crate::mtp_serve::ArmReason)> {
-        self.arm_from(
-            self.mtp_costs.with_width_model(&self.mtp_round_costs),
-            self.mtp_acceptance,
-            cohort,
-        )
+        let costs = self.mtp_costs.with_width_model(&self.mtp_round_costs);
+        self.arm_from(&costs, self.mtp_acceptance, cohort)
+    }
+
+    /// Whether the speculative catalog's captured sampler can execute this
+    /// request's sampling words unchanged.
+    ///
+    /// The catalog owns the boot-time detection of the verifier's filter
+    /// support; serving only asks. `true` when there is no catalog,
+    /// because no speculative arm exists to filter. A `false` answer is a
+    /// routing fact, never a reason to change the request's sampling words:
+    /// the dense ladder stages exactly what the client asked for.
+    pub(super) fn mtp_sampling_supported(&self, sampling: &ember_core::stage::Sampling) -> bool {
+        self.mtp_catalog.as_ref().is_none_or(|catalog| {
+            catalog.supports_sampling(sampling, self.contracts.model.vocabulary)
+        })
     }
 
     /// Whether one single request may enter the speculative arm decision.
     ///
-    /// The catalog, the text-only rule and the request's `ember_test.mtp:
-    /// false` decide it before `mtp_speculation_arm` runs, so a request forced
-    /// dense takes no probe and the boot's measured arm is not consulted for
-    /// it. A package that declares audio never speculates a single request:
-    /// the audio lane has no packed speculative launch.
-    pub(super) fn mtp_request_eligible(&self, images: usize, test: TestControls) -> bool {
+    /// The catalog, the text-only rule, the catalog sampler's support for the
+    /// resolved sampling words, the absence of a generation-logprob request,
+    /// and the request's `ember_test.mtp: false` decide it before
+    /// `mtp_speculation_arm` runs, so a request forced dense takes no probe and
+    /// the boot's measured arm is not consulted for it. A package that declares
+    /// audio never speculates a single request: the audio lane has no packed
+    /// speculative launch. The text-only rule holds while the package has a
+    /// dense decode graph; without one, the dense media ladder samples only the
+    /// prefill's token, so an image request prefills on the media ladder and
+    /// decodes speculatively (`run_mtp`'s `media`).
+    ///
+    /// `logprobs` is `true` when the request asks for generation logprobs. That
+    /// request must run the dense ladder: its launches carry the logprob
+    /// writer this boot's signed producer was proven for, while `run_mtp` has
+    /// no logprob readback and the speculative tail is not covered by the
+    /// proof.
+    pub(super) fn mtp_request_eligible(
+        &self,
+        images: usize,
+        logprobs: bool,
+        test: TestControls,
+        sampling: &ember_core::stage::Sampling,
+    ) -> bool {
         self.mtp_catalog.is_some()
-            && images == 0
+            && (images == 0 || !self.dense_decode)
+            && !logprobs
             && self.contracts.model.audio.is_none()
             && !test.forces_dense()
+            && self.mtp_sampling_supported(sampling)
     }
 
     /// Choose the decode arm for one MTP-eligible admission.
@@ -179,6 +268,14 @@ impl Serving {
         slot: i64,
     ) -> (crate::mtp_serve::SpecArm, crate::mtp_serve::ArmReason) {
         use crate::mtp_serve::ArmReason;
+        // A speculative-only package has no dense arm to pick. The fact is
+        // the package's own, so every rank (planned or not) takes the same arm.
+        if self.speculative_only() {
+            return (
+                crate::mtp_serve::SpecArm::Speculative,
+                ArmReason::SpeculativeOnly,
+            );
+        }
         // A world without a step plan is the single-request path: it has no
         // rendezvous for an arm, so it takes the dense ladder on every rank
         // rather than letting each rank's local table pick a speculative
@@ -200,7 +297,7 @@ impl Serving {
             // A new admission or a different cohort. The plan installed the
             // leader's measured tables on every rank; derive the arm from those
             // copies, so no rank's local timing can choose a different graph.
-            let Some(costs) = plan.costs else {
+            let Some(costs) = plan.costs.as_ref() else {
                 return (crate::mtp_serve::SpecArm::Dense, ArmReason::NotEligible);
             };
             let acceptance = plan.acceptance.unwrap_or(self.mtp_acceptance);
@@ -240,16 +337,28 @@ impl Serving {
     /// `0` means the ladder takes no snapshot. It is returned when reuse is
     /// off, the package declares no restore rung, or the request cannot name a
     /// boundary past its admitted prefix.
+    ///
+    /// `exact` is the request's exact-prefix policy ([`Self::prefix_exact`]).
+    /// `Continue` replaces the whole rule: the turn's single checkpoint is the
+    /// prompt's exact end, aligned or not, because the request's render
+    /// evidence says the next turn reproduces every prompt token. The ladder
+    /// then takes its snapshot at the prompt end - no split, no closing rung -
+    /// and the finalizer stores that span.
     pub(super) fn mtp_store_boundary(
         &self,
         prompt_len: usize,
         session_boundary: usize,
         prefix_len: usize,
+        exact: PrefixExact,
     ) -> usize {
         if !self.prefix_cache || !self.prefix_restore_graph_declared() {
             return 0;
         }
         let page = self.page_tokens.max(1);
+        // The exact continue: one checkpoint, at the prompt's own end.
+        if exact == PrefixExact::Continue && prompt_len > prefix_len {
+            return prompt_len;
+        }
         let usable = if self.session_cache {
             session_boundary.min(prompt_len.saturating_sub(1))
         } else {
@@ -259,11 +368,63 @@ impl Serving {
         // Only `--session-cache` adopts a hit's checkpoint (the extension moves
         // the row into the resident entry). The legacy `--prefix-cache` arm
         // stores fresh spans only, so a hit there asks for no snapshot.
-        if boundary <= prefix_len || (prefix_len > 0 && !self.session_cache) {
-            0
-        } else {
+        if boundary > prefix_len && (prefix_len == 0 || self.session_cache) {
             boundary
+        } else if exact.full_hit()
+            && prompt_len > prefix_len
+            && (prompt_len.is_multiple_of(page) || exact.unaligned())
+        {
+            // `--exact-resume`: the turn leaves no new session page, but its
+            // whole prompt ends on a page boundary. Checkpoint the prompt's
+            // exact end so the next identical prompt restores it and samples
+            // with the resume graph instead of prefilling its last page.
+            prompt_len
+        } else {
+            0
         }
+    }
+
+    /// Whether a request whose whole prompt is a resident checkpoint may be
+    /// served by `restore` + `resume` (`--exact-resume`).
+    ///
+    /// Off by default. It needs the session cache (the prompt-end entry is a
+    /// chain child the next turn can still reuse as a prefix), the paged pool
+    /// (the restored prefix pages are the entry's own ids), and both graphs.
+    pub(crate) fn full_hit_allowed(&self) -> bool {
+        self.exact_cache_facts().full_hit_allowed()
+    }
+
+    pub(crate) fn continue_allowed(&self) -> bool {
+        self.exact_cache_facts().continue_allowed()
+    }
+
+    /// The exact-prefix policy for one request. `exact_end_ok` is the
+    /// request's render evidence (`ChatInput::exact_end_ok`); a lookup passes
+    /// `true`, because every entry a `Continue` boot stored is restorable by
+    /// any reader of this boot, evidence or not.
+    pub(crate) fn prefix_exact(&self, exact_end_ok: bool) -> PrefixExact {
+        if exact_end_ok && self.continue_allowed() {
+            PrefixExact::Continue
+        } else if self.full_hit_allowed() {
+            PrefixExact::Resume
+        } else {
+            PrefixExact::Off
+        }
+    }
+
+    /// Whether an admitted turn checkpoints its exact prompt end: the
+    /// request's render evidence (`ChatInput::exact_end_ok`), unless the turn
+    /// is a new conversation whose session boundary is the shared harness
+    /// head (`ChatInput::shared_head`) and its admission restored less than
+    /// that head.
+    pub(crate) fn keeps_exact_end(
+        &self,
+        exact_end_ok: bool,
+        shared_head: bool,
+        session_boundary: usize,
+        prefix_len: usize,
+    ) -> bool {
+        exact_end_ok && !(shared_head && prefix_len < session_boundary)
     }
 
     /// The store boundary a single speculative request's prefill plans from.
@@ -279,11 +440,12 @@ impl Serving {
         session_boundary: usize,
         prefix_len: usize,
         bypass_cache: bool,
+        exact: PrefixExact,
     ) -> usize {
         if bypass_cache {
             0
         } else {
-            self.mtp_store_boundary(prompt_len, session_boundary, prefix_len)
+            self.mtp_store_boundary(prompt_len, session_boundary, prefix_len, exact)
         }
     }
 
@@ -301,17 +463,20 @@ impl Serving {
     }
 
     /// Whether this lane is served by captured speculative rounds inside the
-    /// batch. Logprobs and grammar are refused with `--mtp` before admission;
-    /// the checks stay here as defence in depth so an unservable combination
-    /// can never reach a wide speculative launch. A cached prefix is not a
-    /// gate: `prepare_mtp_lane` restores its block base and prefills the
-    /// suffix through the publisher-resume ladder.
-    pub(super) fn mtp_lane_eligible(&self, live: &Live) -> bool {
+    /// batch. A logprob lane is routed dense: its readback covers the dense
+    /// launches and the speculative writer is not part of the package proof.
+    /// Grammar lanes are refused with `--mtp` before admission. Both checks
+    /// stay here so an unservable combination can never reach a wide
+    /// speculative launch. A cached prefix is not a gate: `prepare_mtp_lane`
+    /// restores its block base and prefills the suffix through the
+    /// publisher-resume ladder. Reuse the sampling decision needed by the
+    /// dense-tail gate before staging the prefill.
+    pub(super) fn mtp_lane_eligible(&self, live: &Live, sampling_supported: bool) -> bool {
         mtp_lane_eligible_for(
             self.mtp_catalog.is_some(),
             live.gone,
             live.logprobs.is_some(),
             live.grammar.is_some(),
-        )
+        ) && sampling_supported
     }
 }

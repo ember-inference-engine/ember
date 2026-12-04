@@ -29,6 +29,20 @@ pub(crate) struct PreparedStepPlan {
     pub(crate) slots: Vec<i64>,
     /// The page-exhaustion decision the report carried.
     pub(crate) pool_exhausted: std::collections::BTreeSet<i64>,
+    /// `Some` when the wide round's device window agreed this plan. Such a
+    /// plan was **not** installed when it was decided; the boundary installs
+    /// it only if it is usable.
+    pub(crate) window: Option<WindowBoard>,
+}
+
+/// The window board that agreed a wide round's successor plan: its wall time
+/// and its rendezvous split. The boundary that uses the plan reports them as
+/// the board that decided its round.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WindowBoard {
+    pub(crate) plan_us: u64,
+    pub(crate) wait_us: u64,
+    pub(crate) wake_us: u64,
 }
 
 impl Serving {
@@ -47,11 +61,8 @@ impl Serving {
     /// prefetch is skipped); every other wave uses the exact-lane lookup.
     pub(crate) fn dense_prelaunch_graph(&self, lanes: usize) -> Option<String> {
         if self.decode_wave.cover() {
-            let launches = self.cover_launches(lanes);
-            return match launches.as_slice() {
-                [one] => decode_graph_for(&self.contracts.model, one.width),
-                _ => None,
-            };
+            let one = self.cover_plan(lanes).single()?;
+            return decode_graph_for(&self.contracts.model, one.width);
         }
         if !self.decode_wave.padded() {
             return self.decode_graph_for(lanes);
@@ -64,14 +75,19 @@ impl Serving {
         )
     }
 
-    /// The cover launches for `lanes` live rows from the current cost table.
-    pub(crate) fn cover_launches(&self, lanes: usize) -> Vec<crate::decode_cover::CoverLaunch> {
-        cover_launches_with(
+    /// Stack-first cover plan for `lanes` live rows from the current cost table.
+    pub(crate) fn cover_plan(&self, lanes: usize) -> crate::decode_cover::CoverPlan {
+        cover_plan_with(
             &self.contracts.model,
             lanes,
             &self.decode_exclude,
             &self.decode_costs,
         )
+    }
+
+    /// The cover launches for `lanes` live rows from the current cost table.
+    pub(crate) fn cover_launches(&self, lanes: usize) -> Vec<crate::decode_cover::CoverLaunch> {
+        self.cover_plan(lanes).into_vec()
     }
 
     /// The world gate's batch fingerprint for `lives` live rows.
@@ -86,63 +102,107 @@ impl Serving {
     /// lane count.
     pub(crate) fn wave_fingerprint(&self, lives: &[Live]) -> Result<BatchFingerprint> {
         let lanes = lives.len();
+        const INLINE: usize = 64;
+        // Collect and sort physical slots once on an uninitialized stack
+        // buffer (zero heap allocations and zero stack zero-fill up to 64
+        // lanes) so both cover validation and FNV-1a fingerprinting share the
+        // exact same slice.
+        let mut slot_stack = [std::mem::MaybeUninit::<i64>::uninit(); INLINE];
+        let mut slot_heap: Vec<i64> = Vec::new();
+        let slots: &[i64] = if lanes <= INLINE {
+            let mut sorted = true;
+            let mut prev = i64::MIN;
+            for (i, lane) in lives.iter().enumerate() {
+                let s = lane.slot;
+                if i > 0 && s < prev {
+                    sorted = false;
+                }
+                prev = s;
+                slot_stack[i].write(s);
+            }
+            // SAFETY: `lanes <= INLINE` and every index `0..lanes` was
+            // initialized via `MaybeUninit::write` in the loop above.
+            let init = unsafe {
+                std::slice::from_raw_parts_mut(slot_stack.as_mut_ptr().cast::<i64>(), lanes)
+            };
+            if !sorted {
+                init.sort_unstable();
+            }
+            init
+        } else {
+            slot_heap.reserve(lanes);
+            let mut sorted = true;
+            for (i, lane) in lives.iter().enumerate() {
+                let s = lane.slot;
+                if i > 0 && s < slot_heap[i - 1] {
+                    sorted = false;
+                }
+                slot_heap.push(s);
+            }
+            if !sorted {
+                slot_heap.sort_unstable();
+            }
+            &slot_heap
+        };
+
         // A per-lane wave launches `decode1` once per lane; vote that shape so
         // the gate compares the plan the rank will actually run, not the
         // `decodeN` ladder the batched arm would have used.
-        let planned = self
-            .current_plan
-            .as_ref()
-            .map(|plan| plan.groups())
-            .unwrap_or_default();
-        let planned = if self.decode_wave.per_lane() {
-            Vec::new()
-        } else if self.decode_wave.padded() {
-            if planned.len() == 1 {
-                planned
-            } else {
-                Vec::new()
+        if self.decode_wave.per_lane() {
+            let mut hasher = ember_cuda::BatchGroupHasher::new();
+            for _ in 0..lanes {
+                hasher.push(1);
             }
-        } else if self.decode_wave.cover() {
-            // A padded cover's widths sum above the lane count (16 over 5
-            // rows), so the partition check is the plan's rows matching this
-            // rank's slots, not their sum. A plan that does not name a staged
-            // row cannot be voted: the step fails typed instead of voting a
-            // locally priced shape.
-            match self.planned_cover_launches(lives) {
-                Some(Ok(launches)) => launches.iter().map(|launch| launch.width).collect(),
-                Some(Err(error)) => return Err(error.into()),
-                None => Vec::new(),
+            return Ok(hasher.finish_with_slots(lanes, slots));
+        }
+
+        if self.decode_wave.cover() {
+            if let Some(plan) = self.current_plan.as_ref() {
+                let mut hasher = ember_cuda::BatchGroupHasher::new();
+                plan.visit_cover_launches(slots, |launch| hasher.push(launch.width))?;
+                if hasher.count() > 0 {
+                    return Ok(hasher.finish_with_slots(lanes, slots));
+                }
             }
-        } else if planned.iter().sum::<usize>() == lanes {
-            planned
-        } else {
-            Vec::new()
-        };
-        // The plan's cover is the world's; the local policy is only the
-        // pre-plan (admission) vote and the single path.
-        let groups = if !planned.is_empty() {
-            planned
-        } else if self.decode_wave.per_lane() {
-            vec![1; lanes]
-        } else if self.decode_wave.cover() {
             // Only a boot with no step plan prices here: the admission vote
             // before the first plan of a wave, and a single-path request. The
             // table is the seed table, so this vote is a boot-time constant on
             // every rank.
-            self.cover_launches(lanes)
-                .iter()
-                .map(|launch| launch.width)
-                .collect()
-        } else {
-            decode_graph_groups_with(
-                &self.contracts.model,
-                lanes,
-                self.decode_wave,
-                &self.decode_exclude,
-            )
-        };
-        let slots: Vec<i64> = lives.iter().map(|lane| lane.slot).collect();
-        Ok(BatchFingerprint::new_with_slots(lanes, &groups, &slots))
+            let plan = self.cover_plan(lanes);
+            let mut hasher = ember_cuda::BatchGroupHasher::new();
+            for launch in plan.as_slice() {
+                hasher.push(launch.width);
+            }
+            return Ok(hasher.finish_with_slots(lanes, slots));
+        }
+
+        if let Some(plan) = self.current_plan.as_ref() {
+            if !plan.cover.is_empty() {
+                if self.decode_wave.padded() {
+                    if plan.cover.len() == 1 {
+                        return Ok(BatchFingerprint::new_with_slots(
+                            lanes,
+                            &[plan.cover[0].width],
+                            slots,
+                        ));
+                    }
+                } else if plan.cover.iter().map(|g| g.width).sum::<usize>() == lanes {
+                    let mut hasher = ember_cuda::BatchGroupHasher::new();
+                    for group in &plan.cover {
+                        hasher.push(group.width);
+                    }
+                    return Ok(hasher.finish_with_slots(lanes, slots));
+                }
+            }
+        }
+
+        let groups = decode_graph_groups_with(
+            &self.contracts.model,
+            lanes,
+            self.decode_wave,
+            &self.decode_exclude,
+        );
+        Ok(BatchFingerprint::new_with_slots(lanes, &groups, slots))
     }
 
     /// Whether this rank owns the timing-derived inputs of a step.
@@ -167,10 +227,20 @@ impl Serving {
     /// the leader's list after the lane/retire decision, and
     /// `StepPlan::cover_launches` is what the decode path stages — a follower's
     /// local table never decides a gated launch.
+    #[cfg(test)]
     pub(crate) fn planned_cover(
         &self,
         lives: &[Live],
         joining: &[Live],
+    ) -> Vec<crate::launch_plan::CoverGroup> {
+        self.planned_cover_with_reused(lives, joining, None)
+    }
+
+    fn planned_cover_with_reused(
+        &self,
+        lives: &[Live],
+        joining: &[Live],
+        reused_cover: Option<crate::decode_cover::CoverPlan>,
     ) -> Vec<crate::launch_plan::CoverGroup> {
         use crate::launch_plan::CoverGroup;
         if lives.is_empty() && joining.is_empty()
@@ -181,15 +251,45 @@ impl Serving {
         {
             return Vec::new();
         }
-        let mut slots: Vec<i64> = lives.iter().map(|lane| lane.slot).collect();
-        if self.decode_wave.cover() {
-            slots.extend(joining.iter().map(|lane| lane.slot));
+        let include_joining = self.decode_wave.cover();
+        let cap = lives.len() + if include_joining { joining.len() } else { 0 };
+        let mut slots = Vec::with_capacity(cap);
+        let mut sorted = true;
+        let mut prev = i64::MIN;
+        for lane in lives {
+            let s = lane.slot;
+            if !slots.is_empty() && s < prev {
+                sorted = false;
+            }
+            prev = s;
+            slots.push(s);
         }
-        if self.decode_wave.padded() || self.decode_wave.cover() {
+        if include_joining {
+            for lane in joining {
+                let s = lane.slot;
+                if !slots.is_empty() && s < prev {
+                    sorted = false;
+                }
+                prev = s;
+                slots.push(s);
+            }
+        }
+        if !sorted && (self.decode_wave.padded() || self.decode_wave.cover()) {
             slots.sort_unstable();
         }
         if self.decode_wave.cover() {
-            let launches = self.cover_launches(slots.len());
+            let plan = reused_cover.unwrap_or_else(|| self.cover_plan(slots.len()));
+            if let Some(one) = plan.single() {
+                return if one.live == slots.len() {
+                    vec![CoverGroup {
+                        slots,
+                        width: one.width,
+                    }]
+                } else {
+                    Vec::new()
+                };
+            }
+            let launches = plan.as_slice();
             if launches.iter().map(|launch| launch.live).sum::<usize>() != slots.len() {
                 return Vec::new();
             }
@@ -216,6 +316,16 @@ impl Serving {
                 return Vec::new();
             };
             return vec![CoverGroup { slots, width }];
+        }
+        if let [only] = sizes.as_slice() {
+            return if *only == slots.len() {
+                vec![CoverGroup {
+                    slots,
+                    width: *only,
+                }]
+            } else {
+                Vec::new()
+            };
         }
         if sizes.iter().sum::<usize>() != slots.len() {
             return Vec::new();
@@ -248,20 +358,104 @@ impl Serving {
         pool_exhausted: &std::collections::BTreeSet<i64>,
     ) -> crate::launch_plan::StepReport {
         use crate::launch_plan::{LaneReport, StepReport};
+        crate::planner_ledger::select::note_context(
+            self.rank as u32,
+            step as i64,
+            self.generation as i64,
+            0,
+        );
+        // plan_step reads timing inputs and `cover` only from reports[0]. In a
+        // rank world that is rank 0; without a board even a nonzero external
+        // rank submits a one-element slice and owns its local plan.
+        let reports_prices = !self.world || self.is_leader();
+        let has_exhausted = !pool_exhausted.is_empty();
         // A lane this rank cannot fund takes no successor launch and is not
         // prefetched: the plan ends it (on every rank) at this boundary.
-        let eligible: Vec<&Live> = lives
-            .iter()
-            .filter(|lane| dense_lane_survives_next(lane) && !pool_exhausted.contains(&lane.slot))
-            .collect();
-        let prefetch_graph = if eligible.is_empty() {
-            None
+        // Gate behind O(1) boot/session preconditions before collecting
+        // eligible lanes (on stack up to 64 lanes), checking lane rules, or
+        // scanning `model.graphs`.
+        let mut reused_cover: Option<crate::decode_cover::CoverPlan> = None;
+        let (prefetch_allowed, prefetch_graph) = if !lives.is_empty()
+            && self.dense_lookahead_boot_possible()
+        {
+            const INLINE_ELIGIBLE: usize = 64;
+            let mut stack = [std::mem::MaybeUninit::<&Live>::uninit(); INLINE_ELIGIBLE];
+            let mut heap: Vec<&Live> = Vec::new();
+            let eligible: &[&Live] = if lives.len() <= INLINE_ELIGIBLE {
+                let mut len = 0usize;
+                for lane in lives {
+                    if dense_lane_survives_next(lane)
+                        && (!has_exhausted || !pool_exhausted.contains(&lane.slot))
+                    {
+                        stack[len].write(lane);
+                        len += 1;
+                    }
+                }
+                // SAFETY: `len <= lives.len() <= INLINE_ELIGIBLE` and every
+                // element in `0..len` was initialized via `MaybeUninit::write`.
+                unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<&Live>(), len) }
+            } else {
+                heap.reserve(lives.len());
+                for lane in lives {
+                    if dense_lane_survives_next(lane)
+                        && (!has_exhausted || !pool_exhausted.contains(&lane.slot))
+                    {
+                        heap.push(lane);
+                    }
+                }
+                &heap
+            };
+            if !eligible.is_empty() && self.dense_lookahead_lanes_possible(eligible) {
+                if self.decode_wave.cover() {
+                    let cp = self.cover_plan(eligible.len());
+                    let single_width = cp.single().map(|one| one.width);
+                    if reports_prices && eligible.len() == lives.len() && joining.is_empty() {
+                        reused_cover = Some(cp);
+                    }
+                    if let Some(width) = single_width {
+                        if let Some(graph) = decode_graph_name_for(&self.contracts.model, width) {
+                            if self.dense_lookahead_graph_possible(eligible.len(), graph, true) {
+                                (true, Some(graph.to_owned()))
+                            } else {
+                                (false, None)
+                            }
+                        } else {
+                            (false, None)
+                        }
+                    } else {
+                        (false, None)
+                    }
+                } else {
+                    let graph = if !self.decode_wave.padded() {
+                        decode_graph_name_for(&self.contracts.model, eligible.len())
+                    } else {
+                        padded_launch_graph_name(
+                            &self.contracts.model,
+                            eligible.len(),
+                            self.decode_wave,
+                            &self.decode_exclude,
+                        )
+                    };
+                    if let Some(graph) = graph {
+                        if self.dense_lookahead_graph_possible(
+                            eligible.len(),
+                            graph,
+                            self.decode_wave.padded(),
+                        ) {
+                            (true, Some(graph.to_owned()))
+                        } else {
+                            (false, None)
+                        }
+                    } else {
+                        (false, None)
+                    }
+                }
+            } else {
+                (false, None)
+            }
         } else {
-            self.dense_prelaunch_graph(eligible.len())
+            (false, None)
         };
-        let prefetch_allowed = prefetch_graph
-            .as_deref()
-            .is_some_and(|graph| self.dense_lookahead_possible(&eligible, graph));
         let arm_cohort = (lives.len() + joining.len()).max(1);
         // A report that prices a prefill chooses the arm those prefills run:
         // the leader's table, steered by the probe cadence. A report that
@@ -273,7 +467,30 @@ impl Serving {
         // spec-prefilled lane is `Speculative` even when a dense joiner makes
         // the cohort mixed. No lane may inherit an arm from
         // the measured tables that its prefill did not write.
-        let (arm, arm_reason) = if prices_prefill {
+        // A cohort whose sampling the catalog's captured speculative sampler
+        // cannot run is priced dense before the prefills are staged. Only a
+        // prefill-pricing report scans the lanes; a decode step reads the
+        // sidecars its prefills installed. A mixed cohort keeps the policy arm
+        // for its compatible lanes and names the filtered lane dense in
+        // `lane_arm`, so routing never penalises a speculative sibling.
+        let all_prefills_filtered = prices_prefill
+            && !lives.is_empty()
+            && !lives
+                .iter()
+                .any(|lane| self.mtp_sampling_supported(&lane.sampling));
+        let (arm, arm_reason) = if all_prefills_filtered {
+            (
+                Some(crate::mtp_serve::SpecArm::Dense),
+                Some(crate::mtp_serve::ArmReason::NotEligible),
+            )
+        } else if prices_prefill && self.speculative_only() {
+            // No dense arm exists to price or probe
+            //
+            (
+                Some(crate::mtp_serve::SpecArm::Speculative),
+                Some(crate::mtp_serve::ArmReason::SpeculativeOnly),
+            )
+        } else if prices_prefill {
             match self.arm_for(arm_cohort).map(|(mut arm, mut reason)| {
                 // Only a wave-start report precedes the prefills it prices, so
                 // only it may charge the cadence; a follower never probes and
@@ -321,7 +538,16 @@ impl Serving {
             if self.mtp_catalog.is_none() {
                 None
             } else if prices_prefill {
-                arm
+                // A prefill-pricing report names each lane's own arm: the
+                // catalog sampler-filtered lane is staged dense even when the
+                // rest of the cohort is speculative.
+                if arm == Some(crate::mtp_serve::SpecArm::Speculative)
+                    && !self.mtp_sampling_supported(&lane.sampling)
+                {
+                    Some(crate::mtp_serve::SpecArm::Dense)
+                } else {
+                    arm
+                }
             } else {
                 // A staged MTP ladder was selected through the speculative
                 // branch of `prefill_stage_ladder`; its sidecar is installed
@@ -368,48 +594,96 @@ impl Serving {
                 .as_ref()
                 .map_or(lane.resume.prefix_len, |state| state.resume.prefix_len)
         };
-        let mut lanes = std::collections::BTreeMap::new();
-        let mut ready_decode = 0;
+        // Every rank publishes its ordered wide-lane facts so the plan can
+        // vote the partition on identical order, identity and ceilings, not on
+        // the leader's set alone. A joiner is not in this decode set: the plan
+        // asks for one fallback round after the ladder lands, and that round
+        // reports the actual lanes. A prefill-pricing report publishes the
+        // boot's mask mode but no wide facts (it runs no decode step).
+        let mask_limit = if self.mtp_catalog.is_some()
+            && self.mtp_policy.adaptive
+            && self.mtp_policy.draft_tokens != 0
+        {
+            self.mtp_costs.cohort_mask_limit
+        } else {
+            0
+        };
+        // Include a lone lane: every rank must admit the leader's carried
+        // speculative length before staging. Above the carried range no mask
+        // vote is needed.
+        let build_wide = (1..=mask_limit).contains(&lives.len()) && !prices_prefill;
+        let mut wide_lanes = if build_wide {
+            Vec::with_capacity(lives.len())
+        } else {
+            Vec::new()
+        };
+        let mut lanes = crate::launch_plan::SlotMap::with_capacity(lives.len() + joining.len());
+        let mut ready_decode = 0usize;
+        let mut all_healthy = true;
+        let mut restore_refused = std::collections::BTreeSet::new();
+        let mut checkpoints_refused = std::collections::BTreeSet::new();
         for lane in lives {
+            let exhausted = has_exhausted && pool_exhausted.contains(&lane.slot);
             ready_decode += usize::from(!lane.done && lane.pending >= 0);
+            all_healthy &= !lane.gone && !lane.done && lane.failure.is_none();
+            if lane.sink.holds(LaneFact::RestoreRefused) {
+                restore_refused.insert(lane.slot);
+            }
+            if lane.sink.holds(LaneFact::CheckpointRefused) {
+                checkpoints_refused.insert(lane.slot);
+            }
             lanes.insert(
                 lane.slot,
                 LaneReport {
                     live: true,
                     retire: lane.gone,
                     lost: lane.failure.is_some(),
-                    pool_exhausted: pool_exhausted.contains(&lane.slot),
+                    finished: lane.done,
+                    pool_exhausted: exhausted,
                     prefix_len: lane_prefix(lane),
-                    prefetch: prefetch_allowed
-                        && dense_lane_survives_next(lane)
-                        && !pool_exhausted.contains(&lane.slot),
+                    prefetch: prefetch_allowed && !exhausted && dense_lane_survives_next(lane),
                     arm: lane_arm(lane),
+                    cut_span: lane.cut_checkpoint_span(),
                 },
             );
+            if build_wide {
+                wide_lanes.push(crate::launch_plan::WideLaneReport {
+                    slot: lane.slot,
+                    generation: super::mtp::cohort_generation(lane),
+                    speculable: lane.mtp.is_some(),
+                    width_one: lane
+                        .mtp
+                        .as_ref()
+                        .is_some_and(crate::mtp_serve::ServingLane::width_one_graph),
+                    ceiling: super::mtp::cohort_lane_ceiling(lane, &self.mtp_policy),
+                });
+            }
         }
         // A joining lane is not in this decode step yet, but its presence (and
         // a disconnect it already observed) must be world-agreed now: the plan
         // either keeps prefilling it on every rank or retires it on every rank.
         for lane in joining {
+            if lane.sink.holds(LaneFact::RestoreRefused) {
+                restore_refused.insert(lane.slot);
+            }
+            if lane.sink.holds(LaneFact::CheckpointRefused) {
+                checkpoints_refused.insert(lane.slot);
+            }
             lanes.entry(lane.slot).or_insert(LaneReport {
                 live: true,
                 retire: lane.gone,
                 lost: lane.failure.is_some(),
+                finished: lane.done,
                 // A joining lane is still prefilling on its admission lease;
                 // growth starts at the boundary after it enters the decode set.
                 pool_exhausted: false,
                 prefix_len: lane_prefix(lane),
                 prefetch: false,
                 arm: lane_arm(lane),
+                cut_span: lane.cut_checkpoint_span(),
             });
         }
-        // A dense boot has no timing table to plan: the fields stay `None` so
-        // the per-step plan carries no ~38 KiB cost-table copy on the common
-        // path. An MTP boot is the only producer, and only its leader's table
-        // is read. The report carries the leader's **live** table
-        // (`measured_round_costs`), which the plan installs on every rank as
-        // the world table; a rank's own copy is never a plan input.
-        let (costs, round_costs, acceptance) = if self.mtp_catalog.is_some() {
+        let (costs, round_costs, acceptance) = if self.mtp_catalog.is_some() && reports_prices {
             (
                 Some(self.mtp_costs.with_width_model(&self.mtp_round_costs)),
                 Some(self.measured_round_costs.clone()),
@@ -430,22 +704,16 @@ impl Serving {
         // missing entry would read as a miss and demote a world-wide hit.
         let admission = {
             let mut report = crate::launch_plan::AdmissionReport::default();
-            if prices_prefill {
-                for lane in lives {
-                    // The physical request slot, not the position in this
-                    // vector: the step-0 plan retires a gone lane before the
-                    // demotion, and a position would shift every later lane's
-                    // key.
-                    let key = crate::launch_plan::LaneKey::new(self.generation, lane.slot as usize);
-                    let prefix = lane_prefix(lane);
-                    report.hits.insert(key, (prefix > 0).then_some(prefix));
-                    report.mtp.insert(key, mtp_state(lane));
-                }
-            }
-            for lane in joining {
+            // Physical slots survive sibling retirement. Only admissions are
+            // voted: a normal decode boundary adds no host-tier work.
+            let wave = if prices_prefill { lives } else { &[] };
+            for lane in wave.iter().chain(joining) {
                 let key = crate::launch_plan::LaneKey::new(self.generation, lane.slot as usize);
                 let prefix = lane_prefix(lane);
                 report.hits.insert(key, (prefix > 0).then_some(prefix));
+                if let Some(origin) = lane.host_origin.filter(|_| prefix > 0) {
+                    report.host_origins.insert(key, origin);
+                }
                 report.mtp.insert(key, mtp_state(lane));
             }
             report
@@ -469,19 +737,21 @@ impl Serving {
                     cost_us: crate::continuous::prefill_launch_cost_us(tokens),
                 }
             };
+            // Dense and MTP ladders name the rungs behind the next one, so the
+            // plan can order a slice of consecutive rungs. Both run through
+            // the same `prefill_joiner_turns` slice executor.
             let mut ahead = [None; crate::launch_plan::PREFILL_AHEAD_RUNGS];
+            let mut fill_ahead = |reports: &[crate::contract_stage::Report], next: usize| {
+                for (slot, report) in ahead.iter_mut().zip(reports.iter().skip(next + 1)) {
+                    *slot = Some(window(report));
+                }
+            };
             let (next, launched) = if let Some(state) = lane.mtp_prefill.as_ref() {
+                fill_ahead(&state.reports, state.next);
                 (state.reports.get(state.next).map(window), state.next)
             } else {
-                // The dense ladder also names the rungs behind the next one,
-                // so the plan can order a slice of consecutive rungs.
                 if let Some(state) = lane.prefill.as_ref() {
-                    for (slot, report) in ahead
-                        .iter_mut()
-                        .zip(state.reports.iter().skip(state.next + 1))
-                    {
-                        *slot = Some(window(report));
-                    }
+                    fill_ahead(&state.reports, state.next);
                 }
                 (
                     lane.prefill
@@ -503,60 +773,35 @@ impl Serving {
                     held: lane.holds_world_fact(),
                     waited_us: u64::try_from(lane.started.elapsed().as_micros())
                         .unwrap_or(u64::MAX),
+                    host_origin: lane.host_origin,
+                    // The rank owns the ticket; the tier's O(1) progress is
+                    // the only readiness fact. A ticket that disappeared is
+                    // `Failed` and votes the lane to the miss path; `Ready`
+                    // still publishes nothing until the all-rank plan says so.
+                    host_restore: if !lane.host_return_pending() {
+                        crate::launch_plan::HostRestorePhase::None
+                    } else {
+                        match self.host_restore_pending_for(lane.slot) {
+                            None => crate::launch_plan::HostRestorePhase::Failed,
+                            Some((uploaded, total)) if uploaded >= total => {
+                                crate::launch_plan::HostRestorePhase::Ready
+                            }
+                            Some(_) => crate::launch_plan::HostRestorePhase::Pending,
+                        }
+                    },
                 },
             );
         }
-        // Every rank publishes its ordered wide-lane facts so the plan can
-        // vote the partition on identical order, identity and ceilings, not on
-        // the leader's set alone. A joiner is not in this decode set: the plan
-        // asks for one fallback round after the ladder lands, and that round
-        // reports the actual lanes. A prefill-pricing report publishes the
-        // boot's mask mode but no wide facts (it runs no decode step).
-        let mask_limit = if self.mtp_catalog.is_some()
-            && self.mtp_policy.adaptive
-            && self.mtp_policy.draft_tokens != 0
-        {
-            self.mtp_costs.cohort_mask_limit
-        } else {
-            0
-        };
-        // The opt-in profile is a separate complete-decision range: only its
-        // explicit priced widths. It never lifts `mask_limit`, so widths one
-        // to four keep the shipped legacy mask and every unpriced width
-        // (including five to seven) takes the stock ordinary dense path with
-        // its stock admission rule, not a mask-wide dense wrapper.
-        let profile_wide = self.wide_profile_contains(lives.len());
-        // Include a lone lane: every rank must admit the leader's carried
-        // speculative length before staging. Above every carried range no
-        // mask/profile vote is needed.
-        let wide = if ((1..=mask_limit).contains(&lives.len()) || profile_wide) && !prices_prefill {
-            Some(crate::launch_plan::WideReport {
-                lanes: lives
-                    .iter()
-                    .map(|lane| crate::launch_plan::WideLaneReport {
-                        slot: lane.slot,
-                        generation: super::mtp::cohort_generation(lane),
-                        speculable: lane.mtp.is_some(),
-                        width_one: lane
-                            .mtp
-                            .as_ref()
-                            .is_some_and(crate::mtp_serve::ServingLane::width_one),
-                        ceiling: super::mtp::cohort_lane_ceiling(lane, &self.mtp_policy),
-                    })
-                    .collect(),
-            })
-        } else {
-            None
-        };
-        // The `< 8` legacy decision is a multi-lane rule; a lone lane's round
-        // is `spec_round`, validated against the same ordered facts. A profile
-        // boot never carries it at five to seven lanes: that range is the
-        // profile's ordinary-dense decision.
+        let wide = build_wide.then_some(crate::launch_plan::WideReport { lanes: wide_lanes });
+        // The legacy decision covers the lanes below the boot's wide-planning
+        // floor (the historical `< 8` rule, five-to-seven disabled by the
+        // default cap; four is wide on eligible official C4 boots); a lone lane's
+        // round is `spec_round`, validated against the same ordered facts.
+        let wide_min = self.wide_planning_floor(mask_limit, lives);
         let legacy_round = if self.is_leader()
             && wide.is_some()
             && lives.len() >= 2
-            && lives.len() < super::mtp::COHORT_PLAN_MIN_LANES
-            && !profile_wide
+            && lives.len() < wide_min
             && joining.is_empty()
         {
             self.legacy_round_plan(lives, std::time::Instant::now())
@@ -564,16 +809,19 @@ impl Serving {
         } else {
             None
         };
-        let wide_width = profile_wide
-            || (self.mtp_wide_profile.is_none()
-                && (super::mtp::COHORT_PLAN_MIN_LANES..=mask_limit).contains(&lives.len()));
+        let wide_width = (wide_min..=mask_limit).contains(&lives.len());
+        let cover = if reports_prices {
+            self.planned_cover_with_reused(lives, joining, reused_cover)
+        } else {
+            Vec::new()
+        };
         StepReport {
             generation: self.generation,
             step,
             lanes,
             prefetch_allowed,
             prefetch_graph,
-            cover: self.planned_cover(lives, joining),
+            cover,
             costs,
             round_costs,
             spec_round: self.spec_report_round(lives, joining),
@@ -581,25 +829,22 @@ impl Serving {
                 && wide.is_some()
                 && wide_width
                 && joining.is_empty()
-                && pool_exhausted.is_empty()
-                && lives
-                    .iter()
-                    .all(|l| !l.gone && !l.done && l.failure.is_none()))
-            .then(|| {
-                self.projected_wide
-                    .as_ref()
-                    .filter(|(generation, next, plan)| {
-                        *generation == self.generation && *next == step && plan.matches(lives)
-                    })
-                    .map(|(_, _, plan)| std::sync::Arc::clone(plan))
-                    .or_else(|| self.wide_cohort_plan(lives).map(std::sync::Arc::new))
-            })
-            .flatten(),
+                && !has_exhausted
+                && all_healthy)
+                .then(|| {
+                    self.projected_wide
+                        .as_ref()
+                        .filter(|(generation, next, plan)| {
+                            *generation == self.generation && *next == step && plan.matches(lives)
+                        })
+                        .map(|(_, _, plan)| std::sync::Arc::clone(plan))
+                        .or_else(|| self.wide_cohort_plan(lives).map(std::sync::Arc::new))
+                })
+                .flatten(),
             legacy_round,
             wide,
             fallback_round: false,
             mask_limit,
-            wide_profile: self.wide_profile_tag(),
             ready_decode: if prices_prefill && joining.is_empty() {
                 0 // These rows still have to prefill.
             } else {
@@ -608,6 +853,7 @@ impl Serving {
             prefill_priced: prices_prefill,
             acceptance,
             backing_pages: self.backed_pages(),
+            free_pages: self.kv_pool.as_ref().map(|pool| pool.free_pages()),
             arm,
             arm_reason,
             arm_cohort: Some(arm_cohort),
@@ -615,18 +861,8 @@ impl Serving {
             // The facts travel with the lane, not in a serving-wide slot-keyed
             // set: a lane that leaves before the plan cannot retire the next
             // request that reuses its slot.
-            restore_refused: lives
-                .iter()
-                .chain(joining.iter())
-                .filter(|lane| lane.sink.holds(LaneFact::RestoreRefused))
-                .map(|lane| lane.slot)
-                .collect(),
-            checkpoints_refused: lives
-                .iter()
-                .chain(joining.iter())
-                .filter(|lane| lane.sink.holds(LaneFact::CheckpointRefused))
-                .map(|lane| lane.slot)
-                .collect(),
+            restore_refused,
+            checkpoints_refused,
             prefill,
         }
     }
@@ -661,6 +897,20 @@ impl Serving {
             .ok()
     }
 
+    /// Keep the last world rendezvous's wait split for the next speculative
+    /// round's step record, and carve it out of the round account's current
+    /// span. A single-rank boot has no board and reads `(0, 0)`.
+    fn note_plan_wait(&mut self) {
+        let (wait, wake) = match self.rank_world() {
+            Some(world) => world.plan_wait_us(self.rank),
+            None => (0, 0),
+        };
+        self.plan_board_wait_us = wait;
+        self.plan_board_wake_us = wake;
+        let split = (wait.saturating_mul(1_000), wake.saturating_mul(1_000));
+        self.acct_split(RoundSpan::PlanWait, RoundSpan::PlanWake, split);
+    }
+
     /// Submit this rank's report and install the world's plan. One rendezvous
     /// per step inside a world; the pure planner on a single rank.
     pub(crate) fn submit_step_plan(
@@ -677,15 +927,23 @@ impl Serving {
         // decision, and no joiner (a joiner was not in the report). Anything
         // else drops the projection and takes a fresh board round; every rank
         // read the projection's key at prepare time, so the fresh round still
-        // uses the next key on every rank.
+        // uses the next key on every rank. That holds only while the verdict
+        // is the same on every rank: a rank that installs the plan takes no
+        // key, so a fact one rank observes before its peers (a client
+        // hang-up) must not change it (`hold_window_hangup`).
         let prices_prefill = prefill && joining.is_empty();
         self.spec_prepared_step_used = false;
         if !prices_prefill && joining.is_empty() {
             if let Some(prepared) = self.prepared_step_plan.take() {
-                let slots: Vec<i64> = lives.iter().map(|lane| lane.slot).collect();
+                let slots_match = prepared.slots.len() == lives.len()
+                    && prepared
+                        .slots
+                        .iter()
+                        .zip(lives)
+                        .all(|(&slot, lane)| slot == lane.slot);
                 let usable = prepared.step == step
                     && prepared.generation == self.generation
-                    && prepared.slots == slots
+                    && slots_match
                     && prepared.pool_exhausted == *pool_exhausted
                     && prepared.plan.step == step
                     // The plan priced its round from the lane state before the
@@ -695,20 +953,32 @@ impl Serving {
                     // reads the plan, not only `spec_staged`.
                     && self.prepared_step_plan_fits(&prepared.plan, lives);
                 if usable {
-                    // `prepare_step_plan` installed this plan and its tables
-                    // when it decided it; re-installing would print the plan
-                    // trace twice and re-broadcast nothing. The stager took
-                    // the plan's lone-lane round to stage the successor while
-                    // the previous round was on the device; this boundary must
-                    // name it again, or the masked lone-lane guard reads no
-                    // carried round and aborts the world.
+                    if let Some(window) = prepared.window {
+                        // The wide window decided this plan without
+                        // installing it; install it now, exactly as the fresh
+                        // board below would have, and report the window board
+                        // as the rendezvous that decided this round.
+                        self.projected_wide = None;
+                        self.planned_prefill_slots.clear();
+                        self.install_step_plan(&prepared.plan);
+                        self.plan_board_wait_us = window.wait_us;
+                        self.plan_board_wake_us = window.wake_us;
+                        self.window_plan_us = window.plan_us;
+                    }
+                    // A one-lane plan: `prepare_step_plan` installed this plan
+                    // and its tables when it decided it; re-installing would
+                    // print the plan trace twice and re-broadcast nothing. The
+                    // stager took the plan's lone-lane round to stage the
+                    // successor while the previous round was on the device;
+                    // this boundary must name it again, or the masked
+                    // lone-lane guard reads no carried round and aborts the
+                    // world.
                     self.spec_round = prepared.plan.spec_round.clone();
                     self.spec_prepared_step_used = true;
-                    self.stretch_step = 0;
-                    self.stretch_steps = prepared.plan.stretch_steps.max(1);
                     return Ok(prepared.plan);
                 }
-                if std::env::var("EMBER_TRACE_PLAN").is_ok() {
+                if super::trace_plan_enabled() {
+                    let slots: Vec<i64> = lives.iter().map(|lane| lane.slot).collect();
                     serve_out!(
                         "[  plan  ] rank {} discarded the prepared step {} for step {} \
                          (wave {} slots {:?} exhausted {:?})",
@@ -749,6 +1019,8 @@ impl Serving {
             Some(world) => world.plan_step(self.rank, key, report)?,
             None => std::sync::Arc::new(crate::launch_plan::plan_step(&[report])),
         };
+        self.note_plan_wait();
+        self.window_plan_us = 0;
         // The decision is shared, so every rank sees the same typed refusal.
         // Fail the step before any launch rather than install a plan whose
         // cover the decode path would have to price locally.
@@ -756,10 +1028,6 @@ impl Serving {
             return Err(anyhow::Error::new(failure).context(format!("launch plan step {step}")));
         }
         self.install_step_plan(&plan);
-        // A new boundary starts its own decode-step ordinal; a prepared plan
-        // installed during the previous round does not touch it.
-        self.stretch_step = 0;
-        self.stretch_steps = plan.stretch_steps.max(1);
         Ok(plan)
     }
 
@@ -796,6 +1064,7 @@ impl Serving {
             Some(world) => world.plan_step(self.rank, key, report)?,
             None => std::sync::Arc::new(crate::launch_plan::plan_step(&[report])),
         };
+        self.note_plan_wait();
         if let Some(failure) = plan.failure.clone() {
             return Err(
                 anyhow::Error::new(failure).context(format!("fallback launch plan step {step}"))
@@ -804,13 +1073,8 @@ impl Serving {
         // The fallback plan's cover/prefetch/wide decision is for the actual
         // post-join/post-retire rows, so it must be the plan the decode path,
         // `wave_fingerprint` and the dense Cover executor read. Install it
-        // fully, but keep the outer stretch ordinal fields: the fallback plan
-        // prices one decode step, not the boundary's whole stretch.
-        let stretch_step = self.stretch_step;
-        let stretch_steps = self.stretch_steps;
+        // fully before the decode launch.
         self.install_step_plan(&plan);
-        self.stretch_step = stretch_step;
-        self.stretch_steps = stretch_steps;
         self.fallback_round = false;
         Ok(plan)
     }
@@ -834,18 +1098,8 @@ impl Serving {
         step: u64,
         pool_exhausted: &std::collections::BTreeSet<i64>,
     ) -> Result<std::sync::Arc<crate::launch_plan::StepPlan>> {
-        if let Some(refusal) =
-            untagged_cohort_refusal(self.rank_world().as_deref(), self.generation)
-        {
-            return Err(refusal.into());
-        }
-        let report = self.plan_report(lives, &[], step, false, pool_exhausted);
-        self.plan_seq = self.plan_seq.wrapping_add(1);
-        let key = self.plan_seq;
-        let plan = match self.rank_world() {
-            Some(world) => world.plan_step(self.rank, key, report)?,
-            None => std::sync::Arc::new(crate::launch_plan::plan_step(&[report])),
-        };
+        let plan = self.board_step_plan(lives, step, pool_exhausted, false)?;
+        self.note_plan_wait();
         if let Some(failure) = plan.failure.clone() {
             return Err(anyhow::Error::new(failure).context(format!("launch plan step {step}")));
         }
@@ -861,14 +1115,51 @@ impl Serving {
             generation: self.generation,
             slots: lives.iter().map(|lane| lane.slot).collect(),
             pool_exhausted: pool_exhausted.clone(),
+            window: None,
         });
         Ok(plan)
     }
 
+    /// One successor board round for `lives` at `step`, keyed by the next
+    /// plan ordinal: the decision only, neither installed nor kept. Both the
+    /// one-lane prepare and the wide window board take it.
+    ///
+    /// `device_window` marks the leader's wide partition as priced in the
+    /// running round's device window, as main's projection is
+    /// (`mark_device_window_plan`): the wide window board sets it, so a round
+    /// that executes its plan counts as a device-window round.
+    pub(crate) fn board_step_plan(
+        &mut self,
+        lives: &[Live],
+        step: u64,
+        pool_exhausted: &std::collections::BTreeSet<i64>,
+        device_window: bool,
+    ) -> Result<std::sync::Arc<crate::launch_plan::StepPlan>> {
+        if let Some(refusal) =
+            untagged_cohort_refusal(self.rank_world().as_deref(), self.generation)
+        {
+            return Err(refusal.into());
+        }
+        let mut report = self.plan_report(lives, &[], step, false, pool_exhausted);
+        if device_window {
+            report.wide_round = report.wide_round.map(|wide| {
+                std::sync::Arc::new(crate::serve::planner_summary::mark_device_window_plan(
+                    std::sync::Arc::unwrap_or_clone(wide),
+                ))
+            });
+        }
+        self.plan_seq = self.plan_seq.wrapping_add(1);
+        let key = self.plan_seq;
+        Ok(match self.rank_world() {
+            Some(world) => world.plan_step(self.rank, key, report)?,
+            None => std::sync::Arc::new(crate::launch_plan::plan_step(&[report])),
+        })
+    }
+
     /// Install the world-agreed tables and plan the decode path reads.
     fn install_step_plan(&mut self, plan: &std::sync::Arc<crate::launch_plan::StepPlan>) {
-        if let Some(costs) = plan.costs {
-            self.mtp_costs = costs;
+        if let Some(costs) = &plan.costs {
+            self.mtp_costs = costs.clone();
         }
         if let Some(round_costs) = plan.round_costs.clone() {
             self.mtp_round_costs = round_costs;
@@ -882,7 +1173,7 @@ impl Serving {
         if let Some(acceptance) = plan.acceptance {
             self.mtp_acceptance = acceptance;
         }
-        if std::env::var("EMBER_TRACE_PLAN").is_ok() {
+        if super::trace_plan_enabled() {
             // The plan is the ordered launch list a receipt reads: graph names,
             // rows, checkpoints and the successor. Printed once per rank so a
             // divergence is visible as four different lines, not as a gate
@@ -940,12 +1231,22 @@ impl Serving {
     /// the world.
     ///
     /// A lane one rank lost is answered with the typed `lane_retired` frame on
-    /// the ranks that still hold it. A lane whose restore/init row one rank
-    /// refused is retired on every rank with the rank-independent
-    /// [`WorldRestoreRefused`]; the refused rank ran the same suffix launches
-    /// its peers ran but published none of their output. A lane the
-    /// pool could not fund is ended at length on every rank with
-    /// `ember.finish_detail: "kv_pool_pages_exhausted"`; its siblings keep
+    /// every rank that still holds it, including the rank whose lane already
+    /// carries its own local failure. That failure is the faulting rank's
+    /// cause, not the world's answer: answering it here while the peers answer
+    /// the retirement made the world front abort on unequal bytes (the
+    /// packed-round width refusal answered `internal_error` on one rank and
+    /// `lane_retired` on its peers). The cause is logged once and replaced by
+    /// the rank-independent terminal. A lane **every** rank lost keeps its own
+    /// typed refusal: there is no survivor to answer for the world, and a
+    /// deterministic refusal (a grammar, sampling or device code) is the code
+    /// the client must see.
+    ///
+    /// A lane whose restore/init row one rank refused is retired on every rank
+    /// with the rank-independent [`WorldRestoreRefused`]; the refused rank ran
+    /// the same suffix launches its peers ran but published none of their
+    /// output. A lane the pool could not fund is ended at length on every rank
+    /// with `ember.finish_detail: "kv_pool_pages_exhausted"`; its siblings keep
     /// decoding. A client event is none of these: there is no one to answer, so
     /// the lane finalizes without a terminal error.
     pub(crate) fn retire_planned_lanes(
@@ -954,12 +1255,48 @@ impl Serving {
         first_error: &mut Option<anyhow::Error>,
         plan: &crate::launch_plan::StepPlan,
     ) {
+        // Steady-state fast path: when the step plan retires nothing and
+        // launches every live lane, skip allocating a replacement `Vec<Live>`
+        // and moving ~55 KiB of `Live` state per rank.
+        if plan.retire.is_empty() && lanes.iter().all(|lane| plan.launches_lane(lane.slot)) {
+            return;
+        }
         let mut keep = Vec::with_capacity(lanes.len());
         for mut lane in std::mem::take(lanes) {
             if plan.retires(lane.slot) || !plan.launches_lane(lane.slot) {
                 match plan.retire_reason(lane.slot) {
-                    Some(crate::launch_plan::RetireReason::Lost) if lane.failure.is_none() => {
+                    Some(crate::launch_plan::RetireReason::Lost) => {
+                        if let Some(cause) = lane.failure.take() {
+                            // A failed page-tag check is an ownership break,
+                            // not a client failure: the source entry may name
+                            // bytes another lease now owns. `finish_lane_inner`
+                            // performs this invalidation when it answers the
+                            // failure; replacing the failure must not skip it.
+                            if cause.downcast_ref::<PageTagMismatch>().is_some()
+                                && lane.resume.prefix_len > 0
+                            {
+                                self.invalidate_prefix_entry(
+                                    lane.resume.prefix_slot,
+                                    "a page-tag mismatch",
+                                );
+                            }
+                            serve_err!(
+                                "[  warn  ] request: lane slot {} was lost on this rank; the \
+                                 world's step-boundary retirement replaces {cause:#}",
+                                lane.slot
+                            );
+                        }
                         lane.failure = Some(anyhow::Error::new(LaneRetired::new(lane.slot)));
+                    }
+                    // Every rank lost the lane locally: there is no surviving
+                    // rank to answer for the world. Keep this rank's own typed
+                    // refusal so its code reaches the client; a loss reported
+                    // without a cause has nothing to answer with, so give it
+                    // the typed retirement rather than a truncated success.
+                    Some(crate::launch_plan::RetireReason::Failed) => {
+                        if lane.failure.is_none() {
+                            lane.failure = Some(anyhow::Error::new(LaneRetired::new(lane.slot)));
+                        }
                     }
                     // One rank read its restore/init row back as another
                     // request's. The refusing rank kept its ladder lockstep and
@@ -1010,6 +1347,13 @@ impl Serving {
                     // rank, exactly like the observing rank.
                     Some(crate::launch_plan::RetireReason::Client) => {
                         lane.gone = true;
+                        lane.cache_boundary = 0;
+                    }
+                    Some(crate::launch_plan::RetireReason::ClientWithCheckpoint(span)) => {
+                        lane.gone = true;
+                        if lane.cache_boundary != span {
+                            lane.cache_boundary = 0;
+                        }
                     }
                     _ => {}
                 }
@@ -1108,13 +1452,12 @@ impl Serving {
         if plan.cover.is_empty() {
             return None;
         }
-        let slots: Vec<i64> = live.iter().map(|lane| lane.slot).collect();
-        let planned: Vec<i64> = plan
+        let planned_eq = plan
             .cover
             .iter()
             .flat_map(|group| group.slots.iter().copied())
-            .collect();
-        if planned != slots {
+            .eq(live.iter().map(|lane| lane.slot));
+        if !planned_eq {
             return None;
         }
         if self.decode_wave.padded() {
@@ -1135,9 +1478,45 @@ impl Serving {
     ) -> Option<Result<Vec<crate::decode_cover::CoverLaunch>, crate::launch_plan::CoverFailure>>
     {
         let plan = self.current_plan.as_ref()?;
-        let mut slots: Vec<i64> = live.iter().map(|lane| lane.slot).collect();
-        slots.sort_unstable();
-        Some(plan.cover_launches(&slots))
+        const INLINE: usize = 64;
+        let len = live.len();
+        let mut stack = [std::mem::MaybeUninit::<i64>::uninit(); INLINE];
+        let mut heap: Vec<i64> = Vec::new();
+        let slots: &[i64] = if len <= INLINE {
+            let mut sorted = true;
+            let mut prev = i64::MIN;
+            for (i, lane) in live.iter().enumerate() {
+                let s = lane.slot;
+                if i > 0 && s < prev {
+                    sorted = false;
+                }
+                prev = s;
+                stack[i].write(s);
+            }
+            // SAFETY: `len <= INLINE` and every index `0..len` was initialized
+            // via `MaybeUninit::write` in the loop above.
+            let init =
+                unsafe { std::slice::from_raw_parts_mut(stack.as_mut_ptr().cast::<i64>(), len) };
+            if !sorted {
+                init.sort_unstable();
+            }
+            init
+        } else {
+            heap.reserve(len);
+            let mut sorted = true;
+            for (i, lane) in live.iter().enumerate() {
+                let s = lane.slot;
+                if i > 0 && s < heap[i - 1] {
+                    sorted = false;
+                }
+                heap.push(s);
+            }
+            if !sorted {
+                heap.sort_unstable();
+            }
+            &heap
+        };
+        Some(plan.cover_launches(slots))
     }
 
     /// The cover launches the dense decode path stages for `live`.
@@ -1315,17 +1694,6 @@ impl Serving {
 
     /// Count one world miss: a join's reserved hit this rank demoted to a full
     /// prefill because the world did not agree on the span.
-    ///
-    /// This is the session cache's silent performance cliff. It is a
-    /// transition, counted where the demotion actually runs
-    /// ([`Self::demote_wave_hit`] and [`Self::apply_planned_restage`] after a
-    /// successful [`Self::restage_demoted_join`]), not where a plan names it: a
-    /// lane a rank never named is retired `Lost` and never prefills, and a
-    /// re-stage deferred by the in-flight dense step keeps the same decision on
-    /// two boundaries. Counting the plan would count both twice.
-    /// 3286). One boot-log line every [`SESSION_WORLD_MISS_LOG_EVERY`]
-    /// occurrences keeps the default log quiet while a one-shot replay still
-    /// reports the total.
     pub(crate) fn note_world_miss(&mut self, slot: i64) {
         let before = self.metrics.session_world_misses;
         self.metrics.session_world_misses = before.saturating_add(1);
@@ -1395,6 +1763,36 @@ impl Serving {
         Ok(lives)
     }
 
+    pub(super) fn abandon_world_restore(&mut self, lane: &mut Live) {
+        if lane.host_return_pending() {
+            // A deferred return owns no resident entry to unpin. The host tier
+            // holds its lease, row and image; abort only this lane's ticket,
+            // then clear the provisional identity so the miss admission that
+            // follows cannot be mistaken for the refused hit. Nothing was
+            // published, so no reader can name these bytes.
+            self.host_restore_abort_for(lane.slot);
+            lane.host_origin = None;
+            lane.resume.prefix_len = 0;
+            lane.resume.prefix_slot = 0;
+            lane.resume.snapshot_slot = 0;
+            return;
+        }
+        if lane.host_origin.take().is_some() {
+            // A local upload is not a world publication. Do not let this row
+            // suppress the all-rank cold store as an already resident equal
+            // span. Invalidation waits for the last reader to release it.
+            self.invalidate_prefix_entry(
+                lane.resume.prefix_slot,
+                "ranks disagreed on host restore",
+            );
+        }
+        self.prefix_abandon(
+            lane.prefix_ticket.take(),
+            lane.resume.prefix_slot,
+            lane.resume.snapshot_slot,
+        );
+    }
+
     /// Turn a reserved hit into the miss every rank will run: return the source
     /// pin and the snapshot row, take a fresh admission with `allow_hit=false`
     /// and lease the fresh window. Called before any prefill launch, so no
@@ -1410,11 +1808,7 @@ impl Serving {
         siblings: &mut [Live],
     ) -> Result<Live> {
         let slot = lane.slot as usize;
-        self.prefix_abandon(
-            lane.prefix_ticket.take(),
-            lane.resume.prefix_slot,
-            lane.resume.snapshot_slot,
-        );
+        self.abandon_world_restore(&mut lane);
         let page_base = lane.resume.page_base;
         let admission = self
             .prefix_admit(
@@ -1438,8 +1832,12 @@ impl Serving {
             .map_err(|PrefixNoRow| anyhow::Error::new(SnapshotCapacity))?;
         lane.resume = admission.resume;
         lane.checkpoint_arm = admission.checkpoint_arm;
+        lane.host_origin = admission.host_origin;
         lane.prefill_cohort = 1;
         lane.prefix_ticket = admission.ticket;
+        lane.per_request.cache_owner = self
+            .cache_events
+            .adopt_admission(lane.per_request.cache_owner, admission.cache_owner);
         lane.prefix_view = admission.view;
         lane.cache_boundary = 0;
         lane.prefix_tag = 0;
@@ -1466,9 +1864,12 @@ impl Serving {
     /// a request carries the same generation, so the ordinal still separates
     /// them.
     pub(crate) fn begin_wave(&mut self, generation: u64) {
+        crate::planner_ledger::fleet::begin_wave(generation);
         // The wave names every gated launch and every step plan key. A plan
         // from the previous wave is not valid for the new one.
+        self.wave_resident.invalidate();
         self.generation = generation;
+        self.acct_taint();
         self.current_plan = None;
         // A new wave has no previous round to inherit a decode gap from.
         if let Some(trace) = self.round_trace.as_mut() {
@@ -1497,12 +1898,12 @@ impl Serving {
         self.wide_round = None;
         self.legacy_round = None;
         self.fallback_round = false;
-        self.stretch_step = 0;
-        self.stretch_steps = 1;
         self.projected_wide = None;
         // A refused row belongs to the lane that read it. A wave starts with
         // fresh lanes, so its step-0 report cannot inherit a previous wave's
         // fact: the facts live on the `Live`, not in a serving-wide set.
+        // An armed fault-injection skew counts this wave's gated entries.
+        self.gate_entries.set(0);
         // A CPU replay has no world and no launch gate; the same call is a
         // no-op on a real context without a gate attached.
         #[cfg(test)]
@@ -1520,27 +1921,31 @@ impl Serving {
     /// `IdentityMismatch` at the next barrier. Outside a world the gate is
     /// absent and this is a no-op.
     pub(crate) fn vote_wave(&mut self, fingerprint: BatchFingerprint) -> Result<()> {
-        // A cohort no front tagged has no peers in the world's ordered launch
-        // stream: its vote can never pair, and the gate parks until the
-        // deadline and poisons every rank. Refuse before any
-        // entry, on every boot, so the decision is testable without a device.
         if let Some(refusal) =
             untagged_cohort_refusal(self.rank_world().as_deref(), self.generation)
         {
             return Err(refusal.into());
         }
+        let graph = self.gate_graph("vote");
         // A CPU replay has no world and no launch gate; the same call is a no-op
         // on a real context without a gate attached. SIM4 installs a
         // thread-local hook so the replay drives the real gate and records the
         // vote in the rank's ordered launch sequence.
         #[cfg(test)]
         if self.s.session.is_none() {
-            if let Some(result) = crate::serve::sim4::gate_vote(self, fingerprint) {
+            if let Some(result) = crate::serve::sim4::gate_launch(self, fingerprint, graph) {
+                if result.is_ok() {
+                    self.acct_gate();
+                }
                 return result;
             }
             return Ok(());
         }
-        self.s.cuda.wait_launch_gate("vote", fingerprint)
+        let voted = self.s.cuda.wait_launch_gate(graph, fingerprint);
+        if voted.is_ok() {
+            self.acct_gate();
+        }
+        voted
     }
 
     /// Vote the cohort a settlement leaves behind before the step can launch.
@@ -1575,5 +1980,153 @@ impl Serving {
                 "a peer reached wave admission while this rank failed first: {error:#}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod step_plan_opt_tests {
+    use super::*;
+    use crate::launch_plan::plan_step;
+
+    fn dense_wave_lanes(count: i64) -> Vec<Live> {
+        (0..count)
+            .map(|slot| {
+                let (conn, _client) = tests::pair();
+                let mut lane = tests::test_live(conn);
+                lane.slot = slot;
+                lane.ids = vec![1];
+                lane.steps = 0;
+                lane.budget = 4096;
+                lane.pending = 0;
+                lane.streaming = false;
+                lane
+            })
+            .collect()
+    }
+
+    #[test]
+    fn follower_plan_report_skips_cover_without_changing_world_step_plan() {
+        let mut leader = tests::replay_serving(false, &[], false);
+        leader.world = true;
+        leader.rank = 0;
+        leader.decode_wave = DecodeWave::Cover;
+        leader.contracts.model = tests::lookahead_model();
+        leader.test_lookahead_session = Some((2, true));
+
+        let mut follower = tests::replay_serving(false, &[], false);
+        follower.world = true;
+        follower.rank = 1;
+        follower.decode_wave = DecodeWave::Cover;
+        follower.contracts.model = tests::lookahead_model();
+        follower.test_lookahead_session = Some((2, true));
+
+        let leader_lanes = dense_wave_lanes(8);
+        let follower_lanes = dense_wave_lanes(8);
+        let empty = std::collections::BTreeSet::new();
+
+        let leader_report = leader.plan_report(&leader_lanes, &[], 5, false, &empty);
+        let follower_report = follower.plan_report(&follower_lanes, &[], 5, false, &empty);
+        assert_eq!(leader_report.cover.len(), 1);
+        assert_eq!(leader_report.cover[0].width, 8);
+        assert!(
+            follower_report.cover.is_empty(),
+            "TP followers skip computing cover because plan_step only reads leader.cover"
+        );
+        assert!(leader_report.prefetch_allowed);
+        assert!(follower_report.prefetch_allowed);
+        assert_eq!(leader_report.prefetch_graph.as_deref(), Some("decode8"));
+        assert_eq!(follower_report.prefetch_graph.as_deref(), Some("decode8"));
+
+        let mut follower_with_cover = follower_report.clone();
+        follower_with_cover.cover = follower.planned_cover(&follower_lanes, &[]);
+        assert_eq!(
+            plan_step(&[leader_report.clone(), follower_report]),
+            plan_step(&[leader_report, follower_with_cover]),
+        );
+    }
+
+    #[test]
+    fn lookahead_possible_matches_refusal_across_modes_and_refusals() {
+        let mut serving = tests::replay_serving(false, &[], false);
+        serving.contracts.model = tests::lookahead_model();
+        serving.decode_wave = DecodeWave::Cover;
+        serving.test_lookahead_session = Some((2, true));
+
+        let lanes = dense_wave_lanes(4);
+        let refs: Vec<&Live> = lanes.iter().collect();
+        assert_eq!(
+            serving.dense_lookahead_possible(&refs, "decode4"),
+            serving.dense_lookahead_refusal(&refs, "decode4").is_none()
+        );
+        assert!(serving.dense_lookahead_possible(&refs, "decode4"));
+
+        // Deterministic boot denies lookahead even though refusal is None.
+        serving.deterministic = true;
+        assert!(!serving.dense_lookahead_possible(&refs, "decode4"));
+        serving.deterministic = false;
+
+        // Join active refuses both.
+        serving.admission_join_active = true;
+        assert_eq!(
+            serving.dense_lookahead_refusal(&refs, "decode4"),
+            Some("a continuous join is pending or prefilling")
+        );
+        assert!(!serving.dense_lookahead_possible(&refs, "decode4"));
+        serving.admission_join_active = false;
+
+        // Single completion frame refuses both.
+        serving.test_lookahead_session = Some((1, true));
+        assert_eq!(
+            serving.dense_lookahead_refusal(&refs, "decode4"),
+            Some("the completion table has one frame")
+        );
+        assert!(!serving.dense_lookahead_possible(&refs, "decode4"));
+        serving.test_lookahead_session = Some((2, false));
+        assert_eq!(
+            serving.dense_lookahead_refusal(&refs, "decode4"),
+            Some("no frame_index buffer")
+        );
+        assert!(!serving.dense_lookahead_possible(&refs, "decode4"));
+        serving.test_lookahead_session = Some((2, true));
+
+        // Unknown graph refuses both.
+        assert_eq!(
+            serving.dense_lookahead_refusal(&refs, "decode999"),
+            Some("the graph has no contract")
+        );
+        assert!(!serving.dense_lookahead_possible(&refs, "decode999"));
+    }
+
+    #[test]
+    fn planned_groups_and_cover_launches_match_unsorted_and_sorted_waves() {
+        let mut serving = tests::replay_serving(false, &[], false);
+        serving.decode_wave = DecodeWave::Cover;
+        serving.contracts.model = tests::lookahead_model();
+        let mut lanes = dense_wave_lanes(4);
+        let empty = std::collections::BTreeSet::new();
+        let report = serving.plan_report(&lanes, &[], 1, false, &empty);
+        let plan = std::sync::Arc::new(plan_step(&[report]));
+        serving.current_plan = Some(plan);
+
+        assert_eq!(serving.planned_groups(&lanes), Some(vec![4]));
+        assert_eq!(
+            serving.planned_cover_launches(&lanes),
+            Some(Ok(vec![crate::decode_cover::CoverLaunch {
+                width: 4,
+                live: 4
+            }]))
+        );
+
+        // Reversing live order must fail planned_groups (admission order changed)
+        // while planned_cover_launches sorts slots back to ascending order.
+        lanes.reverse();
+        assert_eq!(serving.planned_groups(&lanes), None);
+        assert_eq!(
+            serving.planned_cover_launches(&lanes),
+            Some(Ok(vec![crate::decode_cover::CoverLaunch {
+                width: 4,
+                live: 4
+            }]))
+        );
     }
 }

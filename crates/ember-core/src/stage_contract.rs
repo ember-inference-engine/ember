@@ -35,6 +35,11 @@ use crate::frame::FrameWrite;
 use crate::plan::{dtype_width, BufferBinding, LoadPlan};
 use crate::stage::{admission_top_k, Sampling};
 
+mod compiled;
+pub use compiled::{
+    CompiledGraphStage, DirectStageOutcome, DirectStageSummary, StagedPayload, StagedWrite,
+};
+
 /// One admitted request inside a batched launch.
 ///
 /// A batch stages every lane's row into the same buffers: a `SUBMISSION_ROW` input
@@ -135,7 +140,7 @@ pub struct StageCtx<'a> {
     /// The official Flare packer sizes a submission array by
     /// `config.limits.request_capacity()` and seeds it with `binding.padding`
     /// before overwriting one row per live lane
-    /// (`/tmp/flare-18b16e17/helios/src/model/packing.rs:468-475`,
+    /// (`helios/src/model/packing.rs:468-475`,
     /// `:776-801`). A padded `decodeN` wave launches the live cohort through a
     /// wider captured graph, so its dead rows are exactly those trailing
     /// capacity rows; staging only the live rows would leave a previous
@@ -186,25 +191,6 @@ pub struct StageCtx<'a> {
     pub grammar: Option<(&'a [u32], bool)>,
 }
 
-impl<'a> StageCtx<'a> {
-    /// The same launch context narrowed to one lane.
-    ///
-    /// A `REQUEST_ROW` input is one block per **request slot**; the official
-    /// packer writes it at `slot * width` (`helios/src/model/packing.rs:446`),
-    /// not at the lane's position in this launch. Staging a sub-wave at
-    /// `0..N-1` overwrites a live sibling's page table or state-row block, so
-    /// that sibling decodes another request's KV while its own completion row,
-    /// generation and sequence still agree. Narrowing the context is what lets
-    /// one `resolve_write` stage one lane's block at that lane's slot.
-    fn for_lane(&self, lane: &'a Lane<'a>) -> StageCtx<'a> {
-        let mut ctx = self.clone();
-        ctx.lanes = std::slice::from_ref(lane);
-        ctx.slot = lane.slot;
-        ctx.generation = lane.generation;
-        ctx
-    }
-}
-
 /// What staging one graph produced.
 #[derive(Debug, Default)]
 pub struct Planned {
@@ -229,8 +215,9 @@ pub struct Planned {
 }
 
 impl Planned {
+    #[cfg(test)]
     #[must_use]
-    pub fn total_bytes(&self) -> usize {
+    fn total_bytes(&self) -> usize {
         self.writes.iter().map(|w| w.len).sum()
     }
 
@@ -251,11 +238,16 @@ impl Planned {
     /// (`REQUEST_ROW`, `ACTIVE_ROW`) declares one row and is staged at
     /// `slot * row` inside a larger allocation, and an audio mel tensor has
     /// its own extent, so neither is bounded here.
-    fn push_write(&mut self, input: &ContractInput, write: FrameWrite, plan: &LoadPlan) {
+    fn push_write_with_buffer(
+        &mut self,
+        input: &ContractInput,
+        write: FrameWrite,
+        buffer: Option<&BufferBinding>,
+    ) {
         if input.indexing == indexing::PACKED_TOKEN
             && matches!(input.source, 7 | 9 | 10 | 11 | 12 | 13 | 39)
         {
-            if let Some(buffer) = plan.buffers.iter().find(|b| b.name == write.buffer) {
+            if let Some(buffer) = buffer {
                 // `FrameWrite::offset` is relative to the plan allocation —
                 // `staging_va` adds it to the allocation's VA — while the
                 // declared capacity bounds only this buffer's slice. A buffer
@@ -374,7 +366,116 @@ pub fn plan_graph(
     ctx: &StageCtx,
     launch: usize,
 ) -> Planned {
+    plan_graph_skip_resident_masks(contract, plan, ctx, launch, 0)
+}
+
+/// [`plan_graph`] that omits authoring unconstrained `REQUEST_ROW`
+/// `sampling_grammar_mask` writes for physical request slots whose bit is set
+/// in `skip_unconstrained_grammar_slots` (slots `< 64`).
+///
+/// Callers must set bit `s` only when device VRAM for physical slot `s` is
+/// already confirmed to hold the all-ones unconstrained mask (and cleared on
+/// any non-speculative write or failure). Passing `0` is byte-identical to
+/// [`plan_graph`].
+struct PlanLookup<'a> {
+    plan: &'a LoadPlan,
+    buffers: Option<std::collections::HashMap<&'a str, &'a BufferBinding>>,
+    allocs: [Option<(&'a str, &'a crate::plan::Allocation)>; 4],
+    alloc_next: usize,
+}
+
+impl<'a> PlanLookup<'a> {
+    fn new(plan: &'a LoadPlan, expected_lookups: usize) -> Self {
+        // Building a SipHash map over hundreds of KV/scheduler buffers costs
+        // more than a few length-prefiltered linear scans when a graph binds
+        // only ~15-25 inputs; only index when `buffers * lookups` exceeds the
+        // crossover threshold.
+        let buffers = if plan.buffers.len() >= 64
+            && plan.buffers.len().saturating_mul(expected_lookups) > 16_384
+        {
+            let mut map = std::collections::HashMap::with_capacity(plan.buffers.len());
+            for b in &plan.buffers {
+                map.entry(b.name.as_str()).or_insert(b);
+            }
+            Some(map)
+        } else {
+            None
+        };
+        Self {
+            plan,
+            buffers,
+            allocs: [None; 4],
+            alloc_next: 0,
+        }
+    }
+
+    #[inline]
+    fn buffer(&self, name: &str) -> Option<&'a BufferBinding> {
+        match &self.buffers {
+            Some(map) => map.get(name).copied(),
+            None => {
+                let bytes = name.as_bytes();
+                self.plan
+                    .buffers
+                    .iter()
+                    .find(|b| b.name.len() == bytes.len() && b.name.as_bytes() == bytes)
+            }
+        }
+    }
+
+    #[inline]
+    fn allocation(&mut self, name: &str) -> Option<&'a crate::plan::Allocation> {
+        for entry in &self.allocs {
+            if let Some((cached_name, alloc)) = *entry {
+                if cached_name == name {
+                    return Some(alloc);
+                }
+            }
+        }
+        let alloc = self.plan.allocations.iter().find(|a| a.name == name)?;
+        self.allocs[self.alloc_next] = Some((alloc.name.as_str(), alloc));
+        self.alloc_next = (self.alloc_next + 1) & 3;
+        Some(alloc)
+    }
+
+    #[inline]
+    fn completion_frame(&self, seq: i64) -> usize {
+        let frames = self
+            .buffer("completion_records")
+            .and_then(|buffer| crate::completion::RecordLayout::from_shape(&buffer.shape))
+            .map_or(1, |layout| layout.frames())
+            .max(1) as i64;
+        seq.rem_euclid(frames) as usize
+    }
+}
+
+#[must_use]
+pub fn plan_graph_skip_resident_masks(
+    contract: &GraphContract,
+    plan: &LoadPlan,
+    ctx: &StageCtx,
+    launch: usize,
+    skip_unconstrained_grammar_slots: u64,
+) -> Planned {
     let mut out = Planned::default();
+    let est_writes =
+        contract
+            .inputs
+            .len()
+            .saturating_add(3)
+            .saturating_add(if ctx.lanes.is_empty() {
+                0
+            } else {
+                ctx.lanes.len().saturating_mul(
+                    contract
+                        .inputs
+                        .iter()
+                        .filter(|i| i.indexing == indexing::REQUEST_ROW)
+                        .count(),
+                )
+            });
+    out.writes.reserve(est_writes);
+    let mut lookup = PlanLookup::new(plan, contract.inputs.len().saturating_add(4));
     // A grammar's mask and enable flag are one decision. If any grammar input in
     // this launch cannot be staged (a mask of another width, a missing buffer),
     // none of them are: enabling a slot whose mask stayed at the previous
@@ -385,22 +486,11 @@ pub fn plan_graph(
     // Resolve the grammar inputs first to learn whether the pair is whole, then
     // emit every write in contract order: the publisher's staging order is part
     // of the contract, and appending the grammar writes would reorder it.
-    // A prefill graph asks for three layout products (feature indices, left and
-    // right span distances). Derive the request-wide layout once per launch
-    // rather than once per product: a chunked long prompt otherwise rebuilds
-    // the whole-prompt layout three times for every chunk.
-    let cached_layout = contract
-        .inputs
-        .iter()
-        .any(|input| {
-            matches!(
-                source_of(input.source),
-                ValueSource::ImageFeatureIndex
-                    | ValueSource::ImageLeftContext
-                    | ValueSource::ImageRightContext
-            )
-        })
-        .then(|| layout(ctx));
+    // A prefill graph asks for up to four layout products (positions, feature
+    // indices, left and right span distances). Derive the request-wide window
+    // lazily on the first input that falls back to `TokenLayout` (text-only
+    // prefills stage directly without allocating `TokenLayout` at all).
+    let mut cached_layout: Option<crate::stage::TokenLayout> = None;
     let grammar_on = ctx.grammar.is_some_and(|(_, on)| on);
     let is_grammar = |input: &ContractInput| {
         matches!(
@@ -409,15 +499,21 @@ pub fn plan_graph(
         )
     };
     let mut grammar_names: Vec<String> = Vec::new();
-    let mut grammar_writes: Vec<Option<FrameWrite>> = Vec::new();
+    let mut grammar_writes: Vec<Option<(FrameWrite, &BufferBinding)>> = Vec::new();
     let mut grammar_has_mask = false;
     let mut grammar_has_flag = false;
     if grammar_on {
         for input in &contract.inputs {
             if is_grammar(input) {
                 grammar_names.push(input.name.clone());
-                let resolved =
-                    resolve_write(input, plan, contract, ctx, launch, cached_layout.as_ref());
+                let resolved = resolve_write(
+                    input,
+                    &mut lookup,
+                    contract,
+                    ctx,
+                    launch,
+                    &mut cached_layout,
+                );
                 match source_of(input.source) {
                     ValueSource::GrammarMask if resolved.is_some() => grammar_has_mask = true,
                     ValueSource::GrammarEnabled if resolved.is_some() => grammar_has_flag = true,
@@ -440,8 +536,8 @@ pub fn plan_graph(
         if grammar_on && is_grammar(input) {
             let write = staged_grammar.next().flatten();
             if !grammar_broken {
-                if let Some(write) = write {
-                    out.push_write(input, write, plan);
+                if let Some((write, buffer)) = write {
+                    out.push_write_with_buffer(input, write, Some(buffer));
                 }
             }
             continue;
@@ -462,34 +558,114 @@ pub fn plan_graph(
         // overwritten lane decodes the other request's KV under its own
         // completion row. Stage one write per lane, at that lane's slot.
         if !ctx.lanes.is_empty() && input.indexing == indexing::REQUEST_ROW {
-            let mut writes = Vec::with_capacity(ctx.lanes.len());
+            // Resolve the plan buffer and covering allocation once for all
+            // lanes instead of repeating linear lookups and `StageCtx` clones
+            // per lane.
+            let resolved_target = lookup.buffer(&input.name).and_then(|buffer| {
+                let device = buffer.device.as_ref()?;
+                let offset = buffer.offset?;
+                let allocation = lookup.allocation(device)?;
+                Some((buffer, device, offset, allocation.va))
+            });
+            let Some((buffer, device, offset, alloc_va)) = resolved_target else {
+                out.skipped.push(input.name.clone());
+                continue;
+            };
+            let skip_resident_mask = skip_unconstrained_grammar_slots != 0
+                && source_of(input.source) == ValueSource::GrammarMask
+                && input.value_offset == 0
+                && ctx.grammar.is_none()
+                && !ctx.compact_request_rows;
+            let mask_row_valid = if skip_resident_mask {
+                let width = dtype_width(&buffer.dtype);
+                let row = buffer
+                    .shape
+                    .get(1..)
+                    .map_or(1, |s| s.iter().product::<u64>())
+                    .max(1);
+                matches!(width, 1 | 4 | 8)
+                    && row.checked_mul(width).is_some_and(|n| n <= buffer.capacity)
+            } else {
+                false
+            };
+            let mut lane_ctx = ctx.clone();
+            let saved_len = out.writes.len();
+            let mut failed = false;
             for lane in ctx.lanes {
-                match resolve_write(
-                    input,
-                    plan,
-                    contract,
-                    &ctx.for_lane(lane),
-                    launch,
-                    cached_layout.as_ref(),
-                ) {
-                    Some(write) => writes.push(write),
+                if mask_row_valid
+                    && u64::try_from(lane.slot).is_ok_and(|slot| {
+                        slot < 64 && (skip_unconstrained_grammar_slots & (1u64 << slot)) != 0
+                    })
+                {
+                    continue;
+                }
+                lane_ctx.lanes = std::slice::from_ref(lane);
+                lane_ctx.slot = lane.slot;
+                lane_ctx.generation = lane.generation;
+                match stage_with_layout(input, buffer, contract, &lane_ctx, &mut cached_layout) {
+                    Some((row_offset, data)) => {
+                        let at = offset + row_offset;
+                        out.writes.push(FrameWrite {
+                            launch,
+                            buffer: input.name.clone(),
+                            offset: at,
+                            alloc: Some(device.clone()),
+                            len: data.len(),
+                            data: Some(data),
+                            addr: alloc_va + at,
+                            synchronous: false,
+                            stream: None,
+                        });
+                    }
                     None => {
-                        writes.clear();
+                        failed = true;
                         break;
                     }
                 }
             }
-            if writes.is_empty() {
+            if failed {
+                out.writes.truncate(saved_len);
                 out.skipped.push(input.name.clone());
-            } else {
-                for write in writes {
-                    out.push_write(input, write, plan);
-                }
             }
             continue;
         }
-        match resolve_write(input, plan, contract, ctx, launch, cached_layout.as_ref()) {
-            Some(write) => out.push_write(input, write, plan),
+        if skip_unconstrained_grammar_slots != 0
+            && input.indexing == indexing::REQUEST_ROW
+            && source_of(input.source) == ValueSource::GrammarMask
+            && input.value_offset == 0
+            && ctx.grammar.is_none()
+            && !ctx.compact_request_rows
+            && u64::try_from(ctx.slot).is_ok_and(|slot| {
+                slot < 64 && (skip_unconstrained_grammar_slots & (1u64 << slot)) != 0
+            })
+        {
+            if let Some(buffer) = lookup.buffer(&input.name) {
+                if let (Some(device), Some(_offset)) = (buffer.device.as_ref(), buffer.offset) {
+                    if lookup.allocation(device).is_some() {
+                        let width = dtype_width(&buffer.dtype);
+                        let row = buffer
+                            .shape
+                            .get(1..)
+                            .map_or(1, |s| s.iter().product::<u64>())
+                            .max(1);
+                        if matches!(width, 1 | 4 | 8)
+                            && row.checked_mul(width).is_some_and(|n| n <= buffer.capacity)
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        match resolve_write(
+            input,
+            &mut lookup,
+            contract,
+            ctx,
+            launch,
+            &mut cached_layout,
+        ) {
+            Some((write, buffer)) => out.push_write_with_buffer(input, write, Some(buffer)),
             None => out.skipped.push(input.name.clone()),
         }
     }
@@ -497,10 +673,10 @@ pub fn plan_graph(
     // the maintenance kernel reads but no graph contract binds - the publisher's own
     // frame stages 1 for a one-request prefill. Without it a request is never admitted:
     // every launch reports `valid=0` and no token is sampled.
-    if contract.kind == 4 || contract.kind == 12 {
-        if let Some(buffer) = plan.buffers.iter().find(|b| b.name == "prefill_row") {
+    if crate::contract::is_prefill_operation(contract.kind) || contract.kind == 12 {
+        if let Some(buffer) = lookup.buffer("prefill_row") {
             if let (Some(device), Some(offset)) = (buffer.device.as_ref(), buffer.offset) {
-                if let Some(allocation) = plan.allocations.iter().find(|a| &a.name == device) {
+                if let Some(allocation) = lookup.allocation(device) {
                     let data = (1i32).to_le_bytes().to_vec();
                     out.writes.push(FrameWrite {
                         launch,
@@ -519,13 +695,9 @@ pub fn plan_graph(
     }
     // The runtime stages its submission counter with every launch; it is not a
     // declared graph input, so it is added here rather than looked up.
-    if let Some(buffer) = plan
-        .buffers
-        .iter()
-        .find(|b| b.name == "submission_sequence")
-    {
+    if let Some(buffer) = lookup.buffer("submission_sequence") {
         if let (Some(device), Some(offset)) = (buffer.device.as_ref(), buffer.offset) {
-            if let Some(allocation) = plan.allocations.iter().find(|a| &a.name == device) {
+            if let Some(allocation) = lookup.allocation(device) {
                 let data = i64s(&[ctx.seq]);
                 out.writes.push(FrameWrite {
                     launch,
@@ -545,10 +717,10 @@ pub fn plan_graph(
     // stages both with every launch, and the host reads the frame it staged.
     // A device word that no launch writes leaves every record in frame 0; a
     // device word another launch advances makes the readback straddle frames.
-    if let Some(buffer) = plan.buffers.iter().find(|b| b.name == "frame_index") {
+    if let Some(buffer) = lookup.buffer("frame_index") {
         if let (Some(device), Some(offset)) = (buffer.device.as_ref(), buffer.offset) {
-            if let Some(allocation) = plan.allocations.iter().find(|a| &a.name == device) {
-                let data = (completion_frame(plan, ctx.seq) as i32)
+            if let Some(allocation) = lookup.allocation(device) {
+                let data = (lookup.completion_frame(ctx.seq) as i32)
                     .to_le_bytes()
                     .to_vec();
                 out.writes.push(FrameWrite {
@@ -572,31 +744,34 @@ pub fn plan_graph(
 /// launch cannot write it (no buffer, no device or offset, no covering
 /// allocation, or no value rule). Kept separate from [`plan_graph`] so the
 /// grammar pair can decide atomically whether *any* of its inputs failed.
-fn resolve_write(
+fn resolve_write<'a>(
     input: &ContractInput,
-    plan: &LoadPlan,
+    lookup: &mut PlanLookup<'a>,
     contract: &GraphContract,
     ctx: &StageCtx,
     launch: usize,
-    cached_layout: Option<&crate::stage::TokenLayout>,
-) -> Option<FrameWrite> {
-    let buffer = plan.buffers.iter().find(|b| b.name == input.name)?;
+    cached_layout: &mut Option<crate::stage::TokenLayout>,
+) -> Option<(FrameWrite, &'a BufferBinding)> {
+    let buffer = lookup.buffer(&input.name)?;
     let device = buffer.device.as_ref()?;
     let offset = buffer.offset?;
-    let allocation = plan.allocations.iter().find(|a| &a.name == device)?;
+    let allocation = lookup.allocation(device)?;
     let (row_offset, data) = stage_with_layout(input, buffer, contract, ctx, cached_layout)?;
     let at = offset + row_offset;
-    Some(FrameWrite {
-        launch,
-        buffer: input.name.clone(),
-        offset: at,
-        alloc: Some(device.clone()),
-        len: data.len(),
-        data: Some(data),
-        addr: allocation.va + at,
-        synchronous: false,
-        stream: None,
-    })
+    Some((
+        FrameWrite {
+            launch,
+            buffer: input.name.clone(),
+            offset: at,
+            alloc: Some(device.clone()),
+            len: data.len(),
+            data: Some(data),
+            addr: allocation.va + at,
+            synchronous: false,
+            stream: None,
+        },
+        buffer,
+    ))
 }
 
 /// Which half of the grammar pair a declared contract source is. The staging
@@ -629,18 +804,20 @@ fn stage(
     contract: &GraphContract,
     ctx: &StageCtx,
 ) -> Option<(u64, Vec<u8>)> {
-    stage_with_layout(input, buffer, contract, ctx, None)
+    let mut cached = None;
+    stage_with_layout(input, buffer, contract, ctx, &mut cached)
 }
 
-/// Stage one input with an optional request-wide layout already computed by the
-/// caller. The layout products are read by three separate inputs, so one
-/// derivation per launch is enough; a direct `stage` call computes its own.
+/// Stage one input with an optional request-wide layout lazily populated on
+/// first use. The layout products are read by up to four separate inputs, so
+/// one derivation per launch is enough; text-only launches handled by
+/// [`stage_direct_bytes`] skip allocating `TokenLayout` altogether.
 fn stage_with_layout(
     input: &ContractInput,
     buffer: &BufferBinding,
     contract: &GraphContract,
     ctx: &StageCtx,
-    cached_layout: Option<&crate::stage::TokenLayout>,
+    cached_layout: &mut Option<crate::stage::TokenLayout>,
 ) -> Option<(u64, Vec<u8>)> {
     let width = dtype_width(&buffer.dtype);
     let _ = &input.tensor;
@@ -714,41 +891,52 @@ fn stage_with_layout(
         let bytes = audio_tensor(input, ctx.audio, ctx)?;
         return (bytes.len() as u64 <= buffer.capacity).then_some((0, bytes));
     }
+    // Upstream's advisory lookahead pair feeds only
+    // the prefill graph's Engram prefetch mailbox, which Ember never reads: its
+    // own delivery hashes the next chunk from the host prompt
+    // (`engram_delivery.rs`). Stage the contract's "no following chunk" value,
+    // zero lengths and zero tokens, so the advisory hash reads defined,
+    // in-vocabulary bytes instead of whatever the arena held
+    // (`EMBER_NO_ZERO_ARENAS`). The token buffer is sized by the export's
+    // prefill chunk, so the packed write is clamped to it.
+    if matches!(
+        source_of(input.source),
+        ValueSource::PromptLookaheadToken | ValueSource::PromptLookaheadLength
+    ) {
+        let entries = count.checked_mul(row)?.min(elements.saturating_sub(start));
+        return Some((
+            start * width,
+            vec![0; usize::try_from(entries * width).ok()?],
+        ));
+    }
     // The sampling parameters are floats, not integers: six f32 values laid out
     // in the order the admission block reads them.
     if source_of(input.source) == ValueSource::SamplingParameters {
         let s = ctx.sampling;
         let mut bytes = Vec::with_capacity(24);
-        // Diagnostic: the field order of this block is the one the *publisher's* frame
-        // uses ([temperature, top_p, min_p, repeat, presence, frequency]). A package
-        // packed by another walk may order it differently, and a swapped pair looks
-        // like "temperature does nothing" because the value lands in top_p.
-        let swap = std::env::var_os("EMBER_SWAP_SAMPLING").is_some();
-        let order = if swap {
-            [
-                s.top_p,
-                s.temperature,
-                s.min_p,
-                s.repeat_penalty,
-                s.presence_penalty,
-                s.frequency_penalty,
-            ]
-        } else {
-            [
-                s.temperature,
-                s.top_p,
-                s.min_p,
-                s.repeat_penalty,
-                s.presence_penalty,
-                s.frequency_penalty,
-            ]
-        };
+        // The field order of this block is the one the publisher's frame uses
+        // ([temperature, top_p, min_p, repeat, presence, frequency]).
+        let order = [
+            s.temperature,
+            s.top_p,
+            s.min_p,
+            s.repeat_penalty,
+            s.presence_penalty,
+            s.frequency_penalty,
+        ];
         for v in order {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         return Some((0, bytes));
     }
     let fill = input.padding;
+    if input.value_offset == 0 {
+        if let Some(direct) =
+            stage_direct_bytes(input, buffer, contract, ctx, width, row, count, start, fill)
+        {
+            return direct;
+        }
+    }
     // An `init` stages what its own contract declares, never a value this build
     // substitutes. The generic contract declares `state_source_slots` as a
     // CONSTANT with `value_offset = -1` for init
@@ -758,15 +946,6 @@ fn stage_with_layout(
     // `ignition/components/state_transfer.py:68`). A recipe that wants the
     // live row names the LIVE_STATE_ROW source instead (the qwen38 recipe
     // does), and that source still stages the row.
-    if std::env::var("EMBER_TRACE_STATE").is_ok() && input.name.starts_with("state_") {
-        crate::log::line(
-            crate::log::Stream::Err,
-            format_args!(
-                "[ state ] {} kind={} source={} slot={} state_slot={} count={count}",
-                input.name, contract.kind, input.source, ctx.slot, ctx.state_slot
-            ),
-        );
-    }
     // A per-lane source must never fall back to the single-request row when the
     // declared buffer is too small for the batch: that writes lane 0's value
     // into every row or leaves lanes 1..N holding a previous launch's bytes.
@@ -890,6 +1069,508 @@ fn stage_with_layout(
     Some((start * width, bytes))
 }
 
+/// Direct byte-encoding fast paths for hot `REQUEST_ROW` / constant-fill
+/// staging inputs when `input.value_offset == 0`. Avoids allocating an
+/// intermediate `Vec<i64>` and running per-element `checked_add` loops (for
+/// example, a 32-lane DSV4.1 `sampling_grammar_mask` is 517,120 bytes of
+/// `0xFF`).
+///
+/// Returns `Some(result)` when the fast path fully decided the staging outcome
+/// (including `Some(None)` on a capacity refusal), or `None` to fall back to
+/// the generic `i64` path.
+#[allow(clippy::too_many_arguments)]
+fn stage_direct_bytes(
+    input: &ContractInput,
+    buffer: &BufferBinding,
+    contract: &GraphContract,
+    ctx: &StageCtx,
+    width: u64,
+    row: u64,
+    count: u64,
+    start: u64,
+    fill: i64,
+) -> Option<Option<(u64, Vec<u8>)>> {
+    use ValueSource::*;
+    if !matches!(width, 1 | 4 | 8) {
+        return None;
+    }
+    let batched = !ctx.lanes.is_empty();
+    let src = source_of(input.source);
+    let byte_off = start.checked_mul(width)?;
+
+    // Constant -1 byte fill (0xFF for int8/int32/int64).
+    let is_const_all_ones = match src {
+        GrammarMask => {
+            input.indexing != indexing::SUBMISSION_ROW
+                && (batched || !ctx.grammar.is_some_and(|(_, on)| on))
+        }
+        CopyTokenIds | CopyConsumedTokens | CopyGrammarMask => {
+            input.indexing != indexing::SUBMISSION_ROW
+        }
+        _ => false,
+    };
+    if is_const_all_ones {
+        let elems = if batched {
+            row.checked_mul(ctx.lanes.len() as u64)?
+        } else {
+            count.checked_mul(row)?
+        };
+        let nbytes = elems.checked_mul(width)?;
+        if batched && nbytes > buffer.capacity {
+            return Some(None);
+        }
+        let len = usize::try_from(nbytes).ok()?;
+        return Some(Some((byte_off, vec![0xFFu8; len])));
+    }
+
+    // Constant 0 (or -1) byte fill for copy counters / generations.
+    if matches!(src, CopyTokenCount | CopyGeneration | CopyGrammarCount)
+        && input.indexing != indexing::SUBMISSION_ROW
+    {
+        let byte_val = if batched {
+            match fill {
+                0 => Some(0x00u8),
+                -1 => Some(0xFFu8),
+                _ => None,
+            }
+        } else if fill == 0 {
+            Some(0x00u8)
+        } else {
+            None
+        };
+        if let Some(fill_byte) = byte_val {
+            let elems = if batched {
+                row.checked_mul(ctx.lanes.len() as u64)?
+            } else {
+                count.checked_mul(row)?
+            };
+            let nbytes = elems.checked_mul(width)?;
+            if batched && nbytes > buffer.capacity {
+                return Some(None);
+            }
+            let len = usize::try_from(nbytes).ok()?;
+            return Some(Some((byte_off, vec![fill_byte; len])));
+        }
+    }
+
+    // Enabled `GrammarMask` (int32, single row): write `u32` words directly
+    // without materializing an intermediate `Vec<i64>`.
+    if src == GrammarMask
+        && width == 4
+        && !batched
+        && count == 1
+        && input.indexing != indexing::SUBMISSION_ROW
+    {
+        if let Some((words, true)) = ctx.grammar {
+            let row_usize = usize::try_from(row).ok()?;
+            if words.len() != row_usize || words.iter().all(|&w| w == 0) {
+                return Some(None);
+            }
+            let bytes = words
+                .iter()
+                .map(|w| w.to_le_bytes())
+                .collect::<Vec<[u8; 4]>>()
+                .into_flattened();
+            return Some(Some((byte_off, bytes)));
+        }
+    }
+
+    // `PromptHistogram` (int32, single row): accumulate directly in `i32`
+    // instead of allocating a `vocab`-wide `Vec<i64>`.
+    if src == PromptHistogram
+        && width == 4
+        && !batched
+        && count == 1
+        && input.indexing != indexing::SUBMISSION_ROW
+    {
+        let row_usize = usize::try_from(row).ok()?;
+        let mut counts = vec![fill as i32; row_usize];
+        for &t in ctx.prompt {
+            if let Some(v) = counts.get_mut(t as usize) {
+                *v = v.wrapping_add(1);
+            }
+        }
+        return Some(Some((byte_off, i32s(&counts))));
+    }
+
+    // Speculative page-table source slice (int32, non-submission-row).
+    if src == PageTable
+        && contract.kind == SPECULATIVE_KIND
+        && input.indexing != indexing::SUBMISSION_ROW
+        && width == 4
+    {
+        let page_offset = ctx
+            .cache
+            .and_then(|c| c.page_tables.iter().find(|t| t.buffer == input.name))
+            .map_or(0, |t| t.page_offset) as usize;
+        let pages = if batched {
+            let lane = match ctx.lanes {
+                [only] => only,
+                _ => return None,
+            };
+            lane.pages
+        } else {
+            ctx.pages
+        };
+        let slice = pages.get(page_offset..).unwrap_or(&[]);
+        let n = slice.len().min(row as usize);
+        let nbytes = (n as u64).checked_mul(4)?;
+        if batched && nbytes > buffer.capacity {
+            return Some(None);
+        }
+        let mut bytes = vec![0u8; n * 4];
+        for (dst, &p) in bytes.chunks_exact_mut(4).zip(&slice[..n]) {
+            dst.copy_from_slice(&p.to_le_bytes());
+        }
+        return Some(Some((byte_off, bytes)));
+    }
+
+    // Non-speculative page table (prefill and dense decode, int32): write
+    // padding and page ids directly into bytes without an intermediate `Vec<i64>`.
+    if src == PageTable
+        && contract.kind != SPECULATIVE_KIND
+        && input.indexing != indexing::SUBMISSION_ROW
+        && width == 4
+    {
+        let page_offset = ctx
+            .cache
+            .and_then(|c| c.page_tables.iter().find(|t| t.buffer == input.name))
+            .map_or(0, |t| t.page_offset) as usize;
+        if batched {
+            let width_cols = usize::try_from(row.max(1)).ok()?;
+            let total_elems = width_cols.checked_mul(ctx.lanes.len())?;
+            let nbytes = total_elems.checked_mul(4)?;
+            if (nbytes as u64) > buffer.capacity {
+                return Some(None);
+            }
+            let mut bytes = match fill {
+                0 => vec![0u8; nbytes],
+                -1 => vec![0xFFu8; nbytes],
+                _ => {
+                    let pat = (fill as i32).to_le_bytes();
+                    let mut v = Vec::with_capacity(nbytes);
+                    for _ in 0..total_elems {
+                        v.extend_from_slice(&pat);
+                    }
+                    v
+                }
+            };
+            for (l, lane) in ctx.lanes.iter().enumerate() {
+                let row_base = l * width_cols + page_offset;
+                if row_base >= total_elems {
+                    continue;
+                }
+                let copy_n = lane.pages.len().min(total_elems - row_base);
+                let dst = &mut bytes[row_base * 4..(row_base + copy_n) * 4];
+                for (slot, &p) in dst.chunks_exact_mut(4).zip(&lane.pages[..copy_n]) {
+                    slot.copy_from_slice(&p.to_le_bytes());
+                }
+            }
+            return Some(Some((byte_off, bytes)));
+        } else {
+            let slots = usize::try_from(count).ok()?.checked_add(page_offset)?;
+            let nbytes = slots.checked_mul(4)?;
+            let mut bytes = Vec::with_capacity(nbytes);
+            let fill_le = (fill as i32).to_le_bytes();
+            for _ in 0..page_offset {
+                bytes.extend_from_slice(&fill_le);
+            }
+            for &p in ctx.pages {
+                bytes.extend_from_slice(&p.to_le_bytes());
+            }
+            return Some(Some((byte_off, bytes)));
+        }
+    }
+
+    // `PromptToken` / prefill `PromptAndPendingToken` (`PACKED_TOKEN`, `row == 1`):
+    // encode token ids directly without an intermediate `Vec<i64>`.
+    if input.indexing == indexing::PACKED_TOKEN
+        && row == 1
+        && matches!(width, 4 | 8)
+        && (src == PromptToken
+            || (src == PromptAndPendingToken
+                && crate::contract::is_prefill_operation(contract.kind)))
+    {
+        if batched {
+            if !crate::contract::is_prefill_operation(contract.kind) {
+                return None;
+            }
+            let total_tokens = usize::try_from(count).ok()?;
+            let nbytes = (count).checked_mul(width)?;
+            if nbytes > buffer.capacity {
+                return Some(None);
+            }
+            let mut bytes = Vec::with_capacity(total_tokens.checked_mul(width as usize)?);
+            if width == 4 {
+                for l in ctx.lanes {
+                    for &t in l.tokens {
+                        bytes.extend_from_slice(&(t as i32).to_le_bytes());
+                    }
+                }
+            } else {
+                for l in ctx.lanes {
+                    for &t in l.tokens {
+                        bytes.extend_from_slice(&i64::from(t).to_le_bytes());
+                    }
+                }
+            }
+            return Some(Some((byte_off, bytes)));
+        } else {
+            let n = ctx.tokens.len();
+            if n as u64 == count {
+                let bytes = if width == 4 {
+                    ctx.tokens
+                        .iter()
+                        .map(|&t| (t as i32).to_le_bytes())
+                        .collect::<Vec<[u8; 4]>>()
+                        .into_flattened()
+                } else {
+                    ctx.tokens
+                        .iter()
+                        .map(|&t| i64::from(t).to_le_bytes())
+                        .collect::<Vec<[u8; 8]>>()
+                        .into_flattened()
+                };
+                return Some(Some((byte_off, bytes)));
+            }
+        }
+    }
+
+    // Text-only `PromptPosition` (`ctx.images.is_empty()`): write sequential
+    // mRoPE triples directly without allocating `TokenLayout` or `Vec<i64>`.
+    if src == PromptPosition
+        && ctx.images.is_empty()
+        && input.indexing == indexing::PACKED_TOKEN
+        && matches!(width, 4 | 8)
+    {
+        if batched {
+            let axes = usize::try_from(row.max(1)).ok()?;
+            let total_elems = usize::try_from(count).ok()?.checked_mul(axes)?;
+            let nbytes = (total_elems as u64).checked_mul(width)?;
+            if nbytes > buffer.capacity {
+                return Some(None);
+            }
+            let mut bytes = Vec::with_capacity(usize::try_from(nbytes).ok()?);
+            if width == 8 {
+                for l in ctx.lanes {
+                    for k in 0..l.tokens.len() {
+                        let le = (l.consumed + k as i64).to_le_bytes();
+                        for _ in 0..axes {
+                            bytes.extend_from_slice(&le);
+                        }
+                    }
+                }
+            } else {
+                for l in ctx.lanes {
+                    for k in 0..l.tokens.len() {
+                        let le = ((l.consumed + k as i64) as i32).to_le_bytes();
+                        for _ in 0..axes {
+                            bytes.extend_from_slice(&le);
+                        }
+                    }
+                }
+            }
+            return Some(Some((byte_off, bytes)));
+        } else if row == 3 && ctx.tokens.len() as u64 == count {
+            let n = ctx.tokens.len();
+            let start_pos = ctx.positions_start as i64;
+            let nbytes = n.checked_mul(3)?.checked_mul(width as usize)?;
+            let mut bytes = Vec::with_capacity(nbytes);
+            if width == 8 {
+                for k in 0..n {
+                    let le = (start_pos + k as i64).to_le_bytes();
+                    bytes.extend_from_slice(&le);
+                    bytes.extend_from_slice(&le);
+                    bytes.extend_from_slice(&le);
+                }
+            } else {
+                for k in 0..n {
+                    let le = ((start_pos + k as i64) as i32).to_le_bytes();
+                    bytes.extend_from_slice(&le);
+                    bytes.extend_from_slice(&le);
+                    bytes.extend_from_slice(&le);
+                }
+            }
+            return Some(Some((byte_off, bytes)));
+        }
+    }
+
+    // Text-only image-layout auxiliaries (`ctx.images.is_empty()`): constant
+    // `-1` / `0` fills without allocating `TokenLayout` or `Vec<i64>`.
+    if !batched
+        && ctx.images.is_empty()
+        && input.indexing == indexing::PACKED_TOKEN
+        && row == 1
+        && ctx.tokens.len() as u64 == count
+    {
+        match src {
+            ImageFeatureIndex => {
+                let len = usize::try_from(count.checked_mul(width)?).ok()?;
+                return Some(Some((byte_off, vec![0xFFu8; len])));
+            }
+            ImageLeftContext | ImageRightContext => {
+                let len = usize::try_from(count.checked_mul(width)?).ok()?;
+                return Some(Some((byte_off, vec![0x00u8; len])));
+            }
+            _ => {}
+        }
+    }
+
+    // Batched `SUBMISSION_ROW` per-lane scalar inputs (`row == 1`, `width` 4 or 8):
+    // encode live lane rows and trailing `fill` directly into bytes.
+    let is_spec_prefix_limit = input.is_speculative_prefix_limit();
+    if batched
+        && input.indexing == indexing::SUBMISSION_ROW
+        && row == 1
+        && matches!(width, 4 | 8)
+        && (is_spec_prefix_limit
+            || matches!(
+                src,
+                RequestSlot
+                    | RequestGeneration
+                    | LiveStateRow
+                    | SampleEnabled
+                    | ConsumedTokens
+                    | SnapshotConsumedTokens
+                    | QueryLength
+                    | PendingToken
+                    | SamplingSeed
+                    | SamplingTopK
+            ))
+    {
+        let live_n = ctx.lanes.len();
+        if (live_n as u64).checked_mul(width)? > buffer.capacity {
+            return Some(None);
+        }
+        let out_rows = if count > live_n as u64 {
+            usize::try_from(count).ok()?
+        } else {
+            live_n
+        };
+        if ctx.padded_submission_rows && (out_rows as u64).checked_mul(width)? > buffer.capacity {
+            return Some(None);
+        }
+        let nbytes = out_rows.checked_mul(width as usize)?;
+        let mut bytes = Vec::with_capacity(nbytes);
+        let write_val = |buf: &mut Vec<u8>, v: i64| {
+            if width == 8 {
+                buf.extend_from_slice(&v.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&(v as i32).to_le_bytes());
+            }
+        };
+        for l in ctx.lanes {
+            let v = if is_spec_prefix_limit {
+                l.tokens.len() as i64
+            } else {
+                match src {
+                    RequestSlot => l.slot,
+                    RequestGeneration => l.generation,
+                    LiveStateRow => l.state_slot,
+                    SampleEnabled => i64::from(l.sample),
+                    ConsumedTokens | SnapshotConsumedTokens => l.consumed,
+                    QueryLength => l.tokens.len() as i64,
+                    PendingToken => l.pending,
+                    SamplingSeed => l.seed as i64,
+                    SamplingTopK => i64::from(admission_top_k(l.top_k)),
+                    _ => unreachable!(),
+                }
+            };
+            write_val(&mut bytes, v);
+        }
+        for _ in live_n..out_rows {
+            write_val(&mut bytes, fill);
+        }
+        return Some(Some((byte_off, bytes)));
+    }
+
+    // Batched `LiveRows` (`SCALAR`, `width` 4 or 8): single integer count.
+    if batched
+        && src == LiveRows
+        && input.indexing == indexing::SCALAR
+        && matches!(width, 4 | 8)
+        && width <= buffer.capacity
+    {
+        let v = ctx.lanes.len() as i64;
+        let bytes = if width == 8 {
+            v.to_le_bytes().to_vec()
+        } else {
+            (v as i32).to_le_bytes().to_vec()
+        };
+        return Some(Some((byte_off, bytes)));
+    }
+
+    // Unconstrained `GrammarEnabled` (`SUBMISSION_ROW` or `SCALAR`, `row == 1`
+    // for submission row): write element 0 = 0 and remaining elements = `fill`.
+    if src == GrammarEnabled
+        && !ctx.grammar.is_some_and(|(_, on)| on)
+        && ((input.indexing == indexing::SUBMISSION_ROW && row == 1)
+            || input.indexing == indexing::SCALAR)
+    {
+        let total_elems = if batched && input.indexing == indexing::SUBMISSION_ROW {
+            count.max(ctx.lanes.len() as u64)
+        } else {
+            count.checked_mul(row)?
+        };
+        let nbytes = total_elems.checked_mul(width)?;
+        if batched
+            && ctx.padded_submission_rows
+            && input.indexing == indexing::SUBMISSION_ROW
+            && nbytes > buffer.capacity
+        {
+            return Some(None);
+        }
+        let n = usize::try_from(total_elems).ok()?;
+        let mut bytes = Vec::with_capacity(usize::try_from(nbytes).ok()?);
+        for idx in 0..n {
+            let v = if idx == 0 { 0 } else { fill };
+            match width {
+                8 => bytes.extend_from_slice(&v.to_le_bytes()),
+                4 => bytes.extend_from_slice(&(v as i32).to_le_bytes()),
+                1 => bytes.push(v as u8),
+                _ => unreachable!(),
+            }
+        }
+        return Some(Some((byte_off, bytes)));
+    }
+
+    // `request_state_rows` (int64, REQUEST_ROW).
+    if src == LiveStateRows && input.indexing == indexing::REQUEST_ROW && width == 8 {
+        let occupied = ctx
+            .execution_rows
+            .max(contract.state_rows_per_request)
+            .max(1);
+        let row_usize = usize::try_from(row).ok()?;
+        if batched {
+            let nbytes = row.checked_mul(ctx.lanes.len() as u64)?.checked_mul(8)?;
+            if nbytes > buffer.capacity {
+                return Some(None);
+            }
+            let mut bytes = vec![0u8; usize::try_from(nbytes).ok()?];
+            let live_cols = (occupied as usize).min(row_usize);
+            for (l_idx, lane) in ctx.lanes.iter().enumerate() {
+                let base = l_idx * row_usize * 8;
+                for c in 0..live_cols {
+                    let v = lane.state_slot + c as i64;
+                    bytes[base + c * 8..base + (c + 1) * 8].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            return Some(Some((byte_off, bytes)));
+        } else if count == 1 {
+            let nbytes = row_usize.checked_mul(8)?;
+            let mut bytes = vec![0u8; nbytes];
+            let live_cols = (occupied as usize).min(row_usize);
+            for c in 0..live_cols {
+                let v = ctx.state_slot + c as i64;
+                bytes[c * 8..(c + 1) * 8].copy_from_slice(&v.to_le_bytes());
+            }
+            return Some(Some((byte_off, bytes)));
+        }
+    }
+
+    None
+}
+
 /// One input's values, `count * row` of them, filled with `fill` where the
 /// request does not write.
 /// The values a batched launch stages, one row per lane.
@@ -917,7 +1598,9 @@ fn batched_values(
     match source_of(input.source) {
         // A prefill carries every lane's tokens back to back, which is what makes a
         // batch one launch: `packing.rs` walks the packed run lane by lane.
-        PromptToken | PromptAndPendingToken if contract.kind == 4 => {
+        PromptToken | PromptAndPendingToken
+            if crate::contract::is_prefill_operation(contract.kind) =>
+        {
             let mut v = Vec::new();
             for l in lanes {
                 v.extend(l.tokens.iter().map(|t| i64::from(*t)));
@@ -1062,16 +1745,13 @@ fn batched_values(
     }
 }
 
-/// The request-wide layout, borrowed when the launch already computed it and
-/// derived only for the input that asks for it otherwise.
-fn layout_cow<'a>(
-    ctx: &'a StageCtx,
-    cached: Option<&'a crate::stage::TokenLayout>,
-) -> std::borrow::Cow<'a, crate::stage::TokenLayout> {
-    match cached {
-        Some(l) => std::borrow::Cow::Borrowed(l),
-        None => std::borrow::Cow::Owned(layout(ctx)),
-    }
+/// The request-wide layout, computed at most once per launch on the first
+/// fallback input that asks for it.
+fn layout_ref<'a>(
+    ctx: &StageCtx,
+    cached: &'a mut Option<crate::stage::TokenLayout>,
+) -> &'a crate::stage::TokenLayout {
+    cached.get_or_insert_with(|| layout(ctx))
 }
 
 fn row_values(
@@ -1081,7 +1761,7 @@ fn row_values(
     count: u64,
     row: u64,
     fill: i64,
-    cached_layout: Option<&crate::stage::TokenLayout>,
+    cached_layout: &mut Option<crate::stage::TokenLayout>,
 ) -> Option<Vec<i64>> {
     use ValueSource::*;
     // The single-request speculative stager carries the lane's ceiling as the
@@ -1149,7 +1829,7 @@ fn row_values(
         }
         PendingToken => put(0, ctx.pending),
         PromptAndPendingToken => {
-            if contract.kind == 4 {
+            if crate::contract::is_prefill_operation(contract.kind) {
                 // A prefill carries its tokens; a decode carries the one pending
                 // token, which is the token at the request's consumed position.
                 for (k, t) in ctx.tokens.iter().enumerate() {
@@ -1162,19 +1842,19 @@ fn row_values(
         PromptPosition => {
             // Three mRoPE axes per token: equal for text, `(t, t+y, t+x)` inside an
             // image run. The same rule the template path uses.
-            let l = layout_cow(ctx, cached_layout);
+            let l = layout_ref(ctx, cached_layout);
             for (k, p) in l.positions.iter().enumerate() {
                 put(k, *p);
             }
         }
         ImageFeatureIndex => {
-            let l = layout_cow(ctx, cached_layout);
+            let l = layout_ref(ctx, cached_layout);
             for (k, f) in l.features.iter().enumerate() {
                 put(k, i64::from(*f));
             }
         }
         ImageLeftContext => {
-            let l = layout_cow(ctx, cached_layout);
+            let l = layout_ref(ctx, cached_layout);
             for (k, v) in l.left.iter().enumerate() {
                 put(k, *v);
             }
@@ -1184,8 +1864,10 @@ fn row_values(
             // and the answer goes wrong in a specific way (their forced-causal run
             // prints Red/Blue/Blue/Green). Keeping the control makes "the span is
             // doing the work" a measurement rather than a claim.
-            let zero = std::env::var_os("EMBER_ZERO_RIGHT_CONTEXT").is_some();
-            let l = layout_cow(ctx, cached_layout);
+            static ZERO_RIGHT_CONTEXT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let zero = *ZERO_RIGHT_CONTEXT
+                .get_or_init(|| std::env::var_os("EMBER_ZERO_RIGHT_CONTEXT").is_some());
+            let l = layout_ref(ctx, cached_layout);
             for (k, v) in l.right.iter().enumerate() {
                 put(k, if zero { 0 } else { *v });
             }
@@ -1314,6 +1996,8 @@ fn row_values(
         // Handled before the integer path: the image's own bytes.
         ImageTensor => return None,
         AudioTensor => return None,
+        // Handled before the integer path: the advisory lookahead is all zeros.
+        PromptLookaheadToken | PromptLookaheadLength => return None,
         // A request with no drafts to verify says so rather than leaving the graph to
         // read whatever the previous launch left: token ids -1, count 0, expected
         // consumed -1, generation 0, and an all-ones mask with count 0. That is what
@@ -1385,6 +2069,8 @@ enum ValueSource {
     ImageFeatureSlot,
     PromptTargetToken,
     AudioTensor,
+    PromptLookaheadToken,
+    PromptLookaheadLength,
 }
 
 fn source_of(v: u64) -> ValueSource {
@@ -1430,6 +2116,8 @@ fn source_of(v: u64) -> ValueSource {
         38 => ImageFeatureSlot,
         39 => PromptTargetToken,
         40 => AudioTensor,
+        41 => PromptLookaheadToken,
+        42 => PromptLookaheadLength,
         _ => Unspecified,
     }
 }
@@ -1551,2161 +2239,321 @@ fn windowed_layout(
         // nothing.
         return crate::stage::token_layout(tokens, images, image_token, positions_start);
     }
-    let whole = crate::stage::token_layout(prompt, images, image_token, 0);
-    let start = positions_start.min(whole.features.len());
-    let end = end_wanted.min(whole.features.len());
-    if start == 0 && end == whole.features.len() {
-        return whole;
-    }
-    crate::stage::TokenLayout {
-        positions: whole.positions[start * 3..end * 3].to_vec(),
-        features: whole.features[start..end].to_vec(),
-        left: whole.left[start..end].to_vec(),
-        right: whole.right[start..end].to_vec(),
-        next_position: end as i64,
-    }
+    let start = positions_start.min(prompt.len());
+    let end = end_wanted.min(prompt.len());
+    crate::stage::token_layout_window(prompt, images, image_token, start, end)
 }
 
 fn f32s(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    v.iter()
+        .map(|x| x.to_le_bytes())
+        .collect::<Vec<[u8; 4]>>()
+        .into_flattened()
 }
 
 fn i32s(v: &[i32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    v.iter()
+        .map(|x| x.to_le_bytes())
+        .collect::<Vec<[u8; 4]>>()
+        .into_flattened()
 }
 
 fn i64s(v: &[i64]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    v.iter()
+        .map(|x| x.to_le_bytes())
+        .collect::<Vec<[u8; 8]>>()
+        .into_flattened()
 }
 
 #[cfg(test)]
-mod tests {
+#[rustfmt::skip]
+mod tests;
+#[cfg(test)]
+#[rustfmt::skip]
+mod chunked_image_layout_tests;
+
+#[cfg(test)]
+mod direct_stage_parity_tests {
     use super::*;
-    use crate::contract::ContractInput;
+    use crate::contract::{CacheContract, PageTableView};
+    use crate::plan::Allocation;
 
-    fn sampling() -> Sampling {
-        Sampling::default()
-    }
-
-    fn ctx<'a>(tokens: &'a [u32], pages: &'a [i32], sampling: &'a Sampling) -> StageCtx<'a> {
-        StageCtx {
-            slot: 0,
-            generation: 1,
-            seq: 3,
-            tokens,
-            prompt: tokens,
-            positions_start: 0,
-            consumed: 17,
-            snapshot_consumed: 17,
-            pending: -1,
-            pages,
-            state_slot: 1,
-            execution_rows: 1,
-            snapshot_slot: 2,
-            prefix_slot: 1,
-            concurrency: 16,
-            lanes: &[],
-            compact_request_rows: false,
-            padded_submission_rows: false,
-            cache: None,
-            image: None,
-            images: &[],
-            feature_slot: -1,
-            feature_offset: 0,
-            image_token: crate::stage::IMAGE_TOKEN,
-            audio: None,
-            audio_feature_slot: -1,
-            audio_feature_offset: 0,
-            audio_token: 0,
-            sampling,
-            max_new_tokens: 8,
-            eos_ids: &[248046],
-            sample: true,
-            eos_count: 1,
-            grammar: None,
-        }
-    }
-
-    fn input(name: &str, source: u64, indexing: u64) -> ContractInput {
-        ContractInput {
-            name: name.to_string(),
-            source,
-            indexing,
-            value_offset: 0,
-            padding: 0,
-            tensor: None,
-        }
-    }
-
-    fn buffer(name: &str, dtype: &str, capacity: u64, shape: &[u64]) -> BufferBinding {
+    fn mk_buf(name: &str, dtype: &str, shape: Vec<u64>, cap: u64, off: u64) -> BufferBinding {
         BufferBinding {
-            name: name.to_string(),
-            capacity,
-            dtype: dtype.to_string(),
-            shape: shape.to_vec(),
-            device: Some("device-5".to_string()),
-            offset: Some(0),
+            name: name.into(),
+            capacity: cap,
+            dtype: dtype.into(),
+            shape,
+            device: Some("device-0".into()),
+            offset: Some(off),
             arena_selector: None,
         }
     }
 
-    fn graph(kind: u64) -> GraphContract {
-        GraphContract {
-            pending_token: None,
-            name: "g".to_string(),
-            kind,
+    fn mk_input(name: &str, source: u64, idx: u64, padding: i64, offset: i64) -> ContractInput {
+        ContractInput {
+            name: name.into(),
+            tensor: None,
+            source,
+            indexing: idx,
+            value_offset: offset,
+            padding,
+        }
+    }
+
+    #[test]
+    fn direct_byte_staging_matches_generic_path_for_prefill_and_batched_decode() {
+        let buffers = vec![
+            mk_buf("prefill_tokens_i32", "int32", vec![16], 64, 0),
+            mk_buf("prefill_tokens_i64", "int64", vec![16], 128, 64),
+            mk_buf("prefill_positions_i64", "int64", vec![16, 3], 384, 192),
+            mk_buf("prefill_positions_i32", "int32", vec![16, 3], 192, 576),
+            mk_buf("image_feature_index", "int32", vec![16], 64, 768),
+            mk_buf("image_left_context", "int64", vec![16], 128, 832),
+            mk_buf("image_right_context", "int64", vec![16], 128, 960),
+            mk_buf("page_tables", "int32", vec![4, 8], 128, 1088),
+            mk_buf("draft_page_tables", "int32", vec![4, 8], 128, 1216),
+            mk_buf("row_slot_ids", "int32", vec![4], 16, 1344),
+            mk_buf("row_generations", "int64", vec![4], 32, 1360),
+            mk_buf("sampling_top_k", "int32", vec![4], 16, 1392),
+            mk_buf("sampling_seed", "int64", vec![4], 32, 1408),
+        ];
+        let cache = CacheContract {
+            page_tokens: 16,
+            page_tables: vec![
+                PageTableView {
+                    buffer: "page_tables".into(),
+                    page_offset: 0,
+                },
+                PageTableView {
+                    buffer: "draft_page_tables".into(),
+                    page_offset: 2,
+                },
+            ],
+            regions: 1,
+        };
+        let tokens = [11u32, 22, 33, 44, 55];
+        let pages = [7i32, 8, 9];
+        let sampling = Sampling::default();
+        let prefill_contract = GraphContract {
+            name: "prefill16".into(),
+            kind: 2,
             state_rows_per_request: 1,
             draft_cursor_lag: None,
+            pending_token: None,
             inputs: Vec::new(),
-        }
-    }
+        };
+        let ctx = StageCtx {
+            slot: 2,
+            generation: 5,
+            seq: 9,
+            tokens: &tokens,
+            prompt: &tokens,
+            positions_start: 10,
+            consumed: 10,
+            snapshot_consumed: 10,
+            pending: 99,
+            pages: &pages,
+            state_slot: 3,
+            execution_rows: 1,
+            snapshot_slot: 0,
+            prefix_slot: 0,
+            concurrency: 4,
+            lanes: &[],
+            compact_request_rows: false,
+            padded_submission_rows: false,
+            cache: Some(&cache),
+            image: None,
+            images: &[],
+            feature_slot: -1,
+            feature_offset: 0,
+            image_token: 0,
+            audio: None,
+            audio_feature_slot: -1,
+            audio_feature_offset: 0,
+            audio_token: 0,
+            sampling: &sampling,
+            max_new_tokens: 32,
+            eos_ids: &[2],
+            eos_count: 1,
+            sample: true,
+            grammar: None,
+        };
 
-    /// A plan that carries these buffers on one allocation, so `plan_graph` can
-    /// bind them. Mirrors the shapes the publisher's manifest produces.
-    fn plan_with(buffers: Vec<BufferBinding>) -> LoadPlan {
-        LoadPlan {
-            reservations: Vec::new(),
-            allocations: vec![crate::plan::Allocation {
-                name: "device-5".to_string(),
-                va: 0x1000_0000,
-                size: 1 << 20,
-                declared: 1 << 20,
-                storage: String::new(),
-                extents: 0,
-                stored: 0,
-                arena: 0,
-                memory: crate::manifest::Memory::Device,
-            }],
-            model_bytes: 0,
-            stored_bytes: 0,
-            modules: 0,
-            kernels: 0,
-            graphs: 0,
-            concurrency: 16,
-            state_pool_bytes: 0,
-            scheduler_buffers: 0,
-            buffers,
-            violations: Vec::new(),
-            notes: Vec::new(),
-        }
-    }
-
-    /// Reassemble the bytes a planned buffer received, by the writes' own
-    /// offsets. A `REQUEST_ROW` input now emits one write per lane at that
-    /// lane's slot, so a test that reads only the first write sees one row.
-    fn staged_bytes(planned: &Planned, name: &str) -> Vec<u8> {
-        let mut out = Vec::new();
-        for write in planned.writes.iter().filter(|write| write.buffer == name) {
-            let at = usize::try_from(write.offset).expect("a staging offset fits usize");
-            let data = write
-                .data
-                .as_deref()
-                .expect("a staging write carries its bytes");
-            if out.len() < at + data.len() {
-                out.resize(at + data.len(), 0);
+        // Compare every direct-bytes single-request input against the generic
+        // i64 path (which `value_offset = 1` vs adjusted values exercises, or
+        // directly compare the staged bytes against explicit expected values).
+        let check_single = |buf_idx: usize, source: u64, idx: u64, padding: i64| {
+            let b = &buffers[buf_idx];
+            let direct_in = mk_input(&b.name, source, idx, padding, 0);
+            let direct = stage(&direct_in, b, &prefill_contract, &ctx).expect("direct stages");
+            // Recompute via `row_values` directly to guarantee 100% parity.
+            let width = dtype_width(&b.dtype);
+            let row = b
+                .shape
+                .get(1..)
+                .map_or(1, |s| s.iter().product::<u64>())
+                .max(1);
+            let count = match idx {
+                indexing::PACKED_TOKEN => ctx.tokens.len() as u64,
+                _ if source == 14 => ctx.pages.len() as u64,
+                _ => 1,
+            };
+            let start = match idx {
+                indexing::REQUEST_ROW => ctx.slot.max(0) as u64 * row,
+                _ => 0,
+            };
+            let mut cached = None;
+            let vals = row_values(
+                &direct_in,
+                &prefill_contract,
+                &ctx,
+                count,
+                row,
+                padding,
+                &mut cached,
+            )
+            .expect("row_values");
+            let mut expected = Vec::with_capacity(vals.len() * width as usize);
+            for v in vals {
+                match width {
+                    8 => expected.extend_from_slice(&v.to_le_bytes()),
+                    4 => expected.extend_from_slice(&(v as i32).to_le_bytes()),
+                    1 => expected.push(v as u8),
+                    _ => unreachable!(),
+                }
             }
-            out[at..at + data.len()].copy_from_slice(data);
-        }
-        out
-    }
-
-    /// The same bytes, padded to a declared capacity so an unwritten row is
-    /// observable as zeros instead of being truncated away.
-    fn staged_bytes_of(planned: &Planned, name: &str, capacity: usize) -> Vec<u8> {
-        let mut out = vec![0u8; capacity];
-        for write in planned.writes.iter().filter(|write| write.buffer == name) {
-            let at = usize::try_from(write.offset).expect("a staging offset fits usize");
-            let data = write
-                .data
-                .as_deref()
-                .expect("a staging write carries its bytes");
-            out[at..at + data.len()].copy_from_slice(data);
-        }
-        out
-    }
-
-    fn staged_i64s(planned: &Planned, name: &str) -> Vec<i64> {
-        staged_bytes(planned, name)
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|bytes| i64::from_le_bytes(*bytes))
-            .collect()
-    }
-
-    fn staged_i32s(planned: &Planned, name: &str) -> Vec<i32> {
-        staged_bytes(planned, name)
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|bytes| i32::from_le_bytes(*bytes))
-            .collect()
-    }
-
-    #[test]
-    fn the_completion_frame_is_the_layout_frame_not_the_lane_axis() {
-        let three = plan_with(vec![buffer(
-            "completion_records",
-            "int64",
-            2 * 16 * 24 * 8,
-            &[2, 16, 24],
-        )]);
-        assert_eq!(completion_frame(&three, 1), 1);
-        assert_eq!(completion_frame(&three, 2), 0);
-        assert_eq!(completion_frame(&three, 9), 1);
-
-        // A two-axis `[lanes, words]` table is one frame; the first axis is
-        // the lane count, not a frame count. Staging `seq % lanes` would name
-        // a frame the table does not have.
-        let two = plan_with(vec![buffer(
-            "completion_records",
-            "int64",
-            16 * 24 * 8,
-            &[16, 24],
-        )]);
-        assert_eq!(completion_frame(&two, 7), 0);
-        let header_only = plan_with(vec![buffer(
-            "completion_records",
-            "int64",
-            16 * 8 * 8,
-            &[16, 8],
-        )]);
-        assert_eq!(completion_frame(&header_only, 7), 0);
-    }
-
-    #[test]
-    fn a_prompt_token_stages_one_eight_byte_id_per_token() {
-        let tokens = [248045u32, 846, 198];
-        let pages = [0i32, 1];
-        let s = sampling();
-        let c = ctx(&tokens, &pages, &s);
-        let g = graph(4);
-        let (_, bytes) = stage(
-            &input("token_ids", 7, indexing::PACKED_TOKEN),
-            &buffer("token_ids", "int64", 32_768, &[4096]),
-            &g,
-            &c,
-        )
-        .unwrap();
-        assert_eq!(bytes.len(), 24, "three ids, eight bytes each");
-        assert_eq!(&bytes[..8], &248045i64.to_le_bytes());
-    }
-
-    /// Three mRoPE axes per token, which is why a 17-token prompt carries 408
-    /// bytes of positions rather than 136: the width comes from the shape.
-    #[test]
-    fn positions_stage_three_axes_per_token() {
-        let tokens = [1u32, 2, 3];
-        let pages = [];
-        let s = sampling();
-        let c = ctx(&tokens, &pages, &s);
-        let (_, bytes) = stage(
-            &input("prefill_positions", 10, indexing::PACKED_TOKEN),
-            &buffer("prefill_positions", "int64", 98_304, &[4096, 3]),
-            &graph(4),
-            &c,
-        )
-        .unwrap();
-        assert_eq!(bytes.len(), 3 * 3 * 8);
-    }
-
-    /// The admission grammar buffers are declared `ActiveRow` (index 5): one row
-    /// per active lane, so the first lane's row starts at offset 0 whatever the
-    /// request's slot. The sampling mask on prefills and decodes is `RequestRow`
-    /// (index 3), which *is* shifted by the request's slot. Measured from the
-    /// store qwen3.5-0.8b contract (`ember contract --json`): init/restore bind
-    /// `admission_grammar_mask`/`_enabled` at ActiveRow, while
-    /// prefill/decode/snapshot/resume bind `sampling_grammar_mask` at RequestRow.
-    #[test]
-    fn grammar_masks_stage_at_the_declared_indexing_and_off_by_default() {
-        let tokens = [1u32];
-        let pages = [0i32];
-        let s = sampling();
-        let g = graph(1);
-        let admission_mask = &input("admission_grammar_mask", 29, indexing::ACTIVE_ROW);
-        let admission_flag = &input("admission_grammar_enabled", 30, indexing::ACTIVE_ROW);
-        // Four active lanes x two int32 words (a 64-token vocabulary).
-        let mask_buf = &buffer("admission_grammar_mask", "int32", 32, &[4, 2]);
-        let flag_buf = &buffer("admission_grammar_enabled", "int32", 16, &[4]);
-
-        // Unconstrained: all ones, disabled - the pre-grammar bytes.
-        let mut c = ctx(&tokens, &pages, &s);
-        c.slot = 2; // an ActiveRow is not shifted by the request slot
-        let (at, bytes) = stage(admission_mask, mask_buf, &g, &c).unwrap();
-        assert_eq!(
-            at, 0,
-            "an ActiveRow stages lane 0 at offset 0, whatever the slot"
-        );
-        assert_eq!(
-            bytes,
-            [-1i32, -1]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>()
-        );
-        let (at, bytes) = stage(admission_flag, flag_buf, &g, &c).unwrap();
-        assert_eq!(at, 0);
-        assert_eq!(bytes, 0i32.to_le_bytes().to_vec());
-
-        // Constrained: the request's own words, flag on.
-        let words = [0xF00D_0001u32, 0x0000_0042];
-        c.grammar = Some((&words, true));
-        let (at, bytes) = stage(admission_mask, mask_buf, &g, &c).unwrap();
-        assert_eq!(
-            (at, bytes),
-            (
-                0,
-                words
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<u8>>()
-            )
-        );
-        let (at, bytes) = stage(admission_flag, flag_buf, &g, &c).unwrap();
-        assert_eq!((at, bytes), (0, 1i32.to_le_bytes().to_vec()));
-
-        // The sampling mask is a RequestRow: slot 2 starts at row 2.
-        let sampling_mask = &input("sampling_grammar_mask", 29, indexing::REQUEST_ROW);
-        let (at, bytes) = stage(sampling_mask, mask_buf, &g, &c).unwrap();
-        assert_eq!(at, 2 * 2 * 4, "slot * row * word width");
-        assert_eq!(
-            bytes,
-            words
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>()
-        );
-
-        // A mask of the wrong width is refused, not truncated: the constraint
-        // would silently allow or forbid tokens it was never told about.
-        let wrong = [0u32; 3];
-        c.grammar = Some((&wrong, true));
-        assert!(stage(admission_mask, mask_buf, &g, &c).is_none());
-    }
-
-    /// The mask and the enable flag are one decision: if either grammar input
-    /// cannot be staged, neither is written. An enabled flag whose mask stayed at
-    /// the previous launch's value applies a stale constraint, and a fresh mask
-    /// behind a stale flag is silently ignored. Both are reported skipped.
-    #[test]
-    fn a_broken_grammar_pair_is_skipped_together() {
-        let plan = plan_with(vec![
-            buffer("admission_grammar_mask", "int32", 32, &[4, 2]),
-            buffer("admission_grammar_enabled", "int32", 16, &[4]),
-        ]);
-        let g = GraphContract {
-            pending_token: None,
-            name: "init1".to_string(),
-            kind: 1,
-            state_rows_per_request: 1,
-            draft_cursor_lag: None,
-            inputs: vec![
-                input("admission_grammar_mask", 29, indexing::ACTIVE_ROW),
-                input("admission_grammar_enabled", 30, indexing::ACTIVE_ROW),
-            ],
+            assert_eq!(direct, (start * width, expected), "mismatch for {}", b.name);
         };
-        let tokens = [1u32];
-        let pages = [0i32];
-        let s = sampling();
-        let mut c = ctx(&tokens, &pages, &s);
 
-        // A wrong-width mask fails the pair: the flag must not land alone.
-        let wrong = [0u32; 3];
-        c.grammar = Some((&wrong, true));
-        let planned = plan_graph(&g, &plan, &c, 0);
-        assert!(
-            planned.writes.iter().all(|w| !w.buffer.contains("grammar")),
-            "no grammar write when the pair is broken: {:?}",
-            planned
-                .writes
-                .iter()
-                .map(|w| w.buffer.as_str())
-                .collect::<Vec<_>>()
-        );
-        let mut skipped = planned.skipped.clone();
-        skipped.sort();
-        assert_eq!(
-            skipped,
-            vec!["admission_grammar_enabled", "admission_grammar_mask"],
-            "both halves of the pair are reported"
-        );
-        assert!(planned.grammar_skipped, "classified by source, not by name");
-        assert!(!planned.grammar_mask && !planned.grammar_flag);
+        check_single(0, 7, indexing::PACKED_TOKEN, 0);
+        check_single(1, 9, indexing::PACKED_TOKEN, 0);
+        check_single(2, 10, indexing::PACKED_TOKEN, 0);
+        check_single(3, 10, indexing::PACKED_TOKEN, 0);
+        check_single(4, 11, indexing::PACKED_TOKEN, -1);
+        check_single(5, 12, indexing::PACKED_TOKEN, 0);
+        check_single(6, 13, indexing::PACKED_TOKEN, 0);
+        check_single(7, 14, indexing::REQUEST_ROW, 0);
+        check_single(8, 14, indexing::REQUEST_ROW, -1);
 
-        // The declared width stages both halves, in contract order.
-        let words = [0xA5A5_0001u32, 0x0000_0002];
-        c.grammar = Some((&words, true));
-        let planned = plan_graph(&g, &plan, &c, 0);
-        let names: Vec<&str> = planned.writes.iter().map(|w| w.buffer.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["admission_grammar_mask", "admission_grammar_enabled"]
-        );
-        assert!(planned.skipped.is_empty());
-        assert!(!planned.grammar_skipped);
-        assert!(planned.grammar_mask && planned.grammar_flag);
-
-        // A full-width row that allows nothing cannot sample; it is refused like
-        // a wrong width rather than staged as an enabled constraint.
-        let zero = [0u32; 2];
-        c.grammar = Some((&zero, true));
-        assert!(
-            stage(
-                &input("admission_grammar_mask", 29, indexing::ACTIVE_ROW),
-                &buffer("admission_grammar_mask", "int32", 32, &[4, 2]),
-                &g,
-                &c
-            )
-            .is_none(),
-            "an all-zero enabled mask is not a constraint"
-        );
-        let planned = plan_graph(&g, &plan, &c, 0);
-        assert!(planned.grammar_skipped, "the zero row fails the pair");
-        assert!(
-            planned.writes.iter().all(|w| !w.buffer.contains("grammar")),
-            "neither half lands for an all-zero mask"
-        );
-    }
-
-    /// The admission block carries *this request's* six floats: two lanes that
-    /// resolved different sampling stage different bytes at the same shared
-    /// offset, which is what makes per-lane sampling work through each lane's
-    /// own init launch.
-    #[test]
-    fn admission_parameters_carry_the_requests_own_sampling() {
-        let tokens = [1u32];
-        let pages = [0i32];
-        let hot = Sampling {
-            seed: 0,
-            temperature: 0.9,
-            top_p: 0.9,
-            min_p: 0.02,
-            repeat_penalty: 1.2,
-            presence_penalty: 0.4,
-            frequency_penalty: -0.4,
-            top_k: 7,
-        };
-        let cold = Sampling {
-            temperature: 0.1,
-            ..hot
-        };
-        let g = graph(1);
-        let admission = &input("admission_parameters", 23, indexing::SCALAR);
-        let buf = &buffer("admission_parameters", "float32", 96, &[4, 6]);
-
-        let (_, hot_bytes) = stage(admission, buf, &g, &ctx(&tokens, &pages, &hot)).unwrap();
-        let (_, cold_bytes) = stage(admission, buf, &g, &ctx(&tokens, &pages, &cold)).unwrap();
-
-        assert_eq!(hot_bytes.len(), 24, "six f32 values");
-        assert_eq!(&hot_bytes[..4], &0.9f32.to_le_bytes());
-        assert_eq!(&hot_bytes[4..8], &0.9f32.to_le_bytes());
-        assert_eq!(&hot_bytes[8..12], &0.02f32.to_le_bytes());
-        assert_eq!(&hot_bytes[12..16], &1.2f32.to_le_bytes());
-        assert_eq!(&hot_bytes[16..20], &0.4f32.to_le_bytes());
-        assert_eq!(&hot_bytes[20..], &(-0.4f32).to_le_bytes());
-        assert_ne!(
-            hot_bytes, cold_bytes,
-            "a lane with a different temperature must stage different bytes"
-        );
-    }
-
-    /// A client `temperature: 0` lane and a `0.5` lane each stage their own
-    /// per-request row: the 0 lane applies the greedy triple after resolution,
-    /// so its six floats and `admission_top_k` differ from the 0.5 lane's.
-    #[test]
-    fn a_zero_temperature_lane_and_a_half_lane_stage_different_bytes() {
-        let defaults = crate::manifest::Sampling {
-            temperature: 1.0,
-            top_k: -1,
-            top_p: 1.0,
-            ranges: crate::manifest::SamplingRanges {
-                temperature: Some(crate::manifest::SamplingRange {
-                    min: 0.01,
-                    max: 2.0,
-                }),
-                ..crate::manifest::SamplingRanges::default()
-            },
-            ..crate::manifest::Sampling::default()
-        };
-        let policy = crate::sampling::SamplingPolicy::package(defaults);
-        let zero_request = crate::sampling::SamplingRequest {
-            temperature: Some(0.0),
-            ..crate::sampling::SamplingRequest::default()
-        };
-        let half_request = crate::sampling::SamplingRequest {
-            temperature: Some(0.5),
-            ..crate::sampling::SamplingRequest::default()
-        };
-        assert!(policy.zero_is_greedy(&zero_request));
-        assert!(!policy.zero_is_greedy(&half_request));
-        let mut zero_sampling = policy.resolve(&zero_request).unwrap().sampling;
-        zero_sampling.make_greedy();
-        let half_sampling = policy.resolve(&half_request).unwrap().sampling;
-
-        let tokens = [1u32];
-        let pages = [0i32];
-        let g = graph(1);
-        let admission = &input("admission_parameters", 23, indexing::SCALAR);
-        let admission_buffer = &buffer("admission_parameters", "float32", 96, &[4, 6]);
-        let top_k = &input("admission_top_k", 24, indexing::SCALAR);
-        let top_k_buffer = &buffer("admission_top_k", "int32", 4, &[1]);
-
-        let (_, zero_params) = stage(
-            admission,
-            admission_buffer,
-            &g,
-            &ctx(&tokens, &pages, &zero_sampling),
-        )
-        .unwrap();
-        let (_, half_params) = stage(
-            admission,
-            admission_buffer,
-            &g,
-            &ctx(&tokens, &pages, &half_sampling),
-        )
-        .unwrap();
-        assert_eq!(&zero_params[..4], &0.01f32.to_le_bytes());
-        assert_eq!(&zero_params[4..8], &1.0f32.to_le_bytes());
-        assert_eq!(&zero_params[8..12], &0.0f32.to_le_bytes());
-        assert_ne!(
-            zero_params, half_params,
-            "the 0 lane and the 0.5 lane must stage different six-float rows"
-        );
-
-        let (_, zero_k) = stage(
-            top_k,
-            top_k_buffer,
-            &g,
-            &ctx(&tokens, &pages, &zero_sampling),
-        )
-        .unwrap();
-        let (_, half_k) = stage(
-            top_k,
-            top_k_buffer,
-            &g,
-            &ctx(&tokens, &pages, &half_sampling),
-        )
-        .unwrap();
-        assert_eq!(zero_k, 1i32.to_le_bytes());
-        assert_eq!(half_k, (-1i32).to_le_bytes());
-        assert_ne!(zero_k, half_k);
-    }
-
-    /// `SamplingSeed` (22) and `SamplingTopK` (24) are one value per active
-    /// row in the official packer (`helios/src/model/packing.rs:670-671`,
-    /// commit `18b16e17`). A batch must stage each lane's own seed and cutoff;
-    /// one shared value gives every lane lane 0's stream.
-    #[test]
-    fn sampling_seed_and_top_k_are_staged_per_lane() {
-        let tokens = [1u32];
-        let pages = [0i32];
-        let s = sampling();
-        let base = ctx(&tokens, &pages, &s);
+        // Batched padded decode & batched prefill parity.
+        let t0 = [1u32, 2, 3];
+        let t1 = [4u32, 5];
+        let p0 = [10i32, 11];
+        let p1 = [20i32, 21, 22];
         let lanes = [
             Lane {
                 slot: 0,
-                generation: 1,
-                consumed: 1,
-                pending: 2,
-                tokens: &tokens,
-                pages: &pages,
+                generation: 100,
+                consumed: 50,
+                pending: 7,
+                tokens: &t0,
+                pages: &p0,
                 state_slot: 1,
-                seed: 11,
-                top_k: -1,
-                sample: true,
-                eos_count: 1,
-            },
-            Lane {
-                slot: 1,
-                generation: 1,
-                consumed: 1,
-                pending: 3,
-                tokens: &tokens,
-                pages: &pages,
-                state_slot: 2,
-                seed: 22,
-                top_k: 5,
-                sample: true,
-                eos_count: 1,
-            },
-        ];
-        let batched = StageCtx {
-            lanes: &lanes,
-            ..base
-        };
-        let g = graph(5);
-
-        let seed_input = input("sampling_seed", 22, indexing::ACTIVE_ROW);
-        let seed_buf = buffer("sampling_seed", "int64", 16, &[2]);
-        let (_, seed_bytes) = stage(&seed_input, &seed_buf, &g, &batched).expect("seed stages");
-        assert_eq!(seed_bytes, i64s(&[11, 22]));
-
-        let top_k_input = input("sampling_top_k", 24, indexing::ACTIVE_ROW);
-        let top_k_buf = buffer("sampling_top_k", "int32", 8, &[2]);
-        let (_, top_k_bytes) = stage(&top_k_input, &top_k_buf, &g, &batched).expect("top_k stages");
-        assert_eq!(top_k_bytes, i32s(&[-1, 5]));
-    }
-
-    /// The contract path writes the same signed `int32` admission field. The
-    /// package sentinel is `-1`, not `i32::MAX`: the sampler keeps the whole
-    /// vocabulary for `k <= 0` (`ignition/components/sampling.py:280`), and the
-    /// package admission accepts `-1..=V` (`sampling.py:600`).
-    #[test]
-    fn admission_top_k_contract_write_stages_the_keep_all_sentinel() {
-        let tokens = [1u32];
-        let pages = [0i32];
-        let mut s = sampling();
-        s.top_k = -1;
-        let c = ctx(&tokens, &pages, &s);
-        let g = graph(1);
-        let admission = &input("admission_top_k", 24, indexing::SCALAR);
-        let buf = &buffer("admission_top_k", "int32", 4, &[1]);
-
-        let (_, bytes) = stage(admission, buf, &g, &c).expect("admission_top_k stages");
-        assert_eq!(bytes, (-1i32).to_le_bytes());
-    }
-
-    /// A submission row is one entry per live request, and — unlike a request row —
-    /// it is not indexed by the slot.
-    #[test]
-    fn submission_rows_do_not_move_with_the_slot() {
-        let tokens = [1u32];
-        let pages = [];
-        let s = sampling();
-        let mut c = ctx(&tokens, &pages, &s);
-        c.slot = 3;
-        let b = buffer("row_slot_ids", "int32", 64, &[16]);
-        let (at, bytes) = stage(
-            &input("row_slot_ids", 2, indexing::SUBMISSION_ROW),
-            &b,
-            &graph(5),
-            &c,
-        )
-        .unwrap();
-        assert_eq!(at, 0, "a submission row starts at zero, not at the slot");
-        assert_eq!(bytes.len(), 64, "sixteen request slots, four bytes each");
-        assert_eq!(&bytes[..4], &3i32.to_le_bytes());
-    }
-
-    /// A request row *is* indexed by the slot: the page table belongs to the
-    /// request's own pool row, and a table staged at offset 0 describes slot 0.
-    #[test]
-    fn request_rows_move_with_the_slot() {
-        let tokens = [1u32];
-        let pages = [0i32, 1];
-        let s = sampling();
-        let mut c = ctx(&tokens, &pages, &s);
-        c.slot = 2;
-        let b = buffer("page_tables", "int32", 262_144, &[16, 4096]);
-        let (at, bytes) = stage(
-            &input("page_tables", 14, indexing::REQUEST_ROW),
-            &b,
-            &graph(4),
-            &c,
-        )
-        .unwrap();
-        assert_eq!(at, 2 * 4096 * 4, "slot 2 of a 4096-wide table");
-        assert_eq!(bytes.len(), 2 * 4, "two pages, four bytes each");
-        assert_eq!(&bytes[..4], &0i32.to_le_bytes());
-    }
-
-    /// The slot-major pair is one row per slot: a 496,640-byte mask row is 31,040
-    /// bytes, and the histogram is one vocabulary row of counts.
-    #[test]
-    fn slot_major_buffers_stage_one_row() {
-        let tokens = [1u32, 1, 2];
-        let pages = [];
-        let s = sampling();
-        let c = ctx(&tokens, &pages, &s);
-        let (_, mask) = stage(
-            &input("sampling_grammar_mask", 29, indexing::REQUEST_ROW),
-            &buffer("sampling_grammar_mask", "int32", 496_640, &[16, 7760]),
-            &graph(4),
-            &c,
-        )
-        .unwrap();
-        assert_eq!(mask.len(), 31_040);
-        assert!(mask.iter().all(|b| *b == 0xff), "no mask is all ones");
-        let (_, hist) = stage(
-            &input("admission_histogram", 28, indexing::ACTIVE_ROW),
-            &buffer("admission_histogram", "int32", 15_892_480, &[16, 248_320]),
-            &graph(1),
-            &c,
-        )
-        .unwrap();
-        assert_eq!(hist.len(), 993_280);
-        assert_eq!(&hist[4..8], &2i32.to_le_bytes(), "token 1 appears twice");
-    }
-
-    /// The padding a binding declares is what unused entries hold, and it is the
-    /// package's own number, not a convention.
-    #[test]
-    fn the_declared_padding_fills_unused_entries() {
-        let tokens = [1u32];
-        let pages = [];
-        let s = sampling();
-        let c = ctx(&tokens, &pages, &s);
-        let mut i = input("row_slot_ids", 2, indexing::SUBMISSION_ROW);
-        i.padding = -1;
-        let (_, bytes) = stage(
-            &i,
-            &buffer("row_slot_ids", "int32", 64, &[16]),
-            &graph(5),
-            &c,
-        )
-        .unwrap();
-        assert_eq!(bytes.len(), 64);
-        assert_eq!(&bytes[4..8], &(-1i32).to_le_bytes());
-    }
-
-    /// `value_offset` shifts the request's own row, never the padding rows.
-    ///
-    /// The official packer writes `binding.padding` into unused submission
-    /// rows and adds `value_offset` only to the request's own row. Ember used
-    /// to add the offset to every row, so `state_operation`'s zero padding
-    /// became 1 and `state_source_slots`' -1 padding became the live state row.
-    #[test]
-    fn a_submission_rows_value_offset_does_not_shift_its_padding() {
-        let tokens = [1u32];
-        let pages = [];
-        let s = sampling();
-        let mut c = ctx(&tokens, &pages, &s);
-        c.slot = 1;
-        c.state_slot = 2;
-
-        let mut operation = input("state_operation", 1, indexing::SUBMISSION_ROW);
-        operation.value_offset = 1;
-        let (_, bytes) = stage(
-            &operation,
-            &buffer("state_operation", "int32", 128, &[32, 1]),
-            &graph(1),
-            &c,
-        )
-        .unwrap();
-        let words: Vec<i32> = bytes
-            .chunks_exact(4)
-            .map(|w| i32::from_le_bytes(w.try_into().unwrap()))
-            .collect();
-        assert_eq!(words[0], 1, "the request's own operation");
-        assert!(
-            words[1..].iter().all(|&word| word == 0),
-            "padding operations must stay 0: {words:?}"
-        );
-
-        let mut source = input("state_source_slots", 1, indexing::SUBMISSION_ROW);
-        source.value_offset = -1;
-        source.padding = -1;
-        let (_, bytes) = stage(
-            &source,
-            &buffer("state_source_slots", "int64", 256, &[32, 1]),
-            &graph(1),
-            &c,
-        )
-        .unwrap();
-        let words: Vec<i64> = bytes
-            .chunks_exact(8)
-            .map(|w| i64::from_le_bytes(w.try_into().unwrap()))
-            .collect();
-        assert_eq!(
-            words[0], -1,
-            "a CONSTANT source stages its value_offset, not the live row"
-        );
-        assert!(
-            words[1..].iter().all(|&word| word == -1),
-            "padding sources must stay -1: {words:?}"
-        );
-    }
-
-    /// The served DSV41 `init` contract, field for field: the six-word command
-    /// block the maintenance kernel reads (decoded from the package's signed
-    /// contract; see the census. `state_source_slots` is CONSTANT with
-    /// `value_offset = -1` and `padding = -1`; `state_destination_slots`,
-    /// `state_request_slots` and `state_expected_consumed` are per-lane sources
-    /// with `-1` padding; `state_operation` is CONSTANT with
-    /// `value_offset = 1`; `state_num_ops` is a LIVE_ROWS scalar.
-    ///
-    /// The official packer pads the submission array with `binding.padding`
-    /// and writes `0 + value_offset` into each live row
-    /// (`helios/src/model/packing.rs:435-436,458-463,770-783`), so the reset
-    /// row carries `source = -1`, `destination = the live row`,
-    /// `request_slot = the lane's slot`, `operation = 1`,
-    /// `expected_consumed = 0` and `num_ops = 1` - the whole set the
-    /// maintenance kernel validates (`ignition/components/maintenance.py:26-43`).
-    /// No post-staging override writes these words.
-    #[test]
-    fn an_init_stages_the_contracts_six_word_command() {
-        let tokens = [1u32];
-        let pages = [];
-        let s = sampling();
-        let mut c = ctx(&tokens, &pages, &s);
-        c.slot = 1;
-        c.state_slot = 2;
-        // A fresh init has consumed nothing; the contract's CONSUMED_TOKENS
-        // source stages this value.
-        c.consumed = 0;
-
-        let mut source = input("state_source_slots", 1, indexing::SUBMISSION_ROW);
-        source.value_offset = -1;
-        source.padding = -1;
-        let mut operation = input("state_operation", 1, indexing::SUBMISSION_ROW);
-        operation.value_offset = 1;
-        let mut destination = input("state_destination_slots", 16, indexing::SUBMISSION_ROW);
-        destination.padding = -1;
-        let mut request = input("state_request_slots", 2, indexing::SUBMISSION_ROW);
-        request.padding = -1;
-        let mut expected = input("state_expected_consumed", 19, indexing::SUBMISSION_ROW);
-        expected.padding = -1;
-        let num_ops = input("state_num_ops", 4, indexing::SCALAR);
-
-        let plan = plan_with(vec![
-            buffer("state_source_slots", "int64", 256, &[32, 1]),
-            buffer("state_operation", "int32", 128, &[32, 1]),
-            buffer("state_destination_slots", "int64", 256, &[32, 1]),
-            buffer("state_request_slots", "int64", 256, &[32, 1]),
-            buffer("state_expected_consumed", "int64", 256, &[32, 1]),
-            buffer("state_num_ops", "int32", 4, &[1]),
-        ]);
-        let mut contract = graph(1);
-        contract.inputs = vec![source, operation, destination, request, expected, num_ops];
-        let planned = plan_graph(&contract, &plan, &c, 0);
-
-        let sources = staged_i64s(&planned, "state_source_slots");
-        assert_eq!(sources[0], -1, "the reset source is the contract constant");
-        assert!(
-            sources[1..].iter().all(|&word| word == -1),
-            "the unused submission rows keep the declared -1 padding: {sources:?}"
-        );
-        let operations = staged_i32s(&planned, "state_operation");
-        assert_eq!(operations[0], 1, "the reset operation");
-        assert!(
-            operations[1..].iter().all(|&word| word == 0),
-            "unused operation rows keep the declared 0 padding: {operations:?}"
-        );
-        let destinations = staged_i64s(&planned, "state_destination_slots");
-        assert_eq!(destinations[0], 2, "the destination is the live row");
-        assert!(
-            destinations[1..].iter().all(|&word| word == -1),
-            "unused destination rows keep the declared -1 padding: {destinations:?}"
-        );
-        let requests = staged_i64s(&planned, "state_request_slots");
-        assert_eq!(requests[0], 1, "the lane's request slot");
-        assert!(
-            requests[1..].iter().all(|&word| word == -1),
-            "unused request rows keep the declared -1 padding: {requests:?}"
-        );
-        let consumed = staged_i64s(&planned, "state_expected_consumed");
-        assert_eq!(consumed[0], 0, "init expects nothing consumed");
-        assert!(
-            consumed[1..].iter().all(|&word| word == -1),
-            "unused expected rows keep the declared -1 padding: {consumed:?}"
-        );
-        assert_eq!(
-            staged_i32s(&planned, "state_num_ops"),
-            vec![1],
-            "one lane in the submission"
-        );
-    }
-
-    /// A recipe that names the live row as the init source (the qwen38 recipe
-    /// does) still stages the row: the fix is to stop overriding the contract,
-    /// not to force one convention for every package.
-    #[test]
-    fn a_recipe_declared_live_row_source_still_stages_the_row() {
-        let tokens = [1u32];
-        let pages = [];
-        let s = sampling();
-        let mut c = ctx(&tokens, &pages, &s);
-        c.slot = 1;
-        c.state_slot = 2;
-        let mut source = input("state_source_slots", 16, indexing::SUBMISSION_ROW);
-        source.padding = -1;
-        let plan = plan_with(vec![buffer("state_source_slots", "int64", 256, &[32, 1])]);
-        let mut contract = graph(1);
-        contract.inputs = vec![source];
-        let planned = plan_graph(&contract, &plan, &c, 0);
-        let words = staged_i64s(&planned, "state_source_slots");
-        assert_eq!(words[0], 2, "LIVE_STATE_ROW stages the request's row");
-        assert!(words[1..].iter().all(|&word| word == -1), "{words:?}");
-    }
-
-    /// A restore and a snapshot read the same buffer names through different
-    /// sources: the destination is a snapshot slot, the source a live one.
-    #[test]
-    fn state_commands_name_their_own_slots() {
-        let tokens = [1u32];
-        let pages = [];
-        let s = sampling();
-        let c = ctx(&tokens, &pages, &s);
-        let b = buffer("state_source_slots", "int64", 128, &[1, 16]);
-        let (_, src) = stage(
-            &input("state_source_slots", 16, indexing::SUBMISSION_ROW),
-            &b,
-            &graph(3),
-            &c,
-        )
-        .unwrap();
-        assert_eq!(&src[..8], &1i64.to_le_bytes());
-        let b = buffer("state_destination_slots", "int64", 128, &[1, 16]);
-        let (_, dst) = stage(
-            &input("state_destination_slots", 18, indexing::SUBMISSION_ROW),
-            &b,
-            &graph(3),
-            &c,
-        )
-        .unwrap();
-        assert_eq!(&dst[..8], &2i64.to_le_bytes());
-    }
-
-    /// A source with no value this build can derive is reported, not guessed - but the
-    /// speculative copy sources *are* derivable: a request with no drafts says "no
-    /// proposals" the way the publisher's own first speculative step does (-1 ids,
-    /// count 0, expected consumed -1, generation 0, an all-ones mask).
-    #[test]
-    fn undeclared_values_are_skipped_not_invented() {
-        let tokens = [1u32];
-        let pages = [];
-        let s = sampling();
-        let c = ctx(&tokens, &pages, &s);
-        let g = graph(4);
-        assert!(stage(
-            &input("vision_pixel_values", 37, indexing::SCALAR),
-            &buffer("vision_pixel_values", "float32", 1 << 20, &[262_144]),
-            &g,
-            &c
-        )
-        .is_none());
-        let (_, copy) = stage(
-            &input("copy_token_ids", 31, indexing::PACKED_TOKEN),
-            &buffer("copy_token_ids", "int64", 64, &[8]),
-            &g,
-            &c,
-        )
-        .expect("the copy sources say \"no proposals\" rather than nothing");
-        // One row per packed token, and every id -1: the graph is told there is
-        // nothing to verify rather than being left to read the previous launch.
-        assert_eq!(copy.len(), 8, "one int64 proposal id");
-        assert!(copy.iter().all(|&b| b == 0xff), "no proposals: {copy:?}");
-        assert!(stage(
-            &input("mystery", 0, indexing::SCALAR),
-            &buffer("mystery", "int64", 64, &[8]),
-            &g,
-            &c
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn the_eos_list_is_padded_to_its_row() {
-        let tokens = [1u32];
-        let pages = [];
-        let s = sampling();
-        let c = ctx(&tokens, &pages, &s);
-        let (_, bytes) = stage(
-            &input("admission_eos_token_ids", 26, indexing::ACTIVE_ROW),
-            &buffer("admission_eos_token_ids", "int64", 1024, &[16, 8]),
-            &graph(1),
-            &c,
-        )
-        .unwrap();
-        assert_eq!(bytes.len(), 64);
-        assert_eq!(&bytes[..8], &248046i64.to_le_bytes());
-        assert_eq!(&bytes[8..16], &(-1i64).to_le_bytes());
-    }
-
-    /// Staging writes never name a buffer the contract does not declare.
-    ///
-    /// This is the invariant that keeps a *model output* out of the staging set: a
-    /// buffer no graph binds (the legacy `request_pending_token` is one) is written
-    /// by the runtime, and staging it by name would overwrite the model's own
-    /// publication with whatever the request happened to hold.
-    #[test]
-    fn only_declared_inputs_are_staged() {
-        let plan = LoadPlan {
-            reservations: Vec::new(),
-            allocations: vec![crate::plan::Allocation {
-                name: "device-5".to_string(),
-                va: 0x1000_0000,
-                size: 1 << 20,
-                declared: 1 << 20,
-                storage: String::new(),
-                extents: 0,
-                stored: 0,
-                arena: 0,
-                memory: crate::manifest::Memory::Device,
-            }],
-            model_bytes: 0,
-            stored_bytes: 0,
-            modules: 0,
-            kernels: 0,
-            graphs: 0,
-            concurrency: 16,
-            state_pool_bytes: 0,
-            scheduler_buffers: 0,
-            buffers: vec![
-                buffer("token_ids", "int64", 4096, &[512]),
-                buffer("live_rows", "int32", 4, &[1]),
-                buffer("submission_sequence", "int64", 8, &[1]),
-            ],
-            violations: Vec::new(),
-            notes: Vec::new(),
-        };
-        let g = GraphContract {
-            pending_token: None,
-            name: "prefill".to_string(),
-            kind: 4,
-            state_rows_per_request: 1,
-            draft_cursor_lag: None,
-            inputs: vec![
-                input("token_ids", 7, indexing::PACKED_TOKEN),
-                input("live_rows", 4, indexing::SCALAR),
-            ],
-        };
-        let tokens = [11u32, 12, 13];
-        let pages = [];
-        let s = Sampling::default();
-        let c = ctx(&tokens, &pages, &s);
-        let planned = plan_graph(&g, &plan, &c, 0);
-        let names: Vec<&str> = planned.writes.iter().map(|w| w.buffer.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["token_ids", "live_rows", "submission_sequence"],
-            "the contract's inputs in order, then the runtime's counter"
-        );
-        assert!(
-            !names.contains(&"request_pending_token"),
-            "a buffer no graph binds is an output, not an input"
-        );
-    }
-
-    /// The packager's row bug, pinned from this side. `request_state_rows` is eight
-    /// int64 per lane: column 0 is the lane's own state row and 1..7 are its
-    /// speculative rows. A binding that fills it as one int64 per lane gives lane 1
-    /// lane 0's column 1 - the null row - and the symptom is a resumed lane that
-    /// answers from another lane's continuation (their token-0 restore). Eight int64
-    /// per row is the only shape that passes.
-    #[test]
-    fn request_state_rows_is_a_block_of_eight_per_lane() {
-        let plan = LoadPlan {
-            reservations: Vec::new(),
-            allocations: vec![crate::plan::Allocation {
-                name: "device-5".to_string(),
-                va: 0x1000_0000,
-                size: 1 << 20,
-                declared: 1 << 20,
-                storage: String::new(),
-                extents: 0,
-                stored: 0,
-                arena: 0,
-                memory: crate::manifest::Memory::Device,
-            }],
-            model_bytes: 0,
-            stored_bytes: 0,
-            modules: 0,
-            kernels: 0,
-            graphs: 0,
-            concurrency: 8,
-            state_pool_bytes: 0,
-            scheduler_buffers: 0,
-            buffers: vec![buffer("request_state_rows", "int64", 512, &[8, 8])],
-            violations: Vec::new(),
-            notes: Vec::new(),
-        };
-        let g = GraphContract {
-            pending_token: None,
-            name: "prefill".to_string(),
-            kind: 4,
-            state_rows_per_request: 1,
-            draft_cursor_lag: None,
-            inputs: vec![input("request_state_rows", 15, indexing::REQUEST_ROW)],
-        };
-        let tokens = [11u32, 12, 13];
-        let pages = [];
-        let s = Sampling::default();
-        let c = ctx(&tokens, &pages, &s);
-        let planned = plan_graph(&g, &plan, &c, 0);
-        let w = planned
-            .writes
-            .iter()
-            .find(|w| w.buffer == "request_state_rows")
-            .expect("the declared input is staged");
-        assert_eq!(w.len, 64, "eight int64 for one lane's row, not one");
-        let row: Vec<i64> = w
-            .data
-            .as_ref()
-            .expect("a staging write carries its bytes")
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| i64::from_le_bytes(*c))
-            .collect();
-        assert_eq!(
-            row,
-            vec![1, 0, 0, 0, 0, 0, 0, 0],
-            "column 0 is the lane's row"
-        );
-    }
-
-    /// Two lanes in one prefill launch: each row carries its own slot, generation,
-    /// consumption and query length, the packed token run is both lanes' tokens back
-    /// to back, and `live_rows` says how many lanes the maintenance kernel must walk.
-    /// This is the staging half of batching - the ladder and admission half is not
-    /// claimed by this test.
-    #[test]
-    fn a_batched_decode_stages_each_lanes_token_pages_and_flags() {
-        // The store qwen3.5-4b decode1 contract, input for input: eleven bindings, of
-        // which five carry something per lane. A batch that stages lane 0's value into
-        // every row decodes lane 0 four times and prints its token on all four answers.
-        let plan = LoadPlan {
-            reservations: Vec::new(),
-            allocations: vec![crate::plan::Allocation {
-                name: "device-5".to_string(),
-                va: 0x1000_0000,
-                size: 1 << 22,
-                declared: 1 << 22,
-                storage: String::new(),
-                extents: 0,
-                stored: 0,
-                arena: 0,
-                memory: crate::manifest::Memory::Device,
-            }],
-            model_bytes: 0,
-            stored_bytes: 0,
-            modules: 0,
-            kernels: 0,
-            graphs: 0,
-            concurrency: 4,
-            state_pool_bytes: 0,
-            scheduler_buffers: 0,
-            buffers: vec![
-                buffer("request_state_rows", "int64", 4 * 8 * 8, &[4, 8]),
-                buffer("state_row", "int64", 4 * 8, &[4]),
-                buffer("row_slot_ids", "int32", 4 * 4, &[4]),
-                buffer("row_generations", "int64", 4 * 8, &[4]),
-                buffer("live_rows", "int32", 4, &[1]),
-                buffer("query_lengths", "int64", 4 * 8, &[4]),
-                buffer("page_tables", "int32", 4 * 16 * 4, &[4, 16]),
-                buffer("sample_enabled", "int32", 4 * 4, &[4]),
-                buffer("consumed_tokens", "int64", 4 * 8, &[4]),
-                buffer("pending_token_ids", "int64", 4 * 8, &[4]),
-            ],
-            violations: Vec::new(),
-            notes: Vec::new(),
-        };
-        let g = GraphContract {
-            pending_token: None,
-            name: "decode1".to_string(),
-            kind: 5,
-            state_rows_per_request: 1,
-            draft_cursor_lag: None,
-            inputs: vec![
-                input("request_state_rows", 15, indexing::REQUEST_ROW),
-                input("state_row", 16, indexing::SUBMISSION_ROW),
-                input("row_slot_ids", 2, indexing::SUBMISSION_ROW),
-                input("row_generations", 3, indexing::SUBMISSION_ROW),
-                input("live_rows", 4, indexing::SCALAR),
-                input("query_lengths", 5, indexing::SUBMISSION_ROW),
-                input("page_tables", 14, indexing::REQUEST_ROW),
-                input("sample_enabled", 6, indexing::SUBMISSION_ROW),
-                input("consumed_tokens", 19, indexing::SUBMISSION_ROW),
-                input("pending_token_ids", 9, indexing::PACKED_TOKEN),
-            ],
-        };
-        let a = [700u32];
-        let b = [901u32];
-        let pa = [0i32, 1, 2];
-        let pb = [4i32, 5];
-        let lanes = [
-            Lane {
-                slot: 0,
-                generation: 3,
-                consumed: 40,
-                pending: 700,
-                tokens: &a,
-                pages: &pa,
-                state_slot: 1,
-                seed: 0,
-                top_k: 20,
-                sample: true,
-                eos_count: 1,
-            },
-            Lane {
-                slot: 1,
-                generation: 7,
-                consumed: 12,
-                pending: 901,
-                tokens: &b,
-                pages: &pb,
-                state_slot: 5,
-                seed: 0,
-                top_k: 20,
-                sample: true,
-                eos_count: 1,
-            },
-        ];
-        let empty: [u32; 0] = [];
-        let pages: [i32; 0] = [];
-        let s = Sampling::default();
-        let mut c = ctx(&empty, &pages, &s);
-        c.lanes = &lanes;
-        c.sample = true;
-        let planned = plan_graph(&g, &plan, &c, 0);
-        let i64s_of = |name: &str| -> Vec<i64> { staged_i64s(&planned, name) };
-        let i32s_of = |name: &str| -> Vec<i32> { staged_i32s(&planned, name) };
-        assert_eq!(
-            i64s_of("pending_token_ids"),
-            vec![700, 901],
-            "one token per lane"
-        );
-        assert_eq!(
-            i64s_of("consumed_tokens"),
-            vec![40, 12],
-            "each lane's own position"
-        );
-        assert_eq!(
-            i64s_of("state_row"),
-            vec![1, 5],
-            "each lane's own state row"
-        );
-        assert_eq!(i32s_of("row_slot_ids"), vec![0, 1], "each lane's own slot");
-        assert_eq!(
-            i64s_of("row_generations"),
-            vec![3, 7],
-            "each lane's own epoch"
-        );
-        assert_eq!(i32s_of("live_rows"), vec![2], "the batch is two rows");
-        assert_eq!(i64s_of("query_lengths"), vec![1, 1], "one token each");
-        assert_eq!(i32s_of("sample_enabled"), vec![1, 1], "both lanes sample");
-        assert_eq!(
-            i64s_of("request_state_rows")[..16],
-            [1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0],
-            "lane 0 owns state row 1, lane 1 owns row 5"
-        );
-        // Page tables are int32 rows of 16 here; lane 0 owns row 0 and lane 1 row 1.
-        let tables = i32s_of("page_tables");
-        assert_eq!(&tables[..3], &[0, 1, 2], "lane 0's pages in its own row");
-        assert_eq!(&tables[16..18], &[4, 5], "lane 1's pages in row 1");
-    }
-
-    /// A sub-wave whose live slots have holes must stage each RequestRow block
-    /// at its own physical slot. The official packer's destination is
-    /// `slot * width` (`helios/src/model/packing.rs:446`); staging lane 1 of a
-    /// two-lane sub-wave at position 1 writes slot 3's pages into slot 1's row.
-    /// Slot 1 then decodes slot 3's KV while its own completion row, generation
-    /// and sequence still agree — the whole-answer cross-assignment the C32
-    /// GSM8K wave showed. On the pre-fix tree this test stages rows 0 and 1 and
-    /// leaves rows 1/3 holding the wrong lanes.
-    #[test]
-    fn a_request_row_is_staged_at_the_lane_s_physical_slot() {
-        let plan = LoadPlan {
-            reservations: Vec::new(),
-            allocations: vec![crate::plan::Allocation {
-                name: "device-5".to_string(),
-                va: 0x1000_0000,
-                size: 1 << 20,
-                declared: 1 << 20,
-                storage: String::new(),
-                extents: 0,
-                stored: 0,
-                arena: 0,
-                memory: crate::manifest::Memory::Device,
-            }],
-            model_bytes: 0,
-            stored_bytes: 0,
-            modules: 0,
-            kernels: 0,
-            graphs: 0,
-            concurrency: 4,
-            state_pool_bytes: 0,
-            scheduler_buffers: 0,
-            buffers: vec![
-                buffer("request_state_rows", "int64", 4 * 8 * 8, &[4, 8]),
-                buffer("page_tables", "int32", 4 * 16 * 4, &[4, 16]),
-                buffer("row_slot_ids", "int32", 4 * 4, &[4]),
-                buffer("row_generations", "int64", 4 * 8, &[4]),
-                buffer("live_rows", "int32", 4, &[1]),
-            ],
-            violations: Vec::new(),
-            notes: Vec::new(),
-        };
-        let g = GraphContract {
-            pending_token: None,
-            name: "decode4".to_string(),
-            kind: 5,
-            state_rows_per_request: 1,
-            draft_cursor_lag: None,
-            inputs: vec![
-                input("request_state_rows", 15, indexing::REQUEST_ROW),
-                input("page_tables", 14, indexing::REQUEST_ROW),
-                input("row_slot_ids", 2, indexing::SUBMISSION_ROW),
-                input("row_generations", 3, indexing::SUBMISSION_ROW),
-                input("live_rows", 4, indexing::SCALAR),
-            ],
-        };
-        let a = [1u32];
-        let b = [2u32];
-        let pa = [4i32, 5];
-        let pb = [8i32, 9];
-        let lanes = [
-            Lane {
-                slot: 1,
-                generation: 11,
-                consumed: 2,
-                pending: 1,
-                tokens: &a,
-                pages: &pa,
-                state_slot: 5,
-                seed: 0,
+                seed: 42,
                 top_k: 20,
                 sample: true,
                 eos_count: 1,
             },
             Lane {
                 slot: 3,
-                generation: 13,
-                consumed: 2,
-                pending: 2,
-                tokens: &b,
-                pages: &pb,
+                generation: 200,
+                consumed: 80,
+                pending: 8,
+                tokens: &t1,
+                pages: &p1,
                 state_slot: 9,
-                seed: 0,
-                top_k: 20,
-                sample: true,
-                eos_count: 1,
-            },
-        ];
-        let empty: [u32; 0] = [];
-        let empty_pages: [i32; 0] = [];
-        let s = Sampling::default();
-        let mut c = ctx(&empty, &empty_pages, &s);
-        c.lanes = &lanes;
-        c.sample = true;
-        let planned = plan_graph(&g, &plan, &c, 0);
-        assert!(
-            planned.skipped.is_empty(),
-            "the physical-slot staging stages every input: {:?}",
-            planned.skipped
-        );
-
-        let tables: Vec<i32> = staged_bytes_of(&planned, "page_tables", 4 * 16 * 4)
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|bytes| i32::from_le_bytes(*bytes))
-            .collect();
-        assert_eq!(
-            &tables[..16],
-            &[0; 16],
-            "slot 0 is not live and must keep its own row"
-        );
-        assert_eq!(&tables[16..18], &[4, 5], "slot 1's pages at row 1");
-        assert_eq!(&tables[32..48], &[0; 16], "slot 2 is a hole");
-        assert_eq!(&tables[48..50], &[8, 9], "slot 3's pages at row 3");
-
-        let states: Vec<i64> = staged_bytes_of(&planned, "request_state_rows", 4 * 8 * 8)
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|bytes| i64::from_le_bytes(*bytes))
-            .collect();
-        assert_eq!(&states[..8], &[0; 8], "slot 0's state block is untouched");
-        assert_eq!(states[8], 5, "slot 1 owns state row 5");
-        assert_eq!(&states[16..24], &[0; 8], "slot 2's state block is a hole");
-        assert_eq!(states[24], 9, "slot 3 owns state row 9");
-
-        // The submission rows stay compact: `row_slot_ids` is how the runtime
-        // maps position 0..N-1 to the physical slots above.
-        assert_eq!(staged_i32s(&planned, "row_slot_ids"), vec![1, 3]);
-        assert_eq!(staged_i64s(&planned, "row_generations"), vec![11, 13]);
-        assert_eq!(staged_i32s(&planned, "live_rows"), vec![2]);
-
-        let offsets: Vec<u64> = planned
-            .writes
-            .iter()
-            .filter(|write| write.buffer == "page_tables")
-            .map(|write| write.offset)
-            .collect();
-        assert_eq!(
-            offsets,
-            vec![16 * 4, 3 * 16 * 4],
-            "one write per lane at slot * row"
-        );
-    }
-
-    #[test]
-    fn a_batched_speculative_launch_stages_every_input_per_lane() {
-        // The measured gb202 operation's fifteen inputs, with three lanes of
-        // different reserved lengths. The single-request `row_values` fallback
-        // wrote only row 0 for grammar/copy sources; a wave that does that
-        // hands lanes 1..N another request's drafts or a stale grammar mask.
-        let plan = LoadPlan {
-            reservations: Vec::new(),
-            allocations: vec![crate::plan::Allocation {
-                name: "device-5".to_string(),
-                va: 0x1000_0000,
-                size: 1 << 22,
-                declared: 1 << 22,
-                storage: String::new(),
-                extents: 0,
-                stored: 0,
-                arena: 0,
-                memory: crate::manifest::Memory::Device,
-            }],
-            model_bytes: 0,
-            stored_bytes: 0,
-            modules: 0,
-            kernels: 0,
-            graphs: 0,
-            concurrency: 4,
-            state_pool_bytes: 0,
-            scheduler_buffers: 0,
-            buffers: vec![
-                buffer("request_state_rows", "int64", 4 * 8 * 8, &[4, 8]),
-                buffer("row_slot_ids", "int32", 4 * 4, &[4]),
-                buffer("row_generations", "int64", 4 * 8, &[4]),
-                buffer("live_rows", "int32", 4, &[1]),
-                buffer("query_lengths", "int64", 4 * 8, &[4]),
-                buffer("page_tables", "int32", 4 * 16 * 4, &[4, 16]),
-                buffer("draft_page_tables", "int32", 4 * 16 * 4, &[4, 16]),
-                buffer("sample_enabled", "int32", 4 * 4, &[4]),
-                buffer("sampling_grammar_mask", "int64", 4 * 8 * 8, &[4, 8]),
-                buffer("copy_token_ids", "int64", 4 * 8 * 8, &[4, 8]),
-                buffer("copy_token_count", "int64", 4 * 8, &[4]),
-                buffer("copy_expected_consumed", "int64", 4 * 8 * 8, &[4, 8]),
-                buffer("copy_generation", "int64", 4 * 8, &[4]),
-                buffer("copy_grammar_mask", "int64", 4 * 8 * 8, &[4, 8]),
-                buffer("copy_grammar_mask_count", "int64", 4 * 8, &[4]),
-            ],
-            violations: Vec::new(),
-            notes: Vec::new(),
-        };
-        let g = GraphContract {
-            pending_token: None,
-            name: "speculative4x4".to_string(),
-            kind: 8,
-            state_rows_per_request: 1,
-            draft_cursor_lag: None,
-            inputs: vec![
-                input("request_state_rows", 15, indexing::REQUEST_ROW),
-                input("row_slot_ids", 2, indexing::SUBMISSION_ROW),
-                input("row_generations", 3, indexing::SUBMISSION_ROW),
-                input("live_rows", 4, indexing::SCALAR),
-                input("query_lengths", 5, indexing::SUBMISSION_ROW),
-                input("page_tables", 14, indexing::REQUEST_ROW),
-                input("sample_enabled", 6, indexing::SUBMISSION_ROW),
-                input("sampling_grammar_mask", 29, indexing::REQUEST_ROW),
-                input("draft_page_tables", 14, indexing::REQUEST_ROW),
-                input("copy_token_ids", 31, indexing::REQUEST_ROW),
-                input("copy_token_count", 32, indexing::REQUEST_ROW),
-                input("copy_expected_consumed", 33, indexing::REQUEST_ROW),
-                input("copy_generation", 34, indexing::REQUEST_ROW),
-                input("copy_grammar_mask", 35, indexing::REQUEST_ROW),
-                input("copy_grammar_mask_count", 36, indexing::REQUEST_ROW),
-            ],
-        };
-        let cache = crate::contract::CacheContract {
-            page_tokens: 128,
-            page_tables: vec![
-                crate::contract::PageTableView {
-                    buffer: "page_tables".to_string(),
-                    page_offset: 0,
-                },
-                crate::contract::PageTableView {
-                    buffer: "draft_page_tables".to_string(),
-                    page_offset: 1,
-                },
-            ],
-            regions: 2,
-        };
-        let len_a = [0u32; 3];
-        let len_b = [0u32; 1];
-        let len_c = [0u32; 2];
-        let pa = [0i32, 1, 2];
-        let pb = [4i32];
-        let pc = [8i32, 9];
-        let lanes = [
-            Lane {
-                slot: 0,
-                generation: 3,
-                consumed: 40,
-                pending: 700,
-                tokens: &len_a,
-                pages: &pa,
-                state_slot: 1,
-                seed: 0,
-                top_k: 20,
-                sample: true,
-                eos_count: 1,
-            },
-            Lane {
-                slot: 1,
-                generation: 7,
-                consumed: 12,
-                pending: 901,
-                tokens: &len_b,
-                pages: &pb,
-                state_slot: 5,
-                seed: 0,
-                top_k: 20,
-                sample: true,
-                eos_count: 1,
-            },
-            Lane {
-                slot: 2,
-                generation: 8,
-                consumed: 20,
-                pending: 555,
-                tokens: &len_c,
-                pages: &pc,
-                state_slot: 9,
-                seed: 0,
-                top_k: 20,
-                sample: true,
-                eos_count: 1,
-            },
-        ];
-        let empty: [u32; 0] = [];
-        let empty_pages: [i32; 0] = [];
-        let s = sampling();
-        let mut c = ctx(&empty, &empty_pages, &s);
-        c.lanes = &lanes;
-        c.cache = Some(&cache);
-        c.sample = true;
-        let planned = plan_graph(&g, &plan, &c, 0);
-        assert!(
-            planned.skipped.is_empty(),
-            "every speculative input is staged: {:?}",
-            planned.skipped
-        );
-        let i64s_of = |name: &str| -> Vec<i64> { staged_i64s(&planned, name) };
-        let i32s_of = |name: &str| -> Vec<i32> { staged_i32s(&planned, name) };
-        assert_eq!(i64s_of("query_lengths"), vec![3, 1, 2]);
-        assert_eq!(i32s_of("row_slot_ids"), vec![0, 1, 2]);
-        assert_eq!(i64s_of("row_generations"), vec![3, 7, 8]);
-        assert_eq!(i32s_of("live_rows"), vec![3]);
-        assert_eq!(i32s_of("sample_enabled"), vec![1, 1, 1]);
-        // The single-request fallback wrote only row 0; a three-lane wave must
-        // stage three rows of every RequestRow source.
-        assert_eq!(
-            i64s_of("copy_token_ids").len(),
-            8 * 3,
-            "copy ids stage one row per lane"
-        );
-        assert_eq!(i64s_of("copy_expected_consumed").len(), 8 * 3);
-        assert_eq!(i64s_of("copy_grammar_mask").len(), 8 * 3);
-        assert_eq!(i64s_of("sampling_grammar_mask").len(), 8 * 3);
-        assert_eq!(i64s_of("copy_token_count").len(), 3);
-        assert_eq!(i64s_of("copy_generation").len(), 3);
-        assert_eq!(i64s_of("copy_grammar_mask_count").len(), 3);
-        assert_eq!(
-            i64s_of("request_state_rows")[..24],
-            [1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0,]
-        );
-        let tables = i32s_of("page_tables");
-        assert_eq!(&tables[..3], &[0, 1, 2]);
-        assert_eq!(&tables[16..17], &[4], "lane 1 owns page-table row 1");
-        assert_eq!(&tables[32..34], &[8, 9], "lane 2 owns page-table row 2");
-        let drafts = i32s_of("draft_page_tables");
-        // The view's page_offset is a source skip: pages[1..] land at column 0.
-        assert_eq!(&drafts[..2], &[1, 2], "draft view skips source page 0");
-        assert_eq!(drafts[16], 0, "lane 1 has no page after the offset");
-        assert_eq!(drafts[32], 9, "lane 2's remaining page starts its row");
-        assert!(
-            i64s_of("copy_token_ids").iter().all(|v| *v == -1),
-            "every lane stages no copy proposals"
-        );
-        assert!(i64s_of("copy_expected_consumed").iter().all(|v| *v == -1));
-        assert!(i64s_of("copy_grammar_mask").iter().all(|v| *v == -1));
-        assert!(i64s_of("sampling_grammar_mask").iter().all(|v| *v == -1));
-        assert!(i64s_of("copy_token_count").iter().all(|v| *v == 0));
-        assert!(i64s_of("copy_generation").iter().all(|v| *v == 0));
-        assert!(i64s_of("copy_grammar_mask_count").iter().all(|v| *v == 0));
-    }
-
-    fn audio_plan() -> LoadPlan {
-        plan_with(vec![
-            buffer("audio_input_features", "float32", 32, &[8]),
-            buffer("audio_input_features_mask", "int32", 8, &[2]),
-            buffer("audio_num_frames", "int32", 4, &[1]),
-            buffer("audio_num_tokens", "int32", 4, &[1]),
-            buffer("audio_feature_slot", "int32", 4, &[1]),
-            buffer("audio_feature_offset", "int32", 4, &[1]),
-            buffer("audio_generation", "int64", 8, &[1]),
-            buffer("audio_token_indices", "int32", 16, &[4]),
-        ])
-    }
-
-    fn audio_graph() -> GraphContract {
-        GraphContract {
-            pending_token: None,
-            name: "audio64".to_string(),
-            kind: 13,
-            state_rows_per_request: 1,
-            draft_cursor_lag: None,
-            inputs: [
-                "audio_input_features",
-                "audio_input_features_mask",
-                "audio_num_frames",
-                "audio_token_indices",
-                "audio_feature_slot",
-                "audio_feature_offset",
-                "audio_num_tokens",
-                "audio_generation",
-            ]
-            .into_iter()
-            .map(|name| input(name, 40, indexing::SCALAR))
-            .collect(),
-        }
-    }
-
-    fn staged_i32(planned: &Planned, name: &str) -> Vec<i32> {
-        planned
-            .writes
-            .iter()
-            .find(|w| w.buffer == name)
-            .unwrap_or_else(|| panic!("{name} staged"))
-            .data
-            .as_deref()
-            .unwrap()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| i32::from_le_bytes(*b))
-            .collect()
-    }
-
-    /// Audio staging is request-owned: slot, generation, token indices and the
-    /// full mel arena all come from this request, and the indexed run starts
-    /// after the audio tokens an earlier prefill chunk consumed.
-    #[test]
-    fn audio_staging_is_request_scoped_and_chunk_relative() {
-        let audio = crate::audio::AudioInputs {
-            features: vec![0.5, -0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            feature_mask: vec![1, 0],
-            num_frames: 2,
-            num_tokens: 2,
-        };
-        let prompt = [258_881u32, 258_881, 9];
-        let tokens = &prompt[1..];
-        let pages = [0i32];
-        let s = Sampling::default();
-        let mut c = ctx(tokens, &pages, &s);
-        c.prompt = &prompt;
-        c.positions_start = 1;
-        c.generation = 7;
-        c.audio = Some(&audio);
-        c.audio_feature_slot = 2;
-        c.audio_feature_offset = 0;
-        c.audio_token = 258_881;
-        let planned = plan_graph(&audio_graph(), &audio_plan(), &c, 0);
-        assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
-        assert_eq!(staged_i32(&planned, "audio_feature_slot"), [2]);
-        assert_eq!(staged_i32(&planned, "audio_feature_offset"), [0]);
-        assert_eq!(staged_i32(&planned, "audio_num_frames"), [2]);
-        assert_eq!(staged_i32(&planned, "audio_num_tokens"), [2]);
-        assert_eq!(
-            staged_i32(&planned, "audio_token_indices"),
-            [1, 0],
-            "the run continues after the first chunk's audio row"
-        );
-        let generation = planned
-            .writes
-            .iter()
-            .find(|w| w.buffer == "audio_generation")
-            .unwrap()
-            .data
-            .as_deref()
-            .unwrap();
-        assert_eq!(i64::from_le_bytes(generation.try_into().unwrap()), 7);
-        let features = planned
-            .writes
-            .iter()
-            .find(|w| w.buffer == "audio_input_features")
-            .unwrap()
-            .data
-            .as_deref()
-            .unwrap();
-        assert_eq!(features.len(), 32, "the whole padded arena is overwritten");
-        assert_eq!(features[8..], [0; 24]);
-        assert_eq!(staged_i32(&planned, "audio_input_features_mask"), [1, 0]);
-    }
-
-    #[test]
-    fn a_text_request_stages_neutral_audio_bindings() {
-        let tokens = [7u32];
-        let prompt = [7u32];
-        let pages = [];
-        let s = Sampling::default();
-        let mut c = ctx(&tokens, &pages, &s);
-        c.prompt = &prompt;
-        c.audio_token = 258_881;
-        let mut graph = audio_graph();
-        graph.kind = 4;
-        graph.inputs.retain(|input| {
-            matches!(
-                input.name.as_str(),
-                "audio_token_indices" | "audio_feature_slot" | "audio_feature_offset"
-            )
-        });
-        let planned = plan_graph(&graph, &audio_plan(), &c, 0);
-        assert_eq!(staged_i32(&planned, "audio_feature_slot"), [-1]);
-        assert_eq!(staged_i32(&planned, "audio_token_indices"), [0]);
-        assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
-    }
-
-    #[test]
-    fn a_batched_prefill_stages_each_lane_its_own_row() {
-        let plan = LoadPlan {
-            reservations: Vec::new(),
-            allocations: vec![crate::plan::Allocation {
-                name: "device-5".to_string(),
-                va: 0x1000_0000,
-                size: 1 << 20,
-                declared: 1 << 20,
-                storage: String::new(),
-                extents: 0,
-                stored: 0,
-                arena: 0,
-                memory: crate::manifest::Memory::Device,
-            }],
-            model_bytes: 0,
-            stored_bytes: 0,
-            modules: 0,
-            kernels: 0,
-            graphs: 0,
-            concurrency: 8,
-            state_pool_bytes: 0,
-            scheduler_buffers: 0,
-            buffers: vec![
-                buffer("token_ids", "int64", 64, &[8]),
-                buffer("request_state_rows", "int64", 512, &[8, 8]),
-                buffer("live_rows", "int32", 4, &[1]),
-                buffer("query_lengths", "int64", 64, &[8]),
-                buffer("consumed_tokens", "int64", 64, &[8]),
-                buffer("request_state_rows", "int64", 512, &[8, 8]),
-                buffer("prefill_positions", "int64", 8 * 3 * 8, &[8, 3]),
-                buffer("sample_enabled", "int32", 8 * 4, &[8]),
-            ],
-            violations: Vec::new(),
-            notes: Vec::new(),
-        };
-        let g = GraphContract {
-            pending_token: None,
-            name: "prefill".to_string(),
-            kind: 4,
-            state_rows_per_request: 1,
-            draft_cursor_lag: None,
-            inputs: vec![
-                input("token_ids", 7, indexing::PACKED_TOKEN),
-                input("live_rows", 4, indexing::SUBMISSION_ROW),
-                input("query_lengths", 5, indexing::SUBMISSION_ROW),
-                input("consumed_tokens", 19, indexing::SUBMISSION_ROW),
-                input("request_state_rows", 15, indexing::SUBMISSION_ROW),
-                input("prefill_positions", 10, indexing::PACKED_TOKEN),
-                input("sample_enabled", 6, indexing::SUBMISSION_ROW),
-            ],
-        };
-        let a = [11u32, 12, 13];
-        let b = [21u32, 22];
-        let lanes = [
-            Lane {
-                slot: 0,
-                generation: 1,
-                consumed: 5,
-                pending: -1,
-                tokens: &a,
-                pages: &[],
-                state_slot: 1,
-                seed: 0,
-                top_k: 20,
-                sample: true,
-                eos_count: 1,
-            },
-            Lane {
-                slot: 1,
-                generation: 1,
-                consumed: 7,
-                pending: -1,
-                tokens: &b,
-                pages: &[],
-                state_slot: 4,
-                seed: 0,
-                top_k: 20,
+                seed: 99,
+                top_k: 0,
                 sample: false,
                 eos_count: 1,
             },
         ];
-        let empty: [u32; 0] = [];
-        let pages: [i32; 0] = [];
-        let s = Sampling::default();
-        let mut c = ctx(&empty, &pages, &s);
-        c.lanes = &lanes;
-        let planned = plan_graph(&g, &plan, &c, 0);
-        let i64s_of = |name: &str| -> Vec<i64> {
-            let w = planned
-                .writes
-                .iter()
-                .find(|w| w.buffer == name)
-                .unwrap_or_else(|| panic!("{name} is staged"));
-            w.data
-                .as_ref()
-                .unwrap()
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|c| i64::from_le_bytes(*c))
-                .collect()
+        let batch_ctx = StageCtx {
+            lanes: &lanes,
+            padded_submission_rows: true,
+            ..ctx.clone()
         };
-        assert_eq!(
-            i64s_of("token_ids"),
-            vec![11, 12, 13, 21, 22],
-            "lanes packed in order"
-        );
-        // Only the live lanes' rows are written, not the whole capacity: the
-        // maintenance kernel walks `live_rows` of them, so rows past that are not
-        // this launch's business (and writing them would clobber another batch).
-        assert_eq!(
-            i64s_of("query_lengths"),
-            vec![3, 2],
-            "one query length per lane"
-        );
-        assert_eq!(
-            i64s_of("consumed_tokens"),
-            vec![5, 7],
-            "each lane's own consumption"
-        );
-        assert_eq!(
-            i64s_of("request_state_rows")[..16],
-            [1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0],
-            "lane 0 owns state row 1, lane 1 owns row 4, eight int64 each"
-        );
-        assert_eq!(
-            i64s_of("prefill_positions"),
-            vec![5, 5, 5, 6, 6, 6, 7, 7, 7, 7, 7, 7, 8, 8, 8],
-            "positions are each lane's own absolute run, three axes per token"
-        );
-        assert_eq!(
-            staged_i32(&planned, "sample_enabled"),
-            vec![1, 0],
-            "a lane whose final chunk is not in this launch does not sample"
-        );
-        let live = planned
-            .writes
-            .iter()
-            .find(|w| w.buffer == "live_rows")
-            .unwrap()
-            .data
-            .clone()
-            .unwrap();
-        assert_eq!(
-            i32::from_le_bytes(live[..4].try_into().unwrap()),
-            2,
-            "two lanes in this submission"
-        );
-    }
-
-    /// The DSV41 `prefill256` graph names a 256-token bucket but its captured
-    /// position buffer holds 133 rows. The capacity is the smallest packed
-    /// buffer, not the name.
-    #[test]
-    fn a_packed_graphs_capacity_is_the_smallest_staged_token_buffer() {
-        let mut g = graph(4);
-        g.name = "prefill256".to_string();
-        g.inputs = vec![
-            input("token_ids", 7, indexing::PACKED_TOKEN),
-            input("prefill_positions", 10, indexing::PACKED_TOKEN),
-        ];
-        let plan = plan_with(vec![
-            buffer("token_ids", "int64", 4_096 * 8, &[4_096]),
-            buffer("prefill_positions", "int64", 133 * 3 * 8, &[133, 3]),
-        ]);
-        assert_eq!(packed_token_capacity(&g, &plan), Some(133));
-        assert_eq!(
-            packed_token_capacity(&graph(1), &plan),
-            None,
-            "a graph with no packed input has no token capacity"
-        );
-    }
-
-    /// A chunk one token wider than the captured buffer must be refused before
-    /// the copy, not written past the allocation. The 134th row is exactly the
-    /// boundary the full-run receipt shows all 58 failures are >=134
-    /// prompt tokens; all 1261 completions are <=133).
-    #[test]
-    fn a_packed_write_past_its_buffer_is_refused() {
-        let tokens: Vec<u32> = (0..134).collect();
-        let pages = [0i32];
-        let s = sampling();
-        let c = ctx(&tokens, &pages, &s);
-        let mut g = graph(4);
-        g.name = "prefill256".to_string();
-        g.inputs = vec![
-            input("token_ids", 7, indexing::PACKED_TOKEN),
-            input("prefill_positions", 10, indexing::PACKED_TOKEN),
-        ];
-        let plan = plan_with(vec![
-            buffer("token_ids", "int64", 4_096 * 8, &[4_096]),
-            buffer("prefill_positions", "int64", 133 * 3 * 8, &[133, 3]),
-        ]);
-        let planned = plan_graph(&g, &plan, &c, 0);
-        let reason = planned
-            .capacity_refused()
-            .expect("the 134th position row runs past a 133-row buffer");
-        assert!(reason.contains("prefill_positions"), "{reason}");
-        assert!(
-            reason.contains("3192"),
-            "the buffer size is named: {reason}"
-        );
-        assert!(
-            planned
-                .writes
-                .iter()
-                .all(|write| write.buffer != "prefill_positions"),
-            "the overflowing write is not staged"
-        );
-        assert!(
-            planned
-                .writes
-                .iter()
-                .any(|write| write.buffer == "token_ids"),
-            "the inputs that fit are still staged"
-        );
-
-        // The same rows fit a buffer shaped for 134 tokens, so the check is the
-        // write extent, not a hard-coded 133.
-        let plan = plan_with(vec![
-            buffer("token_ids", "int64", 4_096 * 8, &[4_096]),
-            buffer("prefill_positions", "int64", 134 * 3 * 8, &[134, 3]),
-        ]);
-        let planned = plan_graph(&g, &plan, &c, 0);
-        assert_eq!(planned.capacity_refused(), None);
-    }
-
-    /// The DSV41 plan places buffers at nonzero offsets inside one allocation,
-    /// and `FrameWrite::offset` is allocation-relative. The capacity check
-    /// must bound the write inside the buffer's own slice; comparing the
-    /// allocation offset to the buffer's capacity refuses every prefill write
-    /// in the real plan (the GPU 500 this test would have caught).
-    #[test]
-    fn a_packed_write_is_bounded_inside_its_buffer_slice() {
-        let pages = [0i32];
-        let s = sampling();
-        let tokens: Vec<u32> = (0..4).collect();
-        let c = ctx(&tokens, &pages, &s);
-        let mut g = graph(4);
-        g.name = "prefill128".to_string();
-        g.inputs = vec![
-            input("token_ids", 7, indexing::PACKED_TOKEN),
-            input("prefill_positions", 10, indexing::PACKED_TOKEN),
-        ];
-        let mut token_ids = buffer("token_ids", "int64", 4_096 * 8, &[4_096]);
-        token_ids.offset = Some(40_000);
-        let mut positions = buffer("prefill_positions", "int64", 133 * 3 * 8, &[133, 3]);
-        positions.offset = Some(40_000 + 4_096 * 8);
-        let plan = plan_with(vec![token_ids, positions]);
-
-        let planned = plan_graph(&g, &plan, &c, 0);
-        assert_eq!(
-            planned.capacity_refused(),
-            None,
-            "a buffer at allocation offset 40,000 still has its own 32,768 B"
-        );
-        assert!(planned
-            .writes
-            .iter()
-            .any(|write| write.buffer == "token_ids"));
-        assert!(planned
-            .writes
-            .iter()
-            .any(|write| write.buffer == "prefill_positions"));
-
-        // The same nonzero-offset plan still refuses the 134th row.
-        let tokens: Vec<u32> = (0..134).collect();
-        let c = ctx(&tokens, &pages, &s);
-        let planned = plan_graph(&g, &plan, &c, 0);
-        let reason = planned
-            .capacity_refused()
-            .expect("the 134th position row runs past the 133-row slice");
-        assert!(reason.contains("prefill_positions"), "{reason}");
-        assert!(
-            reason.contains("3216"),
-            "the offset is buffer-relative: {reason}"
-        );
-    }
-
-    /// A row-major image stages its padded patch matrix, merge indices and
-    /// feature count. These three are the inputs the DeepSeek vision graph
-    /// reads; leaving them skipped would run the tower with no patch mapping.
-    #[test]
-    fn row_major_vision_tensors_are_staged_from_the_prepared_image() {
-        let img = crate::vision::preprocess_row_major(
-            &vec![90u8; 64 * 64 * 3],
-            64,
-            64,
-            &crate::contract::DeepseekRowMajorImage {
-                min_pixels: 3_136,
-                max_tokens: 1024,
-                max_width_height_ratio: None,
-            },
-            crate::vision::RowMajorTokens {
-                start_token: 129_280,
-                end_token: 129_283,
-                interior_token: 129_282,
-            },
-        )
-        .expect("row-major image");
-        let tokens = [];
-        let pages = [];
-        let s = sampling();
-        let mut c = ctx(&tokens, &pages, &s);
-        c.image = Some(&img);
-        let g = graph(7);
-        let (_, merge) = stage(
-            &input("vision_merge_indices", 37, indexing::SCALAR),
-            &buffer("vision_merge_indices", "int32", 36 * 4, &[36]),
-            &g,
-            &c,
-        )
-        .expect("merge indices stage");
-        assert_eq!(merge, i32s(&img.merge_indices));
-        let (_, features) = stage(
-            &input("vision_num_features", 37, indexing::SCALAR),
-            &buffer("vision_num_features", "int32", 4, &[1]),
-            &g,
-            &c,
-        )
-        .expect("feature count stages");
-        assert_eq!(&features, &4i32.to_le_bytes());
-        let (_, pixels) = stage(
-            &input("vision_pixel_values", 37, indexing::SCALAR),
-            &buffer("vision_pixel_values", "float32", 36 * 588 * 4, &[36 * 588]),
-            &g,
-            &c,
-        )
-        .expect("padded patches stage");
-        assert_eq!(pixels.len(), 36 * 588 * 4);
-        assert_eq!(pixels, f32s(&img.pixel_values));
-    }
-}
-
-#[cfg(test)]
-mod chunked_image_layout_tests {
-    use super::*;
-    use crate::vision::{ImagePositions, VisionInputs};
-
-    fn image(tokens: u32, side: usize) -> VisionInputs {
-        image_with(tokens, side, ImagePositions::Linear)
-    }
-
-    fn mrope_image(tokens: u32, side: usize) -> VisionInputs {
-        image_with(tokens, side, ImagePositions::MRoPE)
-    }
-
-    fn image_with(tokens: u32, side: usize, positions: ImagePositions) -> VisionInputs {
-        VisionInputs {
-            width: side,
-            height: side,
-            num_patches: tokens * 9,
-            positions,
-            image_tokens: tokens,
-            published_features: tokens,
-            cu_seqlens: [0, (tokens * 9) as i32],
-            pixel_values: vec![0.0; 8],
-            position_ids: vec![0; 8],
-            interpolation_indices: vec![0; 8],
-            interpolation_weights: vec![0.0; 8],
-            merge_indices: Vec::new(),
+        for &(buf_idx, source, idx, padding) in &[
+            (0usize, 7u64, indexing::PACKED_TOKEN, 0i64),
+            (2, 10, indexing::PACKED_TOKEN, 0),
+            (7, 14, indexing::ACTIVE_ROW, 0),
+            (8, 14, indexing::ACTIVE_ROW, -1),
+            (9, 2, indexing::SUBMISSION_ROW, -1),
+            (10, 3, indexing::SUBMISSION_ROW, 0),
+            (11, 24, indexing::SUBMISSION_ROW, 0),
+            (12, 22, indexing::SUBMISSION_ROW, 0),
+        ] {
+            let b = &buffers[buf_idx];
+            let inp = mk_input(&b.name, source, idx, padding, 0);
+            let direct = stage(&inp, b, &prefill_contract, &batch_ctx).expect("batched direct");
+            let width = dtype_width(&b.dtype);
+            let row = b
+                .shape
+                .get(1..)
+                .map_or(1, |s| s.iter().product::<u64>())
+                .max(1);
+            let mut vals = batched_values(&inp, &prefill_contract, &batch_ctx, row, padding)
+                .expect("batched_values");
+            if idx == indexing::SUBMISSION_ROW {
+                vals.resize((batch_ctx.concurrency * row) as usize, padding);
+            }
+            let mut expected = Vec::with_capacity(vals.len() * width as usize);
+            for v in vals {
+                if width == 8 {
+                    expected.extend_from_slice(&v.to_le_bytes());
+                } else {
+                    expected.extend_from_slice(&(v as i32).to_le_bytes());
+                }
+            }
+            assert_eq!(direct, (0, expected), "batched mismatch for {}", b.name);
         }
-    }
 
-    /// A prefill chunk that starts inside the second image must keep the
-    /// request-wide feature rows and the full span's right distances. Laying
-    /// out the chunk alone restarted both at zero, so the second image's tail
-    /// read image 0's rows and the third image read image 1's.
-    #[test]
-    fn a_chunk_inside_an_image_keeps_global_rows_and_span_distances() {
-        let images = [image(4, 64), image(4, 128)];
-        // text(2) image0(4) sep(1) image1(4) text(1)
-        let prompt = [
-            7u32, 8, 1000, 1000, 1000, 1000, 9, 1000, 1000, 1000, 1000, 10,
-        ];
-        let chunk = &prompt[7..10];
-        let layout = windowed_layout(&prompt, chunk, &images, 1000, 7);
-        assert_eq!(layout.features, vec![4, 5, 6], "image 1's rows");
-        assert_eq!(layout.left, vec![0, 1, 2]);
-        assert_eq!(
-            layout.right,
-            vec![3, 2, 1],
-            "distance to the full span end, not this chunk's end"
-        );
-        assert_eq!(layout.positions, vec![7, 7, 7, 8, 8, 8, 9, 9, 9]);
-        assert_eq!(layout.next_position, 10);
-    }
-
-    /// A chunk whose first token lies inside a long image run must still take
-    /// the whole prompt's feature rows and span distances: two 256-token images
-    /// place the 2x768 boundary at token 512, so a 7-token window from 512 is
-    /// deep inside image 1.
-    #[test]
-    fn a_chunk_starting_inside_an_image_run_keeps_global_rows() {
-        let images = [image(256, 32), image(256, 32)];
-        // text(5) image0(256) separators(2) image1(256) text(1)
-        let mut prompt = vec![7u32, 8, 9, 10, 11];
-        prompt.extend_from_slice(&[1000u32; 256]);
-        prompt.push(12);
-        prompt.push(13);
-        prompt.extend_from_slice(&[1000u32; 256]);
-        prompt.push(14);
-        assert_eq!(prompt.len(), 520);
-        let chunk = &prompt[512..519];
-        assert!(chunk.iter().all(|t| *t == 1000), "7 tokens inside image 1");
-        let layout = windowed_layout(&prompt, chunk, &images, 1000, 512);
-        assert_eq!(layout.features, (505..512).collect::<Vec<i32>>());
-        assert_eq!(layout.left, (249..256).collect::<Vec<i64>>());
-        assert_eq!(layout.right, (0..7).rev().collect::<Vec<i64>>());
-        let positions: Vec<i64> = (512..519).flat_map(|p| [p, p, p]).collect();
-        assert_eq!(layout.positions, positions);
-        assert_eq!(layout.next_position, 519);
-    }
-
-    /// The mRoPE path must keep the whole-prompt cursor and the image's own
-    /// grid axes across a chunk boundary, not restart at the chunk.
-    #[test]
-    fn a_mrope_chunk_uses_the_global_cursor_and_grid() {
-        let images = [mrope_image(4, 64), mrope_image(4, 128)];
-        let prompt = [
-            7u32, 8, 1000, 1000, 1000, 1000, 9, 1000, 1000, 1000, 1000, 10,
-        ];
-        let layout = windowed_layout(&prompt, &prompt[7..10], &images, 1000, 7);
-        // image 0 (2x2) advances the cursor by 2, the separator by one, and
-        // image 1 (4x4) starts at 5: (5,5,5), (5,5,6), (5,5,7).
-        assert_eq!(layout.positions, vec![5, 5, 5, 5, 5, 6, 5, 5, 7]);
-        assert_eq!(layout.features, vec![4, 5, 6]);
-        assert_eq!(layout.right, vec![3, 2, 1]);
-    }
-
-    /// A chunk after the images keeps the sequential position cursor when it
-    /// has no image tokens of its own.
-    #[test]
-    fn a_text_chunk_after_images_keeps_the_position_cursor() {
-        let images = [image(4, 64), image(4, 128)];
-        let prompt = [
-            7u32, 8, 1000, 1000, 1000, 1000, 9, 1000, 1000, 1000, 1000, 10,
-        ];
-        let layout = windowed_layout(&prompt, &prompt[11..12], &images, 1000, 11);
-        assert_eq!(layout.features, vec![-1]);
-        assert_eq!(layout.left, vec![0]);
-        assert_eq!(layout.right, vec![0]);
-        assert_eq!(layout.positions, vec![11, 11, 11]);
-    }
-
-    /// The no-image fast path still lays out its own chunk (no whole prompt
-    /// scan for a text-only request).
-    #[test]
-    fn a_text_only_chunk_uses_the_chunk_local_layout() {
-        let prompt = [1u32, 2, 3, 4];
-        let layout = windowed_layout(&prompt, &prompt[2..4], &[], 1000, 2);
-        assert_eq!(layout.features, vec![-1, -1]);
-        assert_eq!(layout.positions, vec![2, 2, 2, 3, 3, 3]);
-        assert_eq!(layout.next_position, 4);
+        // PlanLookup linear vs HashMap path agrees on large plans.
+        let mut many_bufs = buffers;
+        for i in 0..80u64 {
+            many_bufs.push(mk_buf(
+                &format!("aux.{i}"),
+                "int32",
+                vec![1],
+                4,
+                2000 + i * 4,
+            ));
+        }
+        let plan = LoadPlan {
+            reservations: Vec::new(),
+            allocations: vec![Allocation {
+                name: "device-0".into(),
+                va: 0x1_0000_0000,
+                size: 4096,
+                declared: 4096,
+                storage: String::new(),
+                extents: 0,
+                stored: 0,
+                arena: 0,
+                memory: crate::manifest::Memory::Device,
+            }],
+            model_bytes: 0,
+            stored_bytes: 0,
+            modules: 1,
+            kernels: 1,
+            graphs: 1,
+            concurrency: 4,
+            state_pool_bytes: 0,
+            scheduler_buffers: many_bufs.len(),
+            buffers: many_bufs,
+            violations: Vec::new(),
+            notes: Vec::new(),
+        };
+        let lin = PlanLookup::new(&plan, 10);
+        let map = PlanLookup::new(&plan, 500);
+        assert!(lin.buffers.is_none());
+        assert!(map.buffers.is_some());
+        for b in &plan.buffers {
+            assert_eq!(
+                lin.buffer(&b.name).map(|x| x.offset),
+                map.buffer(&b.name).map(|x| x.offset)
+            );
+        }
     }
 }

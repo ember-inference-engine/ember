@@ -42,6 +42,7 @@ fn with_ladder(mut payload2: Payload2) -> Payload2 {
             draft_cursor: Some("draft_cursor".into()),
             embedding_tables: Vec::new(),
             tuned_bindings: Vec::new(),
+            terminal_prefill_min_tokens: 0,
         });
         rank.body.graphs.push(Graph {
             name: name.clone(),
