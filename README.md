@@ -204,7 +204,7 @@ verification at C512/C1024 (`31,788 × HTTP 200`, `0` failed turns):
 - **Exactness & Quality:** **58/58** GSM8K (`STABLE-64`) at C8 and C32;
   **99.97–100%** schema-valid tool calls across all rungs; **128/128 (100.0%)**
   128k–768k W4A4 MXFP4 NIAH retrieval parity (vs `127/128` 8-bit baseline);
-  **91.0% pass@2** on Aider Polyglot (`868/900` completed cases).
+  **90.1% pass@2** (`50.3%` pass@1) on Aider Polyglot 4×225, `900/900` cases (v0.3 release-candidate build `ede45700a9`).
 
 ---
 
